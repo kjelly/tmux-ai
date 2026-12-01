@@ -92,6 +92,11 @@ type prObservation struct {
 // deterministic and prevents a regression from hanging the test suite.
 func exercisePRLoop(t *testing.T, o prLoopOptions, observations []prObservation, sendErr error) ([]string, string, error) {
 	t.Helper()
+	return exercisePRLoopHandBack(t, o, observations, sendErr, nil)
+}
+
+func exercisePRLoopHandBack(t *testing.T, o prLoopOptions, observations []prObservation, sendErr error, handBack func(context.Context) (bool, error)) ([]string, string, error) {
+	t.Helper()
 	index := 0
 	now := time.Unix(100, 0)
 	var sent []string
@@ -112,7 +117,7 @@ func exercisePRLoop(t *testing.T, o prLoopOptions, observations []prObservation,
 			sent = append(sent, string(phase)+":"+text)
 			return sendErr
 		},
-		nil,
+		nil, handBack,
 		func(_ context.Context, delay time.Duration) error { now = now.Add(delay); return nil },
 		func() time.Time { return now }, &out)
 	return sent, out.String(), err
@@ -244,6 +249,7 @@ func TestPRLoopRejectsInvalidOptions(t *testing.T) {
 		func(o *prLoopOptions) { o.MaxActions = 0 },
 		func(o *prLoopOptions) { o.PhaseTimeout = -time.Second },
 		func(o *prLoopOptions) { o.SubmitDelay = -time.Second },
+		func(o *prLoopOptions) { o.MaxAutoDrafts = -1 },
 	} {
 		o := testPRLoopOptions()
 		change(&o)
@@ -383,7 +389,7 @@ func TestPRLoopCancellation(t *testing.T) {
 	}
 	err := runPRLoop(ctx, testPRLoopOptions(),
 		func(context.Context, string, int) (prPhase, error) { t.Fatal("queried after cancel"); return "", nil },
-		nil, nil, nil, time.Now, &bytes.Buffer{})
+		nil, nil, nil, nil, time.Now, &bytes.Buffer{})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("loop did not cancel: %v", err)
 	}

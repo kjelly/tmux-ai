@@ -264,3 +264,15 @@ func (a *managedPRAgents) cleanupCheckout(ctx context.Context) {
 		fmt.Fprintf(a.out, "Could not remove managed checkout at %s: %v\n", a.checkout, err)
 	}
 }
+
+// waitForIdleAgent lets a bot-made Draft hand-back wait for the active agent,
+// then the runner confirms the PR state before it starts the next agent.
+func (a *managedPRAgents) waitForIdleAgent(ctx context.Context) (bool, error) {
+	if a.activePane == "" || readPaneState(a.executor, a.activePane).Dead {
+		return false, nil
+	}
+	if screen, err := a.executor.CaptureScreenClean(a.activePane); err == nil && managedPRStartupReady(screen) {
+		return false, nil
+	}
+	return true, a.waitForActiveAgent(ctx)
+}

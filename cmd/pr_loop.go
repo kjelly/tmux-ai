@@ -39,6 +39,7 @@ type prLoopOptions struct {
 	SubmitDelay, AgentStartTimeout time.Duration
 	DiagnoseIdleAfter              time.Duration
 	StablePolls, MaxActions        int
+	MaxAutoDrafts                  int
 	Observe, DryRun, WatchPane     bool
 	PilotSkills                    bool
 }
@@ -65,6 +66,9 @@ If the branch is in another local worktree, append instructions to work there in
 This guides the agent; it does not change the running agent's working directory.
 Commands keep the native skill first and are pasted with Enter, without a role or receipt.
 Each observed phase is dispatched once; unchanged state never resends a command.
+If a bot, such as a CI-failure workflow, returns a ready PR to Draft, the ready agent
+finishes before the draft command is sent; more than --max-auto-drafts such
+conversions stop the runner.
 When using --draft-pane and --ready-pane, start both agents before invoking pr-loop.
 Use --observe to wait for the next state change on the first listed PR when resuming.
 Use --watch-pane to report visible agent activity and alert on prompts that may need attention.
@@ -160,7 +164,26 @@ Example:
 				if runOptions.PilotSkills {
 					query = queryPilotPRPhase
 				}
-				if err := runPRLoop(ctx, runOptions, query, send, checkPane, waitPRPoll, time.Now, out); err != nil {
+				var handBack func(context.Context) (bool, error)
+				if !runOptions.DryRun {
+					guard := &prDraftHandBack{number: number, limit: runOptions.MaxAutoDrafts, out: out,
+						query: func(ctx context.Context) (prDraftCause, error) {
+							return queryPRDraftCause(ctx, runOptions.Repo, number)
+						}}
+					if managed != nil {
+						guard.waitIdle = managed.waitForIdleAgent
+					} else {
+						guard.waitIdle = func(ctx context.Context) (bool, error) {
+							pane, err := paneForPhase(prReady)
+							if err != nil {
+								return false, err
+							}
+							return waitForPRPaneIdle(ctx, ex, pane, runOptions, out)
+						}
+					}
+					handBack = guard.beforeDraft
+				}
+				if err := runPRLoop(ctx, runOptions, query, send, checkPane, handBack, waitPRPoll, time.Now, out); err != nil {
 					if len(numbers) == 1 {
 						return err
 					}
@@ -200,6 +223,7 @@ Example:
 	flags.DurationVar(&options.PhaseTimeout, "phase-timeout", 24*time.Hour, "Maximum wait for a state change or for panes to return to a prompt between PRs (0 disables)")
 	flags.DurationVar(&options.SubmitDelay, "submit-delay", time.Second, "Delay between pasting the native command and pressing Enter")
 	flags.IntVar(&options.MaxActions, "max-actions", 20, "Maximum native command dispatches per PR")
+	flags.IntVar(&options.MaxAutoDrafts, "max-auto-drafts", 3, "Maximum bot-made Draft conversions per PR, such as after CI failures, handed back to the draft agent")
 	flags.BoolVar(&options.Observe, "observe", false, "Skip the first listed PR's initial command and wait for a state change")
 	flags.BoolVar(&options.WatchPane, "watch-pane", false, "Report visible activity in the active agent pane and alert when it may need attention")
 	flags.DurationVar(&options.DiagnoseIdleAfter, "diagnose-idle-after", 0, "Ask Ollama for a diagnostic after this long without visible pane progress (0 disables)")
@@ -300,6 +324,9 @@ func (o prLoopOptions) validate() error {
 	if o.DiagnoseIdleAfter < 0 {
 		return fmt.Errorf("--diagnose-idle-after must not be negative")
 	}
+	if o.MaxAutoDrafts < 0 {
+		return fmt.Errorf("--max-auto-drafts must not be negative")
+	}
 	return nil
 }
 
@@ -372,7 +399,9 @@ type prQueryError struct{ error }
 type prPhaseQuery func(context.Context, string, int) (prPhase, error)
 type prCommandSender func(context.Context, prPhase, string) error
 
-func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send prCommandSender, checkPane func(context.Context, prPhase) error, wait func(context.Context, time.Duration) error, now func() time.Time, out io.Writer) error {
+// handBack runs before a PR returns from the ready phase to the draft agent. It
+// reports whether it waited, in which case the Draft state is confirmed again.
+func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send prCommandSender, checkPane func(context.Context, prPhase) error, handBack func(context.Context) (bool, error), wait func(context.Context, time.Duration) error, now func() time.Time, out io.Writer) error {
 	var dispatched, candidate prPhase
 	var phaseStarted time.Time
 	stable, actions, queryErrors := 0, 0, 0
@@ -426,6 +455,18 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 						fmt.Fprintf(out, "PR %s#%d: observing %s; initial command skipped.\n", o.Repo, o.Number, phase)
 						o.Observe = false
 					} else {
+						if handBack != nil && !o.DryRun && phase == prDraft && (dispatched == prReady || dispatched == prQueued) {
+							waited, err := handBack(ctx)
+							if err != nil {
+								return err
+							}
+							if waited {
+								// The PR can change while the ready agent finishes.
+								fmt.Fprintf(out, "PR %s#%d: confirming Draft again before handing it back.\n", o.Repo, o.Number)
+								candidate, stable, phaseStarted = "", 0, now()
+								continue
+							}
+						}
 						if actions >= o.MaxActions {
 							return fmt.Errorf("reached --max-actions=%d before merge", o.MaxActions)
 						}

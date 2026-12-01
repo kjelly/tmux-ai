@@ -1162,6 +1162,15 @@ PR 狀態；狀態連續確認後，runner 即可啟動下一階段，即使前�
 並持續查詢 GitHub。若排隊期間退回 Draft，runner 會交給 fixer。若標籤移除後仍是 Ready，
 runner 會停止並請你確認 GitHub 上的原因。
 
+Ready PR 也可能被 bot 轉回 Draft，例如 CI 失敗後由 GitHub Actions 自動轉換。這時
+審查 agent 可能還在工作，不像 skill 自己轉 Draft 時已完成該階段。runner 在交還給
+draft agent 前，會查 PR timeline 最近一次轉 Draft 的 actor。actor 是 Bot 時，runner
+會印出轉換時間和目前 HEAD 的失敗 checks，等 ready agent 回到輸入提示，再重新確認
+PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 Draft 時，維持原本的
+立即交接。同一支 PR 被 bot 轉回 Draft 超過 `--max-auto-drafts` 次時，runner 會停止，
+因為反覆的 CI 失敗通常是 flaky 測試或環境問題，需要人確認。查詢失敗時只顯示警告，
+並照原本方式交接。
+
 | Flag | 預設 | 說明 |
 |------|------|------|
 | `--repo` | 目前 repo | 選填；`[HOST/]OWNER/REPO`，省略時由 `gh` 判斷 |
@@ -1176,6 +1185,7 @@ runner 會停止並請你確認 GitHub 上的原因。
 | `--phase-timeout` | `24h` | 等待狀態變更、merge train 或 pane 輸入提示的各階段上限；`0` 不限制 |
 | `--submit-delay` | `1s` | 貼上後等待多久再送 Enter |
 | `--max-actions` | `20` | 每支 PR 的原生指令送出次數上限，超過時以錯誤結束 |
+| `--max-auto-drafts` | `3` | 每支 PR 交還給 draft agent 的 bot 轉 Draft 次數上限（例如 CI 失敗後），超過時以錯誤結束；`0` 表示第一次就停止 |
 | `--observe` | `false` | 跳過清單中第一支 PR 起始階段的指令，等待下一次狀態變更 |
 | `--watch-pane` | `false` | 監看目前階段的 agent 畫面並提醒 |
 | `--diagnose-idle-after` | `0` | 畫面持續多久未有可辨識進展後，請 Ollama 診斷；`0` 停用 |
