@@ -25,10 +25,13 @@ const (
 	prPaneUnavailable
 )
 
+const prHorizontalSpace = `[\t\p{Zs}]`
+
 var (
-	prWorkingLine = regexp.MustCompile(`(?i)(?:^|[ (·•])(?:esc|ctrl\+c) to interrupt\)?$`)
-	prInputLine   = regexp.MustCompile(`(?i)^[│\s]*(?:waiting for (?:your )?(?:approval|input)[.!…]?|would you like to run (?:the following|this) command\?|do you want to proceed\?|press enter to confirm or esc to cancel\.?)[│\s]*$`)
-	prPromptLine  = regexp.MustCompile(`^(?:[›❯](?:\s.*)?|>)$`)
+	prWorkingLine       = regexp.MustCompile(`(?i)(?:^|[ (·•])(?:esc|ctrl\+c) to interrupt\)?$`)
+	prInputLine         = regexp.MustCompile(`(?i)^[│\s]*(?:waiting for (?:your )?(?:approval|input)[.!…]?|would you like to run (?:the following|this) command\?|do you want to proceed\?|press enter to confirm or esc to cancel\.?)[│\s]*$`)
+	prPromptLine        = regexp.MustCompile(`^(?:[›❯](?:` + prHorizontalSpace + `.*)?|>)$`)
+	prNumberedSelection = regexp.MustCompile(`^[›❯>]` + prHorizontalSpace + `*[0-9]+[.)](?:` + prHorizontalSpace + `|$)`)
 )
 
 // Inspect controls near the bottom of the visible screen so older transcript
@@ -44,6 +47,8 @@ func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
 		switch trimmed := strings.TrimSpace(line); {
 		case trimmed == "":
 		case row >= firstControlRow && prInputLine.MatchString(trimmed):
+			needsInput = true
+		case row >= firstPromptRow && prNumberedSelection.MatchString(trimmed):
 			needsInput = true
 		case row >= firstControlRow && prWorkingLine.MatchString(trimmed):
 			working = true

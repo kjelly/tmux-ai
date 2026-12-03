@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -44,23 +45,111 @@ func TestPRLoopManagedDryRun(t *testing.T) {
 }
 
 func TestPRLoopManagedStartupRejectsMenu(t *testing.T) {
-	screen := "Quick safety check\n Do you trust this folder?\n ❯ 1. Yes, I trust this folder\n   2. No, exit\n Enter to confirm"
-	if managedPRStartupReady(screen) {
-		t.Fatal("a numbered startup menu must not receive the PR prompt")
-	}
-	if !managedPRStartupReady("Claude Code\n❯ Try reviewing a PR\n──────────────────") {
-		t.Fatal("the input prompt should accept the PR prompt")
+	for _, tc := range []struct {
+		name, screen string
+		ready        bool
+	}{
+		{"ASCII space", "Claude Code\n❯ Try reviewing a PR\n──────────────────", true},
+		{"Claude non-breaking space", "✔ Update installed · Restart to update\n──────────────────\n❯\u00a0Try \"fix typecheck errors\"\n──────────────────\n  Opus | effort:high\n  ⏵⏵ auto mode on", true},
+		{"narrow non-breaking space", "❯\u202fTry reviewing a PR", true},
+		{"ASCII trust menu", "Quick safety check\n Do you trust this folder?\n ❯ 1. Yes, I trust this folder\n   2. No, exit\n Enter to confirm", false},
+		{"Claude trust menu", "Quick safety check\n Do you trust this folder?\n ❯\u00a01.\u00a0Yes, I trust this folder\n   2. No, exit\n Enter to confirm", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := managedPRStartupReady(tc.screen); got != tc.ready {
+				t.Fatalf("startup readiness = %t, want %t", got, tc.ready)
+			}
+		})
 	}
 }
 
-func TestPRLoopManagedCheckoutKeepsUnpublishedCommit(t *testing.T) {
+func TestPRLoopManagedCheckoutUsesDedicatedCloneByDefault(t *testing.T) {
+	dir := fakePRGH(t)
+	repo := initPRCheckoutRepository(t, filepath.Join(dir, "repo"))
+	t.Setenv("TMUXAI_TEST_PR_SOURCE", repo)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
+	log := filepath.Join(dir, "checkout-log")
+	t.Setenv("TMUXAI_TEST_CHECKOUT_LOG", log)
+	useManagedPRWorkingDirectory(t, repo)
+
+	agents := managedPRAgents{options: prLoopOptions{Repo: "owner/repo"}, out: io.Discard}
+	ctx := context.Background()
+	if err := agents.prepareCheckout(ctx, 333); err != nil {
+		t.Fatal(err)
+	}
+	if checkout, err := os.ReadFile(log); err != nil || string(checkout) != agents.checkout+"\n" || agents.checkout == repo {
+		t.Fatalf("checkout directory = %q, agent checkout = %q, err = %v", checkout, agents.checkout, err)
+	}
+	if branch := checkoutGit(t, repo, "branch", "--show-current"); branch != "main" {
+		t.Fatalf("branch in caller's repo = %q, want main", branch)
+	}
+}
+
+func TestPRLoopManagedCheckoutUsesCurrentDirectory(t *testing.T) {
+	dir := fakePRGH(t)
+	repo := initPRCheckoutRepository(t, filepath.Join(dir, "repo"))
+	checkoutGit(t, repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+	useManagedPRWorkingDirectory(t, repo)
+	t.Setenv("TMUXAI_TEST_PR_HEAD", checkoutGit(t, repo, "rev-parse", "HEAD"))
+	log := filepath.Join(dir, "checkout-log")
+	t.Setenv("TMUXAI_TEST_CHECKOUT_LOG", log)
+
+	var out bytes.Buffer
+	agents := managedPRAgents{options: prLoopOptions{Repo: "owner/repo", UseCurrentCheckout: true}, out: &out}
+	ctx := context.Background()
+	if err := agents.prepareCheckout(ctx, 333); err != nil {
+		t.Fatalf("prepare checkout: %v\n%s", err, out.String())
+	}
+	if data, err := os.ReadFile(log); err != nil || string(data) != repo+"\n" {
+		t.Fatalf("checkout directory = %q, err = %v", data, err)
+	}
+	agents.cleanupCheckout(ctx)
+	if branch := checkoutGit(t, repo, "branch", "--show-current"); branch != "pr-333" {
+		t.Fatalf("branch after batch = %q, want pr-333", branch)
+	}
+}
+
+func TestPRLoopManagedCheckoutRejectsUnpublishedHead(t *testing.T) {
+	dir := fakePRGH(t)
+	repo := initPRCheckoutRepository(t, filepath.Join(dir, "repo"))
+	useManagedPRWorkingDirectory(t, repo)
+	t.Setenv("TMUXAI_TEST_CHECKOUT_LOG", filepath.Join(dir, "checkout-log"))
+	t.Setenv("TMUXAI_TEST_PR_HEAD", checkoutGit(t, repo, "rev-parse", "pr-333"))
+	checkoutGit(t, repo, "switch", "pr-333")
+	checkoutGit(t, repo, "-c", "user.name=PR loop test", "-c", "user.email=pr-loop@example.invalid",
+		"-c", "commit.gpgsign=false", "commit", "-qm", "unpublished", "--allow-empty")
+
+	agents := managedPRAgents{options: prLoopOptions{Repo: "owner/repo", UseCurrentCheckout: true}, out: io.Discard}
+	err := agents.prepareCheckout(context.Background(), 333)
+	if err == nil || !strings.Contains(err.Error(), "does not match PR head") {
+		t.Fatalf("prepare checkout = %v", err)
+	}
+}
+
+func useManagedPRWorkingDirectory(t *testing.T, dir string) {
+	t.Helper()
+	previous, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(previous); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func TestPRLoopPilotCheckoutKeepsUnpublishedCommit(t *testing.T) {
 	dir := initPRCheckoutRepository(t, filepath.Join(t.TempDir(), "repo"))
 	checkoutGit(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
 	checkoutGit(t, dir, "switch", "-q", "pr-333")
 	checkoutGit(t, dir, "-c", "user.name=PR loop test", "-c", "user.email=pr-loop@example.invalid",
 		"-c", "commit.gpgsign=false", "commit", "-qm", "unpublished", "--allow-empty")
 	var out bytes.Buffer
-	agents := managedPRAgents{checkout: dir, out: &out}
+	agents := managedPRAgents{options: prLoopOptions{PilotSkills: true}, checkout: dir, out: &out}
 	agents.cleanupCheckout(context.Background())
 	if _, err := os.Stat(dir); err != nil || !strings.Contains(out.String(), "Retained managed checkout") {
 		t.Fatalf("unpublished work was not retained: %v, %s", err, out.String())
@@ -71,14 +160,21 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
+	t.Run("native", func(t *testing.T) { testLivePRLoopManagedAgents(t, false) })
+	t.Run("generic", func(t *testing.T) { testLivePRLoopManagedAgents(t, true) })
+}
+
+func testLivePRLoopManagedAgents(t *testing.T, generic bool) {
+	t.Helper()
 	dir := fakePRGH(t)
-	source := initPRCheckoutRepository(t, filepath.Join(dir, "source"))
-	checkoutGit(t, source, "branch", "pr-334")
+	repo := initPRCheckoutRepository(t, filepath.Join(dir, "repo"))
+	checkoutGit(t, repo, "branch", "pr-334")
+	useManagedPRWorkingDirectory(t, repo)
+	t.Setenv("TMUXAI_TEST_PR_HEAD", checkoutGit(t, repo, "rev-parse", "HEAD"))
 	state := filepath.Join(dir, "state")
 	logPath := filepath.Join(dir, "commands")
 	cache := filepath.Join(dir, "cache")
 	t.Setenv("XDG_CACHE_HOME", cache)
-	t.Setenv("TMUXAI_TEST_PR_SOURCE", source)
 	t.Setenv("TMUXAI_TEST_PR_STATE", state)
 	t.Setenv("TMUXAI_TEST_PR_STATE_NEXT", state+"-next")
 	for path, json := range map[string]string{
@@ -94,10 +190,7 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const clone = `if [ "$1 $2 $3" = 'repo clone https://github.com/owner/repo' ]; then
-  exec git clone -q "$TMUXAI_TEST_PR_SOURCE" "$4"
-fi
-if [ "$*" = 'pr view 334 --repo owner/repo --json number,state,isDraft,labels' ]; then
+	const mergeTrain = `if [ "$*" = 'pr view 334 --repo owner/repo --json number,state,isDraft,labels' ]; then
   case "$(cat "$TMUXAI_TEST_PR_STATE_NEXT")" in
     *merge-queue*)
       cat "$TMUXAI_TEST_PR_STATE_NEXT"
@@ -107,14 +200,19 @@ if [ "$*" = 'pr view 334 --repo owner/repo --json number,state,isDraft,labels' ]
   esac
 fi
 `
-	script := strings.Replace(string(gh), "case \"$*\" in", clone+"case \"$*\" in", 1)
-	t.Setenv("TMUXAI_TEST_CHECKOUT_LOG", filepath.Join(dir, "checkout-log"))
+	script := strings.Replace(string(gh), "case \"$*\" in", mergeTrain+"case \"$*\" in", 1)
+	checkoutLog := filepath.Join(dir, "checkout-log")
+	t.Setenv("TMUXAI_TEST_CHECKOUT_LOG", checkoutLog)
 	if err := os.WriteFile(ghPath, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	agentPath := filepath.Join(dir, "agent.py")
+	agentPath := filepath.Join(dir, "fake agent.py")
 	const agent = `import json, os, subprocess, sys
-role, first, log = sys.argv[1:]
+flag, role, first, log, repo, mode = sys.argv[1:]
+assert flag == "--dangerously-skip-permissions"
+if role == "draft":
+    assert os.environ["TMUXAI_TEST_AGENT_MODE"] == "draft mode"
+assert os.path.samefile(os.getcwd(), repo)
 branch = subprocess.check_output(["git", "branch", "--show-current"], text=True).strip()
 number = int(branch.removeprefix("pr-"))
 path = first if number == 333 else first + "-next"
@@ -124,11 +222,23 @@ def log_line(message):
 log_line(f"start:{branch}")
 count = 0
 while True:
-    prompt = input("> ")
-    log_line(prompt)
-    if prompt != (f"/repair {number}" if role == "draft" else f"$review {number}"):
-        sys.exit(2)
+    prompt = input("❯\u00a0Try \"fix typecheck errors\" " if role == "draft" else "> ")
     count += 1
+    url = f"https://github.com/owner/repo/pull/{number}"
+    if role == "draft":
+        if mode == "generic":
+            assert prompt.startswith(f"Handle Draft PR #{number} at {url} ")
+            assert "gh pr ready" in prompt
+        else:
+            assert prompt == f"/repair {number}"
+        log_line(f"/repair {number}")
+    else:
+        if mode == "generic":
+            assert prompt.startswith(f"Review Ready PR #{number} at {url} ")
+            assert "--match-head-commit" in prompt
+        else:
+            assert prompt == f"$review {number}"
+        log_line(f"$review {number}")
     queued = role == "ready" and number == 334
     merged = role == "ready" and not queued and count == 2
     with open(path + ".tmp", "w") as out:
@@ -142,27 +252,28 @@ while True:
 	if err := os.WriteFile(agentPath, []byte(agent), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	wrappers := map[prPhase]string{}
-	for _, phase := range []prPhase{prDraft, prReady} {
-		path := filepath.Join(dir, string(phase)+" agent")
-		wrapper := "#!/bin/sh\nexec python3 " + shellQuote(agentPath) + " " + string(phase) + " " + shellQuote(state) + " " + shellQuote(logPath) + "\n"
-		if err := os.WriteFile(path, []byte(wrapper), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		wrappers[phase] = path
+	agentCommand := "python3 " + shellQuote(agentPath) + " --dangerously-skip-permissions "
+	mode := "native"
+	promptArgs := []string{"--draft-command", "/repair {pr}", "--ready-command", "$review {pr}"}
+	if generic {
+		mode = "generic"
+		promptArgs = []string{"--generic-prompts"}
 	}
+	agentArgs := " " + shellQuote(state) + " " + shellQuote(logPath) + " " + shellQuote(repo) + " " + mode
+	draftAgent := "TMUXAI_TEST_AGENT_MODE='draft mode' " + agentCommand + "draft" + agentArgs
+	readyAgent := agentCommand + "ready" + agentArgs
 	ex := tmux.NewExecutor()
 	for _, number := range []int{333, 334} {
 		name := fmt.Sprintf("tmux-ai-pr-%d-%d", number, os.Getpid())
 		t.Cleanup(func() { _, _ = ex.Exec("kill-session", "-t", "="+name) })
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	command := newPRLoopCommand()
 	command.SetContext(ctx)
-	command.SetArgs([]string{"333", "334", "--repo", "owner/repo", "--draft-agent", wrappers[prDraft],
-		"--ready-agent", wrappers[prReady], "--draft-command", "/repair {pr}", "--ready-command", "$review {pr}",
-		"--stable-polls", "1", "--poll-interval", "40ms", "--submit-delay", "30ms"})
+	command.SetArgs(append([]string{"333", "334", "--repo", "owner/repo", "--draft-agent", draftAgent,
+		"--ready-agent", readyAgent, "--use-current-checkout", "--stable-polls", "1", "--poll-interval", "40ms", "--submit-delay", "30ms"},
+		promptArgs...))
 	var out bytes.Buffer
 	command.SetOut(&out)
 	if err := command.Execute(); err != nil {
@@ -180,8 +291,13 @@ while True:
 	if !strings.Contains(out.String(), "PR #334 is in the merge train") {
 		t.Fatalf("missing merge train wait after reviewer exited:\n%s", out.String())
 	}
-	entries, err := os.ReadDir(filepath.Join(cache, "tmux-ai"))
-	if err != nil || len(entries) != 0 {
-		t.Fatalf("successful batch left a managed clone: %v, %v\n%s", entries, err, out.String())
+	if data, err := os.ReadFile(checkoutLog); err != nil || string(data) != strings.Repeat(repo+"\n", 2) {
+		t.Fatalf("batch checkout directories = %q, err = %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(cache, "tmux-ai")); !os.IsNotExist(err) {
+		t.Fatalf("batch accessed the managed clone cache: %v\n%s", err, out.String())
+	}
+	if branch := checkoutGit(t, repo, "branch", "--show-current"); branch != "pr-334" {
+		t.Fatalf("branch after batch = %q, want pr-334", branch)
 	}
 }
