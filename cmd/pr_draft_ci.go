@@ -32,10 +32,12 @@ type prDraftCIHandoff struct {
 var prCISHA = regexp.MustCompile(`^[a-f0-9]{40}$`)
 
 func (c *prDraftCI) prompt() string {
-	return " tmux-ai CI handoff: when all pre-Ready work except waiting for CI is complete, " +
-		"atomically write " + strconv.Quote(filepath.Join(c.dir, "handoff.json")) +
+	return " tmux-ai CI handoff: when CI is the only remaining pre-Ready work, hand off only required checks expected to report once per head." +
+		" Duplicate names stay pending. Monitor checks that can rerun on the same head yourself." +
+		" If no checks qualify for handoff, wait for CI yourself and proceed without writing a handoff file." +
+		" To hand off, atomically write " + strconv.Quote(filepath.Join(c.dir, "handoff.json")) +
 		` as {"head_sha":"<verified pushed PR head SHA>","base_sha":"<verified live base SHA>","checks":["<workflow> / <check>"]}.` +
-		" Include every check needed before Ready, using exact GitHub names (workflow / check, check name if no workflow, or status context)." +
+		" Use exact GitHub names (workflow / check, check name if no workflow, or status context)." +
 		" After writing it, return to your input prompt. Let tmux-ai wait for those checks and resume you with the result." +
 		" If there is a blocker other than waiting for CI, report it as usual."
 }
