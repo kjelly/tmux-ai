@@ -1104,6 +1104,9 @@ runner 預設會建立專用 clone，checkout PR 分支，並在該目錄啟動�
 使用 `--use-current-checkout` 時，請在 PR 所屬 repository 的乾淨工作目錄執行。
 runner 會在該目錄 checkout PR 分支，派工前核對本機 HEAD 與 GitHub PR head，
 批次結束後留在最後一次 checkout 的分支。此旗標適用於非 Pilot 的 agent 啟動模式。
+同一支 PR 從 Draft 交接到 Ready 時，如果目前 checkout 位於乾淨的 PR 分支，
+且本機 HEAD 是 GitHub PR head 的祖先，runner 會 fast-forward 並在派工前重新核對。
+分支不符、本機有未提交變更、歷史分岔或 PR head 在同步期間變動時，runner 會停止交接並回報原因。
 
 加上 `--wait-draft-ci` 可讓 runner 接手等待 Draft PR 的 CI。派送 draft 指令時，runner
 會附上交接檔路徑和格式。draft agent 完成送審前的修正、push、審查和本機驗證後，

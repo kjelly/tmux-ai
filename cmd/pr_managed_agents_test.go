@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -123,6 +124,125 @@ func TestPRLoopManagedCheckoutRejectsUnpublishedHead(t *testing.T) {
 	err := agents.prepareCheckout(context.Background(), 333)
 	if err == nil || !strings.Contains(err.Error(), "does not match PR head") {
 		t.Fatalf("prepare checkout = %v", err)
+	}
+}
+
+func TestPRLoopManagedCurrentCheckoutReadyHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		wantErr string
+	}{
+		{name: "fast-forward"},
+		{name: "already current"},
+		{name: "diverged", wantErr: "is not an ancestor"},
+		{name: "dirty tracked", wantErr: "has uncommitted changes"},
+		{name: "dirty untracked", wantErr: "has uncommitted changes"},
+		{name: "wrong branch", wantErr: "expected PR branch"},
+		{name: "head moved before fetch", wantErr: "PR head changed"},
+		{name: "head moved during startup", wantErr: "PR head changed"},
+		{name: "checkout moved during startup", wantErr: "does not match PR head"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := fakePRGH(t)
+			repo := initPRCheckoutRepository(t, filepath.Join(dir, "repo"))
+			remote := filepath.Join(dir, "remote")
+			checkoutGit(t, dir, "clone", "-q", repo, remote)
+			checkoutGit(t, repo, "config", "url."+remote+".insteadOf", "https://github.com/owner/repo")
+			checkoutGit(t, repo, "config", "fetch.prune", "true")
+			checkoutGit(t, repo, "config", "fetch.pruneTags", "true")
+			checkoutGit(t, repo, "switch", "pr-333")
+			base := checkoutGit(t, repo, "rev-parse", "HEAD")
+			checkoutGit(t, repo, "tag", "local-only", base)
+			write := func(path, content string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(filepath.Join(remote, "tracked.txt"), "published\n")
+			checkoutGit(t, remote, "-c", "user.name=PR loop test", "-c", "user.email=pr-loop@example.invalid",
+				"-c", "commit.gpgsign=false", "commit", "-qam", "published")
+			head := checkoutGit(t, remote, "rev-parse", "HEAD")
+			checkoutGit(t, remote, "update-ref", "refs/pull/333/head", head)
+			t.Setenv("TMUXAI_TEST_PR_HEAD", head)
+
+			switch tc.name {
+			case "already current":
+				checkoutGit(t, repo, "pull", "--no-prune", "--ff-only", remote, "refs/pull/333/head")
+			case "diverged":
+				checkoutGit(t, repo, "-c", "user.name=PR loop test", "-c", "user.email=pr-loop@example.invalid",
+					"-c", "commit.gpgsign=false", "commit", "-qm", "unpublished", "--allow-empty")
+			case "dirty tracked":
+				write(filepath.Join(repo, "tracked.txt"), "local work\n")
+			case "dirty untracked":
+				write(filepath.Join(repo, "untracked.txt"), "local work\n")
+			case "wrong branch":
+				checkoutGit(t, repo, "switch", "main")
+			case "head moved before fetch":
+				checkoutGit(t, remote, "update-ref", "refs/pull/333/head", base)
+			}
+			wantHead := checkoutGit(t, repo, "rev-parse", "HEAD")
+			wantStatus := checkoutGit(t, repo, "status", "--porcelain=v1")
+			wantBranch := checkoutGit(t, repo, "branch", "--show-current")
+
+			ex := tmux.NewFakeExecutor()
+			ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||claude"
+			ex.ExecResult["display-message -p -t %2 "+paneStateFormat] = "0|0||codex"
+			ex.CaptureHook = func(string, int) (string, error) { return "> ", nil }
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				if args[0] != "new-window" {
+					return "", false, nil
+				}
+				switch tc.name {
+				case "head moved during startup":
+					t.Setenv("TMUXAI_TEST_PR_HEAD", base)
+				case "checkout moved during startup":
+					checkoutGit(t, repo, "reset", "--hard", base)
+				}
+				return "%2", true, nil
+			}
+			opts := testPRLoopOptions()
+			opts.Repo, opts.UseCurrentCheckout, opts.ReadyAgent = "owner/repo", true, "test-reviewer"
+			opts.AgentStartTimeout = time.Second
+			var out bytes.Buffer
+			agents := managedPRAgents{executor: ex, options: opts, out: &out, checkout: repo, checkedOutPR: 333,
+				session: "$1", panes: map[prPhase]string{prDraft: "%1"}, activePane: "%1"}
+			delivered := false
+			err := agents.send(context.Background(), 333, prReady, "review", func(_ context.Context, pane, _ string) error {
+				delivered = true
+				if got := checkoutGit(t, repo, "rev-parse", "HEAD"); pane != "%2" || got != head {
+					t.Errorf("dispatch to %s with HEAD %s, want %%2 at %s", pane, got, head)
+				}
+				return nil
+			})
+			if tc.wantErr == "" {
+				if err != nil || !delivered {
+					t.Fatalf("Ready handoff: delivered=%v, err=%v\n%s", delivered, err, &out)
+				}
+				wantHead = head
+				data, err := os.ReadFile(filepath.Join(repo, "tracked.txt"))
+				if err != nil || string(data) != "published\n" {
+					t.Fatalf("tracked file = %q, err=%v", data, err)
+				}
+			} else if !errors.Is(err, errPRBranchPreparation) || !strings.Contains(err.Error(), tc.wantErr) || delivered {
+				t.Fatalf("Ready handoff: delivered=%v, err=%v, want %q", delivered, err, tc.wantErr)
+			}
+			if tc.name == "head moved during startup" {
+				wantHead = head
+			}
+			if got := checkoutGit(t, repo, "rev-parse", "HEAD"); got != wantHead {
+				t.Errorf("HEAD = %s, want %s", got, wantHead)
+			}
+			if got := checkoutGit(t, repo, "branch", "--show-current"); got != wantBranch {
+				t.Errorf("branch = %q, want %q", got, wantBranch)
+			}
+			if got := checkoutGit(t, repo, "status", "--porcelain=v1"); got != wantStatus {
+				t.Errorf("status = %q, want %q", got, wantStatus)
+			}
+			if got := checkoutGit(t, repo, "rev-parse", "refs/tags/local-only"); got != base {
+				t.Errorf("local-only tag points to %s, want %s", got, base)
+			}
+		})
 	}
 }
 
