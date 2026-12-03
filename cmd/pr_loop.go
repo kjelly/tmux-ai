@@ -41,7 +41,8 @@ type prLoopOptions struct {
 	StablePolls, MaxActions        int
 	MaxAutoDrafts                  int
 	Observe, DryRun, WatchPane     bool
-	PilotSkills                    bool
+	PilotSkills, WaitDraftCI       bool
+	GenericPrompts                 bool
 }
 
 func init() { rootCmd.AddCommand(newPRLoopCommand()) }
@@ -50,21 +51,23 @@ func newPRLoopCommand() *cobra.Command {
 	var options prLoopOptions
 	command := &cobra.Command{
 		Use:         "pr-loop <PR-number> [PR-number...]",
-		Short:       "Run native agent commands according to PR state: draft, ready, merged",
+		Short:       "Dispatch coding agents according to GitHub PR state",
 		Annotations: map[string]string{noLLMAnnotation: "true"},
 		Long: `Poll GitHub PR state with gh, without an LLM.
 Draft PRs receive --draft-command; ready PRs receive --ready-command; merged PRs are done.
 Ready PRs labeled merge-queue wait for the merge train without dispatching a command.
 PRs are processed in the given order. Each must merge before the next starts.
-Use --draft-agent and --ready-agent to launch fresh agents per PR in a dedicated checkout.
-Use --pilot-skills to launch from the verified default branch and let Pilot's skills own checkout and report results.
-With prestarted panes, wait for both panes and send /new between PRs.
+Use --draft-agent and --ready-agent from a clean working directory of the PR repository.
+The runner checks out each PR and launches fresh agents in that directory.
+Use --pilot-skills to launch from the verified default branch in a dedicated checkout and let Pilot's skills own checkout and report results.
+Use --wait-draft-ci to let the runner poll CI after the managed draft agent hands off a verified revision.
+Use --generic-prompts to send built-in Draft and Ready instructions to any supported coding agent.
+With prestarted panes, wait for both panes between PRs. Native commands also use /new.
 An error stops the batch. A PR that is already merged is skipped.
-Before each draft or ready command, check out the PR branch in the target pane's local directory.
-Switching branches requires a clean worktree; an already checked-out PR branch is kept.
-If the branch is in another local worktree, append instructions to work there instead.
-This guides the agent; it does not change the running agent's working directory.
-Commands keep the native skill first and are pasted with Enter, without a role or receipt.
+With prestarted panes, prepare the PR branch in the target pane's local directory.
+Switching branches requires a clean worktree. The pane keeps its existing work if already on the PR branch.
+If the branch is in another local worktree, the command instructs the prestarted agent to work there.
+The runner pastes prompts and submits them with Enter. Native commands keep their skill prefix.
 Each observed phase is dispatched once; unchanged state never resends a command.
 If a bot, such as a CI-failure workflow, returns a ready PR to Draft, the ready agent
 finishes before the draft command is sent; more than --max-auto-drafts such
@@ -87,6 +90,12 @@ Example:
 				return err
 			}
 			runOptions := options
+			if runOptions.GenericPrompts {
+				if cmd.Flags().Changed("draft-command") || cmd.Flags().Changed("ready-command") {
+					return fmt.Errorf("--generic-prompts cannot be combined with --draft-command or --ready-command")
+				}
+				runOptions.DraftCommand, runOptions.ReadyCommand = genericDraftPRPrompt, genericReadyPRPrompt
+			}
 			if err := runOptions.validate(); err != nil {
 				return err
 			}
@@ -104,6 +113,7 @@ Example:
 			var managed *managedPRAgents
 			if runOptions.launchAgents() {
 				managed = &managedPRAgents{executor: ex, options: runOptions, out: out}
+				defer managed.clearDraftCI()
 			}
 			aliases := newResolver().Aliases
 			var draftPane, readyPane string
@@ -126,7 +136,18 @@ Example:
 				if len(numbers) > 1 {
 					fmt.Fprintf(out, "[%d/%d] PR #%d\n", index+1, len(numbers), number)
 				}
+				var promptURL string
 				send := func(ctx context.Context, phase prPhase, text string) error {
+					if runOptions.GenericPrompts {
+						if promptURL == "" {
+							target, err := queryPRCheckoutTarget(ctx, runOptions.Repo, number)
+							if err != nil {
+								return fmt.Errorf("%w: resolve PR URL for the built-in prompt: %w", errPRBranchPreparation, err)
+							}
+							promptURL = target.URL
+						}
+						text = strings.Replace(text, "{pr-url}", promptURL, 1)
+					}
 					if managed != nil {
 						return managed.send(ctx, number, phase, text)
 					}
@@ -141,24 +162,30 @@ Example:
 				prActive := false
 				watch := prPaneWatch{executor: ex, number: number, out: out, quiet: !runOptions.WatchPane,
 					diagnoseAfter: runOptions.DiagnoseIdleAfter, diagnose: diagnose}
-				checkPane := func(ctx context.Context, phase prPhase) error {
+				checkPane := func(ctx context.Context, phase prPhase) (string, error) {
 					prActive = true
 					if managed != nil {
 						if runOptions.PilotSkills {
 							if err := managed.checkPilotResult(ctx, phase); err != nil {
-								return err
+								return "", err
+							}
+						}
+						if phase == prDraft && managed.draftCI != nil {
+							followup, waiting, err := managed.pollDraftCI(ctx, number)
+							if waiting || err != nil {
+								return followup, err
 							}
 						}
 						if pane := managed.panes[phase]; pane != "" {
-							return watch.poll(ctx, phase, pane, time.Now())
+							return "", watch.poll(ctx, phase, pane, time.Now())
 						}
-						return nil
+						return "", nil
 					}
 					pane, err := paneForPhase(phase)
 					if err != nil {
-						return err
+						return "", err
 					}
-					return watch.poll(ctx, phase, pane, time.Now())
+					return "", watch.poll(ctx, phase, pane, time.Now())
 				}
 				query := queryPRPhase
 				if runOptions.PilotSkills {
@@ -203,7 +230,7 @@ Example:
 				}
 			}
 			if managed != nil {
-				managed.cleanupCheckout(ctx)
+				managed.cleanupPilotCheckout(ctx)
 			}
 			return nil
 		},
@@ -212,9 +239,11 @@ Example:
 	flags.StringVar(&options.Repo, "repo", "", "GitHub repository: [HOST/]OWNER/REPO (default: gh's current repository)")
 	flags.StringVar(&options.DraftPane, "draft-pane", "", "Prestarted agent for draft PRs: window number, alias, %ID, or session:window.pane")
 	flags.StringVar(&options.ReadyPane, "ready-pane", "", "Prestarted agent for ready PRs: window number, alias, %ID, or session:window.pane")
-	flags.StringVar(&options.DraftAgent, "draft-agent", "", "Executable to launch for draft PRs, e.g. claude")
-	flags.StringVar(&options.ReadyAgent, "ready-agent", "", "Executable to launch for ready PRs, e.g. codex")
+	flags.StringVar(&options.DraftAgent, "draft-agent", "", "Shell command to launch for draft PRs, e.g. claude")
+	flags.StringVar(&options.ReadyAgent, "ready-agent", "", "Shell command to launch for ready PRs, e.g. codex")
 	flags.BoolVar(&options.PilotSkills, "pilot-skills", false, "Start managed agents on the verified default branch and read Pilot skill results")
+	flags.BoolVar(&options.WaitDraftCI, "wait-draft-ci", false, "Poll CI after the managed draft agent hands off a verified revision")
+	flags.BoolVar(&options.GenericPrompts, "generic-prompts", false, "Use built-in Draft and Ready prompts for coding agents")
 	flags.DurationVar(&options.AgentStartTimeout, "agent-start-timeout", time.Minute, "Maximum wait for a launched agent's input prompt")
 	flags.StringVar(&options.DraftCommand, "draft-command", "/pr-ready {pr}", "Native draft-phase skill/command; {pr} is replaced by the PR number")
 	flags.StringVar(&options.ReadyCommand, "ready-command", "$pr-review-merge {pr}", "Native ready-phase skill/command; {pr} is replaced by the PR number")
@@ -222,7 +251,7 @@ Example:
 	flags.IntVar(&options.StablePolls, "stable-polls", 2, "Consecutive observations required before dispatch")
 	flags.DurationVar(&options.PhaseTimeout, "phase-timeout", 24*time.Hour, "Maximum wait for a state change or for panes to return to a prompt between PRs (0 disables)")
 	flags.DurationVar(&options.SubmitDelay, "submit-delay", time.Second, "Delay between pasting the native command and pressing Enter")
-	flags.IntVar(&options.MaxActions, "max-actions", 20, "Maximum native command dispatches per PR")
+	flags.IntVar(&options.MaxActions, "max-actions", 20, "Maximum agent prompt dispatches per PR")
 	flags.IntVar(&options.MaxAutoDrafts, "max-auto-drafts", 3, "Maximum bot-made Draft conversions per PR, such as after CI failures, handed back to the draft agent")
 	flags.BoolVar(&options.Observe, "observe", false, "Skip the first listed PR's initial command and wait for a state change")
 	flags.BoolVar(&options.WatchPane, "watch-pane", false, "Report visible activity in the active agent pane and alert when it may need attention")
@@ -286,6 +315,12 @@ func resolvePRLoopTargets(ex tmux.Executor, alias func(string) string, draft, re
 }
 
 func (o prLoopOptions) validate() error {
+	if o.GenericPrompts && o.PilotSkills {
+		return fmt.Errorf("--generic-prompts cannot be combined with --pilot-skills")
+	}
+	if o.WaitDraftCI && (!o.launchAgents() || o.PilotSkills) {
+		return fmt.Errorf("--wait-draft-ci requires --draft-agent and --ready-agent, and cannot be combined with --pilot-skills")
+	}
 	if o.PilotSkills && !o.launchAgents() {
 		return fmt.Errorf("--pilot-skills requires --draft-agent and --ready-agent")
 	}
@@ -401,7 +436,7 @@ type prCommandSender func(context.Context, prPhase, string) error
 
 // handBack runs before a PR returns from the ready phase to the draft agent. It
 // reports whether it waited, in which case the Draft state is confirmed again.
-func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send prCommandSender, checkPane func(context.Context, prPhase) error, handBack func(context.Context) (bool, error), wait func(context.Context, time.Duration) error, now func() time.Time, out io.Writer) error {
+func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send prCommandSender, checkPane func(context.Context, prPhase) (string, error), handBack func(context.Context) (bool, error), wait func(context.Context, time.Duration) error, now func() time.Time, out io.Writer) error {
 	var dispatched, candidate prPhase
 	var phaseStarted time.Time
 	stable, actions, queryErrors := 0, 0, 0
@@ -481,11 +516,18 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 							}
 						}
 						text = strings.ReplaceAll(text, "{pr}", strconv.Itoa(o.Number))
-						fmt.Fprintf(out, "PR %s#%d: %s -> %s: %s\n", o.Repo, o.Number, phase, pane, text)
+						shown := text
+						if o.GenericPrompts {
+							shown = "built-in " + string(phase) + " prompt"
+						}
+						fmt.Fprintf(out, "PR %s#%d: %s -> %s: %s\n", o.Repo, o.Number, phase, pane, shown)
 						if o.DryRun && o.PilotSkills {
 							fmt.Fprintln(out, "Would launch on the verified default branch and let the Pilot skill check out the PR.")
 						} else if o.DryRun && o.launchAgents() {
 							fmt.Fprintln(out, "Would prepare a managed checkout, launch the agent in tmux, and send the native command.")
+							if phase == prDraft && o.WaitDraftCI {
+								fmt.Fprintln(out, "Would poll CI after the draft agent hands off a verified revision.")
+							}
 						} else if o.DryRun {
 							fmt.Fprintln(out, "Would prepare the PR branch in the target pane's working directory, or append instructions to use its existing worktree, before sending the native command.")
 						}
@@ -493,7 +535,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 							return nil
 						}
 						if err := send(ctx, phase, text); err != nil {
-							if errors.Is(err, errPRBranchPreparation) {
+							if errors.Is(err, errPRBranchPreparation) || errors.Is(err, errPRAgentStartup) {
 								return err
 							}
 							return fmt.Errorf("native command delivery failed; delivery may be partial, inspect pane before restarting: %w", err)
@@ -518,7 +560,20 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 			if !phaseStarted.IsZero() && o.PhaseTimeout > 0 {
 				checkCtx, cancel = context.WithTimeout(ctx, o.PhaseTimeout-now().Sub(phaseStarted))
 			}
-			err := checkPane(checkCtx, inspect)
+			followup, err := checkPane(checkCtx, inspect)
+			if err == nil && followup != "" {
+				if actions >= o.MaxActions {
+					err = fmt.Errorf("reached --max-actions=%d before merge", o.MaxActions)
+				} else {
+					text := strings.ReplaceAll(o.DraftCommand, "{pr}", strconv.Itoa(o.Number))
+					err = send(checkCtx, prDraft, text+" "+followup)
+					if err != nil {
+						err = fmt.Errorf("resume draft agent after CI: %w", err)
+					}
+					actions++
+					phaseStarted = now()
+				}
+			}
 			cancel()
 			if err != nil {
 				return err
@@ -552,8 +607,8 @@ func waitPRPoll(ctx context.Context, delay time.Duration) error {
 const prNewSessionCommand = "/new"
 
 var (
-	prNewInput           = regexp.MustCompile("(?m)^[ \\t]*[›❯>][ \\t]*/new[ \\t]*$")
-	prNewCurrentWorktree = regexp.MustCompile("(?m)^[ \\t]*[›❯>][ \\t]*(?:1\\.[ \\t]*)?Use current Git worktree(?:[ \\t]|$)")
+	prNewInput           = regexp.MustCompile(`(?m)^` + prHorizontalSpace + `*[›❯>]` + prHorizontalSpace + `*/new` + prHorizontalSpace + `*$`)
+	prNewCurrentWorktree = regexp.MustCompile(`(?m)^` + prHorizontalSpace + `*[›❯>]` + prHorizontalSpace + `*(?:1\.` + prHorizontalSpace + `*)?Use current Git worktree(?:` + prHorizontalSpace + `|$)`)
 	prNewError           = regexp.MustCompile("(?i)(?:unknown command:?\\s*/new|failed to (?:start a fresh session|read new session defaults))")
 )
 
@@ -563,6 +618,9 @@ func resetPRPanes(ctx context.Context, ex tmux.Executor, panes []string, o prLoo
 		if err := waitForPRPanePrompt(ctx, ex, pane, o, out); err != nil {
 			return err
 		}
+	}
+	if o.GenericPrompts {
+		return nil
 	}
 	for _, pane := range panes {
 		fmt.Fprintf(out, "Starting a new conversation in pane %s with %s.\n", pane, prNewSessionCommand)

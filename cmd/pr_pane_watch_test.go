@@ -33,8 +33,8 @@ func TestPRPaneWatchReportsActivityAndAlerts(t *testing.T) {
 		{"Running tests\n• Working (4s • esc to interrupt)\n│ Would you like to run the following command? │", "waiting for approval or input", 1},
 		{"Running tests\n• Working (5s • esc to interrupt)\n│ Would you like to run the following command? │", "", 0},
 		{"Running tests\n• Working (6s • esc to interrupt)\n› Ask anything", "agent shows a running indicator", 0},
-		{"Tests finished\n› Ask anything", "agent returned to an input prompt", 1},
-		{"Tests finished\n› Ask anything", "", 0},
+		{"Tests finished\n❯\u00a0Try reviewing a PR", "agent returned to an input prompt", 1},
+		{"Tests finished\n❯\u00a0Try reviewing a PR", "", 0},
 	} {
 		out.Reset()
 		ex.Captures["%1"] = sample.screen
@@ -86,7 +86,10 @@ func TestPRPaneWatchFollowsStablePhase(t *testing.T) {
 				return observation.phase, observation.err
 			},
 			func(_ context.Context, phase prPhase, _ string) error { sent = append(sent, phase); return nil },
-			func(_ context.Context, phase prPhase) error { watched = append(watched, phase); return nil },
+			func(_ context.Context, phase prPhase) (string, error) {
+				watched = append(watched, phase)
+				return "", nil
+			},
 			nil, func(context.Context, time.Duration) error { return nil }, time.Now, io.Discard)
 		if err != nil {
 			t.Fatal(err)
@@ -123,7 +126,9 @@ func TestPRLoopAgentExitVersusMergeTrain(t *testing.T) {
 				return phase, nil
 			},
 			func(context.Context, prPhase, string) error { sent++; return nil },
-			func(ctx context.Context, phase prPhase) error { return watch.poll(ctx, phase, "%1", time.Now()) },
+			func(ctx context.Context, phase prPhase) (string, error) {
+				return "", watch.poll(ctx, phase, "%1", time.Now())
+			},
 			nil, func(context.Context, time.Duration) error { return nil }, time.Now, io.Discard)
 		if enqueued && err != nil || !enqueued && (err == nil || !strings.Contains(err.Error(), "agent exited")) {
 			t.Fatalf("enqueued=%v: unexpected result %v", enqueued, err)

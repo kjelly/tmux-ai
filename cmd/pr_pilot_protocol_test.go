@@ -133,7 +133,7 @@ func TestLivePRLoopPilotStartsOnDefaultBranchAndStopsOnReceipt(t *testing.T) {
 		"-c", "commit.gpgsign=false", "commit", "-qm", "add Pilot result support on main")
 	t.Setenv("TMUXAI_TEST_PILOT_SOURCE", source)
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
-	path := filepath.Join(dir, "agent")
+	path := filepath.Join(dir, "pilot agent")
 	const agent = `#!/usr/bin/env python3
 import json, os, pathlib, shlex, subprocess
 assert subprocess.check_output(["git", "branch", "--show-current"], text=True).strip() == "main"

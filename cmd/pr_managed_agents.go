@@ -2,12 +2,12 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -27,22 +27,14 @@ type managedPRAgents struct {
 	activePane   string
 	pilotBase    *pilotStartupBranch
 	pilotTask    *pilotPRTask
+	draftCI      *prDraftCI
 }
 
-var prNumberedSelection = regexp.MustCompile("^[›❯>][ \\t]*[0-9]+[.)][ \\t]")
+var errPRAgentStartup = errors.New("agent startup failed; PR prompt was not sent")
 
 func managedPRStartupReady(screen string) bool {
 	activity, _ := inspectPRPaneScreen(screen)
-	if activity != prPanePrompt {
-		return false
-	}
-	lines := strings.Split(strings.TrimRight(screen, " \t\r\n"), "\n")
-	for _, line := range lines[max(0, len(lines)-6):] {
-		if prNumberedSelection.MatchString(strings.TrimSpace(line)) {
-			return false
-		}
-	}
-	return true
+	return activity == prPanePrompt
 }
 
 func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, prompt string) error {
@@ -60,7 +52,7 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 		var err error
 		pane, err = a.startAgent(ctx, number, phase)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errPRAgentStartup, err)
 		}
 	}
 	if a.options.PilotSkills {
@@ -70,6 +62,15 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 		}
 		a.pilotTask = task
 		prompt += " --pr-loop-task=" + strconv.Quote(task.path)
+	}
+	a.clearDraftCI()
+	if phase == prDraft && a.options.WaitDraftCI {
+		dir, err := os.MkdirTemp("", "tmux-ai-pr-ci-")
+		if err != nil {
+			return err
+		}
+		a.draftCI = &prDraftCI{dir: dir}
+		prompt += a.draftCI.prompt()
 	}
 	if err := sendNativePRCommand(ctx, a.executor, pane, prompt, a.options.SubmitDelay); err != nil {
 		return err
@@ -83,30 +84,15 @@ func (a *managedPRAgents) prepareCheckout(ctx context.Context, number int) error
 	if err != nil {
 		return err
 	}
+	if a.options.PilotSkills {
+		return a.preparePilotCheckout(ctx, target)
+	}
 	if a.checkout == "" {
-		baseURL, ok := strings.CutSuffix(target.URL, "/pull/"+strconv.Itoa(number))
-		if !ok {
-			return fmt.Errorf("cannot determine repository to clone from %q", target.URL)
-		}
-		cache, err := os.UserCacheDir()
+		a.checkout, err = os.Getwd()
 		if err != nil {
-			return err
-		}
-		cache = filepath.Join(cache, "tmux-ai")
-		if err := os.MkdirAll(cache, 0o700); err != nil {
-			return err
-		}
-		a.checkout, err = os.MkdirTemp(cache, "pr-loop-")
-		if err != nil {
-			return err
+			return fmt.Errorf("read current working directory: %w", err)
 		}
 		fmt.Fprintf(a.out, "Managed PR checkout: %s\n", a.checkout)
-		if _, err := runPRCheckoutCommand(ctx, "", "gh", "repo", "clone", baseURL, a.checkout); err != nil {
-			return err
-		}
-	}
-	if a.options.PilotSkills {
-		return a.verifyPilotStartup(ctx)
 	}
 	branch, err := runPRCheckoutCommand(ctx, a.checkout, "git", "branch", "--show-current")
 	if err != nil {
@@ -114,7 +100,7 @@ func (a *managedPRAgents) prepareCheckout(ctx context.Context, number int) error
 	}
 	if a.checkedOutPR != number || strings.TrimSpace(string(branch)) != target.HeadRefName {
 		// A new PR may come from a fork whose head branch happens to have
-		// the same name as a branch already in the working clone.
+		// the same name as a branch already in the local checkout.
 		if err := switchPRBranch(ctx, a.checkout, target, a.out); err != nil {
 			return err
 		}
@@ -131,26 +117,54 @@ func (a *managedPRAgents) prepareCheckout(ctx context.Context, number int) error
 	return nil
 }
 
+func (a *managedPRAgents) preparePilotCheckout(ctx context.Context, target prCheckoutTarget) error {
+	if a.checkout != "" {
+		return a.verifyPilotStartup(ctx)
+	}
+	baseURL, ok := strings.CutSuffix(target.URL, "/pull/"+strconv.Itoa(target.Number))
+	if !ok {
+		return fmt.Errorf("cannot determine repository to clone from %q", target.URL)
+	}
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return err
+	}
+	cache = filepath.Join(cache, "tmux-ai")
+	if err := os.MkdirAll(cache, 0o700); err != nil {
+		return err
+	}
+	a.checkout, err = os.MkdirTemp(cache, "pr-loop-")
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(a.out, "Managed PR checkout: %s\n", a.checkout)
+	if _, err := runPRCheckoutCommand(ctx, "", "gh", "repo", "clone", baseURL, a.checkout); err != nil {
+		return err
+	}
+	return a.verifyPilotStartup(ctx)
+}
+
 func (a *managedPRAgents) startAgent(ctx context.Context, number int, phase prPhase) (string, error) {
 	program := a.options.ReadyAgent
 	if phase == prDraft {
 		program = a.options.DraftAgent
 	}
-	path, err := exec.LookPath(program)
-	if err != nil {
-		return "", fmt.Errorf("find %s agent %q: %w", phase, program, err)
-	}
-	path, err = filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	command := program
+	// Preserve literal executable paths, including paths containing spaces.
+	if path, err := exec.LookPath(program); err == nil {
+		path, err = filepath.Abs(path)
+		if err != nil {
+			return "", err
+		}
+		command = "exec " + shellQuote(path)
+	}
 	paneName := string(phase)
 	name := fmt.Sprintf("tmux-ai-pr-%d-%d", number, os.Getpid())
-	command := "exec " + shellQuote(path)
 	var response string
+	var err error
 	if a.session == "" {
 		response, err = a.executor.Exec("new-session", "-d", "-P", "-F", "#{session_id} #{pane_id}",
 			"-s", name, "-n", paneName, "-c", a.checkout, "--", command)
@@ -236,18 +250,17 @@ func (a *managedPRAgents) finishPR(ctx context.Context) error {
 	}
 	a.session, a.activePane, a.panes = "", "", nil
 	a.pilotTask = nil
+	a.clearDraftCI()
 	return nil
 }
 
-func (a *managedPRAgents) cleanupCheckout(ctx context.Context) {
-	if a.checkout == "" {
+func (a *managedPRAgents) cleanupPilotCheckout(ctx context.Context) {
+	if !a.options.PilotSkills || a.checkout == "" {
 		return
 	}
-	if a.options.PilotSkills {
-		if _, err := os.Lstat(filepath.Join(a.checkout, ".pr-ready")); !os.IsNotExist(err) {
-			fmt.Fprintf(a.out, "Retained managed checkout at %s for Pilot's PR evidence.\n", a.checkout)
-			return
-		}
+	if _, err := os.Lstat(filepath.Join(a.checkout, ".pr-ready")); !os.IsNotExist(err) {
+		fmt.Fprintf(a.out, "Retained managed checkout at %s for Pilot's PR evidence.\n", a.checkout)
+		return
 	}
 	for _, args := range [][]string{
 		{"status", "--porcelain=v1", "--untracked-files=normal"},
