@@ -73,7 +73,7 @@ func readGenericReadyBlocker(path string, number int) (*genericReadyBlocker, err
 }
 
 func (t *genericPRTask) checkReadyBlocker(ctx context.Context, number int, phase prPhase, out io.Writer) error {
-	if t == nil || number != t.number || phase != prReady || t.phase != prReady || t.ignoredBlocker {
+	if t == nil || number != t.number || phase != prReady || t.phase != prReady {
 		return nil
 	}
 	result, err := readGenericReadyBlocker(filepath.Join(t.dir, "blocker.json"), number)
@@ -81,7 +81,7 @@ func (t *genericPRTask) checkReadyBlocker(ctx context.Context, number int, phase
 		t.warnBlocker(out, fmt.Sprintf("ignoring blocker from pane %s: %v", t.pane, err))
 		return nil
 	}
-	if result == nil {
+	if result == nil || t.staleBlocker != nil && *t.staleBlocker == *result {
 		return nil
 	}
 	head, err := queryGenericReadyHead(ctx, t.url, number)
@@ -94,7 +94,7 @@ func (t *genericPRTask) checkReadyBlocker(ctx context.Context, number int, phase
 		return nil
 	}
 	if head != result.Head {
-		t.ignoredBlocker = true
+		t.staleBlocker = result
 		t.warnBlocker(out, fmt.Sprintf("ignoring blocker from pane %s for an older HEAD", t.pane))
 		return nil
 	}

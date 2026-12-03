@@ -18,7 +18,7 @@ type genericPRTask struct {
 	dir, url, pane string
 	number         int
 	phase          prPhase
-	ignoredBlocker bool
+	staleBlocker   *genericReadyBlocker
 	blockerWarning string
 }
 
