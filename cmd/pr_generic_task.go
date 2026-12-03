@@ -15,10 +15,14 @@ import (
 type prPaneSender func(context.Context, string, string) error
 
 type genericPRTask struct {
-	dir string
+	dir, url, pane string
+	number         int
+	phase          prPhase
+	ignoredBlocker bool
+	blockerWarning string
 }
 
-func newGenericPRTask() (*genericPRTask, error) {
+func newGenericPRTask(number int, phase prPhase, url string) (*genericPRTask, error) {
 	root, err := filepath.Abs(os.TempDir())
 	if err != nil {
 		return nil, err
@@ -27,7 +31,7 @@ func newGenericPRTask() (*genericPRTask, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &genericPRTask{dir: dir}, nil
+	return &genericPRTask{dir: dir, number: number, phase: phase, url: url}, nil
 }
 
 func (t *genericPRTask) cleanup(out io.Writer) {
@@ -39,11 +43,12 @@ func (t *genericPRTask) cleanup(out io.Writer) {
 }
 
 func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt string, options prLoopOptions, out io.Writer) error {
+	t.pane = pane
 	path := filepath.Join(t.dir, "prompt.txt")
 	receipt := filepath.Join(t.dir, "received")
 	instructions := "\n\nAfter reading this entire task and before carrying it out, create the empty directory " +
 		strconv.Quote(receipt) + " to confirm receipt. Then carry out the task.\n"
-	if err := os.WriteFile(path, []byte(prompt+instructions), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(prompt+t.blockerInstructions()+instructions), 0o600); err != nil {
 		return fmt.Errorf("write generic PR task: %w", err)
 	}
 	// Keep the pasted text short so the agent can read the full task from disk.

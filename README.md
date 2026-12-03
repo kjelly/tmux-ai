@@ -1091,6 +1091,8 @@ ready agent 則依 repo 規則審查、合併或入列。runner 仍以 GitHub �
 runner 會把完整提示詞放在本機的私有暫存檔，送給 agent 一段短指令來讀取。
 agent 確認已讀取後，runner 才開始等待 GitHub 狀態變化。若在
 `--agent-start-timeout` 內無法確認，runner 會停下並顯示 pane 供檢查。
+Ready agent 遇到具體的審查阻礙時會回報原因。runner 向 GitHub 確認 PR 仍是 Ready、
+尚未入列且 head 相符後，會顯示原因並停止整批，保留 pane 供檢查。
 
 runner 預設會建立專用 clone，checkout PR 分支，並在該目錄啟動新的 tmux session。
 同一支 PR 可以重用 agent，換下一支 PR 時會啟動新程序和對話。runner 會印出 session

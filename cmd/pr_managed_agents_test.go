@@ -160,11 +160,12 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
-	t.Run("native", func(t *testing.T) { testLivePRLoopManagedAgents(t, false) })
-	t.Run("generic", func(t *testing.T) { testLivePRLoopManagedAgents(t, true) })
+	for _, mode := range []string{"native", "generic", "blocked"} {
+		t.Run(mode, func(t *testing.T) { testLivePRLoopManagedAgents(t, mode) })
+	}
 }
 
-func testLivePRLoopManagedAgents(t *testing.T, generic bool) {
+func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	t.Helper()
 	dir := fakePRGH(t)
 	repo := initPRCheckoutRepository(t, filepath.Join(dir, "repo"))
@@ -207,6 +208,10 @@ func testLivePRLoopManagedAgents(t *testing.T, generic bool) {
   printf '{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":"%s","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"commits":{"nodes":[{"commit":{"oid":"%s","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","checkSuite":{"workflowRun":{"workflow":{"name":"CI"}}},"name":"ci-success","status":"%s","conclusion":"%s"}]}}}}]}}}}}' "$head" "$head" "$status" "$conclusion"
   exit 0
 fi
+if [ "$1 $2 $3 $4 $5 $7 $8" = 'api --hostname github.com graphql -f -f url=https://github.com/owner/repo/pull/333' ]; then
+  printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":false,"isInMergeQueue":false,"headRefOid":"%s","labels":{"nodes":[]}}}}' "$TMUXAI_TEST_PR_HEAD"
+  exit 0
+fi
 if [ "$*" = 'pr view https://github.com/owner/repo/pull/333 --json headRefOid' ] &&
    [ "$(cat "$TMUXAI_TEST_PR_STATE.ci-count" 2>/dev/null)" = 3 ]; then
   printf '{"headRefOid":"dddddddddddddddddddddddddddddddddddddddd"}'
@@ -245,7 +250,7 @@ log_line(f"start:{branch}")
 count = 0
 while True:
     prompt = input("❯\u00a0Try \"fix typecheck errors\" " if role == "draft" else "> ")
-    if mode == "generic":
+    if mode != "native":
         assert len(prompt) < 500
         task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0]))
         prompt = task.read_text()
@@ -254,7 +259,7 @@ while True:
     count += 1
     url = f"https://github.com/owner/repo/pull/{number}"
     if role == "draft":
-        if mode == "generic":
+        if mode != "native":
             assert prompt.startswith(f"Handle Draft PR #{number} at {url} ")
             assert "gh pr ready" in prompt
         else:
@@ -278,9 +283,19 @@ while True:
             os.replace(tmp_handoff, handoff)
             continue
     else:
-        if mode == "generic":
+        if mode != "native":
             assert prompt.startswith(f"Review Ready PR #{number} at {url} ")
             assert "--match-head-commit" in prompt
+            if mode == "blocked":
+                blocker = pathlib.Path(json.loads(prompt.split("atomically write ", 1)[1].split(" as ", 1)[0]))
+                tmp = blocker.with_suffix(".tmp")
+                tmp.write_text(json.dumps({
+                    "pr": number,
+                    "head_sha": os.environ["TMUXAI_TEST_PR_HEAD"],
+                    "reason": "PR has a merge conflict",
+                }))
+                os.replace(tmp, blocker)
+                continue
         else:
             assert prompt == f"$review {number}"
         log_line(f"$review {number}")
@@ -298,10 +313,8 @@ while True:
 		t.Fatal(err)
 	}
 	agentCommand := "python3 " + shellQuote(agentPath) + " --dangerously-skip-permissions "
-	mode := "native"
 	promptArgs := []string{"--draft-command", "/repair {pr}", "--ready-command", "$review {pr}"}
-	if generic {
-		mode = "generic"
+	if mode != "native" {
 		promptArgs = []string{"--generic-prompts"}
 	}
 	agentArgs := " " + shellQuote(state) + " " + shellQuote(logPath) + " " + shellQuote(repo) + " " + mode
@@ -321,7 +334,18 @@ while True:
 		promptArgs...))
 	var out bytes.Buffer
 	command.SetOut(&out)
-	if err := command.Execute(); err != nil {
+	err = command.Execute()
+	if mode == "blocked" {
+		if err == nil || !strings.Contains(err.Error(), "PR has a merge conflict") {
+			t.Fatalf("expected verified blocker, got %v\n%s", err, &out)
+		}
+		name := fmt.Sprintf("tmux-ai-pr-%d-%d", 333, os.Getpid())
+		if _, err := ex.Exec("list-panes", "-t", "="+name); err != nil {
+			t.Fatalf("blocker should leave the reviewer pane for inspection: %v", err)
+		}
+		return
+	}
+	if err != nil {
 		t.Fatalf("managed PR loop failed: %v\n%s", err, out.String())
 	}
 	data, err := os.ReadFile(logPath)
