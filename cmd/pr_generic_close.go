@@ -87,7 +87,7 @@ type genericClosePRState struct {
 	Labels         struct{ Nodes []struct{ Name string } }
 }
 
-func (t *genericPRTask) checkCloseRecommendation(ctx context.Context, number int, phase prPhase, label string, out io.Writer) error {
+func (t *genericPRTask) checkCloseRecommendation(ctx context.Context, number int, phase prPhase, label string, beforeAccept func(context.Context) error, out io.Writer) error {
 	if t == nil || number != t.number || phase != t.phase || (phase != prDraft && phase != prReady) {
 		return nil
 	}
@@ -153,6 +153,11 @@ func (t *genericPRTask) checkCloseRecommendation(ctx context.Context, number int
 		t.staleClose = result
 		t.warnCloseRecommendation(out, "ignoring close recommendation for an older head or base")
 		return nil
+	}
+	if beforeAccept != nil {
+		if err := beforeAccept(ctx); err != nil {
+			return err
+		}
 	}
 	fmt.Fprintf(out, "PR #%d: recommend closing at HEAD %.12s and base %.12s: %s\n", number, result.Head, result.Base, result.Reason)
 	if result.Replacement != "" {

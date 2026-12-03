@@ -46,10 +46,15 @@ type prLoopOptions struct {
 	GenericPrompts, UseCurrentCheckout bool
 }
 
-func init() { rootCmd.AddCommand(newPRLoopCommand()) }
+func init() { rootCmd.AddCommand(newPRLoopCommand(), newIssueLoopCommand()) }
 
-func newPRLoopCommand() *cobra.Command {
+func newPRLoopCommand() *cobra.Command { return newLoopCommand(false) }
+
+func newIssueLoopCommand() *cobra.Command { return newLoopCommand(true) }
+
+func newLoopCommand(issues bool) *cobra.Command {
 	var options prLoopOptions
+	var issueAgent string
 	command := &cobra.Command{
 		Use:         "pr-loop <PR-number> [PR-number...]",
 		Short:       "Dispatch coding agents according to GitHub PR state",
@@ -86,7 +91,11 @@ Example:
     --draft-command '/pr-ready {pr}' --ready-command '$pr-review-merge {pr}'`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			numbers, err := parsePRLoopNumbers(args)
+			kind := "PR"
+			if issues {
+				kind = "Issue"
+			}
+			numbers, err := parseLoopNumbers(args, kind)
 			if err != nil {
 				return err
 			}
@@ -97,169 +106,52 @@ Example:
 				}
 				runOptions.DraftCommand, runOptions.ReadyCommand = genericDraftPRPrompt, genericReadyPRPrompt
 			}
+			if issues && !runOptions.launchAgents() {
+				return fmt.Errorf("issue-loop requires --draft-agent and --ready-agent")
+			}
+			if issues && issueAgent != "" && strings.TrimSpace(issueAgent) == "" {
+				return fmt.Errorf("--issue-agent must be a nonempty shell command")
+			}
 			if err := runOptions.validate(); err != nil {
 				return err
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			ex := tmux.NewExecutor()
 			out := cmd.OutOrStdout()
-			var diagnose func(context.Context, string) (prPaneDiagnosis, error)
-			if runOptions.DiagnoseIdleAfter > 0 && !runOptions.DryRun {
-				client := ollama.NewClient(ollamaHost, model)
-				diagnose = func(ctx context.Context, screen string) (prPaneDiagnosis, error) {
-					return diagnosePRPane(ctx, client, screen)
+			var issueBatch *issueLoop
+			if issues {
+				repo, err := queryIssueLoopRepository(ctx, runOptions.Repo)
+				if err != nil {
+					return err
 				}
+				runOptions.Repo = repo.selector()
+				agent := issueAgent
+				if agent == "" {
+					agent = runOptions.DraftAgent
+				}
+				issueBatch = &issueLoop{repo: repo, numbers: numbers, agent: agent, options: runOptions, out: out}
 			}
-			var managed *managedPRAgents
-			if runOptions.launchAgents() {
-				managed = &managedPRAgents{executor: ex, options: runOptions, out: out}
-				defer managed.clearDraftCI()
-			}
-			aliases := newResolver().Aliases
-			var draftPane, readyPane string
-			var genericTask *genericPRTask
-			defer func() { genericTask.cleanup(out) }()
-			paneForPhase := func(phase prPhase) (string, error) {
-				if draftPane == "" {
-					draft, ready, err := resolvePRLoopTargets(ex, aliases.Resolve, runOptions.DraftPane, runOptions.ReadyPane, os.Getenv("TMUX_PANE"))
-					if err != nil {
-						return "", err
-					}
-					draftPane, readyPane = draft, ready
-				}
-				if phase == prDraft {
-					return draftPane, nil
-				}
-				return readyPane, nil
-			}
-			for index, number := range numbers {
-				runOptions.Number = number
-				runOptions.Observe = options.Observe && index == 0
-				if len(numbers) > 1 {
-					fmt.Fprintf(out, "[%d/%d] PR #%d\n", index+1, len(numbers), number)
-				}
-				var promptURL string
-				send := func(ctx context.Context, phase prPhase, text string) error {
-					deliver := func(ctx context.Context, pane, prompt string) error {
-						return sendNativePRCommand(ctx, ex, pane, prompt, runOptions.SubmitDelay)
-					}
-					if runOptions.GenericPrompts {
-						if promptURL == "" {
-							target, err := queryPRCheckoutTarget(ctx, runOptions.Repo, number)
-							if err != nil {
-								return fmt.Errorf("%w: resolve PR URL for the built-in prompt: %w", errPRBranchPreparation, err)
-							}
-							promptURL = target.URL
-						}
-						text = strings.Replace(text, "{pr-url}", promptURL, 1)
-						next, err := newGenericPRTask(number, phase, promptURL)
-						if err != nil {
-							return fmt.Errorf("prepare generic PR task: %w", err)
-						}
-						defer genericTask.cleanup(out)
-						genericTask = next
-						deliver = func(ctx context.Context, pane, prompt string) error {
-							return next.send(ctx, ex, pane, prompt, runOptions, out)
-						}
-					}
-					if managed != nil {
-						return managed.send(ctx, number, phase, text, deliver)
-					}
-					pane, err := paneForPhase(phase)
-					if err != nil {
-						return err
-					}
-					return sendPreparedPRCommand(ctx, ex, pane, runOptions.Repo, number, text, deliver, out)
-				}
-
-				resetPanes := managed == nil && index+1 < len(numbers) && !runOptions.DryRun
-				prActive := false
-				watch := prPaneWatch{executor: ex, number: number, out: out, quiet: !runOptions.WatchPane,
-					diagnoseAfter: runOptions.DiagnoseIdleAfter, diagnose: diagnose}
-				checkPane := func(ctx context.Context, phase prPhase) (string, error) {
-					prActive = true
-					if err := genericTask.checkReadyBlocker(ctx, number, phase, out); err != nil {
-						return "", err
-					}
-					if err := genericTask.checkCloseRecommendation(ctx, number, phase, runOptions.CloseRecommendationLabel, out); err != nil {
-						return "", err
-					}
-					if managed != nil {
-						if runOptions.PilotSkills {
-							if err := managed.checkPilotResult(ctx, phase); err != nil {
-								return "", err
-							}
-						}
-						if phase == prDraft && managed.draftCI != nil {
-							followup, waiting, err := managed.pollDraftCI(ctx, number)
-							if waiting || err != nil {
-								return followup, err
-							}
-						}
-						if pane := managed.panes[phase]; pane != "" {
-							return "", watch.poll(ctx, phase, pane, time.Now())
-						}
-						return "", nil
-					}
-					pane, err := paneForPhase(phase)
-					if err != nil {
-						return "", err
-					}
-					return "", watch.poll(ctx, phase, pane, time.Now())
-				}
-				query := queryPRPhase
-				if runOptions.PilotSkills {
-					query = queryPilotPRPhase
-				}
-				var handBack func(context.Context) (bool, error)
-				if !runOptions.DryRun {
-					guard := &prDraftHandBack{number: number, limit: runOptions.MaxAutoDrafts, out: out,
-						query: func(ctx context.Context) (prDraftCause, error) {
-							return queryPRDraftCause(ctx, runOptions.Repo, number)
-						}}
-					if managed != nil {
-						guard.waitIdle = managed.waitForIdleAgent
-					} else {
-						guard.waitIdle = func(ctx context.Context) (bool, error) {
-							pane, err := paneForPhase(prReady)
-							if err != nil {
-								return false, err
-							}
-							return waitForPRPaneIdle(ctx, ex, pane, runOptions, out)
-						}
-					}
-					handBack = guard.beforeDraft
-				}
-				if err := runPRLoop(ctx, runOptions, query, send, checkPane, handBack, waitPRPoll, time.Now, out); err != nil {
-					if len(numbers) == 1 {
-						return err
-					}
-					return fmt.Errorf("PR #%d [%d/%d]: %w", number, index+1, len(numbers), err)
-				}
-				if managed != nil {
-					if err := managed.finishPR(ctx); err != nil {
-						return fmt.Errorf("after PR #%d: %w", number, err)
-					}
-				} else if resetPanes && prActive {
-					if _, err := paneForPhase(prDraft); err != nil {
-						return fmt.Errorf("after PR #%d: %w", number, err)
-					}
-					if err := resetPRPanes(ctx, ex, []string{draftPane, readyPane}, runOptions, out); err != nil {
-						return fmt.Errorf("after PR #%d: %w", number, err)
-					}
-				}
-			}
-			if managed != nil {
-				managed.cleanupCheckout(ctx)
-			}
-			return nil
+			return runPRBatch(ctx, runOptions, numbers, issueBatch, out)
 		},
 	}
+	if issues {
+		command.Use = "issue-loop <issue-number> [issue-number...]"
+		command.Short = "Implement GitHub issues and process their PRs one at a time"
+		command.Long = `Process GitHub issues in the given order. Reuse an existing linked PR or
+launch an agent to implement the issue and create a Draft PR. Run the same
+Draft, Ready and merge flow as pr-loop before starting the next issue.
+The issue agent works in a dedicated clone and defaults to --draft-agent.
+Use --dry-run to query GitHub and show the plan without launching agents.`
+	}
 	flags := command.Flags()
+	if issues {
+		flags.StringVar(&issueAgent, "issue-agent", "", "Shell command to launch for issue implementation (default: --draft-agent)")
+	} else {
+		flags.StringVar(&options.DraftPane, "draft-pane", "", "Prestarted agent for draft PRs: window number, alias, %ID, or session:window.pane")
+		flags.StringVar(&options.ReadyPane, "ready-pane", "", "Prestarted agent for ready PRs: window number, alias, %ID, or session:window.pane")
+		flags.BoolVar(&options.Observe, "observe", false, "Skip the first listed PR's initial command and wait for a state change")
+	}
 	flags.StringVar(&options.Repo, "repo", "", "GitHub repository: [HOST/]OWNER/REPO (default: gh's current repository)")
-	flags.StringVar(&options.DraftPane, "draft-pane", "", "Prestarted agent for draft PRs: window number, alias, %ID, or session:window.pane")
-	flags.StringVar(&options.ReadyPane, "ready-pane", "", "Prestarted agent for ready PRs: window number, alias, %ID, or session:window.pane")
 	flags.StringVar(&options.DraftAgent, "draft-agent", "", "Shell command to launch for draft PRs, e.g. claude")
 	flags.StringVar(&options.ReadyAgent, "ready-agent", "", "Shell command to launch for ready PRs, e.g. codex")
 	flags.BoolVar(&options.PilotSkills, "pilot-skills", false, "Start managed agents on the verified default branch and read Pilot skill results")
@@ -276,23 +168,227 @@ Example:
 	flags.DurationVar(&options.SubmitDelay, "submit-delay", time.Second, "Delay between pasting the native command and pressing Enter")
 	flags.IntVar(&options.MaxActions, "max-actions", 20, "Maximum agent prompt dispatches per PR")
 	flags.IntVar(&options.MaxAutoDrafts, "max-auto-drafts", 3, "Maximum bot-made Draft conversions per PR, such as after CI failures, handed back to the draft agent")
-	flags.BoolVar(&options.Observe, "observe", false, "Skip the first listed PR's initial command and wait for a state change")
 	flags.BoolVar(&options.WatchPane, "watch-pane", false, "Report visible activity in the active agent pane and alert when it may need attention")
 	flags.DurationVar(&options.DiagnoseIdleAfter, "diagnose-idle-after", 0, "Ask Ollama for a diagnostic after this long without visible pane progress (0 disables)")
-	flags.BoolVar(&options.DryRun, "dry-run", false, "Show the initial action for each PR without sending input or connecting to tmux")
+	if issues {
+		flags.BoolVar(&options.DryRun, "dry-run", false, "Preview issue and PR actions without launching agents or writing to GitHub")
+	} else {
+		flags.BoolVar(&options.DryRun, "dry-run", false, "Show the initial action for each PR without sending input or connecting to tmux")
+	}
 	return command
 }
 
-func parsePRLoopNumbers(args []string) ([]int, error) {
+func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issues *issueLoop, out io.Writer) error {
+	runOptions := options
+	ex := tmux.NewExecutor()
+	var diagnose func(context.Context, string) (prPaneDiagnosis, error)
+	if runOptions.DiagnoseIdleAfter > 0 && !runOptions.DryRun {
+		client := ollama.NewClient(ollamaHost, model)
+		diagnose = func(ctx context.Context, screen string) (prPaneDiagnosis, error) {
+			return diagnosePRPane(ctx, client, screen)
+		}
+	}
+	var managed *managedPRAgents
+	if runOptions.launchAgents() {
+		managed = &managedPRAgents{executor: ex, options: runOptions, out: out}
+		defer managed.clearDraftCI()
+	}
+	aliases := newResolver().Aliases
+	var draftPane, readyPane string
+	var genericTask *genericPRTask
+	defer func() { genericTask.cleanup(out) }()
+	paneForPhase := func(phase prPhase) (string, error) {
+		if draftPane == "" {
+			draft, ready, err := resolvePRLoopTargets(ex, aliases.Resolve, runOptions.DraftPane, runOptions.ReadyPane, os.Getenv("TMUX_PANE"))
+			if err != nil {
+				return "", err
+			}
+			draftPane, readyPane = draft, ready
+		}
+		if phase == prDraft {
+			return draftPane, nil
+		}
+		return readyPane, nil
+	}
+	for index, item := range numbers {
+		number := item
+		if issues != nil {
+			fmt.Fprintf(out, "[%d/%d] Issue #%d\n", index+1, len(numbers), number)
+			resolved, err := issues.resolve(ctx, item)
+			if err != nil {
+				return fmt.Errorf("Issue #%d [%d/%d]: %w", number, index+1, len(numbers), err)
+			}
+			if resolved == 0 {
+				continue
+			}
+			number = resolved
+		}
+		runOptions.Number = number
+		runOptions.Observe = options.Observe && index == 0
+		if issues == nil && len(numbers) > 1 {
+			fmt.Fprintf(out, "[%d/%d] PR #%d\n", index+1, len(numbers), number)
+		}
+		var promptURL string
+		send := func(ctx context.Context, phase prPhase, text string) error {
+			deliver := func(ctx context.Context, pane, prompt string) error {
+				return sendNativePRCommand(ctx, ex, pane, prompt, runOptions.SubmitDelay)
+			}
+			if runOptions.GenericPrompts {
+				if promptURL == "" {
+					target, err := queryPRCheckoutTarget(ctx, runOptions.Repo, number)
+					if err != nil {
+						return fmt.Errorf("%w: resolve PR URL for the built-in prompt: %w", errPRBranchPreparation, err)
+					}
+					promptURL = target.URL
+				}
+				text = strings.Replace(text, "{pr-url}", promptURL, 1)
+				if issues != nil && phase == prReady {
+					text += fmt.Sprintf(" Before merging or enqueuing, recheck that GitHub still lists %s/issues/%d in the PR's closing issue references. Report a blocker if that link is missing.", issues.repo.URL, item)
+				}
+				next, err := newGenericPRTask(number, phase, promptURL)
+				if err != nil {
+					return fmt.Errorf("prepare generic PR task: %w", err)
+				}
+				defer genericTask.cleanup(out)
+				genericTask = next
+				deliver = func(ctx context.Context, pane, prompt string) error {
+					return next.send(ctx, ex, pane, prompt, runOptions, out)
+				}
+			}
+			if issues != nil {
+				sendPrompt := deliver
+				deliver = func(ctx context.Context, pane, prompt string) error {
+					if err := issues.verifyHandoff(ctx, item, number, false); err != nil {
+						return fmt.Errorf("%w: %w", errIssuePRHandoff, err)
+					}
+					return sendPrompt(ctx, pane, prompt)
+				}
+			}
+			if managed != nil {
+				return managed.send(ctx, number, phase, text, deliver)
+			}
+			pane, err := paneForPhase(phase)
+			if err != nil {
+				return err
+			}
+			return sendPreparedPRCommand(ctx, ex, pane, runOptions.Repo, number, text, deliver, out)
+		}
+
+		resetPanes := managed == nil && index+1 < len(numbers) && !runOptions.DryRun
+		prActive := false
+		watch := prPaneWatch{executor: ex, number: number, out: out, quiet: !runOptions.WatchPane,
+			diagnoseAfter: runOptions.DiagnoseIdleAfter, diagnose: diagnose}
+		checkPane := func(ctx context.Context, phase prPhase) (string, error) {
+			prActive = true
+			if err := genericTask.checkReadyBlocker(ctx, number, phase, out); err != nil {
+				return "", err
+			}
+			var beforeAccept func(context.Context) error
+			if issues != nil {
+				beforeAccept = func(ctx context.Context) error {
+					return issues.verifyHandoff(ctx, item, number, false)
+				}
+			}
+			if err := genericTask.checkCloseRecommendation(ctx, number, phase, runOptions.CloseRecommendationLabel, beforeAccept, out); err != nil {
+				return "", err
+			}
+			if managed != nil {
+				if runOptions.PilotSkills {
+					if err := managed.checkPilotResult(ctx, phase); err != nil {
+						return "", err
+					}
+				}
+				if phase == prDraft && managed.draftCI != nil {
+					followup, waiting, err := managed.pollDraftCI(ctx, number)
+					if waiting || err != nil {
+						return followup, err
+					}
+				}
+				if pane := managed.panes[phase]; pane != "" {
+					return "", watch.poll(ctx, phase, pane, time.Now())
+				}
+				return "", nil
+			}
+			pane, err := paneForPhase(phase)
+			if err != nil {
+				return "", err
+			}
+			return "", watch.poll(ctx, phase, pane, time.Now())
+		}
+		query := queryPRPhase
+		if runOptions.PilotSkills {
+			query = queryPilotPRPhase
+		}
+		if issues != nil {
+			queryPhase := query
+			query = func(ctx context.Context, repo string, pr int) (prPhase, error) {
+				phase, err := queryPhase(ctx, repo, pr)
+				if err == nil && phase == prMerged {
+					err = issues.verifyHandoff(ctx, item, pr, true)
+				}
+				return phase, err
+			}
+		}
+		var handBack func(context.Context) (bool, error)
+		if !runOptions.DryRun {
+			guard := &prDraftHandBack{number: number, limit: runOptions.MaxAutoDrafts, out: out,
+				query: func(ctx context.Context) (prDraftCause, error) {
+					return queryPRDraftCause(ctx, runOptions.Repo, number)
+				}}
+			if managed != nil {
+				guard.waitIdle = managed.waitForIdleAgent
+			} else {
+				guard.waitIdle = func(ctx context.Context) (bool, error) {
+					pane, err := paneForPhase(prReady)
+					if err != nil {
+						return false, err
+					}
+					return waitForPRPaneIdle(ctx, ex, pane, runOptions, out)
+				}
+			}
+			handBack = guard.beforeDraft
+		}
+		if err := runPRLoop(ctx, runOptions, query, send, checkPane, handBack, waitPRPoll, time.Now, out); err != nil {
+			if issues != nil {
+				return fmt.Errorf("Issue #%d -> PR #%d [%d/%d]: %w", item, number, index+1, len(numbers), err)
+			}
+			if len(numbers) == 1 {
+				return err
+			}
+			return fmt.Errorf("PR #%d [%d/%d]: %w", number, index+1, len(numbers), err)
+		}
+		if managed != nil {
+			if err := managed.finishPR(ctx); err != nil {
+				if issues != nil {
+					return fmt.Errorf("after Issue #%d -> PR #%d: %w", item, number, err)
+				}
+				return fmt.Errorf("after PR #%d: %w", number, err)
+			}
+		} else if resetPanes && prActive {
+			if _, err := paneForPhase(prDraft); err != nil {
+				return fmt.Errorf("after PR #%d: %w", number, err)
+			}
+			if err := resetPRPanes(ctx, ex, []string{draftPane, readyPane}, runOptions, out); err != nil {
+				return fmt.Errorf("after PR #%d: %w", number, err)
+			}
+		}
+	}
+	if managed != nil {
+		managed.cleanupCheckout(ctx)
+	}
+	return nil
+}
+
+func parseLoopNumbers(args []string, kind string) ([]int, error) {
 	numbers := make([]int, 0, len(args))
 	seen := make(map[int]bool, len(args))
 	for _, arg := range args {
 		number, err := strconv.Atoi(arg)
 		if err != nil || number <= 0 {
-			return nil, fmt.Errorf("PR number must be a positive integer: %q", arg)
+			return nil, fmt.Errorf("%s number must be a positive integer: %q", kind, arg)
 		}
 		if seen[number] {
-			return nil, fmt.Errorf("duplicate PR number: %d", number)
+			return nil, fmt.Errorf("duplicate %s number: %d", kind, number)
 		}
 		seen[number] = true
 		numbers = append(numbers, number)
@@ -573,7 +669,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 							return nil
 						}
 						if err := send(ctx, phase, text); err != nil {
-							if errors.Is(err, errPRBranchPreparation) || errors.Is(err, errPRAgentStartup) {
+							if errors.Is(err, errPRBranchPreparation) || errors.Is(err, errPRAgentStartup) || errors.Is(err, errIssuePRHandoff) {
 								return err
 							}
 							return fmt.Errorf("PR prompt delivery failed; delivery may be partial, inspect pane before restarting: %w", err)

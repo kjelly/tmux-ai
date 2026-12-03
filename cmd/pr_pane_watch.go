@@ -113,7 +113,7 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		// Recheck GitHub before treating an exit as fatal. A successful
 		// command can exit as its final GitHub update becomes visible.
 		if w.unavailable >= 2 {
-			return fmt.Errorf("PR #%d %s pane %s: %s before the PR state changed", w.number, phase, paneID, prPaneUnavailableReason(unavailable))
+			return fmt.Errorf("%s pane %s: %s before the PR state changed", w.label(phase), paneID, prPaneUnavailableReason(unavailable))
 		}
 		return nil
 	}
@@ -137,7 +137,7 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 	}
 	w.haveCapture, w.lastActivity, w.lastOutput = true, activity, output
 	if changed && !w.quiet {
-		fmt.Fprintf(w.out, "PR #%d %s pane %s: visible output changed.\n", w.number, phase, paneID)
+		fmt.Fprintf(w.out, "%s pane %s: visible output changed.\n", w.label(phase), paneID)
 	}
 	w.sawActivity = w.sawActivity || changed || activity == prPaneWorking || activity == prPaneNeedsInput
 	if activity == prPanePrompt && w.sawActivity {
@@ -201,5 +201,12 @@ func (w *prPaneWatch) report(phase prPhase, paneID string, activity prPaneActivi
 	if paneID == "" {
 		paneID = "(unresolved)"
 	}
-	fmt.Fprintf(w.out, "PR #%d %s pane %s: %s.\n", w.number, phase, paneID, message)
+	fmt.Fprintf(w.out, "%s pane %s: %s.\n", w.label(phase), paneID, message)
+}
+
+func (w *prPaneWatch) label(phase prPhase) string {
+	if phase == issueImplementation {
+		return fmt.Sprintf("Issue #%d", w.number)
+	}
+	return fmt.Sprintf("PR #%d %s", w.number, phase)
 }
