@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/url"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -23,9 +22,7 @@ const genericReadyBlockerQuery = `query($url: URI!) {
   }
 }`
 
-const maxGenericBlockerSize = 4096
-
-var genericBlockerSHA = regexp.MustCompile(`^[a-f0-9]{40}$`)
+var genericPRSHA = regexp.MustCompile(`^[a-f0-9]{40}$`)
 
 type genericReadyBlocker struct {
 	PR     int    `json:"pr"`
@@ -44,28 +41,13 @@ func (t *genericPRTask) blockerInstructions() string {
 }
 
 func readGenericReadyBlocker(path string, number int) (*genericReadyBlocker, error) {
-	info, err := os.Lstat(path)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() || info.Size() > maxGenericBlockerSize {
-		return nil, fmt.Errorf("invalid generic Ready blocker file")
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, maxGenericBlockerSize+1))
-	if err != nil {
+	data, err := readGenericPRReport(path)
+	if err != nil || data == nil {
 		return nil, err
 	}
 	var result genericReadyBlocker
-	if len(data) > maxGenericBlockerSize || json.Unmarshal(data, &result) != nil || result.PR != number ||
-		!genericBlockerSHA.MatchString(result.Head) || strings.TrimSpace(result.Reason) == "" ||
+	if json.Unmarshal(data, &result) != nil || result.PR != number ||
+		!genericPRSHA.MatchString(result.Head) || strings.TrimSpace(result.Reason) == "" ||
 		strings.IndexFunc(result.Reason, unicode.IsControl) >= 0 {
 		return nil, fmt.Errorf("invalid or mismatched generic Ready blocker")
 	}
@@ -158,7 +140,7 @@ func parseGenericReadyHead(data []byte, number int) (string, error) {
 				return "", nil
 			}
 		}
-		if !genericBlockerSHA.MatchString(pr.HeadRefOid) {
+		if !genericPRSHA.MatchString(pr.HeadRefOid) {
 			return "", fmt.Errorf("PR #%d state response is missing a valid HEAD SHA", number)
 		}
 		return pr.HeadRefOid, nil

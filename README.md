@@ -1094,6 +1094,12 @@ agent 確認已讀取後，runner 才開始等待 GitHub 狀態變化。若在
 Ready agent 遇到具體的審查阻礙時會回報原因。runner 向 GitHub 確認 PR 仍是 Ready、
 尚未入列且 head 相符後，會顯示原因並停止整批，保留 pane 供檢查。
 
+Draft 和 Ready 的通用提示詞也提供「建議關閉」選項，適用於已被其他 PR 取代、重複
+或已無需求的 PR。Agent 會回報原因、審查時的 head 與 live base SHA，以及選填的替代
+PR URL。Runner 核對 GitHub 上的版本和階段後，會輸出建議並繼續處理下一支 PR。
+此結果保留 PR 的原有狀態。若指定 `--recommend-close-label recommended-close`，
+runner 也會嘗試加上儲存庫中已有的標籤。加標籤失敗時會顯示原因，批次仍可繼續。
+
 runner 預設會建立專用 clone，checkout PR 分支，並在該目錄啟動新的 tmux session。
 同一支 PR 可以重用 agent，換下一支 PR 時會啟動新程序和對話。runner 會印出 session
 名稱和工作目錄。若 agent 顯示登入或信任目錄提示，可進入該 session 處理。
@@ -1144,7 +1150,7 @@ tmux-ai pr-loop 333 334 335 \
 ```
 
 PR 編號依輸入順序處理。使用已啟動的 pane 時，runner 等 GitHub 確認上一支已合併，
-並等兩個 agent 回到輸入提示。通用提示詞模式沿用現有對話，原生指令模式會分別送出
+或接受已核實的關閉建議，再等兩個 agent 回到輸入提示。通用提示詞模式沿用現有對話，原生指令模式會分別送出
 `/new`。若 Codex 顯示選單且選中
 `Use current Git worktree`，runner 會按 Enter 確認。兩個 pane 都恢復輸入提示後，
 runner 才開始下一支。已合併的 PR 會跳過；PR 關閉未合併、查詢或執行失敗會停下
@@ -1222,6 +1228,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--wait-draft-ci` | `false` | draft agent 交接已驗證的候選版本後，由 runner 等待 CI |
 | `--use-current-checkout` | `false` | 在目前工作目錄啟動受管理的 agent，派工前核對 PR head |
 | `--generic-prompts` | `false` | 內建通用 Draft／Ready 提示詞，與自訂 command flags 或 Pilot 模式擇一 |
+| `--recommend-close-label` | 空 | 對已核實的關閉建議加上既有的 GitHub 標籤，需搭配 `--generic-prompts` |
 | `--agent-start-timeout` | `1m` | 等待 agent 啟動或確認通用提示詞的上限 |
 | `--draft-pane` / `--ready-pane` | 空 | 已啟動 agent 的 window 編號或完整 pane target，與 agent 參數擇一組 |
 | `--draft-command` | `/pr-ready {pr}` | 草稿階段的原生指令 |
