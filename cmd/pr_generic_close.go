@@ -27,7 +27,7 @@ const genericPRLabelQuery = `query($url: URI!, $label: String!, $applyLabel: Boo
 
 const addGenericPRLabel = `mutation($pr: ID!, $label: ID!) {
   addLabelsToLabelable(input: {labelableId: $pr, labelIds: [$label]}) {
-    labelable { id }
+    labelable { ... on PullRequest { id } }
   }
 }`
 

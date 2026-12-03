@@ -334,6 +334,10 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
       printf '{"data":{"resource":{"id":"pr-%s","number":%s,"state":"OPEN","isDraft":%s,"isInMergeQueue":false,"headRefOid":"%s","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"repository":{"label":{"id":"existing-label"}}}}}' "$number" "$number" "$draft" "$TMUXAI_TEST_PR_HEAD"
       exit 0 ;;
     *addLabelsToLabelable*)
+      case "$6" in
+        *'labelable { ... on PullRequest { id } }'*) ;;
+        *) echo 'Labelable has no id field' >&2; exit 2 ;;
+      esac
       [ "${10}" = 'label=existing-label' ] || exit 2
       printf '%s\n' "$8" >> "$TMUXAI_TEST_PR_STATE.labels"
       if [ "$8" = pr=pr-334 ] && [ "$TMUXAI_TEST_PR_LOOP_MODE" = recommend-close ]; then
