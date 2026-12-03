@@ -140,7 +140,8 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int) (followup
 const prDraftCIQuery = `query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      number state isDraft headRefOid baseRefOid
+      number state isDraft headRefOid
+      baseRef { target { oid } }
       commits(last: 1) {
         nodes { commit { oid statusCheckRollup {
           contexts(first: 100, after: $endCursor) {
@@ -174,11 +175,14 @@ type draftCIPage struct {
 	Data struct {
 		Repository struct {
 			PullRequest struct {
-				Number                 int
-				State                  string
-				IsDraft                *bool
-				HeadRefOid, BaseRefOid string
-				Commits                struct {
+				Number     int
+				State      string
+				IsDraft    *bool
+				HeadRefOid string
+				BaseRef    struct {
+					Target struct{ OID string }
+				}
+				Commits struct {
 					Nodes []struct {
 						Commit struct {
 							OID               string
@@ -230,11 +234,12 @@ func draftCIFollowup(data []byte, number int, handoff *prDraftCIHandoff) (string
 		if pr.State != "OPEN" || !*pr.IsDraft {
 			return "", nil
 		}
-		if !prCISHA.MatchString(pr.HeadRefOid) || !prCISHA.MatchString(pr.BaseRefOid) || len(pr.Commits.Nodes) != 1 {
+		liveBase := pr.BaseRef.Target.OID
+		if !prCISHA.MatchString(pr.HeadRefOid) || !prCISHA.MatchString(liveBase) || len(pr.Commits.Nodes) != 1 {
 			return "", fmt.Errorf("PR #%d CI response is missing valid head or base revisions", number)
 		}
 		commit := pr.Commits.Nodes[0].Commit
-		stale = stale || pr.HeadRefOid != handoff.Head || pr.BaseRefOid != handoff.Base || commit.OID != handoff.Head
+		stale = stale || pr.HeadRefOid != handoff.Head || liveBase != handoff.Base || commit.OID != handoff.Head
 		contexts := commit.StatusCheckRollup.Contexts
 		more = contexts.PageInfo.HasNextPage
 		checks = append(checks, contexts.Nodes...)

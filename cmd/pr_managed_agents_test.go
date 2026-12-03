@@ -204,7 +204,7 @@ func testLivePRLoopManagedAgents(t *testing.T, generic bool) {
   esac
   status=COMPLETED
   if [ -z "$conclusion" ]; then status=IN_PROGRESS; fi
-  printf '{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":"%s","baseRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","commits":{"nodes":[{"commit":{"oid":"%s","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","checkSuite":{"workflowRun":{"workflow":{"name":"CI"}}},"name":"ci-success","status":"%s","conclusion":"%s"}]}}}}]}}}}}' "$head" "$head" "$status" "$conclusion"
+  printf '{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":"%s","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"commits":{"nodes":[{"commit":{"oid":"%s","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","checkSuite":{"workflowRun":{"workflow":{"name":"CI"}}},"name":"ci-success","status":"%s","conclusion":"%s"}]}}}}]}}}}}' "$head" "$head" "$status" "$conclusion"
   exit 0
 fi
 if [ "$*" = 'pr view https://github.com/owner/repo/pull/333 --json headRefOid' ] &&

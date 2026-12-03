@@ -45,8 +45,9 @@ func TestDraftCIFollowup(t *testing.T) {
 }
 
 func draftCIPageJSON(head, base, rollup string, draft, more bool) []byte {
+	// GitHub can report an older baseRefOid than the live base ref target.
 	return fmt.Appendf(nil, `{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":%t,
-		"headRefOid":%q,"baseRefOid":%q,"commits":{"nodes":[{"commit":{"oid":%q,
+		"headRefOid":%q,"baseRefOid":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","baseRef":{"target":{"oid":%q}},"commits":{"nodes":[{"commit":{"oid":%q,
 		"statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":%t},"nodes":[%s]}}}}]}}}}}`,
 		draft, head, base, head, more, rollup)
 }
