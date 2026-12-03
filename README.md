@@ -1107,6 +1107,7 @@ check 名稱使用 GitHub 顯示的 `workflow / check`、單獨的 check 名稱�
 runner 會把同一 head 上重複出現的 check 名稱視為尚未完成。交接時只列預期在該 head
 上回報一次的 checks。會因編輯 PR 說明或轉 Ready 而重跑的 checks，
 由 agent 在轉 Ready 前依 repo 規則確認最新一輪。
+若沒有可交接的 checks，agent 自行等待並核對必要的 CI，跳過交接檔。
 已完成的 `SUCCESS`、`SKIPPED` 與 `NEUTRAL` check 都會喚回 agent 重核 Ready 條件。
 
 CI 通過後，runner 會喚回 draft agent 重核專案的送審條件並視情況轉 Ready。
