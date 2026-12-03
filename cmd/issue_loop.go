@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -218,6 +219,30 @@ func (l *issueLoop) verifyPR(pr issueLoopPR, issue int) error {
 	}
 	if !linked {
 		return fmt.Errorf("candidate PR %s lacks a verified closing link to issue #%d", pr.URL, issue)
+	}
+	return nil
+}
+
+var errIssuePRHandoff = errors.New("issue-to-PR link could not be verified before dispatch")
+
+func (l *issueLoop) verifyHandoff(ctx context.Context, issue, number int, merged bool) error {
+	status, err := l.query(ctx, issue)
+	if err != nil {
+		return err
+	}
+	if merged && status.Issue.State != "CLOSED" {
+		return fmt.Errorf("PR #%d merged but issue #%d is %s; verify the issue before continuing", number, issue, status.Issue.State)
+	}
+	pr, err := l.selectPR(status)
+	if err != nil {
+		return err
+	}
+	wantState := "OPEN"
+	if merged {
+		wantState = "MERGED"
+	}
+	if pr.Number != number || pr.State != wantState {
+		return fmt.Errorf("could not verify %s PR #%d for issue #%d", wantState, number, issue)
 	}
 	return nil
 }

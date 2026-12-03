@@ -95,6 +95,13 @@ func TestLiveIssueLoop(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live issue loop tests")
 	}
+	for _, mode := range []string{"success", "unlink-during-draft", "merged-without-closing"} {
+		t.Run(mode, func(t *testing.T) { testLiveIssueLoop(t, mode) })
+	}
+}
+
+func testLiveIssueLoop(t *testing.T, mode string) {
+	t.Helper()
 	realTmux, err := exec.LookPath("tmux")
 	if err != nil {
 		t.Fatal(err)
@@ -104,7 +111,18 @@ func TestLiveIssueLoop(t *testing.T) {
 	t.Setenv("TMUX", "")
 	t.Setenv("TMUX_PANE", "")
 	t.Setenv("ISSUE_TEST_TMUX", realTmux)
+	socketDir, err := os.MkdirTemp("", "issue-socket-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(socketDir); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Setenv("ISSUE_TEST_SOCKET", filepath.Join(socketDir, "tmux"))
 	t.Setenv("ISSUE_TEST_DIR", dir)
+	t.Setenv("ISSUE_TEST_MODE", mode)
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	source := initPRCheckoutRepository(t, filepath.Join(dir, "source"))
@@ -117,7 +135,7 @@ func TestLiveIssueLoop(t *testing.T) {
 		return path
 	}
 	write("tmux", `#!/bin/sh
-exec "$ISSUE_TEST_TMUX" -S "$ISSUE_TEST_DIR/socket" -f /dev/null "$@"
+exec "$ISSUE_TEST_TMUX" -S "$ISSUE_TEST_SOCKET" -f /dev/null "$@"
 `)
 	t.Cleanup(func() {
 		_, _ = tmux.NewExecutor().Exec("kill-server")
@@ -125,6 +143,7 @@ exec "$ISSUE_TEST_TMUX" -S "$ISSUE_TEST_DIR/socket" -f /dev/null "$@"
 	write("gh", `#!/usr/bin/env python3
 import json, os, pathlib, subprocess, sys
 root = pathlib.Path(os.environ["ISSUE_TEST_DIR"])
+mode = os.environ["ISSUE_TEST_MODE"]
 repo = "https://github.com/owner/repo"
 args = sys.argv[1:]
 action = args[:2]
@@ -146,12 +165,18 @@ elif action == ["api", "graphql"]:
     assert n in (12, 15)
     issue = dict(number=n, url=f"{repo}/issues/{n}", state="OPEN")
     if n == 15:
+        (root / "second-issue-queried").touch()
         assert (root / "merge-confirmed").exists(), "queried next issue before first PR merged"
-        issue["closedByPullRequestsReferences"] = dict(totalCount=1, nodes=[pr(41, 15)])
+        if (root / "second-merge-confirmed").exists():
+            issue.update(state="CLOSED", timelineItems=dict(nodes=[dict(closer=pr(41, 15, "MERGED"))]))
+        else:
+            issue["closedByPullRequestsReferences"] = dict(totalCount=1, nodes=[pr(41, 15)])
     elif read_state() == "merged":
-        issue.update(state="CLOSED", timelineItems=dict(nodes=[dict(closer=pr(40, 12, "MERGED"))]))
-    elif read_state() == "draft":
-        issue["closedByPullRequestsReferences"] = dict(totalCount=1, nodes=[pr(40, 12)])
+        if mode != "merged-without-closing":
+            issue.update(state="CLOSED", timelineItems=dict(nodes=[dict(closer=pr(40, 12, "MERGED"))]))
+    elif read_state() in ("draft", "ready", "queued"):
+        if read_state() != "ready" or mode != "unlink-during-draft":
+            issue["closedByPullRequestsReferences"] = dict(totalCount=1, nodes=[pr(40, 12)])
         (root / "draft-observed").touch()
     print(json.dumps(dict(data=dict(node=dict(issue=issue)))))
 elif action == ["pr", "view"]:
@@ -159,6 +184,7 @@ elif action == ["pr", "view"]:
     if number == 41:
         assert (root / "merge-confirmed").exists()
         print(json.dumps(dict(number=41, state="MERGED")))
+        (root / "second-merge-confirmed").touch()
     else:
         assert number == 40 and (root / "issue-agent-finished").exists(), "PR phase began before issue agent finished"
         fields = args[-1]
@@ -214,6 +240,7 @@ elif role == "draft":
     set_state("ready")
 elif role == "ready":
     assert prompt == "/ready 40", prompt
+    (root / "ready-prompt-received").touch()
     set_state("queued")
 else:
     raise AssertionError(role)
@@ -230,7 +257,26 @@ input("> ")
 	command.SetArgs(args)
 	var out bytes.Buffer
 	command.SetOut(&out)
-	if err := command.Execute(); err != nil {
+	err = command.Execute()
+	if mode != "success" {
+		want := "could not verify OPEN PR #40 for issue #12"
+		if mode == "merged-without-closing" {
+			want = "PR #40 merged but issue #12 is OPEN"
+		}
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("expected %q, got %v\n%s", want, err, &out)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "second-issue-queried")); !os.IsNotExist(err) {
+			t.Fatalf("next issue was queried after the link failed: %v", err)
+		}
+		if mode == "unlink-during-draft" {
+			if _, err := os.Stat(filepath.Join(dir, "ready-prompt-received")); !os.IsNotExist(err) {
+				t.Fatalf("the Ready prompt was delivered after the link failed: %v", err)
+			}
+		}
+		return
+	}
+	if err != nil {
 		for _, kind := range []string{"issue-12", "pr-40"} {
 			screen, _ := tmux.NewExecutor().Exec("capture-pane", "-p", "-t", "=tmux-ai-"+kind+"-"+strconv.Itoa(os.Getpid()))
 			t.Logf("%s:\n%s", kind, screen)

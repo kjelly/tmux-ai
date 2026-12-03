@@ -118,7 +118,7 @@ Example:
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			out := cmd.OutOrStdout()
-			var resolveIssue func(context.Context, int) (int, error)
+			var issueBatch *issueLoop
 			if issues {
 				repo, err := queryIssueLoopRepository(ctx, runOptions.Repo)
 				if err != nil {
@@ -129,10 +129,9 @@ Example:
 				if agent == "" {
 					agent = runOptions.DraftAgent
 				}
-				loop := issueLoop{repo: repo, numbers: numbers, agent: agent, options: runOptions, out: out}
-				resolveIssue = loop.resolve
+				issueBatch = &issueLoop{repo: repo, numbers: numbers, agent: agent, options: runOptions, out: out}
 			}
-			return runPRBatch(ctx, runOptions, numbers, resolveIssue, out)
+			return runPRBatch(ctx, runOptions, numbers, issueBatch, out)
 		},
 	}
 	if issues {
@@ -179,7 +178,7 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	return command
 }
 
-func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, resolveIssue func(context.Context, int) (int, error), out io.Writer) error {
+func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issues *issueLoop, out io.Writer) error {
 	runOptions := options
 	ex := tmux.NewExecutor()
 	var diagnose func(context.Context, string) (prPaneDiagnosis, error)
@@ -211,10 +210,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, resol
 		}
 		return readyPane, nil
 	}
-	for index, number := range numbers {
-		if resolveIssue != nil {
+	for index, item := range numbers {
+		number := item
+		if issues != nil {
 			fmt.Fprintf(out, "[%d/%d] Issue #%d\n", index+1, len(numbers), number)
-			resolved, err := resolveIssue(ctx, number)
+			resolved, err := issues.resolve(ctx, item)
 			if err != nil {
 				return fmt.Errorf("Issue #%d [%d/%d]: %w", number, index+1, len(numbers), err)
 			}
@@ -225,7 +225,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, resol
 		}
 		runOptions.Number = number
 		runOptions.Observe = options.Observe && index == 0
-		if resolveIssue == nil && len(numbers) > 1 {
+		if issues == nil && len(numbers) > 1 {
 			fmt.Fprintf(out, "[%d/%d] PR #%d\n", index+1, len(numbers), number)
 		}
 		var promptURL string
@@ -242,6 +242,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, resol
 					promptURL = target.URL
 				}
 				text = strings.Replace(text, "{pr-url}", promptURL, 1)
+				if issues != nil && phase == prReady {
+					text += fmt.Sprintf(" Before merging or enqueuing, recheck that GitHub still lists %s/issues/%d in the PR's closing issue references. Report a blocker if that link is missing.", issues.repo.URL, item)
+				}
 				next, err := newGenericPRTask(number, phase, promptURL)
 				if err != nil {
 					return fmt.Errorf("prepare generic PR task: %w", err)
@@ -250,6 +253,15 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, resol
 				genericTask = next
 				deliver = func(ctx context.Context, pane, prompt string) error {
 					return next.send(ctx, ex, pane, prompt, runOptions, out)
+				}
+			}
+			if issues != nil {
+				sendPrompt := deliver
+				deliver = func(ctx context.Context, pane, prompt string) error {
+					if err := issues.verifyHandoff(ctx, item, number, false); err != nil {
+						return fmt.Errorf("%w: %w", errIssuePRHandoff, err)
+					}
+					return sendPrompt(ctx, pane, prompt)
 				}
 			}
 			if managed != nil {
@@ -272,6 +284,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, resol
 				return "", err
 			}
 			if err := genericTask.checkCloseRecommendation(ctx, number, phase, runOptions.CloseRecommendationLabel, out); err != nil {
+				if issues != nil && errors.Is(err, errPRCloseRecommended) {
+					if linkErr := issues.verifyHandoff(ctx, item, number, false); linkErr != nil {
+						return "", linkErr
+					}
+				}
 				return "", err
 			}
 			if managed != nil {
@@ -301,6 +318,16 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, resol
 		if runOptions.PilotSkills {
 			query = queryPilotPRPhase
 		}
+		if issues != nil {
+			queryPhase := query
+			query = func(ctx context.Context, repo string, pr int) (prPhase, error) {
+				phase, err := queryPhase(ctx, repo, pr)
+				if err == nil && phase == prMerged {
+					err = issues.verifyHandoff(ctx, item, pr, true)
+				}
+				return phase, err
+			}
+		}
 		var handBack func(context.Context) (bool, error)
 		if !runOptions.DryRun {
 			guard := &prDraftHandBack{number: number, limit: runOptions.MaxAutoDrafts, out: out,
@@ -321,8 +348,8 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, resol
 			handBack = guard.beforeDraft
 		}
 		if err := runPRLoop(ctx, runOptions, query, send, checkPane, handBack, waitPRPoll, time.Now, out); err != nil {
-			if resolveIssue != nil {
-				return fmt.Errorf("Issue #%d -> PR #%d [%d/%d]: %w", numbers[index], number, index+1, len(numbers), err)
+			if issues != nil {
+				return fmt.Errorf("Issue #%d -> PR #%d [%d/%d]: %w", item, number, index+1, len(numbers), err)
 			}
 			if len(numbers) == 1 {
 				return err
@@ -331,8 +358,8 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, resol
 		}
 		if managed != nil {
 			if err := managed.finishPR(ctx); err != nil {
-				if resolveIssue != nil {
-					return fmt.Errorf("after Issue #%d -> PR #%d: %w", numbers[index], number, err)
+				if issues != nil {
+					return fmt.Errorf("after Issue #%d -> PR #%d: %w", item, number, err)
 				}
 				return fmt.Errorf("after PR #%d: %w", number, err)
 			}
@@ -641,7 +668,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 							return nil
 						}
 						if err := send(ctx, phase, text); err != nil {
-							if errors.Is(err, errPRBranchPreparation) || errors.Is(err, errPRAgentStartup) {
+							if errors.Is(err, errPRBranchPreparation) || errors.Is(err, errPRAgentStartup) || errors.Is(err, errIssuePRHandoff) {
 								return err
 							}
 							return fmt.Errorf("PR prompt delivery failed; delivery may be partial, inspect pane before restarting: %w", err)

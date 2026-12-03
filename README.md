@@ -1300,7 +1300,8 @@ Draft PR。PR 說明使用 `Closes #<number>` 建立關聯。若上次已 push �
 
 GitHub 確認 PR 與 Issue 的關聯，且實作 agent 收尾後，同一次執行會接著跑
 [`pr-loop`](#pr-loop--依-pr-狀態執行原生-skill-指令) 的流程，包含 Draft、Ready 與 merge train。
-上一支 PR 已合併，或收到已核實的關閉建議，才處理下一個 Issue。關閉建議保留 Issue
+派送各階段指令前會重新核對關聯。上一支 PR 合併並經 GitHub 確認已關閉對應的 Issue，
+或收到已核實的關閉建議後，才處理下一個 Issue。關閉建議保留 Issue
 與 PR 的狀態。可核實為同一 repository 的已合併 PR 所關閉的 Issue 會跳過。
 
 有多支候選 PR、同一支 PR 關聯到清單中的多個 Issue、Issue 已關閉但無法核實對應的
