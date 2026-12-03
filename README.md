@@ -1104,6 +1104,9 @@ runner 會在該目錄 checkout PR 分支，派工前核對本機 HEAD 與 GitHu
 會附上交接檔路徑和格式。draft agent 完成送審前的修正、push、審查和本機驗證後，
 會將已驗證的 head SHA、base SHA 和需要等的 checks 寫進交接檔，然後回到輸入提示。
 check 名稱使用 GitHub 顯示的 `workflow / check`、單獨的 check 名稱或 status context。
+runner 會把同一 head 上重複出現的 check 名稱視為尚未完成。交接時只列預期在該 head
+上回報一次的 checks。會因編輯 PR 說明或轉 Ready 而重跑的 checks，
+由 agent 在轉 Ready 前依 repo 規則確認最新一輪。
 已完成的 `SUCCESS`、`SKIPPED` 與 `NEUTRAL` check 都會喚回 agent 重核 Ready 條件。
 
 CI 通過後，runner 會喚回 draft agent 重核專案的送審條件並視情況轉 Ready。

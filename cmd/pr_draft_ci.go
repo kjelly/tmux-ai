@@ -35,7 +35,8 @@ func (c *prDraftCI) prompt() string {
 	return " tmux-ai CI handoff: when all pre-Ready work except waiting for CI is complete, " +
 		"atomically write " + strconv.Quote(filepath.Join(c.dir, "handoff.json")) +
 		` as {"head_sha":"<verified pushed PR head SHA>","base_sha":"<verified live base SHA>","checks":["<workflow> / <check>"]}.` +
-		" Include every check needed before Ready, using exact GitHub names (workflow / check, check name if no workflow, or status context)." +
+		" List checks that are needed before Ready and expected to report once per head, using exact GitHub names (workflow / check, check name if no workflow, or status context)." +
+		" Duplicate names stay pending in the runner. Verify checks that can rerun on the same head yourself under the repository rules before marking Ready." +
 		" After writing it, return to your input prompt. Let tmux-ai wait for those checks and resume you with the result." +
 		" If there is a blocker other than waiting for CI, report it as usual."
 }
