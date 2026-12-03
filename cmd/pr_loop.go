@@ -35,6 +35,7 @@ type prLoopOptions struct {
 	Repo, DraftPane, ReadyPane         string
 	DraftAgent, ReadyAgent             string
 	DraftCommand, ReadyCommand         string
+	CloseRecommendationLabel           string
 	PollInterval, PhaseTimeout         time.Duration
 	SubmitDelay, AgentStartTimeout     time.Duration
 	DiagnoseIdleAfter                  time.Duration
@@ -56,7 +57,7 @@ func newPRLoopCommand() *cobra.Command {
 		Long: `Poll GitHub PR state with gh, without an LLM.
 Draft PRs receive --draft-command; ready PRs receive --ready-command; merged PRs are done.
 Ready PRs labeled merge-queue wait for the merge train without dispatching a command.
-PRs are processed in the given order. Each must merge before the next starts.
+PRs are processed in the given order. A merge or a verified generic close recommendation advances the batch.
 Use --draft-agent and --ready-agent to launch fresh agents in a dedicated checkout.
 Use --use-current-checkout to run in the current PR repository instead, with a clean working directory.
 Use --pilot-skills to launch from the verified default branch in a dedicated checkout and let Pilot's skills own checkout and report results.
@@ -181,6 +182,9 @@ Example:
 					if err := genericTask.checkReadyBlocker(ctx, number, phase, out); err != nil {
 						return "", err
 					}
+					if err := genericTask.checkCloseRecommendation(ctx, number, phase, runOptions.CloseRecommendationLabel, out); err != nil {
+						return "", err
+					}
 					if managed != nil {
 						if runOptions.PilotSkills {
 							if err := managed.checkPilotResult(ctx, phase); err != nil {
@@ -262,6 +266,7 @@ Example:
 	flags.BoolVar(&options.WaitDraftCI, "wait-draft-ci", false, "Poll CI after the managed draft agent hands off a verified revision")
 	flags.BoolVar(&options.UseCurrentCheckout, "use-current-checkout", false, "Use the current working directory for managed agents")
 	flags.BoolVar(&options.GenericPrompts, "generic-prompts", false, "Use built-in Draft and Ready prompts for coding agents")
+	flags.StringVar(&options.CloseRecommendationLabel, "recommend-close-label", "", "Apply this existing GitHub label to a verified generic close recommendation")
 	flags.DurationVar(&options.AgentStartTimeout, "agent-start-timeout", time.Minute, "Maximum wait for agent startup or a generic prompt receipt")
 	flags.StringVar(&options.DraftCommand, "draft-command", "/pr-ready {pr}", "Native draft-phase skill/command; {pr} is replaced by the PR number")
 	flags.StringVar(&options.ReadyCommand, "ready-command", "$pr-review-merge {pr}", "Native ready-phase skill/command; {pr} is replaced by the PR number")
@@ -338,6 +343,14 @@ func (o prLoopOptions) validate() error {
 	}
 	if o.GenericPrompts && o.PilotSkills {
 		return fmt.Errorf("--generic-prompts cannot be combined with --pilot-skills")
+	}
+	if label := o.CloseRecommendationLabel; label != "" {
+		if !o.GenericPrompts {
+			return fmt.Errorf("--recommend-close-label requires --generic-prompts")
+		}
+		if strings.TrimSpace(label) != label || strings.IndexFunc(label, unicode.IsControl) >= 0 || strings.EqualFold(label, "merge-queue") {
+			return fmt.Errorf("--recommend-close-label must be a non-queue label without surrounding whitespace or control characters")
+		}
 	}
 	if o.WaitDraftCI && (!o.launchAgents() || o.PilotSkills) {
 		return fmt.Errorf("--wait-draft-ci requires --draft-agent and --ready-agent, and cannot be combined with --pilot-skills")
@@ -600,6 +613,9 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 				}
 			}
 			cancel()
+			if errors.Is(err, errPRCloseRecommended) {
+				return nil
+			}
 			if err != nil {
 				return err
 			}

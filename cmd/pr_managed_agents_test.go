@@ -280,7 +280,7 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
-	for _, mode := range []string{"native", "generic", "blocked"} {
+	for _, mode := range []string{"native", "generic", "blocked", "recommend-close"} {
 		t.Run(mode, func(t *testing.T) { testLivePRLoopManagedAgents(t, mode) })
 	}
 }
@@ -298,8 +298,13 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	t.Setenv("XDG_CACHE_HOME", cache)
 	t.Setenv("TMUXAI_TEST_PR_STATE", state)
 	t.Setenv("TMUXAI_TEST_PR_STATE_NEXT", state+"-next")
+	t.Setenv("TMUXAI_TEST_PR_LOOP_MODE", mode)
+	firstState := `{"number":333,"state":"OPEN","isDraft":false}`
+	if mode == "recommend-close" {
+		firstState = `{"number":333,"state":"OPEN","isDraft":true}`
+	}
 	for path, json := range map[string]string{
-		state:           `{"number":333,"state":"OPEN","isDraft":false}`,
+		state:           firstState,
 		state + "-next": `{"number":334,"state":"OPEN","isDraft":false}`,
 	} {
 		if err := os.WriteFile(path, []byte(json), 0o600); err != nil {
@@ -311,7 +316,32 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const checksAndMergeTrain = `if [ "$1 $2 $3 $4 $5" = 'api --hostname github.com graphql --paginate' ]; then
+	const checksAndMergeTrain = `if [ "$TMUXAI_TEST_PR_LOOP_MODE" = recommend-close ]; then
+  if [ "$*" = 'pr view 334 --repo owner/repo --json number,state,isDraft,labels' ]; then
+    exec cat "$TMUXAI_TEST_PR_STATE_NEXT"
+  fi
+  case "$6" in
+    *'query($url: URI!, $label:'*)
+      case "$8" in
+        */333) number=333; draft=true ;;
+        */334) number=334; draft=false ;;
+        *) exit 2 ;;
+      esac
+      [ "${10} ${12}" = 'label=recommended-close applyLabel=true' ] || exit 2
+      printf '{"data":{"resource":{"id":"pr-%s","number":%s,"state":"OPEN","isDraft":%s,"isInMergeQueue":false,"headRefOid":"%s","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"repository":{"label":{"id":"existing-label"}}}}}' "$number" "$number" "$draft" "$TMUXAI_TEST_PR_HEAD"
+      exit 0 ;;
+    *addLabelsToLabelable*)
+      [ "${10}" = 'label=existing-label' ] || exit 2
+      printf '%s\n' "$8" >> "$TMUXAI_TEST_PR_STATE.labels"
+      if [ "$8" = pr=pr-334 ]; then
+        echo 'label permission denied' >&2
+        exit 1
+      fi
+      printf '%s' '{"data":{"addLabelsToLabelable":{"labelable":{"id":"pr-333"}}}}'
+      exit 0 ;;
+  esac
+fi
+if [ "$1 $2 $3 $4 $5" = 'api --hostname github.com graphql --paginate' ]; then
   counter="$TMUXAI_TEST_PR_STATE.ci-count"
   count=$(cat "$counter" 2>/dev/null || printf 0)
   count=$((count + 1))
@@ -376,6 +406,21 @@ while True:
         prompt = task.read_text()
         receipt = pathlib.Path(json.loads(prompt.split("create the empty directory ", 1)[1].split(" to confirm receipt", 1)[0]))
         receipt.mkdir()
+        if mode == "recommend-close":
+            assert prompt.startswith(f"Handle Draft PR #{number}" if role == "draft" else f"Review Ready PR #{number}")
+            assert "You can recommend closing this PR" in prompt
+            report = pathlib.Path(json.loads(prompt.split("Atomically write ", 1)[1].split(" as ", 1)[0]))
+            assert report.name == "recommend-close.json"
+            tmp = report.with_suffix(".tmp")
+            tmp.write_text(json.dumps({
+                "pr": number,
+                "head_sha": os.environ["TMUXAI_TEST_PR_HEAD"],
+                "base_sha": "b" * 40,
+                "reason": "superseded",
+                "replacement_pr_url": "https://github.com/owner/repo/pull/332",
+            }))
+            os.replace(tmp, report)
+            continue
     count += 1
     url = f"https://github.com/owner/repo/pull/{number}"
     if role == "draft":
@@ -437,6 +482,9 @@ while True:
 	if mode != "native" {
 		promptArgs = []string{"--generic-prompts"}
 	}
+	if mode == "recommend-close" {
+		promptArgs = append(promptArgs, "--recommend-close-label", "recommended-close")
+	}
 	agentArgs := " " + shellQuote(state) + " " + shellQuote(logPath) + " " + shellQuote(repo) + " " + mode
 	draftAgent := "TMUXAI_TEST_AGENT_MODE='draft mode' " + agentCommand + "draft" + agentArgs
 	readyAgent := agentCommand + "ready" + agentArgs
@@ -471,6 +519,22 @@ while True:
 	data, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if mode == "recommend-close" {
+		if string(data) != "draft:start:pr-333\nready:start:pr-334\n" || strings.Count(out.String(), "recommend closing") != 2 ||
+			!strings.Contains(out.String(), "applied close recommendation label") ||
+			!strings.Contains(out.String(), "label permission denied") || strings.Contains(out.String(), "merged; stopped") {
+			t.Fatalf("recommendations did not complete both phases without merging: %q\n%s", data, &out)
+		}
+		if labels, err := os.ReadFile(state + ".labels"); err != nil || string(labels) != "pr=pr-333\npr=pr-334\n" {
+			t.Fatalf("label attempts = %q, err = %v", labels, err)
+		}
+		for file, want := range map[string]string{state: firstState, state + "-next": `{"number":334,"state":"OPEN","isDraft":false}`} {
+			if contents, err := os.ReadFile(file); err != nil || string(contents) != want {
+				t.Fatalf("PR state = %q, want %q, err = %v", contents, want, err)
+			}
+		}
+		return
 	}
 	want := []string{"ready:start:pr-333", "ready:$review 333", "draft:start:pr-333", "draft:/repair 333 turn 1",
 		"draft:/repair 333 turn 2", "draft:/repair 333 turn 3", "draft:/repair 333 turn 4",

@@ -20,6 +20,36 @@ type genericPRTask struct {
 	phase          prPhase
 	staleBlocker   *genericReadyBlocker
 	blockerWarning string
+	staleClose     *genericCloseRecommendation
+	closeWarning   string
+}
+
+// Generic reports are small, atomically published files in the active task.
+func readGenericPRReport(path string) ([]byte, error) {
+	const maxReportSize = 4096
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxReportSize {
+		return nil, fmt.Errorf("invalid generic PR report file")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxReportSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxReportSize {
+		return nil, fmt.Errorf("generic PR report is too large")
+	}
+	return data, nil
 }
 
 func newGenericPRTask(number int, phase prPhase, url string) (*genericPRTask, error) {
@@ -48,7 +78,7 @@ func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt
 	receipt := filepath.Join(t.dir, "received")
 	instructions := "\n\nAfter reading this entire task and before carrying it out, create the empty directory " +
 		strconv.Quote(receipt) + " to confirm receipt. Then carry out the task.\n"
-	if err := os.WriteFile(path, []byte(prompt+t.blockerInstructions()+instructions), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(prompt+t.closeRecommendationInstructions()+t.blockerInstructions()+instructions), 0o600); err != nil {
 		return fmt.Errorf("write generic PR task: %w", err)
 	}
 	// Keep the pasted text short so the agent can read the full task from disk.

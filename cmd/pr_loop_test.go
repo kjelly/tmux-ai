@@ -255,6 +255,8 @@ func TestPRLoopRejectsInvalidOptions(t *testing.T) {
 		func(o *prLoopOptions) { o.PhaseTimeout = -time.Second },
 		func(o *prLoopOptions) { o.SubmitDelay = -time.Second },
 		func(o *prLoopOptions) { o.MaxAutoDrafts = -1 },
+		func(o *prLoopOptions) { o.CloseRecommendationLabel = "recommended-close" },
+		func(o *prLoopOptions) { o.GenericPrompts, o.CloseRecommendationLabel = true, "MERGE-QUEUE" },
 	} {
 		o := testPRLoopOptions()
 		change(&o)
