@@ -583,7 +583,7 @@ func TestPRLoopGenericPromptsDryRun(t *testing.T) {
 	fakePRGH(t)
 	t.Setenv("TMUXAI_TEST_PR_JSON", `{"number":333,"state":"OPEN","isDraft":true}`)
 	args := []string{"333", "--repo", "owner/repo", "--draft-agent", "claude", "--ready-agent", "codex",
-		"--generic-prompts", "--dry-run", "--stable-polls", "1"}
+		"--generic-prompts", "--wait-draft-ci", "--dry-run", "--stable-polls", "1"}
 	for _, tt := range []struct {
 		extra []string
 		want  string
@@ -599,7 +599,7 @@ func TestPRLoopGenericPromptsDryRun(t *testing.T) {
 		cmd.SetErr(&out)
 		err := cmd.Execute()
 		if tt.extra == nil {
-			if err != nil || !strings.Contains(out.String(), tt.want) {
+			if err != nil || !strings.Contains(out.String(), tt.want) || !strings.Contains(out.String(), "Would poll CI") {
 				t.Fatalf("dry run output = %q, err = %v", out.String(), err)
 			}
 		} else if err == nil || !strings.Contains(err.Error(), tt.want) {

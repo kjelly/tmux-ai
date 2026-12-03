@@ -190,7 +190,29 @@ func testLivePRLoopManagedAgents(t *testing.T, generic bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const mergeTrain = `if [ "$*" = 'pr view 334 --repo owner/repo --json number,state,isDraft,labels' ]; then
+	const checksAndMergeTrain = `if [ "$1 $2 $3 $4 $5" = 'api --hostname github.com graphql --paginate' ]; then
+  counter="$TMUXAI_TEST_PR_STATE.ci-count"
+  count=$(cat "$counter" 2>/dev/null || printf 0)
+  count=$((count + 1))
+  printf '%s' "$count" > "$counter"
+  head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  conclusion=
+  case "$count" in
+    2) conclusion=FAILURE ;;
+    3|4) head=dddddddddddddddddddddddddddddddddddddddd ;;
+    5) head=dddddddddddddddddddddddddddddddddddddddd; conclusion=SKIPPED ;;
+  esac
+  status=COMPLETED
+  if [ -z "$conclusion" ]; then status=IN_PROGRESS; fi
+  printf '{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":"%s","baseRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","commits":{"nodes":[{"commit":{"oid":"%s","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","checkSuite":{"workflowRun":{"workflow":{"name":"CI"}}},"name":"ci-success","status":"%s","conclusion":"%s"}]}}}}]}}}}}' "$head" "$head" "$status" "$conclusion"
+  exit 0
+fi
+if [ "$*" = 'pr view https://github.com/owner/repo/pull/333 --json headRefOid' ] &&
+   [ "$(cat "$TMUXAI_TEST_PR_STATE.ci-count" 2>/dev/null)" = 3 ]; then
+  printf '{"headRefOid":"dddddddddddddddddddddddddddddddddddddddd"}'
+  exit 0
+fi
+if [ "$*" = 'pr view 334 --repo owner/repo --json number,state,isDraft,labels' ]; then
   case "$(cat "$TMUXAI_TEST_PR_STATE_NEXT")" in
     *merge-queue*)
       cat "$TMUXAI_TEST_PR_STATE_NEXT"
@@ -200,14 +222,14 @@ func testLivePRLoopManagedAgents(t *testing.T, generic bool) {
   esac
 fi
 `
-	script := strings.Replace(string(gh), "case \"$*\" in", mergeTrain+"case \"$*\" in", 1)
+	script := strings.Replace(string(gh), "case \"$*\" in", checksAndMergeTrain+"case \"$*\" in", 1)
 	checkoutLog := filepath.Join(dir, "checkout-log")
 	t.Setenv("TMUXAI_TEST_CHECKOUT_LOG", checkoutLog)
 	if err := os.WriteFile(ghPath, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	agentPath := filepath.Join(dir, "fake agent.py")
-	const agent = `import json, os, subprocess, sys
+	const agent = `import json, os, pathlib, subprocess, sys
 flag, role, first, log, repo, mode = sys.argv[1:]
 assert flag == "--dangerously-skip-permissions"
 if role == "draft":
@@ -230,8 +252,25 @@ while True:
             assert prompt.startswith(f"Handle Draft PR #{number} at {url} ")
             assert "gh pr ready" in prompt
         else:
-            assert prompt == f"/repair {number}"
-        log_line(f"/repair {number}")
+            assert prompt.startswith(f"/repair {number} ")
+        if count == 2:
+            assert '"CI / ci-success" (FAILURE)' in prompt
+        if count == 3:
+            assert "CI handoff expired" in prompt
+        if count == 4:
+            assert "CI checks passed at HEAD " + "d" * 40 in prompt
+            assert "all repository Ready requirements" in prompt
+        log_line(f"/repair {number} turn {count}")
+        if count < 4:
+            handoff = pathlib.Path(json.loads(prompt.split("atomically write ", 1)[1].split(" as ", 1)[0]))
+            tmp_handoff = handoff.with_suffix(".tmp")
+            tmp_handoff.write_text(json.dumps({
+                "head_sha": ("a", "c", "d")[count - 1] * 40,
+                "base_sha": "b" * 40,
+                "checks": ["CI / ci-success"],
+            }))
+            os.replace(tmp_handoff, handoff)
+            continue
     else:
         if mode == "generic":
             assert prompt.startswith(f"Review Ready PR #{number} at {url} ")
@@ -267,12 +306,12 @@ while True:
 		name := fmt.Sprintf("tmux-ai-pr-%d-%d", number, os.Getpid())
 		t.Cleanup(func() { _, _ = ex.Exec("kill-session", "-t", "="+name) })
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
 	command := newPRLoopCommand()
 	command.SetContext(ctx)
 	command.SetArgs(append([]string{"333", "334", "--repo", "owner/repo", "--draft-agent", draftAgent,
-		"--ready-agent", readyAgent, "--use-current-checkout", "--stable-polls", "1", "--poll-interval", "40ms", "--submit-delay", "30ms"},
+		"--ready-agent", readyAgent, "--use-current-checkout", "--wait-draft-ci", "--stable-polls", "1", "--poll-interval", "40ms", "--submit-delay", "30ms"},
 		promptArgs...))
 	var out bytes.Buffer
 	command.SetOut(&out)
@@ -283,13 +322,17 @@ while True:
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"ready:start:pr-333", "ready:$review 333", "draft:start:pr-333", "draft:/repair 333",
+	want := []string{"ready:start:pr-333", "ready:$review 333", "draft:start:pr-333", "draft:/repair 333 turn 1",
+		"draft:/repair 333 turn 2", "draft:/repair 333 turn 3", "draft:/repair 333 turn 4",
 		"ready:$review 333", "ready:start:pr-334", "ready:$review 334"}
 	if got := strings.Split(strings.TrimSpace(string(data)), "\n"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("managed agent lifecycle = %v, want %v\n%s", got, want, out.String())
 	}
 	if !strings.Contains(out.String(), "PR #334 is in the merge train") {
 		t.Fatalf("missing merge train wait after reviewer exited:\n%s", out.String())
+	}
+	if count, err := os.ReadFile(state + ".ci-count"); err != nil || string(count) != "5" {
+		t.Fatalf("CI polls = %q, err = %v", count, err)
 	}
 	if data, err := os.ReadFile(checkoutLog); err != nil || string(data) != strings.Repeat(repo+"\n", 2) {
 		t.Fatalf("batch checkout directories = %q, err = %v", data, err)

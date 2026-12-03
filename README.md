@@ -1081,13 +1081,13 @@ runner 會將這兩個提示詞中的 `{pr}` 換成 PR 編號。
 
 ```bash
 tmux-ai pr-loop 333 334 335 --repo owner/repo \
-  --draft-agent claude --ready-agent codex --generic-prompts
+  --draft-agent claude --ready-agent codex --generic-prompts --wait-draft-ci
 ```
 
 內建提示詞會指定完整的 GitHub PR URL，要求 draft agent 修正並驗證後轉 Ready，
 ready agent 則依 repo 規則審查、合併或入列。runner 仍以 GitHub 狀態判定何時交接。
 遇到阻礙時，agent 會在 pane 回報原因，runner 依 `--phase-timeout` 等待狀態變更。
-`--generic-prompts` 也可搭配已啟動的 pane 使用。
+`--generic-prompts` 可搭配 `--wait-draft-ci`，或搭配已啟動的 pane 使用。
 
 runner 預設會建立專用 clone，checkout PR 分支，並在該目錄啟動新的 tmux session。
 同一支 PR 可以重用 agent，換下一支 PR 時會啟動新程序和對話。runner 會印出 session
@@ -1099,6 +1099,18 @@ runner 預設會建立專用 clone，checkout PR 分支，並在該目錄啟動�
 使用 `--use-current-checkout` 時，請在 PR 所屬 repository 的乾淨工作目錄執行。
 runner 會在該目錄 checkout PR 分支，派工前核對本機 HEAD 與 GitHub PR head，
 批次結束後留在最後一次 checkout 的分支。此旗標適用於非 Pilot 的 agent 啟動模式。
+
+加上 `--wait-draft-ci` 可讓 runner 接手等待 Draft PR 的 CI。派送 draft 指令時，runner
+會附上交接檔路徑和格式。draft agent 完成送審前的修正、push、審查和本機驗證後，
+會將已驗證的 head SHA、base SHA 和需要等的 checks 寫進交接檔，然後回到輸入提示。
+check 名稱使用 GitHub 顯示的 `workflow / check`、單獨的 check 名稱或 status context。
+已完成的 `SUCCESS`、`SKIPPED` 與 `NEUTRAL` check 都會喚回 agent 重核 Ready 條件。
+
+CI 通過後，runner 會喚回 draft agent 重核專案的送審條件並視情況轉 Ready。
+CI 失敗或 head/base 變動時，runner 會把原因交回 draft agent。缺少或尚未完成的
+checks 會繼續等待，受 `--phase-timeout` 限制。每次喚回都計入 `--max-actions`。
+需要轉 Ready 才會開始的 checks 須依專案規則處理。`--wait-draft-ci` 適用於
+`--draft-agent` / `--ready-agent` 啟動模式。Pilot 模式使用它自己的回報協定。
 
 使用 Pilot 的 `pr-ready` 和 `pr-review-merge` 時，在自動啟動參數加上 `--pilot-skills`。
 這個模式需要 Pilot 預設分支已包含 `pr_loop_result.py`。Runner 從專用 clone 中驗證的
@@ -1195,6 +1207,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--repo` | 目前 repo | 選填；`[HOST/]OWNER/REPO`，省略時由 `gh` 判斷 |
 | `--draft-agent` / `--ready-agent` | 空 | 草稿修正／Ready 審查的 shell 啟動指令，與 pane 參數擇一組 |
 | `--pilot-skills` | `false` | 自動啟動模式從已驗證的預設分支載入 Pilot skill，並讀取本輪結果 |
+| `--wait-draft-ci` | `false` | draft agent 交接已驗證的候選版本後，由 runner 等待 CI |
 | `--use-current-checkout` | `false` | 在目前工作目錄啟動受管理的 agent，派工前核對 PR head |
 | `--generic-prompts` | `false` | 內建通用 Draft／Ready 提示詞，與自訂 command flags 或 Pilot 模式擇一 |
 | `--agent-start-timeout` | `1m` | 自動啟動後等待 agent 輸入提示的上限 |

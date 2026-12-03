@@ -28,6 +28,7 @@ type managedPRAgents struct {
 	activePane   string
 	pilotBase    *pilotStartupBranch
 	pilotTask    *pilotPRTask
+	draftCI      *prDraftCI
 }
 
 var errPRAgentStartup = errors.New("agent startup failed; PR prompt was not sent")
@@ -44,8 +45,13 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 			return err
 		}
 	}
-	if err := a.prepareCheckout(ctx, number); err != nil {
-		return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
+	// A CI continuation can ask this same agent to refresh a changed PR head.
+	// Keep its checkout intact so it can reconcile that change.
+	resumingDraft := phase == prDraft && a.draftCI != nil && a.draftCI.resume
+	if !resumingDraft {
+		if err := a.prepareCheckout(ctx, number); err != nil {
+			return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
+		}
 	}
 	pane := a.panes[phase]
 	if pane == "" {
@@ -62,6 +68,15 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 		}
 		a.pilotTask = task
 		prompt += " --pr-loop-task=" + strconv.Quote(task.path)
+	}
+	a.clearDraftCI()
+	if phase == prDraft && a.options.WaitDraftCI {
+		dir, err := os.MkdirTemp("", "tmux-ai-pr-ci-")
+		if err != nil {
+			return err
+		}
+		a.draftCI = &prDraftCI{dir: dir}
+		prompt += a.draftCI.prompt()
 	}
 	if err := sendNativePRCommand(ctx, a.executor, pane, prompt, a.options.SubmitDelay); err != nil {
 		return err
@@ -260,6 +275,7 @@ func (a *managedPRAgents) finishPR(ctx context.Context) error {
 	}
 	a.session, a.activePane, a.panes = "", "", nil
 	a.pilotTask = nil
+	a.clearDraftCI()
 	return nil
 }
 
