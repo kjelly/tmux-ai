@@ -1095,6 +1095,18 @@ agent 確認已讀取後，runner 才開始等待 GitHub 狀態變化。若在
 Ready agent 遇到具體的審查阻礙時會回報原因。runner 向 GitHub 確認 PR 仍是 Ready、
 尚未入列且 head 相符後，會顯示原因並停止整批，保留 pane 供檢查。
 
+若要自己決定何時合併，先在 GitHub 儲存庫建立 `ready-to-merge` 標籤，再執行：
+
+```bash
+tmux-ai pr-loop 333 334 --repo owner/repo \
+  --draft-agent claude --ready-agent codex --ready-to-merge-label ready-to-merge
+```
+
+`--ready-to-merge-label` 會啟用內建提示詞。Ready agent 照常審查並確認必要的 CI；
+通過後 runner 核對 GitHub 上的 head 和 base，貼上指定標籤，讓 PR 保持開啟供手動合併，
+再處理下一支。標籤不存在、貼標失敗或審查的版本已變更時，批次會停下並顯示原因。
+GitHub 標籤會留在 PR 上，後續若有新 commit，手動合併前請重新確認審查和 CI。
+
 Draft 和 Ready 的通用提示詞也提供「建議關閉」選項，適用於已被其他 PR 取代、重複
 或已無需求的 PR。Agent 會回報原因、審查時的 head 與 live base SHA，以及選填的替代
 PR URL。Runner 核對 GitHub 上的版本和階段後，會輸出建議並繼續處理下一支 PR。
@@ -1229,6 +1241,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--wait-draft-ci` | `false` | draft agent 交接已驗證的候選版本後，由 runner 等待 CI |
 | `--use-current-checkout` | `false` | 在目前工作目錄啟動受管理的 agent，派工前核對 PR head |
 | `--generic-prompts` | `false` | 內建通用 Draft／Ready 提示詞，與自訂 command flags 或 Pilot 模式擇一 |
+| `--ready-to-merge-label` | 空 | 審查通過後貼上既有的 GitHub 標籤，供手動合併。啟用內建提示詞，與自訂 command flags 或 Pilot 模式擇一 |
 | `--recommend-close-label` | 空 | 對已核實的關閉建議加上既有的 GitHub 標籤，需搭配 `--generic-prompts` |
 | `--agent-start-timeout` | `1m` | 等待 agent 啟動或確認通用提示詞的上限 |
 | `--draft-pane` / `--ready-pane` | 空 | 已啟動 agent 的 window 編號或完整 pane target，與 agent 參數擇一組 |

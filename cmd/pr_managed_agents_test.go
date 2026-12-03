@@ -280,7 +280,7 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
-	for _, mode := range []string{"native", "generic", "blocked", "recommend-close"} {
+	for _, mode := range []string{"native", "generic", "blocked", "recommend-close", "manual-merge"} {
 		t.Run(mode, func(t *testing.T) { testLivePRLoopManagedAgents(t, mode) })
 	}
 }
@@ -316,24 +316,31 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const checksAndMergeTrain = `if [ "$TMUXAI_TEST_PR_LOOP_MODE" = recommend-close ]; then
+	const checksAndMergeTrain = `if [ "$TMUXAI_TEST_PR_LOOP_MODE" = recommend-close ] || [ "$TMUXAI_TEST_PR_LOOP_MODE" = manual-merge ]; then
   if [ "$*" = 'pr view 334 --repo owner/repo --json number,state,isDraft,labels' ]; then
     exec cat "$TMUXAI_TEST_PR_STATE_NEXT"
   fi
   case "$6" in
     *'query($url: URI!, $label:'*)
       case "$8" in
-        */333) number=333; draft=true ;;
+        */333) number=333; draft=false
+               if [ "$TMUXAI_TEST_PR_LOOP_MODE" = recommend-close ]; then draft=true; fi ;;
         */334) number=334; draft=false ;;
         *) exit 2 ;;
       esac
-      [ "${10} ${12}" = 'label=recommended-close applyLabel=true' ] || exit 2
+      label=ready-to-merge
+      if [ "$TMUXAI_TEST_PR_LOOP_MODE" = recommend-close ]; then label=recommended-close; fi
+      [ "${10} ${12}" = "label=$label applyLabel=true" ] || exit 2
       printf '{"data":{"resource":{"id":"pr-%s","number":%s,"state":"OPEN","isDraft":%s,"isInMergeQueue":false,"headRefOid":"%s","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"repository":{"label":{"id":"existing-label"}}}}}' "$number" "$number" "$draft" "$TMUXAI_TEST_PR_HEAD"
       exit 0 ;;
     *addLabelsToLabelable*)
+      case "$6" in
+        *'labelable { ... on PullRequest { id } }'*) ;;
+        *) echo 'Labelable has no id field' >&2; exit 2 ;;
+      esac
       [ "${10}" = 'label=existing-label' ] || exit 2
       printf '%s\n' "$8" >> "$TMUXAI_TEST_PR_STATE.labels"
-      if [ "$8" = pr=pr-334 ]; then
+      if [ "$8" = pr=pr-334 ] && [ "$TMUXAI_TEST_PR_LOOP_MODE" = recommend-close ]; then
         echo 'label permission denied' >&2
         exit 1
       fi
@@ -406,6 +413,21 @@ while True:
         prompt = task.read_text()
         receipt = pathlib.Path(json.loads(prompt.split("create the empty directory ", 1)[1].split(" to confirm receipt", 1)[0]))
         receipt.mkdir()
+        if mode == "manual-merge":
+            assert role == "ready"
+            assert prompt.startswith(f"Review Ready PR #{number}")
+            assert "Do not merge, enqueue, enable auto-merge" in prompt
+            assert "--match-head-commit" not in prompt
+            report = task.with_name("ready-to-merge.json")
+            assert json.dumps(str(report)) in prompt
+            tmp = report.with_suffix(".tmp")
+            tmp.write_text(json.dumps({
+                "pr": number,
+                "head_sha": os.environ["TMUXAI_TEST_PR_HEAD"],
+                "base_sha": "b" * 40,
+            }))
+            os.replace(tmp, report)
+            continue
         if mode == "recommend-close":
             assert prompt.startswith(f"Handle Draft PR #{number}" if role == "draft" else f"Review Ready PR #{number}")
             assert "You can recommend closing this PR" in prompt
@@ -485,6 +507,9 @@ while True:
 	if mode == "recommend-close" {
 		promptArgs = append(promptArgs, "--recommend-close-label", "recommended-close")
 	}
+	if mode == "manual-merge" {
+		promptArgs = []string{"--ready-to-merge-label", "ready-to-merge"}
+	}
 	agentArgs := " " + shellQuote(state) + " " + shellQuote(logPath) + " " + shellQuote(repo) + " " + mode
 	draftAgent := "TMUXAI_TEST_AGENT_MODE='draft mode' " + agentCommand + "draft" + agentArgs
 	readyAgent := agentCommand + "ready" + agentArgs
@@ -520,8 +545,12 @@ while True:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mode == "recommend-close" {
-		if string(data) != "draft:start:pr-333\nready:start:pr-334\n" || strings.Count(out.String(), "recommend closing") != 2 ||
+	if mode == "recommend-close" || mode == "manual-merge" {
+		if mode == "manual-merge" {
+			if string(data) != "ready:start:pr-333\nready:start:pr-334\n" || strings.Count(out.String(), "ready for manual merge") != 2 {
+				t.Fatalf("manual merge review did not complete both PRs: %q\n%s", data, &out)
+			}
+		} else if string(data) != "draft:start:pr-333\nready:start:pr-334\n" || strings.Count(out.String(), "recommend closing") != 2 ||
 			!strings.Contains(out.String(), "applied close recommendation label") ||
 			!strings.Contains(out.String(), "label permission denied") || strings.Contains(out.String(), "merged; stopped") {
 			t.Fatalf("recommendations did not complete both phases without merging: %q\n%s", data, &out)

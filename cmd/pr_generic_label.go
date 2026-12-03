@@ -1,0 +1,85 @@
+package cmd
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+var errPRLabeledForMerge = errors.New("PR labeled for manual merge")
+
+const readyToMergeReportFile = "ready-to-merge.json"
+
+func (t *genericPRTask) readyToMergeInstructions() string {
+	return "\n\nOnce the current PR meets the repository's merge requirements, atomically write " +
+		strconv.Quote(filepath.Join(t.dir, readyToMergeReportFile)) + " as " +
+		`{"pr":` + strconv.Itoa(t.number) + `,"head_sha":"<reviewed 40-character PR head SHA>","base_sha":"<reviewed 40-character live base tip SHA>"}.` +
+		" Use this report only when review and required checks pass. Report the outcome and return to your input prompt.\n"
+}
+
+func (t *genericPRTask) checkReadyToMerge(ctx context.Context, phase prPhase, label string, out io.Writer) error {
+	if label == "" || t == nil || t.phase != prReady || phase != prReady {
+		return nil
+	}
+	data, err := readGenericPRReport(filepath.Join(t.dir, readyToMergeReportFile))
+	if err != nil {
+		return fmt.Errorf("PR #%d: read manual merge report: %w", t.number, err)
+	}
+	if data == nil {
+		return nil
+	}
+	var report struct {
+		PR   int    `json:"pr"`
+		Head string `json:"head_sha"`
+		Base string `json:"base_sha"`
+	}
+	if json.Unmarshal(data, &report) != nil || report.PR != t.number ||
+		!genericPRSHA.MatchString(report.Head) || !genericPRSHA.MatchString(report.Base) {
+		return fmt.Errorf("PR #%d: invalid or mismatched manual merge report", t.number)
+	}
+	target, err := url.Parse(t.url)
+	if err != nil || target.Host == "" {
+		return fmt.Errorf("invalid URL for PR #%d", t.number)
+	}
+	data, err = runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", target.Host, "graphql",
+		"-f", "query="+genericPRLabelQuery, "-f", "url="+t.url, "-f", "label="+label, "-F", "applyLabel=true")
+	if err != nil {
+		return fmt.Errorf("PR #%d: verify review and look up label %q: %w", t.number, label, err)
+	}
+	var response struct {
+		Data struct{ Resource genericPRLabelState }
+	}
+	if err := json.Unmarshal(data, &response); err != nil {
+		return fmt.Errorf("PR #%d: decode GitHub state for manual merge: %w", t.number, err)
+	}
+	pr := response.Data.Resource
+	if pr.Number != t.number || pr.State == "" || pr.IsDraft == nil || pr.IsInMergeQueue == nil {
+		return fmt.Errorf("PR #%d: could not verify GitHub PR identity and phase for manual merge", t.number)
+	}
+	if pr.State != "OPEN" || *pr.IsDraft || *pr.IsInMergeQueue {
+		return nil
+	}
+	for _, current := range pr.Labels.Nodes {
+		if strings.EqualFold(current.Name, "merge-queue") {
+			return nil
+		}
+	}
+	if pr.HeadRefOid != report.Head || pr.BaseRef.Target.Oid != report.Base {
+		return fmt.Errorf("PR #%d: head or base changed after review; rerun review before applying label %q", t.number, label)
+	}
+	if pr.ID == "" || pr.Repository.Label.ID == "" {
+		return fmt.Errorf("PR #%d: could not apply label %q: PR or repository label not found", t.number, label)
+	}
+	if _, err := runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", target.Host, "graphql",
+		"-f", "query="+addGenericPRLabel, "-f", "pr="+pr.ID, "-f", "label="+pr.Repository.Label.ID); err != nil {
+		return fmt.Errorf("PR #%d: apply label %q: %w", t.number, label, err)
+	}
+	fmt.Fprintf(out, "PR #%d: applied label %q at HEAD %.12s; ready for manual merge.\n", t.number, label, report.Head)
+	return errPRLabeledForMerge
+}

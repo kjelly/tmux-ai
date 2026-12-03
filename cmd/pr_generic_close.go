@@ -14,7 +14,7 @@ import (
 	"unicode"
 )
 
-const genericCloseRecommendationQuery = `query($url: URI!, $label: String!, $applyLabel: Boolean!) {
+const genericPRLabelQuery = `query($url: URI!, $label: String!, $applyLabel: Boolean!) {
   resource(url: $url) {
     ... on PullRequest {
       id number state isDraft isInMergeQueue headRefOid
@@ -25,9 +25,9 @@ const genericCloseRecommendationQuery = `query($url: URI!, $label: String!, $app
   }
 }`
 
-const addCloseRecommendationLabel = `mutation($pr: ID!, $label: ID!) {
+const addGenericPRLabel = `mutation($pr: ID!, $label: ID!) {
   addLabelsToLabelable(input: {labelableId: $pr, labelIds: [$label]}) {
-    labelable { id }
+    labelable { ... on PullRequest { id } }
   }
 }`
 
@@ -75,7 +75,7 @@ func readGenericCloseRecommendation(path string, number int) (*genericCloseRecom
 	return &result, nil
 }
 
-type genericClosePRState struct {
+type genericPRLabelState struct {
 	ID             string
 	Number         int
 	State          string
@@ -105,7 +105,7 @@ func (t *genericPRTask) checkCloseRecommendation(ctx context.Context, number int
 	}
 	query := func(applyLabel bool) ([]byte, error) {
 		return runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", target.Host, "graphql",
-			"-f", "query="+genericCloseRecommendationQuery, "-f", "url="+t.url,
+			"-f", "query="+genericPRLabelQuery, "-f", "url="+t.url,
 			"-f", "label="+label, "-F", "applyLabel="+strconv.FormatBool(applyLabel))
 	}
 	data, err := query(label != "")
@@ -120,7 +120,7 @@ func (t *genericPRTask) checkCloseRecommendation(ctx context.Context, number int
 		return nil
 	}
 	var response struct {
-		Data struct{ Resource genericClosePRState }
+		Data struct{ Resource genericPRLabelState }
 	}
 	if err := json.Unmarshal(data, &response); err != nil {
 		t.warnCloseRecommendation(out, fmt.Sprintf("could not decode PR state for close recommendation: %v", err))
@@ -175,7 +175,7 @@ func (t *genericPRTask) checkCloseRecommendation(ctx context.Context, number int
 		return errPRCloseRecommended
 	}
 	if _, err := runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", target.Host, "graphql",
-		"-f", "query="+addCloseRecommendationLabel, "-f", "pr="+pr.ID, "-f", "label="+pr.Repository.Label.ID); err != nil {
+		"-f", "query="+addGenericPRLabel, "-f", "pr="+pr.ID, "-f", "label="+pr.Repository.Label.ID); err != nil {
 		fmt.Fprintf(out, "PR #%d: could not apply close recommendation label %q: %v\n", number, label, err)
 	} else {
 		fmt.Fprintf(out, "PR #%d: applied close recommendation label %q.\n", number, label)
