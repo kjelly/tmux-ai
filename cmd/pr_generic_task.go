@@ -79,7 +79,11 @@ func (t *genericPRTask) cleanup(out io.Writer) {
 
 func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt string, options prLoopOptions, out io.Writer) error {
 	t.pane = pane
-	return sendAgentTask(ctx, ex, pane, t.dir, "generic PR", prompt+t.closeRecommendationInstructions()+t.blockerInstructions(), options, out)
+	prompt += t.closeRecommendationInstructions() + t.blockerInstructions()
+	if t.phase == prReady && options.ReadyToMergeLabel != "" {
+		prompt += t.readyToMergeInstructions()
+	}
+	return sendAgentTask(ctx, ex, pane, t.dir, "generic PR", prompt, options, out)
 }
 
 func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, prompt string, options prLoopOptions, out io.Writer) error {

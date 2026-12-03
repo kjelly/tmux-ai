@@ -36,6 +36,7 @@ type prLoopOptions struct {
 	DraftAgent, ReadyAgent             string
 	DraftCommand, ReadyCommand         string
 	CloseRecommendationLabel           string
+	ReadyToMergeLabel                  string
 	PollInterval, PhaseTimeout         time.Duration
 	SubmitDelay, AgentStartTimeout     time.Duration
 	DiagnoseIdleAfter                  time.Duration
@@ -68,6 +69,7 @@ Use --use-current-checkout to run in the current PR repository instead, with a c
 Use --pilot-skills to launch from the verified default branch in a dedicated checkout and let Pilot's skills own checkout and report results.
 Use --wait-draft-ci to let the runner poll CI after the managed draft agent hands off a verified revision.
 Use --generic-prompts to send built-in Draft and Ready instructions to any supported coding agent.
+Use --ready-to-merge-label to use the built-in prompts and label a reviewed PR for manual merge.
 With prestarted panes, wait for both panes between PRs. Native commands also use /new.
 An error stops the batch. A PR that is already merged is skipped.
 With prestarted panes, prepare the PR branch in the target pane's local directory.
@@ -100,11 +102,23 @@ Example:
 				return err
 			}
 			runOptions := options
+			if cmd.Flags().Changed("ready-to-merge-label") {
+				if runOptions.ReadyToMergeLabel == "" {
+					return fmt.Errorf("--ready-to-merge-label requires a label name")
+				}
+				if runOptions.PilotSkills || cmd.Flags().Changed("draft-command") || cmd.Flags().Changed("ready-command") {
+					return fmt.Errorf("--ready-to-merge-label cannot be combined with --pilot-skills, --draft-command, or --ready-command")
+				}
+				runOptions.GenericPrompts = true
+			}
 			if runOptions.GenericPrompts {
 				if cmd.Flags().Changed("draft-command") || cmd.Flags().Changed("ready-command") {
 					return fmt.Errorf("--generic-prompts cannot be combined with --draft-command or --ready-command")
 				}
 				runOptions.DraftCommand, runOptions.ReadyCommand = genericDraftPRPrompt, genericReadyPRPrompt
+				if runOptions.ReadyToMergeLabel != "" {
+					runOptions.ReadyCommand = genericLabelReadyPRPrompt
+				}
 			}
 			if issues && !runOptions.launchAgents() {
 				return fmt.Errorf("issue-loop requires --draft-agent and --ready-agent")
@@ -150,6 +164,7 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 		flags.StringVar(&options.DraftPane, "draft-pane", "", "Prestarted agent for draft PRs: window number, alias, %ID, or session:window.pane")
 		flags.StringVar(&options.ReadyPane, "ready-pane", "", "Prestarted agent for ready PRs: window number, alias, %ID, or session:window.pane")
 		flags.BoolVar(&options.Observe, "observe", false, "Skip the first listed PR's initial command and wait for a state change")
+		flags.StringVar(&options.ReadyToMergeLabel, "ready-to-merge-label", "", "Use built-in prompts and apply this existing GitHub label after review for manual merge")
 	}
 	flags.StringVar(&options.Repo, "repo", "", "GitHub repository: [HOST/]OWNER/REPO (default: gh's current repository)")
 	flags.StringVar(&options.DraftAgent, "draft-agent", "", "Shell command to launch for draft PRs, e.g. claude")
@@ -290,6 +305,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				}
 			}
 			if err := genericTask.checkCloseRecommendation(ctx, number, phase, runOptions.CloseRecommendationLabel, beforeAccept, out); err != nil {
+				return "", err
+			}
+			if err := genericTask.checkReadyToMerge(ctx, phase, runOptions.ReadyToMergeLabel, out); err != nil {
 				return "", err
 			}
 			if managed != nil {
@@ -446,6 +464,14 @@ func (o prLoopOptions) validate() error {
 		}
 		if strings.TrimSpace(label) != label || strings.IndexFunc(label, unicode.IsControl) >= 0 || strings.EqualFold(label, "merge-queue") {
 			return fmt.Errorf("--recommend-close-label must be a non-queue label without surrounding whitespace or control characters")
+		}
+	}
+	if label := o.ReadyToMergeLabel; label != "" {
+		if strings.TrimSpace(label) != label || strings.IndexFunc(label, unicode.IsControl) >= 0 || strings.EqualFold(label, "merge-queue") {
+			return fmt.Errorf("--ready-to-merge-label must be a non-queue label without surrounding whitespace or control characters")
+		}
+		if strings.EqualFold(label, o.CloseRecommendationLabel) {
+			return fmt.Errorf("--ready-to-merge-label and --recommend-close-label must use different labels")
 		}
 	}
 	if o.WaitDraftCI && (!o.launchAgents() || o.PilotSkills) {
@@ -666,6 +692,9 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 							fmt.Fprintln(out, "Would prepare the PR branch in the target pane's working directory, or append instructions to use its existing worktree, before sending the native command.")
 						}
 						if o.DryRun {
+							if o.ReadyToMergeLabel != "" {
+								fmt.Fprintf(out, "Would apply label %q after a successful review for manual merge.\n", o.ReadyToMergeLabel)
+							}
 							return nil
 						}
 						if err := send(ctx, phase, text); err != nil {
@@ -709,7 +738,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 				}
 			}
 			cancel()
-			if errors.Is(err, errPRCloseRecommended) {
+			if errors.Is(err, errPRCloseRecommended) || errors.Is(err, errPRLabeledForMerge) {
 				return nil
 			}
 			if err != nil {

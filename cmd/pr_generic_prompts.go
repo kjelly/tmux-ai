@@ -8,9 +8,16 @@ const genericDraftPRPrompt = "Handle Draft PR #{pr} at {pr-url} using the prepar
 	"Once the repository's Ready requirements pass, use gh pr ready with the PR URL and verify GitHub reports the PR open and Ready. " +
 	"On handoff, completion, or a concrete blocker, report the outcome and return to the input prompt."
 
-const genericReadyPRPrompt = "Review Ready PR #{pr} at {pr-url} using the prepared checkout. " +
+const genericReadyPRReview = "Review Ready PR #{pr} at {pr-url} using the prepared checkout. " +
 	"Read repository instructions and review the latest diff, head, live base, reviews, unresolved threads, checks and branch rules for that exact PR. " +
-	"Monitor pending checks as needed. When the PR qualifies, merge it or enqueue it using the repository's approved workflow and permissions. " +
+	"Monitor pending checks as needed. "
+
+const genericReadyPRPrompt = genericReadyPRReview +
+	"When the PR qualifies, merge it or enqueue it using the repository's approved workflow and permissions. " +
 	"With gh pr merge, use the PR URL and --match-head-commit with the reviewed SHA. For a direct merge, use the repository's approved method. " +
 	"Respect review and CI requirements. Leave fixes to the Draft phase if the PR returns to Draft. " +
 	"Read back GitHub's state to confirm merge or queue entry. After merge, enqueue, return to Draft, or a concrete blocker, report the outcome and return to the input prompt."
+
+const genericLabelReadyPRPrompt = genericReadyPRReview +
+	"Leave the PR open for manual merge. Do not merge, enqueue, enable auto-merge, or apply labels yourself. " +
+	"Respect review and CI requirements. Leave fixes to the Draft phase if the PR returns to Draft."
