@@ -17,6 +17,8 @@ func TestCheckGenericCloseRecommendation(t *testing.T) {
 	const base = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	const stale = "cccccccccccccccccccccccccccccccccccccccc"
 	bin := t.TempDir()
+	mutations := filepath.Join(bin, "mutations")
+	t.Setenv("TMUXAI_CLOSE_PR_MUTATIONS", mutations)
 	const script = `#!/bin/sh
 case "$6" in
   *'query($url: URI!, $label:'*)
@@ -25,7 +27,7 @@ case "$6" in
       exit 1
     fi
     printf '%s' "$TMUXAI_CLOSE_PR_STATE" ;;
-  *) echo 'unexpected GitHub mutation' >&2; exit 2 ;;
+  *) echo 'unexpected GitHub mutation' >> "$TMUXAI_CLOSE_PR_MUTATIONS"; exit 2 ;;
 esac
 `
 	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(script), 0o700); err != nil {
@@ -40,6 +42,7 @@ esac
 		draft, queued          bool
 		want                   string
 		finish                 bool
+		linkLost               bool
 	}{
 		{name: "verified recommendation without labeling", pr: 333, reportHead: head, reportBase: base, liveState: "OPEN", draft: true,
 			replacement: "https://github.com/owner/repo/pull/332", want: "replacement PR: https://github.com/owner/repo/pull/332", finish: true},
@@ -47,6 +50,8 @@ esac
 			label: "recommended-close", want: "repository label not found", finish: true},
 		{name: "failed label lookup still finishes", pr: 333, reportHead: head, reportBase: base, liveState: "OPEN", draft: true,
 			label: "lookup denied", want: "label lookup denied", finish: true},
+		{name: "lost issue link prevents acceptance and labeling", pr: 333, reportHead: head, reportBase: base,
+			liveState: "OPEN", draft: true, label: "recommended-close", linkLost: true},
 		{name: "stale head", pr: 333, reportHead: stale, reportBase: base, liveState: "OPEN", draft: true, want: "older head or base"},
 		{name: "stale live base", pr: 333, reportHead: head, reportBase: stale, liveState: "OPEN", draft: true, want: "older head or base"},
 		{name: "wrong PR", pr: 334, reportHead: head, reportBase: base, liveState: "OPEN", draft: true, want: "invalid or mismatched close recommendation"},
@@ -59,6 +64,12 @@ esac
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("TMUXAI_CLOSE_PR_STATE", fmt.Sprintf(`{"data":{"resource":{"number":333,"state":%q,"isDraft":%t,"isInMergeQueue":%t,"headRefOid":%q,"baseRef":{"target":{"oid":%q}}}}}`,
 				tc.liveState, tc.draft, tc.queued, head, base))
+			var verifyLink func(context.Context) error
+			linkLost := errors.New("PR no longer links the issue")
+			if tc.linkLost {
+				t.Setenv("TMUXAI_CLOSE_PR_STATE", fmt.Sprintf(`{"data":{"resource":{"id":"pr","number":333,"state":"OPEN","isDraft":true,"isInMergeQueue":false,"headRefOid":%q,"baseRef":{"target":{"oid":%q}},"repository":{"label":{"id":"label"}}}}}`, head, base))
+				verifyLink = func(context.Context) error { return linkLost }
+			}
 			task := &genericPRTask{dir: t.TempDir(), number: 333, phase: prDraft, url: "https://github.com/owner/repo/pull/333"}
 			writeReport := func(reportHead, reportBase string) {
 				t.Helper()
@@ -74,7 +85,16 @@ esac
 			}
 			writeReport(tc.reportHead, tc.reportBase)
 			var out bytes.Buffer
-			err := task.checkCloseRecommendation(context.Background(), 333, prDraft, tc.label, &out)
+			err := task.checkCloseRecommendation(context.Background(), 333, prDraft, tc.label, verifyLink, &out)
+			if tc.linkLost {
+				if !errors.Is(err, linkLost) || out.Len() != 0 {
+					t.Fatalf("recommendation accepted after link loss: error = %v, output = %q", err, &out)
+				}
+				if _, err := os.Stat(mutations); !os.IsNotExist(err) {
+					t.Fatalf("GitHub mutation attempted after link loss: %v", err)
+				}
+				return
+			}
 			if tc.finish && !errors.Is(err, errPRCloseRecommended) || !tc.finish && err != nil {
 				t.Fatalf("error = %v, want completion = %t", err, tc.finish)
 			}
@@ -83,7 +103,7 @@ esac
 			}
 			if tc.reportHead == stale || tc.reportBase == stale {
 				writeReport(head, base)
-				if err := task.checkCloseRecommendation(context.Background(), 333, prDraft, "", &out); !errors.Is(err, errPRCloseRecommended) {
+				if err := task.checkCloseRecommendation(context.Background(), 333, prDraft, "", nil, &out); !errors.Is(err, errPRCloseRecommended) {
 					t.Fatalf("current report after stale report: %v", err)
 				}
 			}

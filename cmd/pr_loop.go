@@ -283,12 +283,13 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			if err := genericTask.checkReadyBlocker(ctx, number, phase, out); err != nil {
 				return "", err
 			}
-			if err := genericTask.checkCloseRecommendation(ctx, number, phase, runOptions.CloseRecommendationLabel, out); err != nil {
-				if issues != nil && errors.Is(err, errPRCloseRecommended) {
-					if linkErr := issues.verifyHandoff(ctx, item, number, false); linkErr != nil {
-						return "", linkErr
-					}
+			var beforeAccept func(context.Context) error
+			if issues != nil {
+				beforeAccept = func(ctx context.Context) error {
+					return issues.verifyHandoff(ctx, item, number, false)
 				}
+			}
+			if err := genericTask.checkCloseRecommendation(ctx, number, phase, runOptions.CloseRecommendationLabel, beforeAccept, out); err != nil {
 				return "", err
 			}
 			if managed != nil {
