@@ -117,6 +117,8 @@ Example:
 			}
 			aliases := newResolver().Aliases
 			var draftPane, readyPane string
+			var genericTask *genericPRTask
+			defer func() { genericTask.cleanup(out) }()
 			paneForPhase := func(phase prPhase) (string, error) {
 				if draftPane == "" {
 					draft, ready, err := resolvePRLoopTargets(ex, aliases.Resolve, runOptions.DraftPane, runOptions.ReadyPane, os.Getenv("TMUX_PANE"))
@@ -138,6 +140,9 @@ Example:
 				}
 				var promptURL string
 				send := func(ctx context.Context, phase prPhase, text string) error {
+					deliver := func(ctx context.Context, pane, prompt string) error {
+						return sendNativePRCommand(ctx, ex, pane, prompt, runOptions.SubmitDelay)
+					}
 					if runOptions.GenericPrompts {
 						if promptURL == "" {
 							target, err := queryPRCheckoutTarget(ctx, runOptions.Repo, number)
@@ -147,15 +152,24 @@ Example:
 							promptURL = target.URL
 						}
 						text = strings.Replace(text, "{pr-url}", promptURL, 1)
+						next, err := newGenericPRTask()
+						if err != nil {
+							return fmt.Errorf("prepare generic PR task: %w", err)
+						}
+						defer genericTask.cleanup(out)
+						genericTask = next
+						deliver = func(ctx context.Context, pane, prompt string) error {
+							return next.send(ctx, ex, pane, prompt, runOptions, out)
+						}
 					}
 					if managed != nil {
-						return managed.send(ctx, number, phase, text)
+						return managed.send(ctx, number, phase, text, deliver)
 					}
 					pane, err := paneForPhase(phase)
 					if err != nil {
 						return err
 					}
-					return sendPreparedPRCommand(ctx, ex, pane, runOptions.Repo, number, text, runOptions.SubmitDelay, out)
+					return sendPreparedPRCommand(ctx, ex, pane, runOptions.Repo, number, text, deliver, out)
 				}
 
 				resetPanes := managed == nil && index+1 < len(numbers) && !runOptions.DryRun
@@ -245,7 +259,7 @@ Example:
 	flags.BoolVar(&options.WaitDraftCI, "wait-draft-ci", false, "Poll CI after the managed draft agent hands off a verified revision")
 	flags.BoolVar(&options.UseCurrentCheckout, "use-current-checkout", false, "Use the current working directory for managed agents")
 	flags.BoolVar(&options.GenericPrompts, "generic-prompts", false, "Use built-in Draft and Ready prompts for coding agents")
-	flags.DurationVar(&options.AgentStartTimeout, "agent-start-timeout", time.Minute, "Maximum wait for a launched agent's input prompt")
+	flags.DurationVar(&options.AgentStartTimeout, "agent-start-timeout", time.Minute, "Maximum wait for agent startup or a generic prompt receipt")
 	flags.StringVar(&options.DraftCommand, "draft-command", "/pr-ready {pr}", "Native draft-phase skill/command; {pr} is replaced by the PR number")
 	flags.StringVar(&options.ReadyCommand, "ready-command", "$pr-review-merge {pr}", "Native ready-phase skill/command; {pr} is replaced by the PR number")
 	flags.DurationVar(&options.PollInterval, "poll-interval", 10*time.Second, "Interval between GitHub state queries")
@@ -339,15 +353,15 @@ func (o prLoopOptions) validate() error {
 			}
 		}
 	}
+	if (o.launchAgents() || o.GenericPrompts) && o.AgentStartTimeout <= 0 {
+		return fmt.Errorf("--agent-start-timeout must be positive")
+	}
 	if o.launchAgents() {
 		if strings.TrimSpace(o.DraftAgent) == "" || strings.TrimSpace(o.ReadyAgent) == "" {
 			return fmt.Errorf("--draft-agent and --ready-agent must be specified together")
 		}
 		if o.DraftPane != "" || o.ReadyPane != "" {
 			return fmt.Errorf("choose either --draft-agent and --ready-agent or --draft-pane and --ready-pane")
-		}
-		if o.AgentStartTimeout <= 0 {
-			return fmt.Errorf("--agent-start-timeout must be positive")
 		}
 	} else if strings.TrimSpace(o.DraftPane) == "" || strings.TrimSpace(o.ReadyPane) == "" || o.DraftPane == o.ReadyPane {
 		return fmt.Errorf("--draft-pane and --ready-pane must be nonempty, different targets")
@@ -546,7 +560,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 							if errors.Is(err, errPRBranchPreparation) || errors.Is(err, errPRAgentStartup) {
 								return err
 							}
-							return fmt.Errorf("native command delivery failed; delivery may be partial, inspect pane before restarting: %w", err)
+							return fmt.Errorf("PR prompt delivery failed; delivery may be partial, inspect pane before restarting: %w", err)
 						}
 						actions++
 					}

@@ -38,7 +38,7 @@ func managedPRStartupReady(screen string) bool {
 	return activity == prPanePrompt
 }
 
-func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, prompt string) error {
+func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, prompt string, deliver prPaneSender) error {
 	if a.activePane != "" {
 		// The last agent can still be finishing its turn after changing PR state.
 		if err := a.waitForActiveAgent(ctx); err != nil {
@@ -78,7 +78,7 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 		a.draftCI = &prDraftCI{dir: dir}
 		prompt += a.draftCI.prompt()
 	}
-	if err := sendNativePRCommand(ctx, a.executor, pane, prompt, a.options.SubmitDelay); err != nil {
+	if err := deliver(ctx, pane, prompt); err != nil {
 		return err
 	}
 	a.activePane = pane
@@ -229,19 +229,31 @@ func (a *managedPRAgents) waitForStartup(ctx context.Context, pane string) error
 	ctx, cancel := context.WithTimeout(ctx, a.options.AgentStartTimeout)
 	defer cancel()
 	poll := min(a.options.PollInterval, 250*time.Millisecond)
+	var promptSince time.Time
 	for ctx.Err() == nil {
 		state := readPaneState(a.executor, pane)
 		if !state.Known || state.Dead {
 			return fmt.Errorf("agent in pane %s exited or became unavailable during startup", pane)
 		}
+		ready := false
 		if state.Command != "" && !state.InMode && !isShellCommand(state.Command) {
 			screen, err := a.executor.CaptureScreenClean(pane)
 			if err != nil {
 				return fmt.Errorf("read agent startup in pane %s: %w", pane, err)
 			}
-			if managedPRStartupReady(screen) {
+			ready = managedPRStartupReady(screen)
+		}
+		if ready {
+			// A newly drawn prompt can still be starting up. Let generic agents
+			// get through startup notifications before pasting the task.
+			if !a.options.GenericPrompts || !promptSince.IsZero() && time.Since(promptSince) >= time.Second {
 				return nil
 			}
+			if promptSince.IsZero() {
+				promptSince = time.Now()
+			}
+		} else {
+			promptSince = time.Time{}
 		}
 		if err := waitPRPoll(ctx, poll); err != nil {
 			break

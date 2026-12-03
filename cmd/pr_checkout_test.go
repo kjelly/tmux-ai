@@ -197,7 +197,10 @@ func TestPRPreparedCommandUsesExistingWorktree(t *testing.T) {
 				return originalHook(args)
 			}
 			var out bytes.Buffer
-			if err := sendPreparedPRCommand(context.Background(), ex, "%1", "owner/repo", 333, "$pr-ready 333", 0, &out); err != nil {
+			deliver := func(ctx context.Context, pane, prompt string) error {
+				return sendNativePRCommand(ctx, ex, pane, prompt, 0)
+			}
+			if err := sendPreparedPRCommand(context.Background(), ex, "%1", "owner/repo", 333, "$pr-ready 333", deliver, &out); err != nil {
 				t.Fatal(err)
 			}
 			if len(ex.SendLinesCalls) != 1 || ex.SendLinesCalls[0].PaneID != "%1" {
