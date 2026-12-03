@@ -152,7 +152,7 @@ Example:
 							promptURL = target.URL
 						}
 						text = strings.Replace(text, "{pr-url}", promptURL, 1)
-						next, err := newGenericPRTask()
+						next, err := newGenericPRTask(number, phase, promptURL)
 						if err != nil {
 							return fmt.Errorf("prepare generic PR task: %w", err)
 						}
@@ -178,6 +178,9 @@ Example:
 					diagnoseAfter: runOptions.DiagnoseIdleAfter, diagnose: diagnose}
 				checkPane := func(ctx context.Context, phase prPhase) (string, error) {
 					prActive = true
+					if err := genericTask.checkReadyBlocker(ctx, number, phase, out); err != nil {
+						return "", err
+					}
 					if managed != nil {
 						if runOptions.PilotSkills {
 							if err := managed.checkPilotResult(ctx, phase); err != nil {
