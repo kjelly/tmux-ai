@@ -48,7 +48,17 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 	// A CI continuation can ask this same agent to refresh a changed PR head.
 	// Keep its checkout intact so it can reconcile that change.
 	resumingDraft := phase == prDraft && a.draftCI != nil && a.draftCI.resume
-	if !resumingDraft {
+	readyHandoff := a.options.UseCurrentCheckout && phase == prReady && a.checkedOutPR == number &&
+		a.activePane != "" && a.activePane == a.panes[prDraft]
+	var target prCheckoutTarget
+	var head string
+	if readyHandoff {
+		var err error
+		target, head, err = a.prepareReadyHandoff(ctx, number)
+		if err != nil {
+			return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
+		}
+	} else if !resumingDraft {
 		if err := a.prepareCheckout(ctx, number); err != nil {
 			return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
 		}
@@ -77,6 +87,13 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 		}
 		a.draftCI = &prDraftCI{dir: dir}
 		prompt += a.draftCI.prompt()
+	}
+	if readyHandoff {
+		// Agent startup can take time. Verify the pinned head again before
+		// sending the prompt, even when the checkout was already current.
+		if err := a.verifyReadyHandoff(ctx, target, head); err != nil {
+			return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
+		}
 	}
 	if err := deliver(ctx, pane, prompt); err != nil {
 		return err
@@ -149,22 +166,141 @@ func (a *managedPRAgents) verifyCurrentCheckoutHead(ctx context.Context, url str
 	if !a.options.UseCurrentCheckout {
 		return nil
 	}
-	data, err := runPRCheckoutCommand(ctx, "", "gh", "pr", "view", url, "--json", "headRefOid")
+	head, err := queryPRCheckoutHead(ctx, url)
 	if err != nil {
 		return err
+	}
+	local, err := runPRCheckoutCommand(ctx, a.checkout, "git", "rev-parse", "HEAD")
+	if err != nil {
+		return err
+	}
+	if local := strings.TrimSpace(string(local)); local != head {
+		return fmt.Errorf("local HEAD %s does not match PR head %q in %q; reconcile the branch before retrying", local, head, a.checkout)
+	}
+	return nil
+}
+
+func queryPRCheckoutHead(ctx context.Context, url string) (string, error) {
+	data, err := runPRCheckoutCommand(ctx, "", "gh", "pr", "view", url, "--json", "headRefOid")
+	if err != nil {
+		return "", err
 	}
 	var pr struct {
 		Head string `json:"headRefOid"`
 	}
 	if err := json.Unmarshal(data, &pr); err != nil {
-		return fmt.Errorf("read PR head: %w", err)
+		return "", fmt.Errorf("read PR head: %w", err)
+	}
+	if pr.Head == "" {
+		return "", fmt.Errorf("GitHub response for %s is missing headRefOid", url)
+	}
+	return pr.Head, nil
+}
+
+func (a *managedPRAgents) prepareReadyHandoff(ctx context.Context, number int) (prCheckoutTarget, string, error) {
+	target, err := queryPRCheckoutTarget(ctx, a.options.Repo, number)
+	if err != nil {
+		return target, "", err
+	}
+	local, err := a.cleanPRBranchHead(ctx, target.HeadRefName)
+	if err != nil {
+		return target, "", err
+	}
+	head, err := queryPRCheckoutHead(ctx, target.URL)
+	if err != nil || local == head {
+		return target, head, err
+	}
+	return target, head, a.fastForwardReadyCheckout(ctx, target, local, head)
+}
+
+func (a *managedPRAgents) cleanPRBranchHead(ctx context.Context, branch string) (string, error) {
+	current, err := runPRCheckoutCommand(ctx, a.checkout, "git", "branch", "--show-current")
+	if err != nil {
+		return "", err
+	}
+	if current := strings.TrimSpace(string(current)); current != branch {
+		return "", fmt.Errorf("managed checkout %q is on branch %q; expected PR branch %q", a.checkout, current, branch)
+	}
+	status, err := runPRCheckoutCommand(ctx, a.checkout, "git", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none")
+	if err != nil {
+		return "", err
+	}
+	if len(status) != 0 {
+		return "", fmt.Errorf("managed checkout %q has uncommitted changes", a.checkout)
 	}
 	head, err := runPRCheckoutCommand(ctx, a.checkout, "git", "rev-parse", "HEAD")
 	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(head)), nil
+}
+
+func (a *managedPRAgents) fastForwardReadyCheckout(ctx context.Context, target prCheckoutTarget, local, head string) error {
+	number := strconv.Itoa(target.Number)
+	baseURL, ok := strings.CutSuffix(target.URL, "/pull/"+number)
+	if !ok {
+		return fmt.Errorf("cannot determine repository to fetch from %q", target.URL)
+	}
+	// The base repository publishes the PR ref even for fork PRs. Fetch it
+	// without updating local branches or their configured tracking refs.
+	ref := "refs/pull/" + number + "/head"
+	credential := "credential." + baseURL + ".helper=!gh auth git-credential"
+	if _, err := runPRCheckoutCommand(ctx, a.checkout, "git", "-c", credential, "fetch",
+		"--no-tags", "--no-prune", "--no-recurse-submodules", "--refmap=", baseURL, ref); err != nil {
+		return fmt.Errorf("fetch PR head: %w", err)
+	}
+	fetched, err := runPRCheckoutCommand(ctx, a.checkout, "git", "rev-parse", "--verify", "FETCH_HEAD")
+	if err != nil {
 		return err
 	}
-	if local := strings.TrimSpace(string(head)); local != pr.Head {
-		return fmt.Errorf("local HEAD %s does not match PR head %q in %q; reconcile the branch before retrying", local, pr.Head, a.checkout)
+	if fetched := strings.TrimSpace(string(fetched)); fetched != head {
+		return fmt.Errorf("PR head changed during checkout synchronization: expected %s, fetched %s", head, fetched)
+	}
+	if _, err := runPRCheckoutCommand(ctx, a.checkout, "git", "merge-base", "--is-ancestor", local, head); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return fmt.Errorf("local HEAD %s in %q is not an ancestor of PR head %s; reconcile the branch before retrying", local, a.checkout, head)
+		}
+		return fmt.Errorf("check local HEAD ancestry: %w", err)
+	}
+	if err := verifyPRHeadUnchanged(ctx, target.URL, head); err != nil {
+		return err
+	}
+	current, err := a.cleanPRBranchHead(ctx, target.HeadRefName)
+	if err != nil {
+		return err
+	}
+	if current != local {
+		return fmt.Errorf("local HEAD in %q changed during checkout synchronization: expected %s, found %s", a.checkout, local, current)
+	}
+	if _, err := runPRCheckoutCommand(ctx, a.checkout, "git", "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", head); err != nil {
+		return fmt.Errorf("fast-forward managed checkout to PR head %s: %w", head, err)
+	}
+	fmt.Fprintf(a.out, "Fast-forwarded PR branch %q in %q to %s.\n", target.HeadRefName, a.checkout, head)
+	return nil
+}
+
+func verifyPRHeadUnchanged(ctx context.Context, url, expected string) error {
+	head, err := queryPRCheckoutHead(ctx, url)
+	if err != nil {
+		return err
+	}
+	if head != expected {
+		return fmt.Errorf("PR head changed during checkout synchronization: expected %s, GitHub reports %s", expected, head)
+	}
+	return nil
+}
+
+func (a *managedPRAgents) verifyReadyHandoff(ctx context.Context, target prCheckoutTarget, head string) error {
+	if err := verifyPRHeadUnchanged(ctx, target.URL, head); err != nil {
+		return err
+	}
+	local, err := a.cleanPRBranchHead(ctx, target.HeadRefName)
+	if err != nil {
+		return err
+	}
+	if local != head {
+		return fmt.Errorf("local HEAD %s does not match PR head %q in %q; reconcile the branch before retrying", local, head, a.checkout)
 	}
 	return nil
 }
