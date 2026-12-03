@@ -41,7 +41,7 @@ type prLoopOptions struct {
 	StablePolls, MaxActions            int
 	MaxAutoDrafts                      int
 	Observe, DryRun, WatchPane         bool
-	PilotSkills                        bool
+	PilotSkills, WaitDraftCI           bool
 	GenericPrompts, UseCurrentCheckout bool
 }
 
@@ -60,6 +60,7 @@ PRs are processed in the given order. Each must merge before the next starts.
 Use --draft-agent and --ready-agent to launch fresh agents in a dedicated checkout.
 Use --use-current-checkout to run in the current PR repository instead, with a clean working directory.
 Use --pilot-skills to launch from the verified default branch in a dedicated checkout and let Pilot's skills own checkout and report results.
+Use --wait-draft-ci to let the runner poll CI after the managed draft agent hands off a verified revision.
 Use --generic-prompts to send built-in Draft and Ready instructions to any supported coding agent.
 With prestarted panes, wait for both panes between PRs. Native commands also use /new.
 An error stops the batch. A PR that is already merged is skipped.
@@ -112,6 +113,7 @@ Example:
 			var managed *managedPRAgents
 			if runOptions.launchAgents() {
 				managed = &managedPRAgents{executor: ex, options: runOptions, out: out}
+				defer managed.clearDraftCI()
 			}
 			aliases := newResolver().Aliases
 			var draftPane, readyPane string
@@ -160,24 +162,30 @@ Example:
 				prActive := false
 				watch := prPaneWatch{executor: ex, number: number, out: out, quiet: !runOptions.WatchPane,
 					diagnoseAfter: runOptions.DiagnoseIdleAfter, diagnose: diagnose}
-				checkPane := func(ctx context.Context, phase prPhase) error {
+				checkPane := func(ctx context.Context, phase prPhase) (string, error) {
 					prActive = true
 					if managed != nil {
 						if runOptions.PilotSkills {
 							if err := managed.checkPilotResult(ctx, phase); err != nil {
-								return err
+								return "", err
+							}
+						}
+						if phase == prDraft && managed.draftCI != nil {
+							followup, waiting, err := managed.pollDraftCI(ctx, number)
+							if waiting || err != nil {
+								return followup, err
 							}
 						}
 						if pane := managed.panes[phase]; pane != "" {
-							return watch.poll(ctx, phase, pane, time.Now())
+							return "", watch.poll(ctx, phase, pane, time.Now())
 						}
-						return nil
+						return "", nil
 					}
 					pane, err := paneForPhase(phase)
 					if err != nil {
-						return err
+						return "", err
 					}
-					return watch.poll(ctx, phase, pane, time.Now())
+					return "", watch.poll(ctx, phase, pane, time.Now())
 				}
 				query := queryPRPhase
 				if runOptions.PilotSkills {
@@ -234,6 +242,7 @@ Example:
 	flags.StringVar(&options.DraftAgent, "draft-agent", "", "Shell command to launch for draft PRs, e.g. claude")
 	flags.StringVar(&options.ReadyAgent, "ready-agent", "", "Shell command to launch for ready PRs, e.g. codex")
 	flags.BoolVar(&options.PilotSkills, "pilot-skills", false, "Start managed agents on the verified default branch and read Pilot skill results")
+	flags.BoolVar(&options.WaitDraftCI, "wait-draft-ci", false, "Poll CI after the managed draft agent hands off a verified revision")
 	flags.BoolVar(&options.UseCurrentCheckout, "use-current-checkout", false, "Use the current working directory for managed agents")
 	flags.BoolVar(&options.GenericPrompts, "generic-prompts", false, "Use built-in Draft and Ready prompts for coding agents")
 	flags.DurationVar(&options.AgentStartTimeout, "agent-start-timeout", time.Minute, "Maximum wait for a launched agent's input prompt")
@@ -312,6 +321,9 @@ func (o prLoopOptions) validate() error {
 	}
 	if o.GenericPrompts && o.PilotSkills {
 		return fmt.Errorf("--generic-prompts cannot be combined with --pilot-skills")
+	}
+	if o.WaitDraftCI && (!o.launchAgents() || o.PilotSkills) {
+		return fmt.Errorf("--wait-draft-ci requires --draft-agent and --ready-agent, and cannot be combined with --pilot-skills")
 	}
 	if o.PilotSkills && !o.launchAgents() {
 		return fmt.Errorf("--pilot-skills requires --draft-agent and --ready-agent")
@@ -428,7 +440,7 @@ type prCommandSender func(context.Context, prPhase, string) error
 
 // handBack runs before a PR returns from the ready phase to the draft agent. It
 // reports whether it waited, in which case the Draft state is confirmed again.
-func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send prCommandSender, checkPane func(context.Context, prPhase) error, handBack func(context.Context) (bool, error), wait func(context.Context, time.Duration) error, now func() time.Time, out io.Writer) error {
+func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send prCommandSender, checkPane func(context.Context, prPhase) (string, error), handBack func(context.Context) (bool, error), wait func(context.Context, time.Duration) error, now func() time.Time, out io.Writer) error {
 	var dispatched, candidate prPhase
 	var phaseStarted time.Time
 	stable, actions, queryErrors := 0, 0, 0
@@ -521,6 +533,9 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 							} else {
 								fmt.Fprintln(out, "Would prepare a dedicated clone before launching the agent.")
 							}
+							if phase == prDraft && o.WaitDraftCI {
+								fmt.Fprintln(out, "Would poll CI after the draft agent hands off a verified revision.")
+							}
 						} else if o.DryRun {
 							fmt.Fprintln(out, "Would prepare the PR branch in the target pane's working directory, or append instructions to use its existing worktree, before sending the native command.")
 						}
@@ -553,7 +568,20 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 			if !phaseStarted.IsZero() && o.PhaseTimeout > 0 {
 				checkCtx, cancel = context.WithTimeout(ctx, o.PhaseTimeout-now().Sub(phaseStarted))
 			}
-			err := checkPane(checkCtx, inspect)
+			followup, err := checkPane(checkCtx, inspect)
+			if err == nil && followup != "" {
+				if actions >= o.MaxActions {
+					err = fmt.Errorf("reached --max-actions=%d before merge", o.MaxActions)
+				} else {
+					text := strings.ReplaceAll(o.DraftCommand, "{pr}", strconv.Itoa(o.Number))
+					err = send(checkCtx, prDraft, text+" "+followup)
+					if err != nil {
+						err = fmt.Errorf("resume draft agent after CI: %w", err)
+					}
+					actions++
+					phaseStarted = now()
+				}
+			}
 			cancel()
 			if err != nil {
 				return err

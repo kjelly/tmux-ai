@@ -1,0 +1,296 @@
+package cmd
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"unicode"
+)
+
+type prDraftCI struct {
+	dir         string
+	prURL       string
+	resume      bool
+	handoff     *prDraftCIHandoff
+	queryErrors int
+}
+
+type prDraftCIHandoff struct {
+	Head   string   `json:"head_sha"`
+	Base   string   `json:"base_sha"`
+	Checks []string `json:"checks"`
+}
+
+var prCISHA = regexp.MustCompile(`^[a-f0-9]{40}$`)
+
+func (c *prDraftCI) prompt() string {
+	return " tmux-ai CI handoff: when all pre-Ready work except waiting for CI is complete, " +
+		"atomically write " + strconv.Quote(filepath.Join(c.dir, "handoff.json")) +
+		` as {"head_sha":"<verified pushed PR head SHA>","base_sha":"<verified live base SHA>","checks":["<workflow> / <check>"]}.` +
+		" Include every check needed before Ready, using exact GitHub names (workflow / check, check name if no workflow, or status context)." +
+		" After writing it, return to your input prompt. Let tmux-ai wait for those checks and resume you with the result." +
+		" If there is a blocker other than waiting for CI, report it as usual."
+}
+
+func (a *managedPRAgents) clearDraftCI() {
+	if a.draftCI != nil {
+		if err := os.RemoveAll(a.draftCI.dir); err != nil {
+			fmt.Fprintf(a.out, "Could not remove CI handoff directory %q: %v\n", a.draftCI.dir, err)
+		}
+		a.draftCI = nil
+	}
+}
+
+func readPRDraftCIHandoff(path string) (*prDraftCIHandoff, error) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	const maxHandoffSize = 16 * 1024
+	if !info.Mode().IsRegular() || info.Size() > maxHandoffSize {
+		return nil, fmt.Errorf("invalid CI handoff file")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxHandoffSize+1))
+	if err != nil {
+		return nil, err
+	}
+	var handoff prDraftCIHandoff
+	if len(data) > maxHandoffSize || json.Unmarshal(data, &handoff) != nil ||
+		!prCISHA.MatchString(handoff.Head) || !prCISHA.MatchString(handoff.Base) ||
+		len(handoff.Checks) == 0 || len(handoff.Checks) > 64 {
+		return nil, fmt.Errorf("invalid CI handoff JSON")
+	}
+	seen := make(map[string]bool, len(handoff.Checks))
+	for _, name := range handoff.Checks {
+		if strings.TrimSpace(name) == "" || strings.IndexFunc(name, unicode.IsControl) >= 0 || seen[name] {
+			return nil, fmt.Errorf("invalid or duplicate CI check name %q in handoff", name)
+		}
+		seen[name] = true
+	}
+	return &handoff, nil
+}
+
+func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int) (followup string, waiting bool, err error) {
+	ci := a.draftCI
+	pane := a.panes[prDraft]
+	state := readPaneState(a.executor, pane)
+	if !state.Known || state.Dead || state.InMode || state.Command == "" || isShellCommand(state.Command) {
+		return "", false, nil
+	}
+	if ci.handoff == nil {
+		handoff, err := readPRDraftCIHandoff(filepath.Join(ci.dir, "handoff.json"))
+		if err != nil || handoff == nil {
+			return "", false, err
+		}
+		screen, err := a.executor.CaptureScreenClean(pane)
+		if err != nil || !managedPRStartupReady(screen) {
+			return "", false, nil
+		}
+		target, err := queryPRCheckoutTarget(ctx, a.options.Repo, number)
+		if err != nil {
+			return "", false, err
+		}
+		ci.prURL = target.URL
+		ci.handoff = handoff
+		fmt.Fprintf(a.out, "PR #%d: waiting for %d CI checks at HEAD %.12s.\n", number, len(handoff.Checks), handoff.Head)
+	}
+
+	followup, err = queryDraftCI(ctx, ci.prURL, number, ci.handoff)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", true, ctx.Err()
+		}
+		ci.queryErrors++
+		if ci.queryErrors >= 3 {
+			return "", true, fmt.Errorf("query PR #%d CI failed three times: %w", number, err)
+		}
+		fmt.Fprintf(a.out, "PR #%d: CI query failed (%d/3): %v\n", number, ci.queryErrors, err)
+		return "", true, nil
+	}
+	ci.queryErrors = 0
+	if followup != "" {
+		screen, captureErr := a.executor.CaptureScreenClean(pane)
+		if captureErr != nil || !managedPRStartupReady(screen) {
+			return "", false, nil
+		}
+		ci.resume = true
+		fmt.Fprintf(a.out, "PR #%d: resuming draft agent. %s\n", number, followup)
+	}
+	return followup, true, err
+}
+
+const prDraftCIQuery = `query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      number state isDraft headRefOid baseRefOid
+      commits(last: 1) {
+        nodes { commit { oid statusCheckRollup {
+          contexts(first: 100, after: $endCursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              __typename
+              ... on StatusContext { context state }
+              ... on CheckRun {
+                name status conclusion
+                checkSuite { workflowRun { workflow { name } } }
+              }
+            }
+          }
+        } } }
+      }
+    }
+  }
+}`
+
+type draftCICheck struct {
+	prCheckRollup
+	Status     string
+	CheckSuite struct {
+		WorkflowRun struct {
+			Workflow struct{ Name string }
+		}
+	}
+}
+
+type draftCIPage struct {
+	Data struct {
+		Repository struct {
+			PullRequest struct {
+				Number                 int
+				State                  string
+				IsDraft                *bool
+				HeadRefOid, BaseRefOid string
+				Commits                struct {
+					Nodes []struct {
+						Commit struct {
+							OID               string
+							StatusCheckRollup struct {
+								Contexts struct {
+									PageInfo struct{ HasNextPage bool }
+									Nodes    []draftCICheck
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func queryDraftCI(ctx context.Context, prURL string, number int, handoff *prDraftCIHandoff) (string, error) {
+	parsed, err := url.Parse(prURL)
+	if err != nil {
+		return "", err
+	}
+	parts := strings.Split(strings.Trim(parsed.Path, "/"), "/")
+	if parsed.Host == "" || len(parts) != 4 || parts[0] == "" || parts[1] == "" {
+		return "", fmt.Errorf("invalid URL %q for PR #%d", prURL, number)
+	}
+	data, err := runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", parsed.Host, "graphql", "--paginate",
+		"-f", "query="+prDraftCIQuery, "-f", "owner="+parts[0], "-f", "name="+parts[1], "-F", "number="+strconv.Itoa(number))
+	if err != nil {
+		return "", err
+	}
+	return draftCIFollowup(data, number, handoff)
+}
+
+func draftCIFollowup(data []byte, number int, handoff *prDraftCIHandoff) (string, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	var checks []draftCICheck
+	more := true
+	stale := false
+	for more {
+		var page draftCIPage
+		if err := decoder.Decode(&page); err != nil {
+			return "", fmt.Errorf("decode PR #%d CI response: %w", number, err)
+		}
+		pr := page.Data.Repository.PullRequest
+		if pr.Number != number || pr.State == "" || pr.IsDraft == nil {
+			return "", fmt.Errorf("PR #%d CI response is missing PR state", number)
+		}
+		if pr.State != "OPEN" || !*pr.IsDraft {
+			return "", nil
+		}
+		if !prCISHA.MatchString(pr.HeadRefOid) || !prCISHA.MatchString(pr.BaseRefOid) || len(pr.Commits.Nodes) != 1 {
+			return "", fmt.Errorf("PR #%d CI response is missing valid head or base revisions", number)
+		}
+		commit := pr.Commits.Nodes[0].Commit
+		stale = stale || pr.HeadRefOid != handoff.Head || pr.BaseRefOid != handoff.Base || commit.OID != handoff.Head
+		contexts := commit.StatusCheckRollup.Contexts
+		more = contexts.PageInfo.HasNextPage
+		checks = append(checks, contexts.Nodes...)
+	}
+	if stale {
+		return "CI handoff expired because the PR head or base changed. Refresh both revisions and revalidate before proceeding.", nil
+	}
+
+	status := make(map[string]string, len(checks))
+	for _, check := range checks {
+		check.WorkflowName = check.CheckSuite.WorkflowRun.Workflow.Name
+		name := check.label()
+		if _, duplicate := status[name]; duplicate {
+			status[name] = ""
+			continue
+		}
+		status[name] = check.draftCIResult()
+	}
+	allPassed := true
+	var failed []string
+	for _, name := range handoff.Checks {
+		switch status[name] {
+		case "SUCCESS":
+		case "":
+			allPassed = false
+		default:
+			failed = append(failed, strconv.Quote(name)+" ("+status[name]+")")
+		}
+	}
+	if len(failed) != 0 {
+		return "CI did not pass at HEAD " + handoff.Head + ": " + strings.Join(failed, ", ") +
+			". Investigate and repair the failed checks before attempting Ready. Hand off again only once new CI has started.", nil
+	}
+	if allPassed {
+		return "The handed-off CI checks passed at HEAD " + handoff.Head + " and base " + handoff.Base +
+			". Recheck the current PR revision and all repository Ready requirements, then mark it Ready if eligible." +
+			" Do not hand off the same completed checks again.", nil
+	}
+	return "", nil
+}
+
+func (c draftCICheck) draftCIResult() string {
+	switch c.Typename {
+	case "CheckRun":
+		if c.Status != "COMPLETED" {
+			return ""
+		}
+		switch c.Conclusion {
+		case "SUCCESS", "SKIPPED", "NEUTRAL":
+			return "SUCCESS"
+		case "FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "CANCELLED", "ACTION_REQUIRED", "STALE":
+			return c.Conclusion
+		}
+	case "StatusContext":
+		switch c.State {
+		case "SUCCESS", "ERROR", "FAILURE":
+			return c.State
+		}
+	}
+	return ""
+}
