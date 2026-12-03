@@ -33,8 +33,8 @@ func TestPRPaneWatchReportsActivityAndAlerts(t *testing.T) {
 		{"Running tests\n• Working (4s • esc to interrupt)\n│ Would you like to run the following command? │", "waiting for approval or input", 1},
 		{"Running tests\n• Working (5s • esc to interrupt)\n│ Would you like to run the following command? │", "", 0},
 		{"Running tests\n• Working (6s • esc to interrupt)\n› Ask anything", "agent shows a running indicator", 0},
-		{"Tests finished\n› Ask anything", "agent returned to an input prompt", 1},
-		{"Tests finished\n› Ask anything", "", 0},
+		{"Tests finished\n❯\u00a0Try reviewing a PR", "agent returned to an input prompt", 1},
+		{"Tests finished\n❯\u00a0Try reviewing a PR", "", 0},
 	} {
 		out.Reset()
 		ex.Captures["%1"] = sample.screen

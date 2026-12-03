@@ -218,6 +218,11 @@ func TestPRLoopLimitsAndDeliveryFailures(t *testing.T) {
 	if len(sent) != 1 || err == nil || !strings.Contains(err.Error(), "delivery may be partial") {
 		t.Fatalf("ambiguous delivery must not retry: sent=%v, err=%v", sent, err)
 	}
+	startupErr := fmt.Errorf("%w: %w", errPRAgentStartup, context.DeadlineExceeded)
+	sent, _, err = exercisePRLoop(t, o, phaseObservations(prDraft, prDraft), startupErr)
+	if len(sent) != 1 || !errors.Is(err, startupErr) || strings.Contains(err.Error(), "delivery may be partial") {
+		t.Fatalf("startup failure should report that no prompt was sent: sent=%v, err=%v", sent, err)
+	}
 }
 
 func TestPRLoopCustomSkillsAndDryRun(t *testing.T) {
@@ -411,9 +416,15 @@ func fakePRGH(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	script := `#!/bin/sh
+if [ "$1 $2 $3" = 'repo clone https://github.com/owner/repo' ] && [ -n "$TMUXAI_TEST_PR_SOURCE" ]; then
+  exec git clone -q "$TMUXAI_TEST_PR_SOURCE" "$4"
+fi
 case "$*" in
   'pr view 333 --repo owner/repo --json number,url,headRefName'|'pr view 333 --json number,url,headRefName')
     printf '%s' '{"number":333,"url":"https://github.com/owner/repo/pull/333","headRefName":"pr-333"}'
+    exit 0 ;;
+  'pr view https://github.com/owner/repo/pull/333 --json headRefOid'|'pr view https://github.com/owner/repo/pull/334 --json headRefOid')
+    printf '{"headRefOid":"%s"}' "$TMUXAI_TEST_PR_HEAD"
     exit 0 ;;
   'pr checkout https://github.com/owner/repo/pull/333')
     printf '%s\n' "$PWD" >> "$TMUXAI_TEST_CHECKOUT_LOG"
@@ -549,6 +560,54 @@ func TestPRLoopWaitsForPanePromptBetweenPRs(t *testing.T) {
 	}
 }
 
+func TestPRLoopGenericPromptsKeepPrestartedPanes(t *testing.T) {
+	ex := tmux.NewFakeExecutor()
+	panes := []string{"%1", "%2"}
+	for _, pane := range panes {
+		ex.ExecResult["display-message -p -t "+pane+" "+paneStateFormat] = "0|0||agent"
+		ex.Captures[pane] = "> "
+	}
+	o := testPRLoopOptions()
+	o.GenericPrompts = true
+	o.PhaseTimeout = time.Second
+	var out bytes.Buffer
+	if err := resetPRPanes(context.Background(), ex, panes, o, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(ex.CaptureCalls) != 2 || len(ex.SendLinesCalls) != 0 || len(ex.ExecCalls) != 2 {
+		t.Fatalf("pane reuse issued unexpected commands: captures=%v exec=%v sends=%v", ex.CaptureCalls, ex.ExecCalls, ex.SendLinesCalls)
+	}
+}
+
+func TestPRLoopGenericPromptsDryRun(t *testing.T) {
+	fakePRGH(t)
+	t.Setenv("TMUXAI_TEST_PR_JSON", `{"number":333,"state":"OPEN","isDraft":true}`)
+	args := []string{"333", "--repo", "owner/repo", "--draft-agent", "claude", "--ready-agent", "codex",
+		"--generic-prompts", "--dry-run", "--stable-polls", "1"}
+	for _, tt := range []struct {
+		extra []string
+		want  string
+	}{
+		{nil, "draft -> claude: built-in draft prompt"},
+		{[]string{"--draft-command", "/custom"}, "cannot be combined with --draft-command"},
+		{[]string{"--pilot-skills"}, "cannot be combined with --pilot-skills"},
+	} {
+		cmd := newPRLoopCommand()
+		cmd.SetArgs(append(args, tt.extra...))
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		err := cmd.Execute()
+		if tt.extra == nil {
+			if err != nil || !strings.Contains(out.String(), tt.want) {
+				t.Fatalf("dry run output = %q, err = %v", out.String(), err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Fatalf("args %v: err = %v, want %q", tt.extra, err, tt.want)
+		}
+	}
+}
+
 func TestPRLoopResetsPaneBetweenPRs(t *testing.T) {
 	const picker = "Where should the new conversation run?\n› 1. Use current Git worktree  Keep using the current working directory\n  2. Create new Git worktree"
 	for _, tt := range []struct {
@@ -557,6 +616,7 @@ func TestPRLoopResetsPaneBetweenPRs(t *testing.T) {
 		wantEnters      int
 	}{
 		{"direct reset", "", []string{"❯ /new", "❯"}, 1},
+		{"Claude reset", "", []string{"❯\u00a0/new", "❯\u00a0Try reviewing a PR"}, 1},
 		{"worktree picker", "", []string{"› /new", "› /new", picker, picker, "› Ask anything"}, 2},
 		{"picker canceled", "checkout selection was not confirmed", []string{"› /new", strings.Replace(picker, "› 1.", "  1.", 1), "› Ask anything"}, 1},
 		{"agent rejected reset", "failure starting a new conversation", []string{"› /new", "Unknown command: /new\n› Ask anything"}, 1},

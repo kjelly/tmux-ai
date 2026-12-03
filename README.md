@@ -1072,24 +1072,42 @@ tmux-ai pr-loop 333 334 335 --repo owner/repo \
 ```
 
 此模式可從一般 shell 或 tmux 執行，需安裝 tmux、已登入的 GitHub CLI，以及指定的 agent。
-`--draft-agent` 和 `--ready-agent` 接受執行檔名稱或路徑，`--draft-command` 和
-`--ready-command` 接受送到 agent 輸入框的單行文字。runner 會將 `{pr}` 換成 PR 編號。
-需要傳啟動參數時，可指定自己的啟動腳本。
+`--draft-agent` 和 `--ready-agent` 接受執行檔路徑或由 tmux 的 shell 執行的啟動指令。
+啟動指令有參數時，請將整串指令引起來，例如 `--ready-agent 'agy --dangerously-skip-permissions'`。
+`--draft-command` 和 `--ready-command` 接受送到 agent 輸入框的單行文字。
+runner 會將這兩個提示詞中的 `{pr}` 換成 PR 編號。
 
-runner 會建立一份專用 clone，先 checkout PR branch，再於新 tmux session 啟動該階段需要的
-agent。同一支 PR 可重用已啟動的 agent，換下一支 PR 時會啟動新程序和對話。runner 會印出
-session 名稱和 clone 路徑。若 agent 顯示登入或信任目錄提示，可進該 session 處理。
-`--agent-start-timeout` 預設為一分鐘，可延長等待啟動的時間。
-若發生錯誤或中斷，runner 會保留已啟動的 pane 與 clone 供檢查。批次成功後，只有在
-確認 clone 沒有本地變更、未發佈的 commit 或 stash 時才會移除。
+各種 coding agent 都可以用 `--generic-prompts` 接收內建提示詞，只需指定啟動方式：
+
+```bash
+tmux-ai pr-loop 333 334 335 --repo owner/repo \
+  --draft-agent claude --ready-agent codex --generic-prompts
+```
+
+內建提示詞會指定完整的 GitHub PR URL，要求 draft agent 修正並驗證後轉 Ready，
+ready agent 則依 repo 規則審查、合併或入列。runner 仍以 GitHub 狀態判定何時交接。
+遇到阻礙時，agent 會在 pane 回報原因，runner 依 `--phase-timeout` 等待狀態變更。
+`--generic-prompts` 也可搭配已啟動的 pane 使用。
+
+runner 預設會建立專用 clone，checkout PR 分支，並在該目錄啟動新的 tmux session。
+同一支 PR 可以重用 agent，換下一支 PR 時會啟動新程序和對話。runner 會印出 session
+名稱和工作目錄。若 agent 顯示登入或信任目錄提示，可進入該 session 處理。
+`--agent-start-timeout` 預設為一分鐘，可延長啟動等待時間。
+發生錯誤或中斷時，runner 會保留 pane 和 clone 供檢查。成功後只有在確認 clone
+沒有本地變更、未發佈的 commit 或 stash 時才會移除。
+
+使用 `--use-current-checkout` 時，請在 PR 所屬 repository 的乾淨工作目錄執行。
+runner 會在該目錄 checkout PR 分支，派工前核對本機 HEAD 與 GitHub PR head，
+批次結束後留在最後一次 checkout 的分支。此旗標適用於非 Pilot 的 agent 啟動模式。
 
 使用 Pilot 的 `pr-ready` 和 `pr-review-merge` 時，在自動啟動參數加上 `--pilot-skills`。
-這個模式需要 Pilot 預設分支已包含 `pr_loop_result.py`。Runner 從 clone 中驗證的
+這個模式需要 Pilot 預設分支已包含 `pr_loop_result.py`。Runner 從專用 clone 中驗證的
 `origin` 預設分支啟動 agent，把切換、核對 PR HEAD 和還原 checkout 交給 skill。
 每次派工都附上獨立的結果路徑。GitHub 仍確認 Ready、Draft、入列和合併。若 skill 結束時
 回報當前 PR HEAD 的 `DRAFT-BLOCKED` 或 `WAITING`，runner 會停在該 PR 並顯示原因。
 Ready PR 的 `needs-person` 也會在核對 GitHub 帳號及目前 HEAD 的留言後停下。
-Pilot 模式會保留包含 `.pr-ready/` 驗證紀錄的 clone。
+Pilot 模式會保留包含 `.pr-ready/` 驗證紀錄的 clone。批次成功後，只有在確認 clone
+沒有本地變更、未發佈的 commit 或 stash 時才會移除。
 
 若要沿用已啟動的 agent，改用 `--draft-pane` 和 `--ready-pane`：
 
@@ -1102,7 +1120,8 @@ tmux-ai pr-loop 333 334 335 \
 ```
 
 PR 編號依輸入順序處理。使用已啟動的 pane 時，runner 等 GitHub 確認上一支已合併，
-並等兩個 agent 回到輸入提示，再分別送出 `/new`。若 Codex 顯示選單且選中
+並等兩個 agent 回到輸入提示。通用提示詞模式沿用現有對話，原生指令模式會分別送出
+`/new`。若 Codex 顯示選單且選中
 `Use current Git worktree`，runner 會按 Enter 確認。兩個 pane 都恢復輸入提示後，
 runner 才開始下一支。已合併的 PR 會跳過；PR 關閉未合併、查詢或執行失敗會停下
 整批。單支 PR、第一支開始前與最後一支完成後都無須由 runner 送出 `/new`。
@@ -1174,8 +1193,10 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | Flag | 預設 | 說明 |
 |------|------|------|
 | `--repo` | 目前 repo | 選填；`[HOST/]OWNER/REPO`，省略時由 `gh` 判斷 |
-| `--draft-agent` / `--ready-agent` | 空 | 草稿修正／Ready 審查的可執行程式，與 pane 參數擇一組 |
+| `--draft-agent` / `--ready-agent` | 空 | 草稿修正／Ready 審查的 shell 啟動指令，與 pane 參數擇一組 |
 | `--pilot-skills` | `false` | 自動啟動模式從已驗證的預設分支載入 Pilot skill，並讀取本輪結果 |
+| `--use-current-checkout` | `false` | 在目前工作目錄啟動受管理的 agent，派工前核對 PR head |
+| `--generic-prompts` | `false` | 內建通用 Draft／Ready 提示詞，與自訂 command flags 或 Pilot 模式擇一 |
 | `--agent-start-timeout` | `1m` | 自動啟動後等待 agent 輸入提示的上限 |
 | `--draft-pane` / `--ready-pane` | 空 | 已啟動 agent 的 window 編號或完整 pane target，與 agent 參數擇一組 |
 | `--draft-command` | `/pr-ready {pr}` | 草稿階段的原生指令 |
@@ -1184,7 +1205,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--stable-polls` | `2` | 送出指令前，連續觀察到相同狀態的次數；merged 立即完成該 PR |
 | `--phase-timeout` | `24h` | 等待狀態變更、merge train 或 pane 輸入提示的各階段上限；`0` 不限制 |
 | `--submit-delay` | `1s` | 貼上後等待多久再送 Enter |
-| `--max-actions` | `20` | 每支 PR 的原生指令送出次數上限，超過時以錯誤結束 |
+| `--max-actions` | `20` | 每支 PR 派送提示詞的次數上限，超過時以錯誤結束 |
 | `--max-auto-drafts` | `3` | 每支 PR 交還給 draft agent 的 bot 轉 Draft 次數上限（例如 CI 失敗後），超過時以錯誤結束；`0` 表示第一次就停止 |
 | `--observe` | `false` | 跳過清單中第一支 PR 起始階段的指令，等待下一次狀態變更 |
 | `--watch-pane` | `false` | 監看目前階段的 agent 畫面並提醒 |

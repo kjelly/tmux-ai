@@ -2,12 +2,13 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -29,20 +30,11 @@ type managedPRAgents struct {
 	pilotTask    *pilotPRTask
 }
 
-var prNumberedSelection = regexp.MustCompile("^[›❯>][ \\t]*[0-9]+[.)][ \\t]")
+var errPRAgentStartup = errors.New("agent startup failed; PR prompt was not sent")
 
 func managedPRStartupReady(screen string) bool {
 	activity, _ := inspectPRPaneScreen(screen)
-	if activity != prPanePrompt {
-		return false
-	}
-	lines := strings.Split(strings.TrimRight(screen, " \t\r\n"), "\n")
-	for _, line := range lines[max(0, len(lines)-6):] {
-		if prNumberedSelection.MatchString(strings.TrimSpace(line)) {
-			return false
-		}
-	}
-	return true
+	return activity == prPanePrompt
 }
 
 func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, prompt string) error {
@@ -60,7 +52,7 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 		var err error
 		pane, err = a.startAgent(ctx, number, phase)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errPRAgentStartup, err)
 		}
 	}
 	if a.options.PilotSkills {
@@ -83,7 +75,7 @@ func (a *managedPRAgents) prepareCheckout(ctx context.Context, number int) error
 	if err != nil {
 		return err
 	}
-	if a.checkout == "" {
+	if a.checkout == "" && !a.options.UseCurrentCheckout {
 		baseURL, ok := strings.CutSuffix(target.URL, "/pull/"+strconv.Itoa(number))
 		if !ok {
 			return fmt.Errorf("cannot determine repository to clone from %q", target.URL)
@@ -108,18 +100,25 @@ func (a *managedPRAgents) prepareCheckout(ctx context.Context, number int) error
 	if a.options.PilotSkills {
 		return a.verifyPilotStartup(ctx)
 	}
+	if a.checkout == "" {
+		a.checkout, err = os.Getwd()
+		if err != nil {
+			return fmt.Errorf("read current working directory: %w", err)
+		}
+		fmt.Fprintf(a.out, "Managed PR checkout: %s\n", a.checkout)
+	}
 	branch, err := runPRCheckoutCommand(ctx, a.checkout, "git", "branch", "--show-current")
 	if err != nil {
 		return err
 	}
 	if a.checkedOutPR != number || strings.TrimSpace(string(branch)) != target.HeadRefName {
 		// A new PR may come from a fork whose head branch happens to have
-		// the same name as a branch already in the working clone.
+		// the same name as a branch already in the local checkout.
 		if err := switchPRBranch(ctx, a.checkout, target, a.out); err != nil {
 			return err
 		}
 		a.checkedOutPR = number
-		return nil
+		return a.verifyCurrentCheckoutHead(ctx, target.URL)
 	}
 	status, err := runPRCheckoutCommand(ctx, a.checkout, "git", "status", "--porcelain=v1", "--untracked-files=normal")
 	if err != nil {
@@ -127,6 +126,30 @@ func (a *managedPRAgents) prepareCheckout(ctx context.Context, number int) error
 	}
 	if len(status) != 0 {
 		return fmt.Errorf("managed checkout %q has uncommitted changes", a.checkout)
+	}
+	return a.verifyCurrentCheckoutHead(ctx, target.URL)
+}
+
+func (a *managedPRAgents) verifyCurrentCheckoutHead(ctx context.Context, url string) error {
+	if !a.options.UseCurrentCheckout {
+		return nil
+	}
+	data, err := runPRCheckoutCommand(ctx, "", "gh", "pr", "view", url, "--json", "headRefOid")
+	if err != nil {
+		return err
+	}
+	var pr struct {
+		Head string `json:"headRefOid"`
+	}
+	if err := json.Unmarshal(data, &pr); err != nil {
+		return fmt.Errorf("read PR head: %w", err)
+	}
+	head, err := runPRCheckoutCommand(ctx, a.checkout, "git", "rev-parse", "HEAD")
+	if err != nil {
+		return err
+	}
+	if local := strings.TrimSpace(string(head)); local != pr.Head {
+		return fmt.Errorf("local HEAD %s does not match PR head %q in %q; reconcile the branch before retrying", local, pr.Head, a.checkout)
 	}
 	return nil
 }
@@ -136,21 +159,22 @@ func (a *managedPRAgents) startAgent(ctx context.Context, number int, phase prPh
 	if phase == prDraft {
 		program = a.options.DraftAgent
 	}
-	path, err := exec.LookPath(program)
-	if err != nil {
-		return "", fmt.Errorf("find %s agent %q: %w", phase, program, err)
-	}
-	path, err = filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	command := program
+	// Preserve literal executable paths, including paths containing spaces.
+	if path, err := exec.LookPath(program); err == nil {
+		path, err = filepath.Abs(path)
+		if err != nil {
+			return "", err
+		}
+		command = "exec " + shellQuote(path)
+	}
 	paneName := string(phase)
 	name := fmt.Sprintf("tmux-ai-pr-%d-%d", number, os.Getpid())
-	command := "exec " + shellQuote(path)
 	var response string
+	var err error
 	if a.session == "" {
 		response, err = a.executor.Exec("new-session", "-d", "-P", "-F", "#{session_id} #{pane_id}",
 			"-s", name, "-n", paneName, "-c", a.checkout, "--", command)
@@ -240,7 +264,7 @@ func (a *managedPRAgents) finishPR(ctx context.Context) error {
 }
 
 func (a *managedPRAgents) cleanupCheckout(ctx context.Context) {
-	if a.checkout == "" {
+	if a.checkout == "" || a.options.UseCurrentCheckout {
 		return
 	}
 	if a.options.PilotSkills {
