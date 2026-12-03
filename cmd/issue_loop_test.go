@@ -1,0 +1,255 @@
+package cmd
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/llmore/tmux-ai/internal/tmux"
+)
+
+func TestIssueLoopSelectPR(t *testing.T) {
+	const linked = `{"number":40,"url":"https://github.com/owner/repo/pull/40","state":"OPEN","baseRepository":{"id":"repo"},"closingIssuesReferences":{"totalCount":1,"nodes":[{"number":12,"repository":{"id":"repo"}}]}}`
+	const merged = `{"number":40,"state":"MERGED","baseRepository":{"id":"repo"}}`
+	loop := issueLoop{repo: issueLoopRepository{ID: "repo", URL: "https://github.com/owner/repo"}, numbers: []int{12, 15}}
+	for _, tt := range []struct {
+		name, data, wantError string
+		number                int
+	}{
+		{"new", `{"issue":{"number":12,"state":"OPEN"}}`, "", 0},
+		{"reuse", `{"issue":{"number":12,"state":"OPEN","closedByPullRequestsReferences":{"totalCount":1,"nodes":[` + linked + `]}}}`, "", 40},
+		{"deduplicate branch result", `{"issue":{"number":12,"state":"OPEN","closedByPullRequestsReferences":{"totalCount":1,"nodes":[` + linked + `]}},
+			"pullRequests":{"totalCount":1,"nodes":[` + strings.Replace(linked, `"baseRepository"`, `"headRepository":{"id":"repo"},"baseRepository"`, 1) + `]}}`, "", 40},
+		{"multiple PRs", `{"issue":{"number":12,"state":"OPEN","closedByPullRequestsReferences":{"totalCount":2,"nodes":[` + linked + `,` +
+			strings.ReplaceAll(linked, "40", "41") + `]}}}`, "multiple candidate PRs", 0},
+		{"shared PR", `{"issue":{"number":12,"state":"OPEN","closedByPullRequestsReferences":{"totalCount":1,"nodes":[` +
+			strings.Replace(linked, `"totalCount":1,"nodes":[`, `"totalCount":2,"nodes":[{"number":15,"repository":{"id":"repo"}},`, 1) + `]}}}`, "links both queued issues #12 and #15", 0},
+		{"missing link", `{"issue":{"number":12,"state":"OPEN"},"pullRequests":{"totalCount":1,"nodes":[{"number":40,
+			"url":"https://github.com/owner/repo/pull/40","state":"OPEN","headRepository":{"id":"repo"},"baseRepository":{"id":"repo"}}]}}`, "lacks a verified closing link", 0},
+		{"closed PR", `{"issue":{"number":12,"state":"OPEN"},"pullRequests":{"totalCount":1,"nodes":[{"number":40,
+			"url":"https://github.com/owner/repo/pull/40","state":"CLOSED","headRepository":{"id":"repo"},"baseRepository":{"id":"repo"}}]}}`, "is CLOSED while issue #12 is open", 0},
+		{"merged issue", `{"issue":{"number":12,"state":"CLOSED","timelineItems":{"nodes":[{"closer":` + merged + `}]}}}`, "", 40},
+		{"manually closed issue", `{"issue":{"number":12,"state":"CLOSED","timelineItems":{"nodes":[{"closer":null}]}}}`, "closed without a verified merged PR", 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var status issueLoopStatus
+			if err := json.Unmarshal([]byte(tt.data), &status); err != nil {
+				t.Fatal(err)
+			}
+			pr, err := loop.selectPR(status)
+			if tt.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+					t.Fatalf("error = %v, want %q", err, tt.wantError)
+				}
+			} else if err != nil || pr.Number != tt.number {
+				t.Fatalf("PR = %d, err = %v, want PR %d", pr.Number, err, tt.number)
+			}
+		})
+	}
+}
+
+func TestIssueLoopDryRun(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	const gh = `#!/bin/sh
+case "$1 $2" in
+  'repo view') printf '%s' '{"id":"repo","url":"https://github.com/owner/repo","defaultBranchRef":{"name":"main"}}' ;;
+  'api graphql')
+    case "${10}" in
+      issue=12) printf '%s' '{"data":{"node":{"issue":{"number":12,"url":"https://github.com/owner/repo/issues/12","state":"OPEN"}}}}' ;;
+      issue=15) printf '%s' '{"data":{"node":{"issue":{"number":15,"url":"https://github.com/owner/repo/issues/15","state":"OPEN",
+        "closedByPullRequestsReferences":{"totalCount":1,"nodes":[{"number":40,"url":"https://github.com/owner/repo/pull/40","state":"OPEN",
+        "baseRepository":{"id":"repo"},"closingIssuesReferences":{"totalCount":1,"nodes":[{"number":15,"repository":{"id":"repo"}}]}}]}}}}}' ;;
+      *) exit 2 ;;
+    esac ;;
+  'pr view') printf '%s' '{"number":40,"state":"OPEN","isDraft":true}' ;;
+  *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(gh), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	command := newIssueLoopCommand()
+	command.SetArgs([]string{"12", "15", "--repo", "owner/repo", "--draft-agent", "claude", "--ready-agent", "codex",
+		"--dry-run", "--stable-polls", "1"})
+	var out bytes.Buffer
+	command.SetOut(&out)
+	if err := command.Execute(); err != nil {
+		t.Fatalf("dry run: %v\n%s", err, &out)
+	}
+	before, after, ok := strings.Cut(out.String(), "[2/2] Issue #15")
+	if !ok || !strings.Contains(before, "Would implement issue #12 with claude") ||
+		!strings.Contains(after, "existing PR https://github.com/owner/repo/pull/40") || !strings.Contains(after, "/pr-ready 40") {
+		t.Fatalf("unexpected plan:\n%s", &out)
+	}
+}
+
+func TestLiveIssueLoop(t *testing.T) {
+	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
+		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live issue loop tests")
+	}
+	realTmux, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
+	t.Setenv("ISSUE_TEST_TMUX", realTmux)
+	t.Setenv("ISSUE_TEST_DIR", dir)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	source := initPRCheckoutRepository(t, filepath.Join(dir, "source"))
+	write := func(name, contents string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(contents), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	write("tmux", `#!/bin/sh
+exec "$ISSUE_TEST_TMUX" -S "$ISSUE_TEST_DIR/socket" -f /dev/null "$@"
+`)
+	t.Cleanup(func() {
+		_, _ = tmux.NewExecutor().Exec("kill-server")
+	})
+	write("gh", `#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+root = pathlib.Path(os.environ["ISSUE_TEST_DIR"])
+repo = "https://github.com/owner/repo"
+args = sys.argv[1:]
+action = args[:2]
+def read_state():
+    path = root / "pr-state"
+    return path.read_text() if path.exists() else ""
+def pr(number, issue, state="OPEN"):
+    return dict(number=number, url=f"{repo}/pull/{number}", state=state, isDraft=state == "OPEN",
+                baseRefName="main", headRefName=f"tmux-ai/issue-{issue}",
+                baseRepository=dict(id="repo"), headRepository=dict(id="repo"),
+                closingIssuesReferences=dict(totalCount=1, nodes=[dict(number=issue, repository=dict(id="repo"))]))
+if action == ["repo", "view"]:
+    print(json.dumps(dict(id="repo", url=repo, defaultBranchRef=dict(name="main"))))
+elif action == ["repo", "clone"]:
+    assert args[2] == repo
+    subprocess.run(["git", "clone", "-q", root / "source", args[3]], check=True)
+elif action == ["api", "graphql"]:
+    n = int(next(arg.split("=")[1] for arg in args if arg.startswith("issue=")))
+    assert n in (12, 15)
+    issue = dict(number=n, url=f"{repo}/issues/{n}", state="OPEN")
+    if n == 15:
+        assert (root / "merge-confirmed").exists(), "queried next issue before first PR merged"
+        issue["closedByPullRequestsReferences"] = dict(totalCount=1, nodes=[pr(41, 15)])
+    elif read_state() == "merged":
+        issue.update(state="CLOSED", timelineItems=dict(nodes=[dict(closer=pr(40, 12, "MERGED"))]))
+    elif read_state() == "draft":
+        issue["closedByPullRequestsReferences"] = dict(totalCount=1, nodes=[pr(40, 12)])
+        (root / "draft-observed").touch()
+    print(json.dumps(dict(data=dict(node=dict(issue=issue)))))
+elif action == ["pr", "view"]:
+    number = int(args[2])
+    if number == 41:
+        assert (root / "merge-confirmed").exists()
+        print(json.dumps(dict(number=41, state="MERGED")))
+    else:
+        assert number == 40 and (root / "issue-agent-finished").exists(), "PR phase began before issue agent finished"
+        fields = args[-1]
+        if fields == "number,url,headRefName":
+            print(json.dumps(pr(40, 12)))
+        else:
+            state = read_state()
+            print(json.dumps(dict(number=40, state="MERGED" if state == "merged" else "OPEN",
+                                  isDraft=state == "draft", labels=[dict(name="merge-queue")] if state == "queued" else [])))
+            if state == "queued":
+                next_state = root / "next-state"
+                next_state.write_text("merged")
+                next_state.replace(root / "pr-state")
+            if state == "merged":
+                (root / "merge-confirmed").touch()
+elif action == ["pr", "checkout"]:
+    assert args[2] == repo + "/pull/40"
+    subprocess.run(["git", "switch", "tmux-ai/issue-12"], check=True)
+else:
+    raise AssertionError(args)
+`)
+	agent := write("agent", `#!/usr/bin/env python3
+import json, pathlib, subprocess, sys, time
+root = pathlib.Path(sys.argv[1])
+role = sys.argv[2]
+prompt = input("> ")
+branch = subprocess.check_output(["git", "branch", "--show-current"], text=True).strip()
+assert branch == "tmux-ai/issue-12", branch
+def set_state(state):
+    tmp = root / "agent-state"
+    tmp.write_text(state)
+    tmp.replace(root / "pr-state")
+if role == "issue":
+    task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0])).read_text()
+    assert "https://github.com/owner/repo/issues/12" in task and "Closes #12" in task
+    receipt = pathlib.Path(json.loads(task.split("create the empty directory ", 1)[1].split(" to confirm receipt", 1)[0]))
+    receipt.mkdir()
+    pathlib.Path("tracked.txt").write_text("issue 12 fix\n")
+    subprocess.run(["git", "add", "tracked.txt"], check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "-c", "commit.gpgsign=false", "commit", "-qm", "fix issue 12"], check=True)
+    subprocess.run(["git", "push", "-u", "origin", branch], check=True)
+    print("working (esc to interrupt)")
+    set_state("draft")
+    deadline = time.monotonic() + 8
+    while not (root / "draft-observed").exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    subprocess.run(["clear"], check=True)
+    (root / "issue-agent-finished").touch(exist_ok=False)
+elif role == "draft":
+    assert prompt == "/draft 40", prompt
+    set_state("ready")
+elif role == "ready":
+    assert prompt == "/ready 40", prompt
+    set_state("queued")
+else:
+    raise AssertionError(role)
+input("> ")
+`)
+	args := []string{"12", "15", "--repo", "owner/repo", "--issue-agent", shellQuote(agent) + " " + shellQuote(dir) + " issue",
+		"--draft-agent", shellQuote(agent) + " " + shellQuote(dir) + " draft",
+		"--ready-agent", shellQuote(agent) + " " + shellQuote(dir) + " ready", "--draft-command", "/draft {pr}",
+		"--ready-command", "/ready {pr}", "--stable-polls", "1", "--poll-interval", "70ms", "--submit-delay", "40ms", "--phase-timeout", "10s"}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	command := newIssueLoopCommand()
+	command.SetContext(ctx)
+	command.SetArgs(args)
+	var out bytes.Buffer
+	command.SetOut(&out)
+	if err := command.Execute(); err != nil {
+		for _, kind := range []string{"issue-12", "pr-40"} {
+			screen, _ := tmux.NewExecutor().Exec("capture-pane", "-p", "-t", "=tmux-ai-"+kind+"-"+strconv.Itoa(os.Getpid()))
+			t.Logf("%s:\n%s", kind, screen)
+		}
+		t.Fatalf("issue loop: %v\n%s", err, &out)
+	}
+	if !strings.Contains(out.String(), "PR #40 is in the merge train") ||
+		!strings.Contains(out.String(), "Issue #15 -> existing PR https://github.com/owner/repo/pull/41") {
+		t.Fatalf("missing PR phase or next issue:\n%s", &out)
+	}
+	if head := checkoutGit(t, source, "log", "-1", "--format=%s", "tmux-ai/issue-12"); head != "fix issue 12" {
+		t.Fatalf("issue branch commit = %q", head)
+	}
+	command = newIssueLoopCommand()
+	command.SetContext(ctx)
+	command.SetArgs(args)
+	out.Reset()
+	command.SetOut(&out)
+	if err := command.Execute(); err != nil || !strings.Contains(out.String(), "Issue #12 was resolved by merged PR #40; skipping") {
+		t.Fatalf("issue loop restart: %v\n%s", err, &out)
+	}
+}

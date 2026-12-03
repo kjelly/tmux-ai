@@ -27,6 +27,7 @@
   - [template](#template--儲存常用指令範本)
   - [follow](#follow--即時串流-pane-輸出)
   - [pr-loop](#pr-loop--依-pr-狀態執行原生-skill-指令)
+  - [issue-loop](#issue-loop--逐一實作-issue-並處理-pr)
   - [pingpong](#pingpong--兩個-agent-交替執行)
   - [coordinate](#coordinate--多-window-角色路由)
   - [handoff complete](#handoff-complete--原子提交-file-handoff-receipt)
@@ -1283,6 +1284,33 @@ Runner 不保存跨程序的送出紀錄。批次中斷後可從當前 PR 和後
 如果 agent 還在處理當前 PR，將該 PR 放在第一個並加上 `--observe`；
 若需要重新執行該階段，則省略此旗標。重新啟動前先查看 pane，處理可能尚未送出的輸入。
 若中斷發生在上一支合併後、`/new` 完成前，重啟前先在兩個 pane 完成 `/new`。
+
+### `issue-loop` — 逐一實作 Issue 並處理 PR
+
+```bash
+tmux-ai issue-loop 12 15 19 --repo owner/repo \
+  --issue-agent codex --draft-agent claude --ready-agent codex --generic-prompts
+```
+
+依輸入順序處理 Issue。若有唯一一支在同一 repository、且經 GitHub 確認有關聯的
+開啟中 PR，就直接接續其目前階段。否則，runner 會在專用 clone 的
+`tmux-ai/issue-<number>` 分支啟動實作 agent，讓它驗證變更、push 並建立以預設分支為目標的
+Draft PR。PR 說明使用 `Closes #<number>` 建立關聯。若上次已 push 分支但還沒有 PR，
+實作 agent 會接續該遠端分支。省略 `--issue-agent` 時使用 `--draft-agent` 的啟動指令。
+
+GitHub 確認 PR 與 Issue 的關聯，且實作 agent 收尾後，同一次執行會接著跑
+[`pr-loop`](#pr-loop--依-pr-狀態執行原生-skill-指令) 的流程，包含 Draft、Ready 與 merge train。
+上一支 PR 已合併，或收到已核實的關閉建議，才處理下一個 Issue。關閉建議保留 Issue
+與 PR 的狀態。可核實為同一 repository 的已合併 PR 所關閉的 Issue 會跳過。
+
+有多支候選 PR、同一支 PR 關聯到清單中的多個 Issue、Issue 已關閉但無法核實對應的
+合併 PR，或流程失敗時，整批會停止。恢復前先確認先前的 agent 已停止，再從當前
+Issue 和後續編號重跑。Runner 會先查 GitHub，以接回已建立的 PR。遇到失敗時會保留
+既有的 agent pane 與 checkout 供檢查。
+
+此指令需要受管理的 `--draft-agent` 與 `--ready-agent`。需要建立 PR 時，實作 agent
+也需要 repo 的 push 與建立 PR 權限。`--use-current-checkout` 只影響 PR 階段。
+加上 `--dry-run` 可查詢現有關聯並預覽動作，期間只會讀取 GitHub。
 
 ---
 

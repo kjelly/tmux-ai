@@ -112,20 +112,7 @@ func (a *managedPRAgents) prepareCheckout(ctx context.Context, number int) error
 		if !ok {
 			return fmt.Errorf("cannot determine repository to clone from %q", target.URL)
 		}
-		cache, err := os.UserCacheDir()
-		if err != nil {
-			return err
-		}
-		cache = filepath.Join(cache, "tmux-ai")
-		if err := os.MkdirAll(cache, 0o700); err != nil {
-			return err
-		}
-		a.checkout, err = os.MkdirTemp(cache, "pr-loop-")
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(a.out, "Managed PR checkout: %s\n", a.checkout)
-		if _, err := runPRCheckoutCommand(ctx, "", "gh", "repo", "clone", baseURL, a.checkout); err != nil {
+		if err := a.cloneRepository(ctx, baseURL, "PR"); err != nil {
 			return err
 		}
 	}
@@ -160,6 +147,26 @@ func (a *managedPRAgents) prepareCheckout(ctx context.Context, number int) error
 		return fmt.Errorf("managed checkout %q has uncommitted changes", a.checkout)
 	}
 	return a.verifyCurrentCheckoutHead(ctx, target.URL)
+}
+
+func (a *managedPRAgents) cloneRepository(ctx context.Context, baseURL, kind string) error {
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return err
+	}
+	cache = filepath.Join(cache, "tmux-ai")
+	if err := os.MkdirAll(cache, 0o700); err != nil {
+		return err
+	}
+	a.checkout, err = os.MkdirTemp(cache, strings.ToLower(kind)+"-loop-")
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(a.out, "Managed %s checkout: %s\n", kind, a.checkout)
+	if _, err := runPRCheckoutCommand(ctx, "", "gh", "repo", "clone", baseURL, a.checkout); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (a *managedPRAgents) verifyCurrentCheckoutHead(ctx context.Context, url string) error {
@@ -307,7 +314,7 @@ func (a *managedPRAgents) verifyReadyHandoff(ctx context.Context, target prCheck
 
 func (a *managedPRAgents) startAgent(ctx context.Context, number int, phase prPhase) (string, error) {
 	program := a.options.ReadyAgent
-	if phase == prDraft {
+	if phase != prReady {
 		program = a.options.DraftAgent
 	}
 	if err := ctx.Err(); err != nil {
@@ -323,7 +330,11 @@ func (a *managedPRAgents) startAgent(ctx context.Context, number int, phase prPh
 		command = "exec " + shellQuote(path)
 	}
 	paneName := string(phase)
-	name := fmt.Sprintf("tmux-ai-pr-%d-%d", number, os.Getpid())
+	kind := "PR"
+	if phase == issueImplementation {
+		kind = "Issue"
+	}
+	name := fmt.Sprintf("tmux-ai-%s-%d-%d", strings.ToLower(kind), number, os.Getpid())
 	var response string
 	var err error
 	if a.session == "" {
@@ -344,14 +355,14 @@ func (a *managedPRAgents) startAgent(ctx context.Context, number int, phase prPh
 		a.session = ids[0]
 		a.panes = make(map[prPhase]string, 2)
 		ids = ids[1:]
-		fmt.Fprintf(a.out, "PR #%d tmux session: %s\n", number, name)
+		fmt.Fprintf(a.out, "%s #%d tmux session: %s\n", kind, number, name)
 	}
 	if len(ids) != 1 || !strings.HasPrefix(ids[0], "%") {
 		return "", fmt.Errorf("unexpected tmux pane ID: %q", response)
 	}
 	pane := ids[0]
 	a.panes[phase] = pane
-	fmt.Fprintf(a.out, "PR #%d %s agent %s started in pane %s.\n", number, phase, program, pane)
+	fmt.Fprintf(a.out, "%s #%d %s agent %s started in pane %s.\n", kind, number, phase, program, pane)
 	if _, err := a.executor.Exec("set-option", "-w", "-t", pane, "remain-on-exit", "on"); err != nil {
 		return "", fmt.Errorf("preserve agent pane %s: %w", pane, err)
 	}
@@ -414,7 +425,7 @@ func (a *managedPRAgents) finishPR(ctx context.Context) error {
 			return err
 		}
 	}
-	for _, phase := range []prPhase{prDraft, prReady} {
+	for _, phase := range []prPhase{prDraft, prReady, issueImplementation} {
 		if pane := a.panes[phase]; pane != "" {
 			if err := a.executor.KillPane(pane); err != nil {
 				return fmt.Errorf("close managed %s agent pane %s: %w", phase, pane, err)
