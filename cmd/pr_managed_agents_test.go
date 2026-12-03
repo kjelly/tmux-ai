@@ -245,6 +245,12 @@ log_line(f"start:{branch}")
 count = 0
 while True:
     prompt = input("❯\u00a0Try \"fix typecheck errors\" " if role == "draft" else "> ")
+    if mode == "generic":
+        assert len(prompt) < 500
+        task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0]))
+        prompt = task.read_text()
+        receipt = pathlib.Path(json.loads(prompt.split("create the empty directory ", 1)[1].split(" to confirm receipt", 1)[0]))
+        receipt.mkdir()
     count += 1
     url = f"https://github.com/owner/repo/pull/{number}"
     if role == "draft":

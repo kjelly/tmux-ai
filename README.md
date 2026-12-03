@@ -1088,6 +1088,9 @@ tmux-ai pr-loop 333 334 335 --repo owner/repo \
 ready agent 則依 repo 規則審查、合併或入列。runner 仍以 GitHub 狀態判定何時交接。
 遇到阻礙時，agent 會在 pane 回報原因，runner 依 `--phase-timeout` 等待狀態變更。
 `--generic-prompts` 可搭配 `--wait-draft-ci`，或搭配已啟動的 pane 使用。
+runner 會把完整提示詞放在本機的私有暫存檔，送給 agent 一段短指令來讀取。
+agent 確認已讀取後，runner 才開始等待 GitHub 狀態變化。若在
+`--agent-start-timeout` 內無法確認，runner 會停下並顯示 pane 供檢查。
 
 runner 預設會建立專用 clone，checkout PR 分支，並在該目錄啟動新的 tmux session。
 同一支 PR 可以重用 agent，換下一支 PR 時會啟動新程序和對話。runner 會印出 session
@@ -1214,7 +1217,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--wait-draft-ci` | `false` | draft agent 交接已驗證的候選版本後，由 runner 等待 CI |
 | `--use-current-checkout` | `false` | 在目前工作目錄啟動受管理的 agent，派工前核對 PR head |
 | `--generic-prompts` | `false` | 內建通用 Draft／Ready 提示詞，與自訂 command flags 或 Pilot 模式擇一 |
-| `--agent-start-timeout` | `1m` | 自動啟動後等待 agent 輸入提示的上限 |
+| `--agent-start-timeout` | `1m` | 等待 agent 啟動或確認通用提示詞的上限 |
 | `--draft-pane` / `--ready-pane` | 空 | 已啟動 agent 的 window 編號或完整 pane target，與 agent 參數擇一組 |
 | `--draft-command` | `/pr-ready {pr}` | 草稿階段的原生指令 |
 | `--ready-command` | `$pr-review-merge {pr}` | ready 階段的原生指令 |

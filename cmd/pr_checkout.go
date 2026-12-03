@@ -52,7 +52,7 @@ func queryPRCheckoutTarget(ctx context.Context, repo string, number int) (prChec
 
 var errPRBranchPreparation = errors.New("prepare PR branch; native command was not sent")
 
-func sendPreparedPRCommand(ctx context.Context, ex tmux.Executor, pane, repo string, number int, text string, delay time.Duration, out io.Writer) error {
+func sendPreparedPRCommand(ctx context.Context, ex tmux.Executor, pane, repo string, number int, text string, deliver prPaneSender, out io.Writer) error {
 	worktree, err := checkoutPRBranch(ctx, ex, pane, repo, number, out)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
@@ -62,7 +62,7 @@ func sendPreparedPRCommand(ctx context.Context, ex tmux.Executor, pane, repo str
 		// agent, not a shell cd: tmux cannot change a running agent's directory.
 		text += " Use the existing PR worktree at " + strconv.Quote(worktree) + " for all repository operations, including edits, tests, commits, and pushes; do not check out the PR branch in the original working directory."
 	}
-	return sendNativePRCommand(ctx, ex, pane, text, delay)
+	return deliver(ctx, pane, text)
 }
 
 // Return an existing PR worktree when the agent must work outside its original
