@@ -86,6 +86,7 @@ func TestPRPaneWatchFollowsStablePhase(t *testing.T) {
 				return observation.phase, observation.err
 			},
 			func(_ context.Context, phase prPhase, _ string) error { sent = append(sent, phase); return nil },
+			nil,
 			func(_ context.Context, phase prPhase) (string, error) {
 				watched = append(watched, phase)
 				return "", nil
@@ -126,6 +127,7 @@ func TestPRLoopAgentExitVersusMergeTrain(t *testing.T) {
 				return phase, nil
 			},
 			func(context.Context, prPhase, string) error { sent++; return nil },
+			nil,
 			func(ctx context.Context, phase prPhase) (string, error) {
 				return "", watch.poll(ctx, phase, "%1", time.Now())
 			},

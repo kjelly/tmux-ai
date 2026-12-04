@@ -117,7 +117,7 @@ func exercisePRLoopHandBack(t *testing.T, o prLoopOptions, observations []prObse
 			sent = append(sent, string(phase)+":"+text)
 			return sendErr
 		},
-		nil, handBack,
+		nil, nil, handBack,
 		func(_ context.Context, delay time.Duration) error { now = now.Add(delay); return nil },
 		func() time.Time { return now }, &out)
 	return sent, out.String(), err
@@ -396,7 +396,7 @@ func TestPRLoopCancellation(t *testing.T) {
 	}
 	err := runPRLoop(ctx, testPRLoopOptions(),
 		func(context.Context, string, int) (prPhase, error) { t.Fatal("queried after cancel"); return "", nil },
-		nil, nil, nil, nil, time.Now, &bytes.Buffer{})
+		nil, nil, nil, nil, nil, time.Now, &bytes.Buffer{})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("loop did not cancel: %v", err)
 	}

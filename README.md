@@ -1090,6 +1090,37 @@ ready agent 則依 repo 規則審查、合併或入列。runner 仍以 GitHub �
 遇到阻礙時，agent 會在 pane 回報原因，runner 依 `--phase-timeout` 等待狀態變更。
 `--generic-prompts` 可搭配 `--wait-draft-ci`，或搭配已啟動的 pane 使用。
 runner 會把完整提示詞放在本機的私有暫存檔，送給 agent 一段短指令來讀取。
+
+可重複指定 `--review-command` 和 `--review-agent`，讓多個 reviewer 在 Ready agent 接手前
+把結果發佈到同一支 PR。Runner 先依指定順序執行外部命令，再依指定順序啟動互動 coding agent。
+兩種 reviewer 可各自使用或混用，也可搭配已啟動的 Draft／Ready panes。Ready agent 仍負責
+依 repository 規則審查、合併、入列或交付手動合併。
+
+以下範例從 hufu 的 checkout 啟動 runner，先由 hufu 執行多模型審查，再交給 agy 審查：
+
+```bash
+hufu_review=$(cat <<'SH'
+mise exec -- go run ./cmd/hufu run --team hufu-pr --new \
+  --input 'pr.review-models=["ollama/deepseek-v4.1-flash:cloud","ollama/glm-5.3-flash:cloud"]' \
+  "Review ${TMUX_AI_PR_REPO}#${TMUX_AI_PR_NUMBER}"
+SH
+)
+
+tmux-ai pr-loop 91 --repo kjelly/hufu \
+  --draft-agent claude --ready-agent codex --generic-prompts \
+  --review-command "$hufu_review" \
+  --review-agent 'agy --dangerously-skip-permissions'
+```
+
+外部命令由 `sh -c` 在 runner 的工作目錄執行，從環境變數取得目標 PR：
+`TMUX_AI_PR_REPO`（`OWNER/REPO` 或 `HOST/OWNER/REPO`）、`TMUX_AI_PR_NUMBER`、
+`TMUX_AI_PR_URL` 和 `TMUX_AI_PR_HEAD`。命令應在成功發佈審查結果後才以狀態碼 0 結束。
+互動 reviewer 會在獨立 tmux pane 收到指定 PR URL 和 HEAD 的審查提示，將結果寫到 PR，
+再回報發佈完成。若使用自訂 `--ready-command`，請讓該 skill 讀取 PR 上的留言和 review。
+
+補充審查每次進入 Ready 時執行一輪，整輪受 `--phase-timeout` 限制。命令失敗、agent
+回報阻礙或 PR 的狀態／HEAD 在審查過程中改變時，runner 會停止並保留已發佈的結果。
+`--dry-run` 會列出 Ready 階段預計執行的 reviewer。
 agent 確認已讀取後，runner 才開始等待 GitHub 狀態變化。若在
 `--agent-start-timeout` 內無法確認，runner 會停下並顯示 pane 供檢查。
 Ready agent 遇到具體的審查阻礙時會回報原因。runner 向 GitHub 確認 PR 仍是 Ready、
@@ -1237,6 +1268,8 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 |------|------|------|
 | `--repo` | 目前 repo | 選填；`[HOST/]OWNER/REPO`，省略時由 `gh` 判斷 |
 | `--draft-agent` / `--ready-agent` | 空 | 草稿修正／Ready 審查的 shell 啟動指令，與 pane 參數擇一組 |
+| `--review-command` | 空 | 在 runner 的目錄執行並將審查結果發佈到 PR 的 shell 命令，可重複指定 |
+| `--review-agent` | 空 | 將審查結果發佈到 PR 的互動 coding agent 啟動指令，可重複指定 |
 | `--pilot-skills` | `false` | 自動啟動模式從已驗證的預設分支載入 Pilot skill，並讀取本輪結果 |
 | `--wait-draft-ci` | `false` | draft agent 交接已驗證的候選版本後，由 runner 等待 CI |
 | `--use-current-checkout` | `false` | 在目前工作目錄啟動受管理的 agent，派工前核對 PR head |
@@ -1249,7 +1282,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--ready-command` | `$pr-review-merge {pr}` | ready 階段的原生指令 |
 | `--poll-interval` | `10s` | GitHub 查詢間隔 |
 | `--stable-polls` | `2` | 送出指令前，連續觀察到相同狀態的次數；merged 立即完成該 PR |
-| `--phase-timeout` | `24h` | 等待狀態變更、merge train 或 pane 輸入提示的各階段上限；`0` 不限制 |
+| `--phase-timeout` | `24h` | 補充審查、等待狀態變更、merge train 或 pane 輸入提示的各階段上限；`0` 不限制 |
 | `--submit-delay` | `1s` | 貼上後等待多久再送 Enter |
 | `--max-actions` | `20` | 每支 PR 派送提示詞的次數上限，超過時以錯誤結束 |
 | `--max-auto-drafts` | `3` | 每支 PR 交還給 draft agent 的 bot 轉 Draft 次數上限（例如 CI 失敗後），超過時以錯誤結束；`0` 表示第一次就停止 |

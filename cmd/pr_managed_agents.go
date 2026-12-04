@@ -313,10 +313,14 @@ func (a *managedPRAgents) verifyReadyHandoff(ctx context.Context, target prCheck
 }
 
 func (a *managedPRAgents) startAgent(ctx context.Context, number int, phase prPhase) (string, error) {
-	program := a.options.ReadyAgent
-	if phase != prReady {
-		program = a.options.DraftAgent
+	program := a.options.DraftAgent
+	if phase == prReady {
+		program = a.options.ReadyAgent
 	}
+	return a.launchAgent(ctx, number, phase, program)
+}
+
+func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prPhase, program string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -331,8 +335,11 @@ func (a *managedPRAgents) startAgent(ctx context.Context, number int, phase prPh
 	}
 	paneName := string(phase)
 	kind := "PR"
-	if phase == issueImplementation {
+	switch phase {
+	case issueImplementation:
 		kind = "Issue"
+	case prSupplementalReview:
+		kind = "Review"
 	}
 	name := fmt.Sprintf("tmux-ai-%s-%d-%d", strings.ToLower(kind), number, os.Getpid())
 	var response string

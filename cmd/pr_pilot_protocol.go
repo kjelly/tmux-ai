@@ -72,55 +72,10 @@ func (a *managedPRAgents) verifyPilotStartup(ctx context.Context) error {
 	return nil
 }
 
-type pilotPRView struct {
-	URL    string `json:"url"`
-	Head   string `json:"headRefOid"`
-	Labels []struct {
-		Name string `json:"name"`
-	} `json:"labels"`
-	phase prPhase
-}
-
-func (v pilotPRView) hasLabel(name string) bool {
-	for _, label := range v.Labels {
-		if label.Name == name {
-			return true
-		}
-	}
-	return false
-}
-
-var pilotSHA = regexp.MustCompile("^[a-f0-9]{40}$")
-
-func readPilotPR(ctx context.Context, repo string, number int) (pilotPRView, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	args := []string{"pr", "view", strconv.Itoa(number), "--json", "number,state,isDraft,labels,headRefOid,url"}
-	if repo != "" {
-		args = append(args, "--repo", repo)
-	}
-	var view pilotPRView
-	data, err := runPRCheckoutCommand(ctx, "", "gh", args...)
-	if err != nil {
-		return view, &prQueryError{err}
-	}
-	view.phase, err = parsePRPhase(data, number)
-	if err != nil {
-		return view, err
-	}
-	if err := json.Unmarshal(data, &view); err != nil {
-		return view, fmt.Errorf("invalid Pilot PR #%d response: %w", number, err)
-	}
-	if view.phase != prMerged && !pilotSHA.MatchString(view.Head) {
-		return view, fmt.Errorf("Pilot PR #%d did not supply a verified HEAD SHA", number)
-	}
-	return view, nil
-}
-
 var pilotPersonMarker = regexp.MustCompile("<!-- pr-review-merge:needs-person head=([0-9a-f]{40}) live-base=[0-9a-f]{40} reasons=[0-9a-f]{16} -->")
 
 func queryPilotPRPhase(ctx context.Context, repo string, number int) (prPhase, error) {
-	view, err := readPilotPR(ctx, repo, number)
+	view, err := readPRWorkflowView(ctx, repo, number)
 	if err != nil {
 		return "", err
 	}
@@ -130,7 +85,7 @@ func queryPilotPRPhase(ctx context.Context, repo string, number int) (prPhase, e
 	return view.phase, nil
 }
 
-func checkPilotNeedsPerson(ctx context.Context, view pilotPRView, repo string, number int) (prPhase, error) {
+func checkPilotNeedsPerson(ctx context.Context, view prWorkflowView, repo string, number int) (prPhase, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	parsed, err := url.Parse(view.URL)
@@ -172,7 +127,7 @@ func checkPilotNeedsPerson(ctx context.Context, view pilotPRView, repo string, n
 			continue
 		}
 		if matches[len(matches)-1][1] == view.Head {
-			latest, err := readPilotPR(ctx, repo, number)
+			latest, err := readPRWorkflowView(ctx, repo, number)
 			if err != nil {
 				return "", err
 			}
@@ -211,7 +166,7 @@ type pilotPRResult struct {
 }
 
 func (a *managedPRAgents) preparePilotTask(ctx context.Context, number int, phase prPhase) (*pilotPRTask, error) {
-	view, err := readPilotPR(ctx, a.options.Repo, number)
+	view, err := readPRWorkflowView(ctx, a.options.Repo, number)
 	if err != nil {
 		return nil, err
 	}
@@ -276,7 +231,7 @@ func readPilotResult(task *pilotPRTask) (*pilotPRResult, error) {
 	}
 	var result pilotPRResult
 	if len(data) > 4096 || json.Unmarshal(data, &result) != nil || result.pilotTaskIdentity != task.pilotTaskIdentity ||
-		!pilotSHA.MatchString(result.Head) || strings.IndexFunc(result.Reason, unicode.IsControl) >= 0 ||
+		!prHeadSHA.MatchString(result.Head) || strings.IndexFunc(result.Reason, unicode.IsControl) >= 0 ||
 		result.WaitKind != "" && result.WaitKind != "person" && result.WaitKind != "transient" ||
 		result.Outcome != "WAITING" && result.WaitKind != "" ||
 		result.PersonHandoff && (result.Outcome != "WAITING" || result.WaitKind != "person") {
@@ -305,7 +260,7 @@ func (a *managedPRAgents) checkPilotResult(ctx context.Context, phase prPhase) e
 	default:
 		return fmt.Errorf("PR #%d: unexpected Pilot result", task.PR)
 	}
-	view, err := readPilotPR(ctx, task.Repo, task.PR)
+	view, err := readPRWorkflowView(ctx, task.Repo, task.PR)
 	if err != nil {
 		// Recheck at the next successful state poll; the result alone is not authority.
 		return nil
