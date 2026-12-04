@@ -92,6 +92,7 @@ func TestPRLoopCountsDraftCIContinuation(t *testing.T) {
 					return phase, nil
 				},
 				func(_ context.Context, _ prPhase, text string) error { sent = append(sent, text); return nil },
+				nil,
 				func(_ context.Context, phase prPhase) (string, error) {
 					if phase == prDraft {
 						return "CI passed", nil

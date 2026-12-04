@@ -34,6 +34,7 @@ type prLoopOptions struct {
 	Number                             int
 	Repo, DraftPane, ReadyPane         string
 	DraftAgent, ReadyAgent             string
+	ReviewAgents, ReviewCommands       []string
 	DraftCommand, ReadyCommand         string
 	CloseRecommendationLabel           string
 	ReadyToMergeLabel                  string
@@ -70,6 +71,8 @@ Use --pilot-skills to launch from the verified default branch in a dedicated che
 Use --wait-draft-ci to let the runner poll CI after the managed draft agent hands off a verified revision.
 Use --generic-prompts to send built-in Draft and Ready instructions to any supported coding agent.
 Use --ready-to-merge-label to use the built-in prompts and label a reviewed PR for manual merge.
+Repeat --review-command and --review-agent to add reviewers before the Ready prompt.
+External commands run first, then interactive reviewers. Each reviewer publishes its findings to the PR.
 With prestarted panes, wait for both panes between PRs. Native commands also use /new.
 An error stops the batch. A PR that is already merged is skipped.
 With prestarted panes, prepare the PR branch in the target pane's local directory.
@@ -165,6 +168,8 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 		flags.StringVar(&options.ReadyPane, "ready-pane", "", "Prestarted agent for ready PRs: window number, alias, %ID, or session:window.pane")
 		flags.BoolVar(&options.Observe, "observe", false, "Skip the first listed PR's initial command and wait for a state change")
 		flags.StringVar(&options.ReadyToMergeLabel, "ready-to-merge-label", "", "Use built-in prompts and apply this existing GitHub label after review for manual merge")
+		flags.StringArrayVar(&options.ReviewCommands, "review-command", nil, "Run a shell command that posts its review to the PR before the Ready prompt (repeatable)")
+		flags.StringArrayVar(&options.ReviewAgents, "review-agent", nil, "Launch an interactive coding agent that posts its review to the PR before the Ready prompt (repeatable)")
 	}
 	flags.StringVar(&options.Repo, "repo", "", "GitHub repository: [HOST/]OWNER/REPO (default: gh's current repository)")
 	flags.StringVar(&options.DraftAgent, "draft-agent", "", "Shell command to launch for draft PRs, e.g. claude")
@@ -179,7 +184,7 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	flags.StringVar(&options.ReadyCommand, "ready-command", "$pr-review-merge {pr}", "Native ready-phase skill/command; {pr} is replaced by the PR number")
 	flags.DurationVar(&options.PollInterval, "poll-interval", 10*time.Second, "Interval between GitHub state queries")
 	flags.IntVar(&options.StablePolls, "stable-polls", 2, "Consecutive observations required before dispatch")
-	flags.DurationVar(&options.PhaseTimeout, "phase-timeout", 24*time.Hour, "Maximum wait for a state change or for panes to return to a prompt between PRs (0 disables)")
+	flags.DurationVar(&options.PhaseTimeout, "phase-timeout", 24*time.Hour, "Maximum wait for a workflow phase or for panes to return to a prompt between PRs (0 disables)")
 	flags.DurationVar(&options.SubmitDelay, "submit-delay", time.Second, "Delay between pasting the native command and pressing Enter")
 	flags.IntVar(&options.MaxActions, "max-actions", 20, "Maximum agent prompt dispatches per PR")
 	flags.IntVar(&options.MaxAutoDrafts, "max-auto-drafts", 3, "Maximum bot-made Draft conversions per PR, such as after CI failures, handed back to the draft agent")
@@ -243,6 +248,12 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		if issues == nil && len(numbers) > 1 {
 			fmt.Fprintf(out, "[%d/%d] PR #%d\n", index+1, len(numbers), number)
 		}
+		var reviews *prReadyReviews
+		var reviewReady func(context.Context) error
+		if len(runOptions.ReviewCommands) > 0 || len(runOptions.ReviewAgents) > 0 {
+			reviews = &prReadyReviews{options: runOptions, executor: ex, out: out, diagnose: diagnose}
+			reviewReady = reviews.run
+		}
 		var promptURL string
 		send := func(ctx context.Context, phase prPhase, text string) error {
 			deliver := func(ctx context.Context, pane, prompt string) error {
@@ -257,6 +268,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					promptURL = target.URL
 				}
 				text = strings.Replace(text, "{pr-url}", promptURL, 1)
+				if reviews != nil && phase == prReady {
+					text += " Read the supplemental reviewers' PR comments and reviews for the current HEAD and evaluate their findings under repository policy."
+				}
 				if issues != nil && phase == prReady {
 					text += fmt.Sprintf(" Before merging or enqueuing, recheck that GitHub still lists %s/issues/%d in the PR's closing issue references. Report a blocker if that link is missing.", issues.repo.URL, item)
 				}
@@ -268,6 +282,15 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				genericTask = next
 				deliver = func(ctx context.Context, pane, prompt string) error {
 					return next.send(ctx, ex, pane, prompt, runOptions, out)
+				}
+			}
+			if phase == prReady && reviews != nil {
+				sendPrompt := deliver
+				deliver = func(ctx context.Context, pane, prompt string) error {
+					if err := reviews.verify(ctx); err != nil {
+						return fmt.Errorf("%w: %w", errPRReadyReviews, err)
+					}
+					return sendPrompt(ctx, pane, prompt)
 				}
 			}
 			if issues != nil {
@@ -366,7 +389,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			handBack = guard.beforeDraft
 		}
-		if err := runPRLoop(ctx, runOptions, query, send, checkPane, handBack, waitPRPoll, time.Now, out); err != nil {
+		if err := runPRLoop(ctx, runOptions, query, send, reviewReady, checkPane, handBack, waitPRPoll, time.Now, out); err != nil {
 			if issues != nil {
 				return fmt.Errorf("Issue #%d -> PR #%d [%d/%d]: %w", item, number, index+1, len(numbers), err)
 			}
@@ -509,6 +532,13 @@ func (o prLoopOptions) validate() error {
 			return fmt.Errorf("native commands must be nonempty single lines without control characters")
 		}
 	}
+	for _, commands := range [][]string{o.ReviewCommands, o.ReviewAgents} {
+		for _, command := range commands {
+			if strings.TrimSpace(command) == "" || strings.ContainsRune(command, 0) {
+				return fmt.Errorf("--review-command and --review-agent require nonempty shell commands without NUL characters")
+			}
+		}
+	}
 	if o.PollInterval <= 0 || o.StablePolls <= 0 || o.MaxActions <= 0 || o.PhaseTimeout < 0 || o.SubmitDelay < 0 {
 		return fmt.Errorf("poll interval, stable polls, and max actions must be positive; timeouts/delays must not be negative")
 	}
@@ -590,9 +620,54 @@ type prQueryError struct{ error }
 type prPhaseQuery func(context.Context, string, int) (prPhase, error)
 type prCommandSender func(context.Context, prPhase, string) error
 
+type prWorkflowView struct {
+	URL    string `json:"url"`
+	Head   string `json:"headRefOid"`
+	Labels []struct {
+		Name string `json:"name"`
+	} `json:"labels"`
+	phase prPhase
+}
+
+func (v prWorkflowView) hasLabel(name string) bool {
+	for _, label := range v.Labels {
+		if label.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+var prHeadSHA = regexp.MustCompile("^[a-f0-9]{40}$")
+
+func readPRWorkflowView(ctx context.Context, repo string, number int) (prWorkflowView, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	args := []string{"pr", "view", strconv.Itoa(number), "--json", "number,state,isDraft,labels,headRefOid,url"}
+	if repo != "" {
+		args = append(args, "--repo", repo)
+	}
+	var view prWorkflowView
+	data, err := runPRCheckoutCommand(ctx, "", "gh", args...)
+	if err != nil {
+		return view, &prQueryError{err}
+	}
+	view.phase, err = parsePRPhase(data, number)
+	if err != nil {
+		return view, err
+	}
+	if err := json.Unmarshal(data, &view); err != nil {
+		return view, fmt.Errorf("invalid GitHub PR #%d response: %w", number, err)
+	}
+	if view.phase != prMerged && !prHeadSHA.MatchString(view.Head) {
+		return view, fmt.Errorf("GitHub PR #%d did not supply a valid HEAD SHA", number)
+	}
+	return view, nil
+}
+
 // handBack runs before a PR returns from the ready phase to the draft agent. It
 // reports whether it waited, in which case the Draft state is confirmed again.
-func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send prCommandSender, checkPane func(context.Context, prPhase) (string, error), handBack func(context.Context) (bool, error), wait func(context.Context, time.Duration) error, now func() time.Time, out io.Writer) error {
+func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send prCommandSender, reviewReady func(context.Context) error, checkPane func(context.Context, prPhase) (string, error), handBack func(context.Context) (bool, error), wait func(context.Context, time.Duration) error, now func() time.Time, out io.Writer) error {
 	var dispatched, candidate prPhase
 	var phaseStarted time.Time
 	stable, actions, queryErrors := 0, 0, 0
@@ -661,6 +736,15 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 						if actions >= o.MaxActions {
 							return fmt.Errorf("reached --max-actions=%d before merge", o.MaxActions)
 						}
+						if phase == prReady {
+							if o.DryRun {
+								showPRReviewPlan(o, out)
+							} else if reviewReady != nil {
+								if err := reviewReady(ctx); err != nil {
+									return fmt.Errorf("%w: %w", errPRReadyReviews, err)
+								}
+							}
+						}
 						text, pane := o.ReadyCommand, o.ReadyPane
 						if phase == prDraft {
 							text, pane = o.DraftCommand, o.DraftPane
@@ -698,7 +782,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 							return nil
 						}
 						if err := send(ctx, phase, text); err != nil {
-							if errors.Is(err, errPRBranchPreparation) || errors.Is(err, errPRAgentStartup) || errors.Is(err, errIssuePRHandoff) {
+							if errors.Is(err, errPRBranchPreparation) || errors.Is(err, errPRAgentStartup) || errors.Is(err, errIssuePRHandoff) || errors.Is(err, errPRReadyReviews) {
 								return err
 							}
 							return fmt.Errorf("PR prompt delivery failed; delivery may be partial, inspect pane before restarting: %w", err)

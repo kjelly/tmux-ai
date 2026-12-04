@@ -1,0 +1,211 @@
+package cmd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/llmore/tmux-ai/internal/tmux"
+)
+
+const prSupplementalReview prPhase = "review"
+
+var errPRReadyReviews = errors.New("supplemental PR review failed; Ready prompt was not sent")
+
+type prReadyReviews struct {
+	options  prLoopOptions
+	executor tmux.Executor
+	out      io.Writer
+	diagnose func(context.Context, string) (prPaneDiagnosis, error)
+	target   prWorkflowView
+}
+
+func showPRReviewPlan(o prLoopOptions, out io.Writer) {
+	for i, command := range o.ReviewCommands {
+		fmt.Fprintf(out, "Would run review command %d: %s\n", i+1, command)
+	}
+	for i, agent := range o.ReviewAgents {
+		fmt.Fprintf(out, "Would launch review agent %d: %s\n", i+1, agent)
+	}
+}
+
+func (r *prReadyReviews) readReady(ctx context.Context) (prWorkflowView, error) {
+	view, err := readPRWorkflowView(ctx, r.options.Repo, r.options.Number)
+	if err != nil {
+		return view, err
+	}
+	if r.options.PilotSkills && view.phase == prReady && view.hasLabel("needs-person") {
+		// The recheck can observe a newer snapshot; judge that one, not the first.
+		view, err = recheckPilotNeedsPerson(ctx, view, r.options.Repo, r.options.Number)
+		if err != nil {
+			return view, err
+		}
+	}
+	if view.phase != prReady {
+		return view, fmt.Errorf("PR #%d is now %s; expected Ready", r.options.Number, view.phase)
+	}
+	return view, nil
+}
+
+func (r *prReadyReviews) verify(ctx context.Context) error {
+	view, err := r.readReady(ctx)
+	if err != nil {
+		return err
+	}
+	if view.URL != r.target.URL || view.Head != r.target.Head {
+		return fmt.Errorf("PR #%d changed during supplemental review (reviewed HEAD %s, current HEAD %s)", r.options.Number, r.target.Head, view.Head)
+	}
+	return nil
+}
+
+func (r *prReadyReviews) run(ctx context.Context) error {
+	if r.options.PhaseTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, r.options.PhaseTimeout)
+		defer cancel()
+	}
+	view, err := r.readReady(ctx)
+	if err != nil {
+		return err
+	}
+	r.target = view
+	repo, err := reviewRepoFromPRURL(view.URL, r.options.Number)
+	if err != nil {
+		return err
+	}
+	for i, command := range r.options.ReviewCommands {
+		fmt.Fprintf(r.out, "PR #%d review command %d/%d started for %s.\n", r.options.Number, i+1, len(r.options.ReviewCommands), view.Head)
+		if err := r.runCommand(ctx, command, repo); err != nil {
+			return fmt.Errorf("review command %d: %w", i+1, err)
+		}
+		if err := r.verify(ctx); err != nil {
+			return err
+		}
+	}
+	for i, program := range r.options.ReviewAgents {
+		fmt.Fprintf(r.out, "PR #%d review agent %d/%d started for %s.\n", r.options.Number, i+1, len(r.options.ReviewAgents), view.Head)
+		if err := r.runAgent(ctx, program); err != nil {
+			return fmt.Errorf("review agent %d: %w", i+1, err)
+		}
+		if err := r.verify(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func reviewRepoFromPRURL(rawURL string, number int) (string, error) {
+	link, err := url.Parse(rawURL)
+	if err == nil && (link.Scheme == "https" || link.Scheme == "http") && link.Hostname() != "" &&
+		link.User == nil && link.RawQuery == "" && link.Fragment == "" {
+		parts := strings.Split(strings.TrimPrefix(link.Path, "/"), "/")
+		if len(parts) == 4 && parts[0] != "" && parts[1] != "" && parts[2] == "pull" && parts[3] == strconv.Itoa(number) {
+			repo := parts[0] + "/" + parts[1]
+			if !strings.EqualFold(link.Host, "github.com") {
+				repo = link.Host + "/" + repo
+			}
+			return repo, nil
+		}
+	}
+	return "", fmt.Errorf("GitHub did not supply a valid PR URL for #%d", number)
+}
+
+func (r *prReadyReviews) runCommand(ctx context.Context, command, repo string) error {
+	process := exec.CommandContext(ctx, "sh", "-c", command)
+	process.Env = append(os.Environ(),
+		"TMUX_AI_PR_REPO="+repo,
+		"TMUX_AI_PR_NUMBER="+strconv.Itoa(r.options.Number),
+		"TMUX_AI_PR_URL="+r.target.URL,
+		"TMUX_AI_PR_HEAD="+r.target.Head,
+		"GH_PROMPT_DISABLED=1",
+		"GIT_TERMINAL_PROMPT=0",
+	)
+	process.Stdout, process.Stderr = r.out, r.out
+	process.WaitDelay = 2 * time.Second
+	setPRReviewCommandCancellation(process)
+	if err := process.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	return nil
+}
+
+func (r *prReadyReviews) runAgent(ctx context.Context, program string) (result error) {
+	dir, err := newAgentTaskDir("tmux-ai-pr-review-")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := os.RemoveAll(dir); err != nil {
+			result = errors.Join(result, err)
+		}
+	}()
+	cwd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	agent := managedPRAgents{executor: r.executor, options: r.options, out: r.out, checkout: cwd}
+	agent.options.GenericPrompts = true
+	defer func() {
+		if pane := agent.panes[prSupplementalReview]; pane != "" {
+			if err := r.executor.KillPane(pane); err != nil {
+				result = errors.Join(result, fmt.Errorf("close review agent pane %s: %w", pane, err))
+			}
+		}
+	}()
+	pane, err := agent.launchAgent(ctx, r.options.Number, prSupplementalReview, program)
+	if err != nil {
+		return err
+	}
+	receipt := filepath.Join(dir, "published")
+	blocked := filepath.Join(dir, "blocked")
+	prompt := fmt.Sprintf("Review PR %s at HEAD %s. Use the GitHub PR URL to read the diff and the repository instructions and files at that revision as needed. "+
+		"The current working directory may belong to a different repository or branch. Verify the PR head before reviewing and again before publishing. "+
+		"Only review. Do not change the working tree, push, label, merge, enqueue, or otherwise change PR state. "+
+		"Post your findings (or state that you found none) and the reviewed HEAD in a GitHub comment or review on this exact PR. "+
+		"After confirming the review was published, create the empty directory %q as your last action and return to the input prompt. "+
+		"If publishing fails or the head changes, write a short explanation to %q and leave the publication directory absent.",
+		r.target.URL, r.target.Head, receipt, blocked)
+	if err := sendAgentTask(ctx, r.executor, pane, dir, "PR review", prompt, r.options, r.out); err != nil {
+		return err
+	}
+
+	watch := prPaneWatch{executor: r.executor, number: r.options.Number, out: r.out, quiet: !r.options.WatchPane,
+		diagnoseAfter: r.options.DiagnoseIdleAfter, diagnose: r.diagnose}
+	fmt.Fprintf(r.out, "Waiting for review agent pane %s to publish its review.\n", pane)
+	for ctx.Err() == nil {
+		info, err := os.Lstat(receipt)
+		switch {
+		case err == nil && info.IsDir():
+			return nil
+		case err == nil:
+			return fmt.Errorf("invalid publication receipt from pane %s", pane)
+		case !os.IsNotExist(err):
+			return fmt.Errorf("read publication receipt from pane %s: %w", pane, err)
+		}
+		report, err := readGenericPRReport(blocked)
+		if err != nil {
+			return fmt.Errorf("read blocker from pane %s: %w", pane, err)
+		}
+		if len(report) > 0 {
+			return fmt.Errorf("pane %s reported a blocker: %q", pane, strings.TrimSpace(string(report)))
+		}
+		if err := watch.poll(ctx, prSupplementalReview, pane, time.Now()); err != nil {
+			return err
+		}
+		if err := waitPRPoll(ctx, min(r.options.PollInterval, time.Second)); err != nil {
+			break
+		}
+	}
+	return fmt.Errorf("waiting for pane %s to publish its review: %w", pane, ctx.Err())
+}

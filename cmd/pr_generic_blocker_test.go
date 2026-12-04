@@ -76,6 +76,7 @@ fi
 					sends++
 					return nil
 				},
+				nil,
 				func(ctx context.Context, phase prPhase) (string, error) {
 					if tc.replacement && queries == 2 {
 						writeBlocker(head)
