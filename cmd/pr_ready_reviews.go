@@ -42,13 +42,17 @@ func (r *prReadyReviews) readReady(ctx context.Context) (prWorkflowView, error) 
 	if err != nil {
 		return view, err
 	}
+	if r.options.PilotSkills && view.phase == prReady && view.hasLabel("needs-person") {
+		// The recheck can observe a newer snapshot; judge that one, not the first.
+		view, err = recheckPilotNeedsPerson(ctx, view, r.options.Repo, r.options.Number)
+		if err != nil {
+			return view, err
+		}
+	}
 	if view.phase != prReady {
 		return view, fmt.Errorf("PR #%d is now %s; expected Ready", r.options.Number, view.phase)
 	}
-	if r.options.PilotSkills && view.hasLabel("needs-person") {
-		_, err = checkPilotNeedsPerson(ctx, view, r.options.Repo, r.options.Number)
-	}
-	return view, err
+	return view, nil
 }
 
 func (r *prReadyReviews) verify(ctx context.Context) error {

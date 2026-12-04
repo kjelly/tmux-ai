@@ -86,15 +86,25 @@ func queryPilotPRPhase(ctx context.Context, repo string, number int) (prPhase, e
 }
 
 func checkPilotNeedsPerson(ctx context.Context, view prWorkflowView, repo string, number int) (prPhase, error) {
+	latest, err := recheckPilotNeedsPerson(ctx, view, repo, number)
+	if err != nil {
+		return "", err
+	}
+	return latest.phase, nil
+}
+
+// recheckPilotNeedsPerson returns the newest PR snapshot it observed, which
+// differs from view when it read the PR again to confirm Pilot's hand-off.
+func recheckPilotNeedsPerson(ctx context.Context, view prWorkflowView, repo string, number int) (prWorkflowView, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	parsed, err := url.Parse(view.URL)
 	if err != nil || parsed.Host != "github.com" {
-		return "", fmt.Errorf("expected a GitHub PR URL for Pilot PR #%d", number)
+		return view, fmt.Errorf("expected a GitHub PR URL for Pilot PR #%d", number)
 	}
 	login, err := runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", parsed.Host, "user", "--jq", ".login")
 	if err != nil {
-		return "", &prQueryError{err}
+		return view, &prQueryError{err}
 	}
 	args := []string{"pr", "view", strconv.Itoa(number), "--json", "comments"}
 	if repo != "" {
@@ -102,7 +112,7 @@ func checkPilotNeedsPerson(ctx context.Context, view prWorkflowView, repo string
 	}
 	data, err := runPRCheckoutCommand(ctx, "", "gh", args...)
 	if err != nil {
-		return "", &prQueryError{err}
+		return view, &prQueryError{err}
 	}
 	var comments struct {
 		Comments []struct {
@@ -111,11 +121,11 @@ func checkPilotNeedsPerson(ctx context.Context, view prWorkflowView, repo string
 		}
 	}
 	if err := json.Unmarshal(data, &comments); err != nil {
-		return "", fmt.Errorf("invalid Pilot PR #%d comments: %w", number, err)
+		return view, fmt.Errorf("invalid Pilot PR #%d comments: %w", number, err)
 	}
 	viewer := strings.TrimSpace(string(login))
 	if viewer == "" {
-		return "", fmt.Errorf("could not verify the GitHub account for Pilot's needs-person hand-off")
+		return view, fmt.Errorf("could not verify the GitHub account for Pilot's needs-person hand-off")
 	}
 	for i := len(comments.Comments) - 1; i >= 0; i-- {
 		comment := comments.Comments[i]
@@ -129,16 +139,16 @@ func checkPilotNeedsPerson(ctx context.Context, view prWorkflowView, repo string
 		if matches[len(matches)-1][1] == view.Head {
 			latest, err := readPRWorkflowView(ctx, repo, number)
 			if err != nil {
-				return "", err
+				return view, err
 			}
 			if latest.phase == prReady && latest.Head == view.Head && latest.hasLabel("needs-person") {
-				return "", fmt.Errorf("Pilot PR #%d needs a person at HEAD %.12s; see %s", number, view.Head, comment.URL)
+				return latest, fmt.Errorf("Pilot PR #%d needs a person at HEAD %.12s; see %s", number, view.Head, comment.URL)
 			}
-			return latest.phase, nil
+			return latest, nil
 		}
 		break
 	}
-	return view.phase, nil
+	return view, nil
 }
 
 type pilotTaskIdentity struct {
