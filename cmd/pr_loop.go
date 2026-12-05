@@ -310,7 +310,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			if issues != nil {
 				sendPrompt := deliver
 				deliver = func(ctx context.Context, pane, prompt string) error {
-					if err := issues.verifyHandoff(ctx, item, number, false); err != nil {
+					if err := issues.verifyHandoff(ctx, item, number); err != nil {
 						return fmt.Errorf("%w: %w", errIssuePRHandoff, err)
 					}
 					return sendPrompt(ctx, pane, prompt)
@@ -338,7 +338,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			var beforeAccept func(context.Context) error
 			if issues != nil {
 				beforeAccept = func(ctx context.Context) error {
-					return issues.verifyHandoff(ctx, item, number, false)
+					return issues.verifyHandoff(ctx, item, number)
 				}
 			}
 			if err := genericTask.checkCloseRecommendation(ctx, number, phase, runOptions.CloseRecommendationLabel, beforeAccept, out); err != nil {
@@ -365,12 +365,13 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			return "", watch.poll(ctx, phase, pane, time.Now())
 		}
-		query := queryPRPhase
+		queryPhase := boundPRPhaseQuery(func() *genericPRTask { return genericTask }, queryPRPhase)
+		query := queryPhase
 		if issues != nil {
 			query = func(ctx context.Context, repo string, pr int) (prPhase, error) {
-				phase, err := queryPRPhase(ctx, repo, pr)
+				phase, err := queryPhase(ctx, repo, pr)
 				if err == nil && phase == prMerged {
-					err = issues.verifyHandoff(ctx, item, pr, true)
+					err = issues.waitForIssueClosure(ctx, item, pr)
 				}
 				return phase, err
 			}
@@ -403,7 +404,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		wait := func(ctx context.Context, delay time.Duration) error {
 			return waitPRPoll(ctx, genericTask.repairPollDelay(delay))
 		}
-		query = boundPRPhaseQuery(func() *genericPRTask { return genericTask }, query)
 		if err := runPRLoop(ctx, runOptions, query, send, reviewReady, checkPane, handBack, wait, time.Now, out); err != nil {
 			if issues != nil {
 				return fmt.Errorf("Issue #%d -> PR #%d [%d/%d]: %w", item, number, index+1, len(numbers), err)

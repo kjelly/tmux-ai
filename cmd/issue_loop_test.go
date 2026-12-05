@@ -18,6 +18,11 @@ import (
 func TestIssueLoopSelectPR(t *testing.T) {
 	const linked = `{"number":40,"url":"https://github.com/owner/repo/pull/40","state":"OPEN","baseRepository":{"id":"repo"},"closingIssuesReferences":{"totalCount":1,"nodes":[{"number":12,"repository":{"id":"repo"}}]}}`
 	const merged = `{"number":40,"state":"MERGED","baseRepository":{"id":"repo"}}`
+	mergedWithLink := strings.Replace(linked, `"state":"OPEN"`, `"state":"MERGED"`, 1)
+	closedByCommit := func(total int, prs string) string {
+		return `{"issue":{"number":12,"state":"CLOSED","timelineItems":{"nodes":[{"closer":{"__typename":"Commit",
+			"associatedPullRequests":{"totalCount":` + strconv.Itoa(total) + `,"nodes":[` + prs + `]}}}]}}}`
+	}
 	loop := issueLoop{repo: issueLoopRepository{ID: "repo", URL: "https://github.com/owner/repo"}, numbers: []int{12, 15}}
 	for _, tt := range []struct {
 		name, data, wantError string
@@ -36,6 +41,11 @@ func TestIssueLoopSelectPR(t *testing.T) {
 		{"closed PR", `{"issue":{"number":12,"state":"OPEN"},"pullRequests":{"totalCount":1,"nodes":[{"number":40,
 			"url":"https://github.com/owner/repo/pull/40","state":"CLOSED","headRepository":{"id":"repo"},"baseRepository":{"id":"repo"}}]}}`, "is CLOSED while issue #12 is open", 0},
 		{"merged issue", `{"issue":{"number":12,"state":"CLOSED","timelineItems":{"nodes":[{"closer":` + merged + `}]}}}`, "", 40},
+		{"closing commit with linked PR", closedByCommit(1, mergedWithLink), "", 40},
+		{"closing commit with unrelated PR", closedByCommit(1, merged), "closed without a verified merged PR", 0},
+		{"closing commit with foreign PR", closedByCommit(1, strings.Replace(mergedWithLink, `"baseRepository":{"id":"repo"}`, `"baseRepository":{"id":"foreign"}`, 1)), "closed without a verified merged PR", 0},
+		{"closing commit with ambiguous PRs", closedByCommit(2, mergedWithLink+","+strings.Replace(mergedWithLink, `"number":40`, `"number":41`, 1)), "multiple merged PRs", 0},
+		{"closing commit with truncated PRs", closedByCommit(11, mergedWithLink), "too many PRs associated", 0},
 		{"manually closed issue", `{"issue":{"number":12,"state":"CLOSED","timelineItems":{"nodes":[{"closer":null}]}}}`, "closed without a verified merged PR", 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -170,13 +180,22 @@ elif action == ["api", "graphql"]:
     if n == 15:
         (root / "second-issue-queried").touch()
         assert (root / "merge-confirmed").exists(), "queried next issue before first PR merged"
+        assert (root / "first-closure-verified").exists(), "queried next issue before first Issue closure"
         if (root / "second-merge-confirmed").exists():
             issue.update(state="CLOSED", timelineItems=dict(nodes=[dict(closer=pr(41, 15, "MERGED"))]))
         else:
             issue["closedByPullRequestsReferences"] = dict(totalCount=1, nodes=[pr(41, 15)])
     elif read_state() == "merged":
         if mode != "merged-without-closing":
-            issue.update(state="CLOSED", timelineItems=dict(nodes=[dict(closer=pr(40, 12, "MERGED"))]))
+            if not (root / "merge-saw-open-issue").exists():
+                (root / "merge-saw-open-issue").touch()
+            elif not (root / "merge-saw-missing-closer").exists():
+                (root / "merge-saw-missing-closer").touch()
+                issue.update(state="CLOSED", timelineItems=dict(nodes=[]))
+            else:
+                closer = dict(__typename="Commit", associatedPullRequests=dict(totalCount=1, nodes=[pr(40, 12, "MERGED")]))
+                issue.update(state="CLOSED", timelineItems=dict(nodes=[dict(closer=closer)]))
+                (root / "first-closure-verified").touch()
     elif read_state() in ("draft", "ready", "queued"):
         if read_state() != "ready" or mode != "unlink-during-draft":
             issue["closedByPullRequestsReferences"] = dict(totalCount=1, nodes=[pr(40, 12)])

@@ -1336,7 +1336,9 @@ GitHub 確認 PR 與 Issue 的關聯，且實作 agent 收尾後，同一次執�
 [`pr-loop`](#pr-loop--依-pr-狀態派工) 的流程，包含 Draft、Ready 與 merge train。
 派送各階段指令前會重新核對關聯。上一支 PR 合併並經 GitHub 確認已關閉對應的 Issue，
 或收到已核實的關閉建議後，才處理下一個 Issue。關閉建議保留 Issue
-與 PR 的狀態。可核實為同一 repository 的已合併 PR 所關閉的 Issue 會跳過。
+與 PR 的狀態。PR 合併後最多等 10 秒，讓 GitHub 更新 Issue 和關閉事件。若關閉事件
+記錄的是 commit，runner 會核對該 commit 是否關聯到同一 repository 中唯一一支已合併、
+且具有該 Issue 關閉連結的 PR。已能核實合併關係的關閉 Issue 會跳過。
 
 有多支候選 PR、同一支 PR 關聯到清單中的多個 Issue、Issue 已關閉但無法核實對應的
 合併 PR，或流程失敗時，整批會停止。恢復前先確認先前的 agent 已停止，再從當前
