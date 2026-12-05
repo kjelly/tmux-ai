@@ -428,6 +428,12 @@ case "$*" in
   'pr view https://github.com/owner/repo/pull/333 --json headRefOid'|'pr view https://github.com/owner/repo/pull/334 --json headRefOid')
     printf '{"headRefOid":"%s"}' "$TMUXAI_TEST_PR_HEAD"
     exit 0 ;;
+  'pr view https://github.com/owner/repo/pull/333 --json headRefOid,headRefName,headRepository,headRepositoryOwner')
+    printf '{"headRefOid":"%s","headRefName":"pr-333","headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"fork"}}' "$TMUXAI_TEST_PR_HEAD"
+    exit 0 ;;
+  'pr view https://github.com/owner/repo/pull/334 --json headRefOid,headRefName,headRepository,headRepositoryOwner')
+    printf '{"headRefOid":"%s","headRefName":"pr-334","headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"owner"}}' "$TMUXAI_TEST_PR_HEAD"
+    exit 0 ;;
   'pr checkout https://github.com/owner/repo/pull/333')
     printf '%s\n' "$PWD" >> "$TMUXAI_TEST_CHECKOUT_LOG"
     exec git switch pr-333 ;;

@@ -341,7 +341,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string) 
 func (l *issueLoop) prepareBranch(ctx context.Context, dir string, number int) error {
 	branch := issueLoopBranch(number)
 	remoteBranch := "refs/remotes/origin/" + branch
-	refs, err := runPRCheckoutCommand(ctx, dir, "git", "for-each-ref", "--format=%(refname)", remoteBranch)
+	refs, err := runOwnedCheckoutCommand(ctx, dir, "git", "for-each-ref", "--format=%(refname)", remoteBranch)
 	if err != nil {
 		return err
 	}
@@ -349,7 +349,7 @@ func (l *issueLoop) prepareBranch(ctx context.Context, dir string, number int) e
 	if slices.Contains(strings.Fields(string(refs)), remoteBranch) {
 		args = []string{"switch", "--track", "-c", branch, remoteBranch}
 	}
-	_, err = runPRCheckoutCommand(ctx, dir, "git", args...)
+	_, err = runOwnedCheckoutCommand(ctx, dir, "git", args...)
 	return err
 }
 
