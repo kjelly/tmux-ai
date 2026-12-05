@@ -95,10 +95,113 @@ esac
 		t.Fatalf("dry run: %v\n%s", err, &out)
 	}
 	before, after, ok := strings.Cut(out.String(), "[2/2] Issue #15")
-	if !ok || !strings.Contains(before, "Would implement issue #12 with claude") ||
+	if !ok || !strings.Contains(before, "Would implement issue #12 with claude in the current working directory") ||
 		!strings.Contains(after, "existing PR https://github.com/owner/repo/pull/40") || !strings.Contains(after, "built-in draft prompt") ||
-		!strings.Contains(after, "Would prepare a dedicated clone") {
+		!strings.Contains(after, "Would check out the PR in the current working directory") {
 		t.Fatalf("unexpected plan:\n%s", &out)
+	}
+}
+
+func TestIssueLoopCurrentCheckoutRejectsUnsafeWorktree(t *testing.T) {
+	dir := initPRCheckoutRepository(t, filepath.Join(t.TempDir(), "repo"))
+	useManagedPRWorkingDirectory(t, dir)
+	checkoutGit(t, dir, "remote", "add", "origin", "git@github.com:owner/repo.git")
+	loop := issueLoop{repo: issueLoopRepository{host: "github.com", path: "owner/repo"}}
+	agent := &managedPRAgents{}
+	if err := os.WriteFile(filepath.Join(dir, "untracked.txt"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := loop.prepareCheckout(context.Background(), agent, 12); err == nil || !strings.Contains(err.Error(), "uncommitted changes") {
+		t.Fatalf("dirty checkout error = %v", err)
+	}
+	checkoutGit(t, dir, "remote", "set-url", "--push", "origin", "https://github.com/owner/other.git")
+	if err := loop.prepareCheckout(context.Background(), agent, 12); err == nil || !strings.Contains(err.Error(), "must both point to github.com/owner/repo") {
+		t.Fatalf("wrong origin error = %v", err)
+	}
+	if branch := checkoutGit(t, dir, "branch", "--show-current"); branch != "main" {
+		t.Fatalf("checkout changed to %q", branch)
+	}
+}
+
+func TestIssueLoopPrepareExistingBranch(t *testing.T) {
+	for _, mode := range []string{"local ahead", "remote ahead", "diverged"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := initPRCheckoutRepository(t, filepath.Join(t.TempDir(), "repo"))
+			branch := issueLoopBranch(12)
+			base := checkoutGit(t, dir, "rev-parse", "HEAD")
+			commit := func(message string) string {
+				checkoutGit(t, dir, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+					"-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", message)
+				return checkoutGit(t, dir, "rev-parse", "HEAD")
+			}
+			checkoutGit(t, dir, "switch", "-c", branch)
+			local := base
+			if mode != "remote ahead" {
+				local = commit("local work")
+			}
+			checkoutGit(t, dir, "switch", "main")
+			remote := base
+			if mode != "local ahead" {
+				remote = commit("remote work")
+			}
+			checkoutGit(t, dir, "update-ref", "refs/remotes/origin/"+branch, remote)
+			loop := issueLoop{}
+			err := loop.prepareBranch(context.Background(), &managedPRAgents{checkout: dir}, 12)
+			wantBranch, wantHead := branch, local
+			switch mode {
+			case "diverged":
+				if err == nil || !strings.Contains(err.Error(), "has diverged") {
+					t.Fatalf("diverged branch error = %v", err)
+				}
+				wantBranch, wantHead = "main", remote
+			case "remote ahead":
+				wantHead = remote
+			}
+			if mode != "diverged" && err != nil {
+				t.Fatal(err)
+			}
+			if got := checkoutGit(t, dir, "branch", "--show-current"); got != wantBranch {
+				t.Errorf("branch = %q, want %q", got, wantBranch)
+			}
+			if got := checkoutGit(t, dir, "rev-parse", "HEAD"); got != wantHead {
+				t.Errorf("HEAD = %q, want %q", got, wantHead)
+			}
+		})
+	}
+}
+
+func TestIssueLoopPrepareRemoteBranchInSingleBranchClone(t *testing.T) {
+	root := t.TempDir()
+	upstream := initPRCheckoutRepository(t, filepath.Join(root, "upstream"))
+	branch := issueLoopBranch(12)
+	checkoutGit(t, upstream, "switch", "-qc", branch)
+	checkoutGit(t, upstream, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+		"-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "issue work")
+	remote := checkoutGit(t, upstream, "rev-parse", "HEAD")
+	checkoutGit(t, upstream, "switch", "-q", "main")
+	dir := filepath.Join(root, "clone")
+	checkoutGit(t, root, "clone", "-q", "--single-branch", "--branch", "main", upstream, dir)
+	// Mirror prepareCheckout's explicit refresh, which bypasses origin.fetch.
+	checkoutGit(t, dir, "fetch", "--prune", "--no-tags", "--no-prune-tags", "--refmap=", "origin",
+		"+refs/heads/tmux-ai/issue-*:refs/remotes/origin/tmux-ai/issue-*")
+	if fetch := checkoutGit(t, dir, "config", "--get-all", "remote.origin.fetch"); strings.Contains(fetch, branch) || strings.Contains(fetch, "*") {
+		t.Fatalf("origin.fetch unexpectedly maps the issue branch: %q", fetch)
+	}
+	loop := issueLoop{}
+	if err := loop.prepareBranch(context.Background(), &managedPRAgents{checkout: dir}, 12); err != nil {
+		t.Fatal(err)
+	}
+	if got := checkoutGit(t, dir, "branch", "--show-current"); got != branch {
+		t.Errorf("branch = %q, want %q", got, branch)
+	}
+	if got := checkoutGit(t, dir, "rev-parse", "HEAD"); got != remote {
+		t.Errorf("HEAD = %q, want %q", got, remote)
+	}
+	if got := checkoutGit(t, dir, "config", "branch."+branch+".remote"); got != "origin" {
+		t.Errorf("upstream remote = %q, want origin", got)
+	}
+	if got := checkoutGit(t, dir, "config", "branch."+branch+".merge"); got != "refs/heads/"+branch {
+		t.Errorf("upstream merge = %q, want refs/heads/%s", got, branch)
 	}
 }
 
@@ -106,7 +209,7 @@ func TestLiveIssueLoop(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live issue loop tests")
 	}
-	for _, mode := range []string{"success", "unlink-during-draft", "merged-without-closing"} {
+	for _, mode := range []string{"success", "success-current", "unlink-during-draft", "merged-without-closing"} {
 		t.Run(mode, func(t *testing.T) { testLiveIssueLoop(t, mode) })
 	}
 }
@@ -114,6 +217,10 @@ func TestLiveIssueLoop(t *testing.T) {
 func testLiveIssueLoop(t *testing.T, mode string) {
 	t.Helper()
 	realTmux, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	realGit, err := exec.LookPath("git")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,6 +257,20 @@ func testLiveIssueLoop(t *testing.T, mode string) {
 	write("tmux", `#!/bin/sh
 exec "$ISSUE_TEST_TMUX" -S "$ISSUE_TEST_SOCKET" -f /dev/null "$@"
 `)
+	if mode == "success-current" {
+		repo := filepath.Join(dir, "current")
+		checkoutGit(t, dir, "clone", "-q", source, repo)
+		checkoutGit(t, repo, "update-ref", "refs/remotes/origin/unrelated", "HEAD")
+		useManagedPRWorkingDirectory(t, repo)
+		t.Setenv("ISSUE_TEST_GIT", realGit)
+		write("git", `#!/bin/sh
+if [ "$1 $2" = 'remote get-url' ]; then
+    printf '%s\n' 'https://github.com/owner/repo.git'
+else
+    exec "$ISSUE_TEST_GIT" "$@"
+fi
+`)
+	}
 	t.Cleanup(func() {
 		_, _ = tmux.NewExecutor().Exec("kill-server")
 	})
@@ -202,9 +323,12 @@ elif action == ["api", "graphql"]:
         (root / "draft-observed").touch()
     print(json.dumps(dict(data=dict(node=dict(issue=issue)))))
 elif action == ["pr", "view"] and args[2] == repo + "/pull/40":
-    assert args[-1] == "headRefOid,headRefName,headRepository,headRepositoryOwner"
     head = subprocess.check_output(["git", "-C", root / "source", "rev-parse", "refs/heads/tmux-ai/issue-12"], text=True).strip()
-    print(json.dumps(dict(headRefOid=head, headRefName="tmux-ai/issue-12", headRepository=dict(name="repo"), headRepositoryOwner=dict(login="owner"))))
+    if args[-1] == "headRefOid":
+        print(json.dumps(dict(headRefOid=head)))
+    else:
+        assert args[-1] == "headRefOid,headRefName,headRepository,headRepositoryOwner"
+        print(json.dumps(dict(headRefOid=head, headRefName="tmux-ai/issue-12", headRepository=dict(name="repo"), headRepositoryOwner=dict(login="owner"))))
 elif action == ["pr", "view"]:
     number = int(args[2])
     if number == 41:
@@ -233,12 +357,21 @@ else:
     raise AssertionError(args)
 `)
 	agent := write("agent", `#!/usr/bin/env python3
-import json, pathlib, subprocess, sys, time
+import json, os, pathlib, subprocess, sys, time
 root = pathlib.Path(sys.argv[1])
 role = sys.argv[2]
+mode = os.environ["ISSUE_TEST_MODE"]
+current = (root / "current").resolve()
+if mode == "success-current":
+    assert pathlib.Path.cwd() == current, pathlib.Path.cwd()
+else:
+    assert (root / "cache").resolve() in pathlib.Path.cwd().parents, pathlib.Path.cwd()
 prompt = input("> ")
 branch = subprocess.check_output(["git", "branch", "--show-current"], text=True).strip()
-assert branch == "tmux-ai/issue-12" if role == "issue" else branch.startswith("tmux-ai/pr-40-"), branch
+if role == "issue" or mode == "success-current":
+    assert branch == "tmux-ai/issue-12", branch
+else:
+    assert branch.startswith("tmux-ai/pr-40-"), branch
 def set_state(state):
     tmp = root / "agent-state"
     tmp.write_text(state)
@@ -275,7 +408,10 @@ input("> ")
 	args := []string{"12", "15", "--repo", "owner/repo", "--issue-agent", shellQuote(agent) + " " + shellQuote(dir) + " issue",
 		"--draft-agent", shellQuote(agent) + " " + shellQuote(dir) + " draft",
 		"--ready-agent", shellQuote(agent) + " " + shellQuote(dir) + " ready", "--draft-command", "/draft {pr}",
-		"--ready-command", "/ready {pr}", "--isolated-checkout", "--stable-polls", "1", "--poll-interval", "70ms", "--submit-delay", "40ms", "--phase-timeout", "10s"}
+		"--ready-command", "/ready {pr}", "--stable-polls", "1", "--poll-interval", "70ms", "--submit-delay", "40ms", "--phase-timeout", "10s"}
+	if mode != "success-current" {
+		args = append(args, "--isolated-checkout")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	command := newIssueLoopCommand()
@@ -284,7 +420,7 @@ input("> ")
 	var out bytes.Buffer
 	command.SetOut(&out)
 	err = command.Execute()
-	if mode != "success" {
+	if !strings.HasPrefix(mode, "success") {
 		want := "could not verify OPEN PR #40 for issue #12"
 		if mode == "merged-without-closing" {
 			want = "PR #40 merged but issue #12 is OPEN"
@@ -315,6 +451,12 @@ input("> ")
 	}
 	if head := checkoutGit(t, source, "log", "-1", "--format=%s", "tmux-ai/issue-12"); head != "fix issue 12" {
 		t.Fatalf("issue branch commit = %q", head)
+	}
+	if mode == "success-current" {
+		current := filepath.Join(dir, "current")
+		if got := checkoutGit(t, current, "rev-parse", "refs/remotes/origin/unrelated"); got != checkoutGit(t, source, "rev-parse", "main") {
+			t.Fatalf("unrelated origin ref changed to %q", got)
+		}
 	}
 	command = newIssueLoopCommand()
 	command.SetContext(ctx)

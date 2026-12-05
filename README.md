@@ -1327,10 +1327,12 @@ tmux-ai issue-loop 12 15 19 --repo owner/repo \
 ```
 
 依輸入順序處理 Issue。若有唯一一支在同一 repository、且經 GitHub 確認有關聯的
-開啟中 PR，就直接接續其目前階段。否則，runner 會在專用 clone 的
-`tmux-ai/issue-<number>` 分支啟動實作 agent，讓它驗證變更、push 並建立以預設分支為目標的
-Draft PR。PR 說明使用 `Closes #<number>` 建立關聯。若上次已 push 分支但還沒有 PR，
-實作 agent 會接續該遠端分支。省略 `--issue-agent` 時使用 `--draft-agent` 的啟動指令。
+開啟中 PR，就直接接續其目前階段。否則，runner 預設會在目前工作目錄切到
+`tmux-ai/issue-<number>` 分支，再啟動實作 agent。實作階段要求工作樹乾淨，且
+`origin` 的 fetch 和 push URL 都指向目標 repository。若已有 Issue 分支，會保留本地提交、
+接續遠端分支，或在本地只落後時快轉。若兩邊已分歧，runner 會停止並保留既有分支。
+agent 會驗證變更、push 並建立以預設分支為目標的 Draft PR。PR 說明使用
+`Closes #<number>` 建立關聯。省略 `--issue-agent` 時使用 `--draft-agent` 的啟動指令。
 
 GitHub 確認 PR 與 Issue 的關聯，且實作 agent 收尾後，同一次執行會接著跑
 [`pr-loop`](#pr-loop--依-pr-狀態派工) 的流程，包含 Draft、Ready 與 merge train。
@@ -1346,8 +1348,8 @@ Issue 和後續編號重跑。Runner 會先查 GitHub，以接回已建立的 PR
 既有的 agent pane 與 checkout 供檢查。
 
 此指令需要受管理的 `--draft-agent` 與 `--ready-agent`。需要建立 PR 時，實作 agent
-也需要 repo 的 push 與建立 PR 權限。PR 階段預設也使用專用 clone。
-加上 `--isolated-checkout=false` 可讓 PR 階段使用目前工作目錄。
+也需要 repo 的 push 與建立 PR 權限。Draft／Ready 階段也預設使用目前工作目錄。
+加上 `--isolated-checkout` 可讓 Issue 實作與 Draft／Ready 分別使用專用 clone。
 加上 `--dry-run` 可查詢現有關聯並預覽動作，期間只會讀取 GitHub。
 
 ---

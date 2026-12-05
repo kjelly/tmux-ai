@@ -120,7 +120,7 @@ Example:
 				return fmt.Errorf("--draft-command and --ready-command must be specified together")
 			}
 			if !cmd.Flags().Changed("isolated-checkout") {
-				runOptions.IsolatedCheckout = runOptions.launchAgents()
+				runOptions.IsolatedCheckout = !issues && runOptions.launchAgents()
 			}
 			runOptions.GenericPrompts = !customDraft
 			if runOptions.GenericPrompts {
@@ -163,8 +163,10 @@ Example:
 		command.Long = `Process GitHub issues in the given order. Reuse an existing linked PR or
 launch an agent to implement the issue and create a Draft PR. Run the same
 Draft, Ready and merge flow as pr-loop before starting the next issue.
-The issue agent works in a dedicated clone and defaults to --draft-agent.
-The PR stages also use a dedicated clone. Use --isolated-checkout=false to opt into the current working directory.
+The issue agent defaults to --draft-agent.
+Issue implementation, Draft and Ready use the current working directory by default.
+Issue implementation requires a clean checkout with origin pointing to the target repository.
+Use --isolated-checkout for dedicated clones in all stages.
 Use --dry-run to query GitHub and show the plan without launching agents.`
 	}
 	flags := command.Flags()
@@ -182,7 +184,11 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	flags.StringVar(&options.DraftAgent, "draft-agent", "", "Shell command to launch for draft PRs, e.g. claude")
 	flags.StringVar(&options.ReadyAgent, "ready-agent", "", "Shell command to launch for ready PRs, e.g. codex")
 	flags.BoolVar(&options.WaitDraftCI, "wait-draft-ci", false, "Poll CI after the managed draft agent hands off a verified revision")
-	flags.BoolVar(&options.IsolatedCheckout, "isolated-checkout", false, "Use a dedicated clone for managed PR agents (enabled by default for launched agents)")
+	checkoutHelp := "Use a dedicated clone for managed PR agents (enabled by default for launched agents)"
+	if issues {
+		checkoutHelp = "Use dedicated clones for Issue implementation and PR stages"
+	}
+	flags.BoolVar(&options.IsolatedCheckout, "isolated-checkout", false, checkoutHelp)
 	flags.BoolVar(&options.GenericPrompts, "generic-prompts", false, "Explicitly select the built-in prompts, also used without custom commands")
 	flags.StringVar(&options.CloseRecommendationLabel, "recommend-close-label", "", "Apply this existing GitHub label to a verified generic close recommendation")
 	flags.DurationVar(&options.AgentStartTimeout, "agent-start-timeout", time.Minute, "Maximum wait for agent startup or a generic prompt receipt")
