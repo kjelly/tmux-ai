@@ -277,6 +277,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if issues != nil && phase == prReady {
 					text += fmt.Sprintf(" Before merging or enqueuing, recheck that GitHub still lists %s/issues/%d in the PR's closing issue references. Report a blocker if that link is missing.", issues.repo.URL, item)
 				}
+				if phase == prDraft {
+					text += genericTask.repairPrompt(number)
+				}
 				next, err := newGenericPRTask(number, phase, promptURL)
 				if err != nil {
 					return fmt.Errorf("prepare generic PR task: %w", err)
@@ -369,6 +372,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			guard := &prDraftHandBack{number: number, limit: runOptions.MaxAutoDrafts, out: out,
 				query: func(ctx context.Context) (prDraftCause, error) {
 					return queryPRDraftCause(ctx, runOptions.Repo, number)
+				},
+				repair: func(ctx context.Context) (bool, error) {
+					return genericTask.confirmRepairHandoff(ctx, number, out)
 				}}
 			if managed != nil {
 				guard.waitIdle = managed.waitForIdleAgent

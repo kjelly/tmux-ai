@@ -174,6 +174,9 @@ type prDraftHandBack struct {
 	query  func(context.Context) (prDraftCause, error)
 	// waitIdle reports whether it had to wait for the ready agent.
 	waitIdle func(context.Context) (bool, error)
+	// repair reports whether the ready agent handed this Draft HEAD back for
+	// repair. The ready agent may still be finishing, so the runner waits.
+	repair func(context.Context) (bool, error)
 
 	lastEvent string
 	count     int
@@ -182,6 +185,18 @@ type prDraftHandBack struct {
 // beforeDraft returns true when it waited, so the runner reconfirms the PR
 // state before dispatching the draft command.
 func (h *prDraftHandBack) beforeDraft(ctx context.Context) (bool, error) {
+	if h.repair != nil {
+		repair, err := h.repair(ctx)
+		if err != nil {
+			return false, err
+		}
+		if repair {
+			if h.waitIdle == nil {
+				return false, nil
+			}
+			return h.waitIdle(ctx)
+		}
+	}
 	cause, err := h.query(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
