@@ -30,17 +30,17 @@ func TestPRLoopManagedDryRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "ready -> test-reviewer: review 333") ||
-		!strings.Contains(out.String(), "Would prepare a dedicated clone") {
+		!strings.Contains(out.String(), "Would check out the PR in the current working directory") {
 		t.Fatalf("unexpected dry-run output: %s", out.String())
 	}
 	out.Reset()
 	command = newPRLoopCommand()
-	command.SetArgs(append(args, "--isolated-checkout=false"))
+	command.SetArgs(append(args, "--isolated-checkout"))
 	command.SetOut(&out)
 	if err := command.Execute(); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "Would check out the PR in the current working directory") {
+	if !strings.Contains(out.String(), "Would prepare a dedicated clone") {
 		t.Fatalf("unexpected isolated dry-run output: %s", out.String())
 	}
 	if _, err := os.Stat(filepath.Join(dir, "cache")); !os.IsNotExist(err) {
