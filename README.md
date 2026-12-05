@@ -1141,8 +1141,12 @@ PR URL。Runner 核對 GitHub 上的版本和階段後，會輸出建議並繼�
 此結果保留 PR 的原有狀態。若指定 `--recommend-close-label recommended-close`，
 runner 也會嘗試加上儲存庫中已有的標籤。加標籤失敗時會顯示原因，批次仍可繼續。
 
-使用 `--draft-agent` / `--ready-agent` 時，runner 預設會在使用者的 cache 目錄建立
-專用 clone。每次派工前抓取 PR head，核對 GitHub SHA，並從該 SHA 建立新的本機分支。
+使用 `--draft-agent` / `--ready-agent` 時，runner 預設沿用目前工作目錄，只會
+fast-forward 與 PR head 相容的分支。有未提交變更、目標分支含本機獨有提交，或
+目標分支已在另一個 worktree 使用時，runner 會停止並回報原因。
+
+加上 `--isolated-checkout` 可在使用者的 cache 目錄建立專用 clone。此模式每次
+派工前會抓取 PR head，核對 GitHub SHA，並從該 SHA 建立新的本機分支。
 分支已設定直接用 `git push` 推送到 PR 的來源分支，包含 fork PR。遠端 rebase 或
 force-push 後，下一次派工可以使用新版 head，先前的本機分支仍保留在 clone。
 Runner 會在送指令前再核對版本，避免派工到 agent 啟動期間已被取代的版本。
@@ -1151,10 +1155,6 @@ Runner 會印出 session 名稱和工作目錄。若 agent 顯示登入或信任
 session 處理。 `--agent-start-timeout` 預設為一分鐘，可延長啟動等待時間。發生錯誤或
 中斷時會保留 pane 和 clone。成功後只有在確認沒有未提交變更、未發佈的 commit 或
 stash 時才會移除 clone。
-
-若需要沿用目前工作目錄，使用 `--isolated-checkout=false`。選用此模式時，runner
-只會 fast-forward 與 PR head 相容的分支。有未提交變更、目標分支含本機獨有提交，
-或目標分支已在另一個 worktree 使用時，runner 會停止並回報原因。
 
 加上 `--wait-draft-ci` 可讓 runner 接手等待 Draft PR 的 CI。派送 draft 指令時，runner
 會附上交接檔路徑和格式。draft agent 完成送審前的修正、push、審查和本機驗證後，
@@ -1260,7 +1260,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--review-command` | 空 | 在 runner 的目錄執行並將審查結果發佈到 PR 的 shell 命令，可重複指定 |
 | `--review-agent` | 空 | 將審查結果發佈到 PR 的互動 coding agent 啟動指令，可重複指定 |
 | `--wait-draft-ci` | `false` | draft agent 交接已驗證的候選版本後，由 runner 等待 CI |
-| `--isolated-checkout` | 啟動 agent 時為 `true` | 為 PR agent 建立專用 clone，設為 `false` 可使用目前目錄 |
+| `--isolated-checkout` | `false` | 為 PR agent 建立專用 clone |
 | `--generic-prompts` | 未指定自訂指令時啟用 | 明確選擇內建 Draft／Ready 提示詞 |
 | `--ready-to-merge-label` | 空 | 審查通過後貼上既有的 GitHub 標籤，供手動合併。啟用內建提示詞，與自訂階段指令擇一 |
 | `--recommend-close-label` | 空 | 對已核實的關閉建議加上既有的 GitHub 標籤，適用於內建提示詞 |

@@ -66,8 +66,8 @@ Draft and Ready PRs receive built-in instructions by default; merged PRs are don
 Set both --draft-command and --ready-command to use your own agent commands.
 Ready PRs labeled merge-queue wait for the merge train without dispatching a command.
 PRs are processed in the given order. A merge or a verified generic close recommendation advances the batch.
-Use --draft-agent and --ready-agent to launch agents in a dedicated clone.
-Use --isolated-checkout=false to opt into the current working directory.
+Use --draft-agent and --ready-agent to launch agents in the current working directory.
+Use --isolated-checkout to launch them in a dedicated clone.
 Use --wait-draft-ci to let the runner poll CI after the managed draft agent hands off a verified revision.
 Use --ready-to-merge-label to use the built-in prompts and label a reviewed PR for manual merge.
 Repeat --review-command and --review-agent to add reviewers before the Ready prompt.
@@ -118,9 +118,6 @@ Example:
 			}
 			if customDraft != customReady {
 				return fmt.Errorf("--draft-command and --ready-command must be specified together")
-			}
-			if !cmd.Flags().Changed("isolated-checkout") {
-				runOptions.IsolatedCheckout = !issues && runOptions.launchAgents()
 			}
 			runOptions.GenericPrompts = !customDraft
 			if runOptions.GenericPrompts {
@@ -184,7 +181,7 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	flags.StringVar(&options.DraftAgent, "draft-agent", "", "Shell command to launch for draft PRs, e.g. claude")
 	flags.StringVar(&options.ReadyAgent, "ready-agent", "", "Shell command to launch for ready PRs, e.g. codex")
 	flags.BoolVar(&options.WaitDraftCI, "wait-draft-ci", false, "Poll CI after the managed draft agent hands off a verified revision")
-	checkoutHelp := "Use a dedicated clone for managed PR agents (enabled by default for launched agents)"
+	checkoutHelp := "Use a dedicated clone for managed PR agents"
 	if issues {
 		checkoutHelp = "Use dedicated clones for Issue implementation and PR stages"
 	}
