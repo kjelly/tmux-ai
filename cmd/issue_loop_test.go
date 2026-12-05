@@ -170,6 +170,41 @@ func TestIssueLoopPrepareExistingBranch(t *testing.T) {
 	}
 }
 
+func TestIssueLoopPrepareRemoteBranchInSingleBranchClone(t *testing.T) {
+	root := t.TempDir()
+	upstream := initPRCheckoutRepository(t, filepath.Join(root, "upstream"))
+	branch := issueLoopBranch(12)
+	checkoutGit(t, upstream, "switch", "-qc", branch)
+	checkoutGit(t, upstream, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+		"-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "issue work")
+	remote := checkoutGit(t, upstream, "rev-parse", "HEAD")
+	checkoutGit(t, upstream, "switch", "-q", "main")
+	dir := filepath.Join(root, "clone")
+	checkoutGit(t, root, "clone", "-q", "--single-branch", "--branch", "main", upstream, dir)
+	// Mirror prepareCheckout's explicit refresh, which bypasses origin.fetch.
+	checkoutGit(t, dir, "fetch", "--prune", "--no-tags", "--no-prune-tags", "--refmap=", "origin",
+		"+refs/heads/tmux-ai/issue-*:refs/remotes/origin/tmux-ai/issue-*")
+	if fetch := checkoutGit(t, dir, "config", "--get-all", "remote.origin.fetch"); strings.Contains(fetch, branch) || strings.Contains(fetch, "*") {
+		t.Fatalf("origin.fetch unexpectedly maps the issue branch: %q", fetch)
+	}
+	loop := issueLoop{}
+	if err := loop.prepareBranch(context.Background(), &managedPRAgents{checkout: dir}, 12); err != nil {
+		t.Fatal(err)
+	}
+	if got := checkoutGit(t, dir, "branch", "--show-current"); got != branch {
+		t.Errorf("branch = %q, want %q", got, branch)
+	}
+	if got := checkoutGit(t, dir, "rev-parse", "HEAD"); got != remote {
+		t.Errorf("HEAD = %q, want %q", got, remote)
+	}
+	if got := checkoutGit(t, dir, "config", "branch."+branch+".remote"); got != "origin" {
+		t.Errorf("upstream remote = %q, want origin", got)
+	}
+	if got := checkoutGit(t, dir, "config", "branch."+branch+".merge"); got != "refs/heads/"+branch {
+		t.Errorf("upstream merge = %q, want refs/heads/%s", got, branch)
+	}
+}
+
 func TestLiveIssueLoop(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live issue loop tests")

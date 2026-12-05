@@ -510,7 +510,7 @@ func (l *issueLoop) prepareBranch(ctx context.Context, agent *managedPRAgents, n
 	refs := strings.Fields(string(data))
 	hasLocal, hasRemote := slices.Contains(refs, localBranch), slices.Contains(refs, remoteBranch)
 	args := []string{"switch", "--no-guess", "--no-overwrite-ignore"}
-	fastForward := false
+	fastForward, setUpstream := false, false
 	switch {
 	case hasLocal:
 		args = append(args, branch)
@@ -529,12 +529,22 @@ func (l *issueLoop) prepareBranch(ctx context.Context, agent *managedPRAgents, n
 			fastForward = behind != "0"
 		}
 	case hasRemote:
-		args = append(args, "--track", "-c", branch, remoteBranch)
+		// --track requires origin.fetch to map the Issue branch, which a
+		// single-branch clone does not; record the upstream directly instead.
+		args = append(args, "--no-track", "-c", branch, remoteBranch)
+		setUpstream = true
 	default:
 		args = append(args, "--no-track", "-c", branch, "refs/remotes/origin/"+l.repo.Default.Name)
 	}
 	if _, err := agent.runCheckoutCommand(ctx, "git", args...); err != nil {
 		return err
+	}
+	if setUpstream {
+		for _, kv := range [][2]string{{"remote", "origin"}, {"merge", localBranch}} {
+			if _, err := agent.runCheckoutCommand(ctx, "git", "config", "branch."+branch+"."+kv[0], kv[1]); err != nil {
+				return err
+			}
+		}
 	}
 	if fastForward {
 		_, err = agent.runCheckoutCommand(ctx, "git", "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", remoteBranch)
