@@ -213,7 +213,7 @@ fi
 			newTask := func(phase prPhase) *genericPRTask {
 				return &genericPRTask{dir: t.TempDir(), number: 333, phase: phase, pane: "%7",
 					url: "https://github.com/owner/repo/pull/333", repairTimeout: 3 * time.Minute,
-					now: func() time.Time { clock = clock.Add(time.Minute); return clock }}
+					now: func() time.Time { clock = clock.Add(20 * time.Second); return clock }}
 			}
 			var task *genericPRTask
 			publish := func(name string) {
@@ -305,6 +305,110 @@ fi
 			}
 		})
 	}
+}
+
+// One deadline bounds the GitHub query, the poll sleeps and the confirmation.
+func TestGenericRepairDeadline(t *testing.T) {
+	const (
+		head   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		reason = "late Draft must not confirm the handoff"
+	)
+	dir := t.TempDir()
+	const gh = `#!/bin/sh
+[ -z "$TMUXAI_TEST_REPAIR_SLOW" ] || exec sleep 5
+printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":true,"isInMergeQueue":false,"headRefOid":"%s","labels":{"nodes":[]}}}}' "$TMUXAI_TEST_REPAIR_HEAD"
+`
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(gh), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMUXAI_TEST_REPAIR_HEAD", head)
+	newTask := func(timeout time.Duration, now func() time.Time) *genericPRTask {
+		task := &genericPRTask{dir: t.TempDir(), number: 333, phase: prReady, pane: "%7",
+			url: "https://github.com/owner/repo/pull/333", repairTimeout: timeout, now: now}
+		data := fmt.Appendf(nil, `{"pr":333,"head_sha":%q,"reason":%q}`, head, reason)
+		if err := atomicReplaceFile(filepath.Join(task.dir, "repair.json"), data); err != nil {
+			t.Fatal(err)
+		}
+		return task
+	}
+	wantRejected := func(t *testing.T, task *genericPRTask, status prRepairStatus, err error, want string) {
+		t.Helper()
+		if err == nil || status == prRepairConfirmed || task.repair != nil {
+			t.Fatalf("status = %v, err = %v, repair = %v; want rejection", status, err, task.repair)
+		}
+		for _, part := range []string{"PR #333", "HEAD aaaaaaaaaaaa", reason, want} {
+			if !strings.Contains(err.Error(), part) {
+				t.Fatalf("err = %q, missing %q", err, part)
+			}
+		}
+	}
+
+	t.Run("slow GitHub reply is cut at the deadline", func(t *testing.T) {
+		t.Setenv("TMUXAI_TEST_REPAIR_SLOW", "1")
+		task := newTask(100*time.Millisecond, nil)
+		started := time.Now()
+		var out bytes.Buffer
+		status, err := task.confirmRepairHandoff(context.Background(), 333, &out)
+		if elapsed := time.Since(started); elapsed > 2*time.Second {
+			t.Fatalf("GitHub query ran for %s past the 100ms deadline", elapsed)
+		}
+		wantRejected(t, task, status, err, "did not report Draft at that HEAD within 100ms")
+	})
+
+	t.Run("Draft reported after the deadline is rejected", func(t *testing.T) {
+		clock := time.Unix(0, 0)
+		times := []time.Time{clock, clock.Add(time.Minute)}
+		task := newTask(time.Minute, func() time.Time {
+			now := times[0]
+			if len(times) > 1 {
+				times = times[1:]
+			}
+			return now
+		})
+		var out bytes.Buffer
+		status, err := task.confirmRepairHandoff(context.Background(), 333, &out)
+		wantRejected(t, task, status, err, "reported Draft at that HEAD only after the 1m0s deadline")
+		if prompt, err := task.repairPrompt(context.Background(), 333, &out); prompt != "" || err != nil {
+			t.Fatalf("repair prompt = %q, %v after a late confirmation", prompt, err)
+		}
+	})
+
+	t.Run("confirmation in time survives a later recheck", func(t *testing.T) {
+		clock := time.Unix(0, 0)
+		task := newTask(time.Minute, func() time.Time { return clock })
+		var out bytes.Buffer
+		if status, err := task.confirmRepairHandoff(context.Background(), 333, &out); status != prRepairConfirmed || err != nil {
+			t.Fatalf("status = %v, err = %v", status, err)
+		}
+		// The Ready agent can take longer than the deadline to return to its prompt.
+		clock = clock.Add(time.Hour)
+		if status, err := task.confirmRepairHandoff(context.Background(), 333, &out); status != prRepairConfirmed || err != nil || task.repair == nil {
+			t.Fatalf("status = %v, err = %v, repair = %v", status, err, task.repair)
+		}
+		if delay := task.repairPollDelay(10 * time.Second); delay != 10*time.Second {
+			t.Fatalf("poll delay = %s after confirmation", delay)
+		}
+	})
+
+	t.Run("poll sleeps end by the deadline", func(t *testing.T) {
+		var task *genericPRTask
+		if delay := task.repairPollDelay(10 * time.Second); delay != 10*time.Second {
+			t.Fatalf("nil task poll delay = %s", delay)
+		}
+		clock := time.Unix(0, 0)
+		task = newTask(time.Minute, func() time.Time { return clock })
+		task.pendingRepair = &genericReadyBlocker{PR: 333, Head: head, Reason: reason}
+		task.repairSince = clock
+		clock = clock.Add(50 * time.Second)
+		if delay := task.repairPollDelay(time.Minute); delay != 10*time.Second {
+			t.Fatalf("poll delay = %s, want the 10s left before the deadline", delay)
+		}
+		clock = clock.Add(time.Minute)
+		if delay := task.repairPollDelay(time.Minute); delay != 0 {
+			t.Fatalf("poll delay = %s after the deadline", delay)
+		}
+	})
 }
 
 func TestGenericReadyTaskSeparatesRepairFromBlocker(t *testing.T) {

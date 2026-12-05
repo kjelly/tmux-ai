@@ -67,15 +67,31 @@ func (t *genericPRTask) inspectRepair(ctx context.Context, draftObserved bool, o
 	}
 	now := t.clock()
 	if t.pendingRepair == nil || *t.pendingRepair != *result {
-		t.pendingRepair, t.repairSince = result, now
+		t.pendingRepair, t.repairSince, t.repairInTime = result, now, false
 	}
-	current, head, err := queryGenericPRRevision(ctx, t.url, t.number)
+	// One deadline covers every GitHub query and poll sleep for a handoff.
+	// Once GitHub reported Draft in time, later rechecks only verify it.
+	limit := t.repairLimit()
+	deadline := t.repairSince.Add(limit)
+	queryCtx := ctx
+	if !t.repairInTime {
+		if !now.Before(deadline) {
+			return prRepairPending, t.repairTimeoutError(result, limit)
+		}
+		var cancel context.CancelFunc
+		queryCtx, cancel = context.WithTimeout(ctx, deadline.Sub(now))
+		defer cancel()
+	}
+	current, head, err := queryGenericPRRevision(queryCtx, t.url, t.number)
+	late := !t.repairInTime && !t.clock().Before(deadline)
 	switch {
 	case err != nil:
 		if ctx.Err() != nil {
 			return prRepairPending, ctx.Err()
 		}
-		t.warnRepair(out, fmt.Sprintf("could not verify repair handoff from pane %s: %v", t.pane, err))
+		if !late {
+			t.warnRepair(out, fmt.Sprintf("could not verify repair handoff from pane %s: %v", t.pane, err))
+		}
 	case !draftObserved && current != prReady && current != prDraft:
 		t.pendingRepair = nil
 		return prRepairAbsent, nil
@@ -84,23 +100,47 @@ func (t *genericPRTask) inspectRepair(ctx context.Context, draftObserved bool, o
 		t.warnRepair(out, fmt.Sprintf("ignoring repair handoff from pane %s for HEAD %.12s; GitHub reports HEAD %.12s", t.pane, result.Head, head))
 		return prRepairAbsent, nil
 	case current == prDraft:
+		if late {
+			return prRepairPending, fmt.Errorf("PR #%d Ready agent in pane %s handed HEAD %.12s back for repair, but GitHub reported Draft at that HEAD only after the %s deadline: %s",
+				t.number, t.pane, result.Head, limit, result.Reason)
+		}
+		t.repairInTime = true
 		if draftObserved {
 			t.repair = result
 			t.warnRepair(out, fmt.Sprintf("Ready agent in pane %s returned HEAD %.12s to Draft for repair: %s", t.pane, result.Head, result.Reason))
 		}
 		return prRepairConfirmed, nil
 	default:
-		t.warnRepair(out, fmt.Sprintf("Ready agent in pane %s handed HEAD %.12s back for repair; waiting for GitHub to report Draft: %s", t.pane, result.Head, result.Reason))
+		if !late {
+			t.warnRepair(out, fmt.Sprintf("Ready agent in pane %s handed HEAD %.12s back for repair; waiting for GitHub to report Draft: %s", t.pane, result.Head, result.Reason))
+		}
 	}
-	limit := t.repairTimeout
-	if limit <= 0 {
-		limit = genericRepairDraftTimeout
-	}
-	if now.Sub(t.repairSince) >= limit {
-		return prRepairPending, fmt.Errorf("PR #%d Ready agent in pane %s handed HEAD %.12s back for repair, but GitHub did not report Draft at that HEAD within %s: %s",
-			t.number, t.pane, result.Head, limit, result.Reason)
+	if late || !now.Before(deadline) {
+		return prRepairPending, t.repairTimeoutError(result, limit)
 	}
 	return prRepairPending, nil
+}
+
+func (t *genericPRTask) repairLimit() time.Duration {
+	if t.repairTimeout > 0 {
+		return t.repairTimeout
+	}
+	return genericRepairDraftTimeout
+}
+
+func (t *genericPRTask) repairTimeoutError(result *genericReadyBlocker, limit time.Duration) error {
+	return fmt.Errorf("PR #%d Ready agent in pane %s handed HEAD %.12s back for repair, but GitHub did not report Draft at that HEAD within %s: %s",
+		t.number, t.pane, result.Head, limit, result.Reason)
+}
+
+// repairPollDelay shortens a poll sleep so that it ends by the deadline of a
+// pending repair handoff.
+func (t *genericPRTask) repairPollDelay(delay time.Duration) time.Duration {
+	if t == nil || t.pendingRepair == nil || t.repairInTime {
+		return delay
+	}
+	remaining := t.repairSince.Add(t.repairLimit()).Sub(t.clock())
+	return max(0, min(delay, remaining))
 }
 
 func (t *genericPRTask) confirmRepairHandoff(ctx context.Context, number int, out io.Writer) (prRepairStatus, error) {

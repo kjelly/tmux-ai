@@ -27,6 +27,7 @@ type genericPRTask struct {
 	repair, pendingRepair, staleRepair *genericReadyBlocker
 	repairSince                        time.Time
 	repairTimeout                      time.Duration
+	repairInTime                       bool
 	repairWarning                      string
 	now                                func() time.Time
 }

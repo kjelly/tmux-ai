@@ -382,7 +382,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					return genericTask.confirmRepairHandoff(ctx, number, out)
 				},
 				waitRepair: func(ctx context.Context) error {
-					return waitPRPoll(ctx, runOptions.PollInterval)
+					return waitPRPoll(ctx, genericTask.repairPollDelay(runOptions.PollInterval))
 				}}
 			if managed != nil {
 				guard.waitIdle = managed.waitForIdleAgent
@@ -397,7 +397,10 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			handBack = guard.beforeDraft
 		}
-		if err := runPRLoop(ctx, runOptions, query, send, reviewReady, checkPane, handBack, waitPRPoll, time.Now, out); err != nil {
+		wait := func(ctx context.Context, delay time.Duration) error {
+			return waitPRPoll(ctx, genericTask.repairPollDelay(delay))
+		}
+		if err := runPRLoop(ctx, runOptions, query, send, reviewReady, checkPane, handBack, wait, time.Now, out); err != nil {
 			if issues != nil {
 				return fmt.Errorf("Issue #%d -> PR #%d [%d/%d]: %w", item, number, index+1, len(numbers), err)
 			}
