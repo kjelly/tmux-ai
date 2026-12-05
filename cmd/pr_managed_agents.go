@@ -26,8 +26,6 @@ type managedPRAgents struct {
 	session      string
 	panes        map[prPhase]string
 	activePane   string
-	pilotBase    *pilotStartupBranch
-	pilotTask    *pilotPRTask
 	draftCI      *prDraftCI
 }
 
@@ -48,7 +46,7 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 	// A CI continuation can ask this same agent to refresh a changed PR head.
 	// Keep its checkout intact so it can reconcile that change.
 	resumingDraft := phase == prDraft && a.draftCI != nil && a.draftCI.resume
-	readyHandoff := a.options.UseCurrentCheckout && phase == prReady && a.checkedOutPR == number &&
+	readyHandoff := !a.options.IsolatedCheckout && phase == prReady && a.checkedOutPR == number &&
 		a.activePane != "" && a.activePane == a.panes[prDraft]
 	var target prCheckoutTarget
 	var head string
@@ -70,14 +68,6 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 		if err != nil {
 			return fmt.Errorf("%w: %w", errPRAgentStartup, err)
 		}
-	}
-	if a.options.PilotSkills {
-		task, err := a.preparePilotTask(ctx, number, phase)
-		if err != nil {
-			return err
-		}
-		a.pilotTask = task
-		prompt += " --pr-loop-task=" + strconv.Quote(task.path)
 	}
 	a.clearDraftCI()
 	if phase == prDraft && a.options.WaitDraftCI {
@@ -107,7 +97,7 @@ func (a *managedPRAgents) prepareCheckout(ctx context.Context, number int) error
 	if err != nil {
 		return err
 	}
-	if a.checkout == "" && !a.options.UseCurrentCheckout {
+	if a.checkout == "" && a.options.IsolatedCheckout {
 		baseURL, ok := strings.CutSuffix(target.URL, "/pull/"+strconv.Itoa(number))
 		if !ok {
 			return fmt.Errorf("cannot determine repository to clone from %q", target.URL)
@@ -115,9 +105,6 @@ func (a *managedPRAgents) prepareCheckout(ctx context.Context, number int) error
 		if err := a.cloneRepository(ctx, baseURL, "PR"); err != nil {
 			return err
 		}
-	}
-	if a.options.PilotSkills {
-		return a.verifyPilotStartup(ctx)
 	}
 	if a.checkout == "" {
 		a.checkout, err = os.Getwd()
@@ -170,7 +157,7 @@ func (a *managedPRAgents) cloneRepository(ctx context.Context, baseURL, kind str
 }
 
 func (a *managedPRAgents) verifyCurrentCheckoutHead(ctx context.Context, url string) error {
-	if !a.options.UseCurrentCheckout {
+	if a.options.IsolatedCheckout {
 		return nil
 	}
 	head, err := queryPRCheckoutHead(ctx, url)
@@ -440,20 +427,13 @@ func (a *managedPRAgents) finishPR(ctx context.Context) error {
 		}
 	}
 	a.session, a.activePane, a.panes = "", "", nil
-	a.pilotTask = nil
 	a.clearDraftCI()
 	return nil
 }
 
 func (a *managedPRAgents) cleanupCheckout(ctx context.Context) {
-	if a.checkout == "" || a.options.UseCurrentCheckout {
+	if a.checkout == "" || !a.options.IsolatedCheckout {
 		return
-	}
-	if a.options.PilotSkills {
-		if _, err := os.Lstat(filepath.Join(a.checkout, ".pr-ready")); !os.IsNotExist(err) {
-			fmt.Fprintf(a.out, "Retained managed checkout at %s for Pilot's PR evidence.\n", a.checkout)
-			return
-		}
 	}
 	for _, args := range [][]string{
 		{"status", "--porcelain=v1", "--untracked-files=normal"},

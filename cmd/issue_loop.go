@@ -287,8 +287,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string) 
 	agent := &managedPRAgents{executor: ex, options: l.options, out: l.out}
 	agent.options.DraftAgent = l.agent
 	agent.options.GenericPrompts = true
-	agent.options.UseCurrentCheckout = false
-	agent.options.PilotSkills = false
+	agent.options.IsolatedCheckout = true
 	if err := agent.cloneRepository(ctx, l.repo.URL, "Issue"); err != nil {
 		return issueLoopPR{}, err
 	}

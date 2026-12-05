@@ -3,7 +3,6 @@ package cmd
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -80,7 +79,8 @@ printf '%s\n' "$@" >> "$REVIEW_TEST_LOG"
 			command.SetContext(ctx)
 			args := []string{"333", "--draft-pane", "project:1", "--ready-pane", "project:2",
 				"--stable-polls", "1", "--poll-interval", "10ms", "--submit-delay", "0",
-				"--review-command", first, "--review-command", tc.command}
+				"--review-command", first, "--review-command", tc.command,
+				"--draft-command", "/prepare {pr}", "--ready-command", "$review {pr}"}
 			if tc.dryRun {
 				args = append(args, "--dry-run", "--review-agent", "test-coding-agent --flag")
 			}
@@ -105,7 +105,7 @@ printf '%s\n' "$@" >> "$REVIEW_TEST_LOG"
 				"exec\n--\ngo\nrun\n./cmd/hufu\nrun\n--team\nhufu-pr\n--new\n--input\n" +
 				modelArg + "\nReview owner/repo#333\nsecond review posted\n"
 			if tc.wantError == "" {
-				want += "$pr-review-merge 333"
+				want += "$review 333"
 			}
 			if err != nil || string(data) != want {
 				t.Fatalf("review/Ready dispatch order = %q, err=%v\nwant %q", data, err, want)
@@ -160,61 +160,5 @@ input("> ")
 	}
 	if _, err := ex.Exec("has-session", "-t", session); err == nil {
 		t.Fatal("reviewer session was left running after publication")
-	}
-}
-
-func TestPRReadyReviewsUsePilotRecheckSnapshot(t *testing.T) {
-	head := strings.Repeat("a", 40)
-	dir := fakePilotPR(t, false, head, "needs-person")
-	// The first view read reports the needs-person label; the recheck sees the latest view.
-	const gh = `#!/bin/sh
-case "$*" in
-  'pr view 333 --json number,state,isDraft,labels,headRefOid,url --repo owner/repo')
-    if [ -e "$TMUXAI_TEST_PILOT_SEEN" ]; then printf '%s' "$TMUXAI_TEST_PILOT_LATEST"; exit; fi
-    : > "$TMUXAI_TEST_PILOT_SEEN"
-    printf '%s' "$TMUXAI_TEST_PILOT_VIEW" ;;
-  'api --hostname github.com user --jq .login') printf '%s' 'review-bot' ;;
-  'pr view 333 --json comments --repo owner/repo') printf '%s' "$TMUXAI_TEST_PILOT_COMMENTS" ;;
-  *) exit 2 ;;
-esac
-`
-	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(gh), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	marker := fmt.Sprintf("<!-- pr-review-merge:needs-person head=%s live-base=%s reasons=%s -->",
-		head, strings.Repeat("b", 40), strings.Repeat("c", 16))
-	comments, err := json.Marshal(map[string]any{"comments": []map[string]any{
-		{"author": map[string]string{"login": "review-bot"}, "body": marker, "url": "https://github.com/owner/repo/pull/333#issuecomment-1"},
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("TMUXAI_TEST_PILOT_COMMENTS", string(comments))
-	const url = "https://github.com/owner/repo/pull/333"
-	for _, tc := range []struct {
-		name, latestHead, wantError string
-		draft                       bool
-	}{
-		{name: "label removed", latestHead: head},
-		{name: "returned to draft", latestHead: head, draft: true, wantError: "is now draft; expected Ready"},
-		{name: "head changed", latestHead: strings.Repeat("d", 40), wantError: "changed during supplemental review"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			latest, err := json.Marshal(map[string]any{"number": 333, "state": "OPEN", "isDraft": tc.draft,
-				"url": url, "headRefOid": tc.latestHead, "labels": []any{}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("TMUXAI_TEST_PILOT_LATEST", string(latest))
-			t.Setenv("TMUXAI_TEST_PILOT_SEEN", filepath.Join(t.TempDir(), "seen"))
-			r := prReadyReviews{
-				options: prLoopOptions{Number: 333, Repo: "owner/repo", PilotSkills: true},
-				target:  prWorkflowView{URL: url, Head: head},
-			}
-			err = r.verify(context.Background())
-			if tc.wantError == "" && err != nil || tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
-				t.Fatalf("verify() = %v, want %q", err, tc.wantError)
-			}
-		})
 	}
 }

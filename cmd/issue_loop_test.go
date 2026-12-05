@@ -86,7 +86,8 @@ esac
 	}
 	before, after, ok := strings.Cut(out.String(), "[2/2] Issue #15")
 	if !ok || !strings.Contains(before, "Would implement issue #12 with claude") ||
-		!strings.Contains(after, "existing PR https://github.com/owner/repo/pull/40") || !strings.Contains(after, "/pr-ready 40") {
+		!strings.Contains(after, "existing PR https://github.com/owner/repo/pull/40") || !strings.Contains(after, "built-in draft prompt") ||
+		!strings.Contains(after, "Would check out the PR in the current working directory") {
 		t.Fatalf("unexpected plan:\n%s", &out)
 	}
 }
@@ -249,7 +250,7 @@ input("> ")
 	args := []string{"12", "15", "--repo", "owner/repo", "--issue-agent", shellQuote(agent) + " " + shellQuote(dir) + " issue",
 		"--draft-agent", shellQuote(agent) + " " + shellQuote(dir) + " draft",
 		"--ready-agent", shellQuote(agent) + " " + shellQuote(dir) + " ready", "--draft-command", "/draft {pr}",
-		"--ready-command", "/ready {pr}", "--stable-polls", "1", "--poll-interval", "70ms", "--submit-delay", "40ms", "--phase-timeout", "10s"}
+		"--ready-command", "/ready {pr}", "--isolated-checkout", "--stable-polls", "1", "--poll-interval", "70ms", "--submit-delay", "40ms", "--phase-timeout", "10s"}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	command := newIssueLoopCommand()
