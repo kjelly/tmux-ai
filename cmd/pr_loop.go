@@ -403,6 +403,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		wait := func(ctx context.Context, delay time.Duration) error {
 			return waitPRPoll(ctx, genericTask.repairPollDelay(delay))
 		}
+		query = boundPRPhaseQuery(func() *genericPRTask { return genericTask }, query)
 		if err := runPRLoop(ctx, runOptions, query, send, reviewReady, checkPane, handBack, wait, time.Now, out); err != nil {
 			if issues != nil {
 				return fmt.Errorf("Issue #%d -> PR #%d [%d/%d]: %w", item, number, index+1, len(numbers), err)

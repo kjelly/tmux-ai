@@ -391,6 +391,51 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":true,"isInMer
 		}
 	})
 
+	t.Run("outer phase poll stops at the deadline", func(t *testing.T) {
+		task := newTask(100*time.Millisecond, nil)
+		task.pendingRepair = &genericReadyBlocker{PR: 333, Head: head, Reason: reason}
+		task.repairSince = time.Now()
+		slow := func(ctx context.Context, _ string, _ int) (prPhase, error) {
+			select {
+			case <-ctx.Done():
+				return "", &prQueryError{ctx.Err()}
+			case <-time.After(5 * time.Second):
+				return prReady, nil
+			}
+		}
+		options := testPRLoopOptions()
+		var out bytes.Buffer
+		started := time.Now()
+		err := runPRLoop(context.Background(), options, boundPRPhaseQuery(func() *genericPRTask { return task }, slow),
+			func(context.Context, prPhase, string) error { t.Fatal("no command may be sent"); return nil },
+			nil, nil, nil, func(context.Context, time.Duration) error { return nil }, time.Now, &out)
+		if elapsed := time.Since(started); elapsed > time.Second {
+			t.Fatalf("phase poll ran for %s past the 100ms deadline", elapsed)
+		}
+		if err == nil {
+			t.Fatal("phase poll past the deadline did not stop the loop")
+		}
+		for _, part := range []string{"PR #333", "HEAD aaaaaaaaaaaa", reason, "did not report Draft at that HEAD within 100ms"} {
+			if !strings.Contains(err.Error(), part) {
+				t.Fatalf("err = %q, missing %q", err, part)
+			}
+		}
+	})
+
+	t.Run("phase poll is unbounded without a pending repair", func(t *testing.T) {
+		for _, task := range []*genericPRTask{nil, newTask(time.Nanosecond, nil)} {
+			query := boundPRPhaseQuery(func() *genericPRTask { return task }, func(ctx context.Context, _ string, _ int) (prPhase, error) {
+				if _, ok := ctx.Deadline(); ok {
+					t.Fatal("phase poll was bounded without a pending repair")
+				}
+				return prReady, nil
+			})
+			if phase, err := query(context.Background(), "owner/repo", 333); phase != prReady || err != nil {
+				t.Fatalf("phase = %q, err = %v", phase, err)
+			}
+		}
+	})
+
 	t.Run("poll sleeps end by the deadline", func(t *testing.T) {
 		var task *genericPRTask
 		if delay := task.repairPollDelay(10 * time.Second); delay != 10*time.Second {

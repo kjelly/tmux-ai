@@ -143,6 +143,26 @@ func (t *genericPRTask) repairPollDelay(delay time.Duration) time.Duration {
 	return max(0, min(delay, remaining))
 }
 
+// boundPRPhaseQuery runs the runner's phase poll under the deadline of a
+// pending repair handoff, so that a slow poll cannot outlast it. The task is
+// read on each call because the runner replaces it at every dispatch.
+func boundPRPhaseQuery(task func() *genericPRTask, query prPhaseQuery) prPhaseQuery {
+	return func(ctx context.Context, repo string, number int) (prPhase, error) {
+		t := task()
+		if t == nil || t.pendingRepair == nil || t.repairInTime {
+			return query(ctx, repo, number)
+		}
+		result, limit := t.pendingRepair, t.repairLimit()
+		bounded, cancel := context.WithTimeout(ctx, t.repairSince.Add(limit).Sub(t.clock()))
+		defer cancel()
+		phase, err := query(bounded, repo, number)
+		if ctx.Err() == nil && bounded.Err() != nil {
+			return "", t.repairTimeoutError(result, limit)
+		}
+		return phase, err
+	}
+}
+
 func (t *genericPRTask) confirmRepairHandoff(ctx context.Context, number int, out io.Writer) (prRepairStatus, error) {
 	if t == nil || number != t.number || t.phase != prReady {
 		return prRepairAbsent, nil
