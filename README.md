@@ -1116,6 +1116,13 @@ agent 確認已讀取後，runner 才開始等待 GitHub 狀態變化。若在
 Ready agent 遇到具體的審查阻礙時會回報原因。runner 向 GitHub 確認 PR 仍是 Ready、
 尚未入列且 head 相符後，會顯示原因並停止整批，保留 pane 供檢查。
 
+若問題可由 Draft 階段修正，Ready agent 會改寫 repair 交接檔，記錄審查的 head SHA 和原因，
+再把 PR 轉回 Draft。GitHub 可能稍後才顯示 Draft，runner 會在最多五分鐘內持續確認同一支 PR
+是否在該 head 轉為 Draft。確認後，runner 等 Ready agent 回到輸入提示，再派送 Draft 指令，
+並在提示詞附上審查的 head 和原因。五分鐘期限同時涵蓋 GitHub 查詢（包括 runner 每輪的 PR 狀態查詢）與輪詢間隔：
+查詢會在期限到時中止，輪詢也不會睡過期限。若期限內沒有轉為 Draft，或 GitHub 在期限後才回報 Draft，
+runner 會停止整批，並顯示 PR、審查的 head 和原因。PR head 已改變時，runner 會忽略這份交接，不把原因交給 Draft agent。
+
 若要自己決定何時合併，先在 GitHub 儲存庫建立 `ready-to-merge` 標籤，再執行：
 
 ```bash

@@ -272,7 +272,7 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
-	for _, mode := range []string{"native", "generic", "blocked", "recommend-close", "manual-merge"} {
+	for _, mode := range []string{"native", "generic", "blocked", "repair", "recommend-close", "manual-merge"} {
 		t.Run(mode, func(t *testing.T) { testLivePRLoopManagedAgents(t, mode) })
 	}
 }
@@ -363,6 +363,16 @@ if [ "$1 $2 $3 $4 $5" = 'api --hostname github.com graphql --paginate' ]; then
   printf '{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":"%s","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"commits":{"nodes":[{"commit":{"oid":"%s","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","checkSuite":{"workflowRun":{"workflow":{"name":"CI"}}},"name":"ci-success","status":"%s","conclusion":"%s"}]}}}}]}}}}}' "$head" "$head" "$status" "$conclusion"
   exit 0
 fi
+if [ "$TMUXAI_TEST_PR_LOOP_MODE" = repair ] && [ "$1 $2 $3 $4 $5 $7 $8" = 'api --hostname github.com graphql -f -f url=https://github.com/owner/repo/pull/333' ]; then
+  draft=false
+  case "$(cat "$TMUXAI_TEST_PR_STATE")" in *'"isDraft": true'*) draft=true ;; esac
+  printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMergeQueue":false,"headRefOid":"%s","labels":{"nodes":[]}}}}' "$draft" "$TMUXAI_TEST_PR_HEAD"
+  # GitHub reports the Ready agent's Draft conversion on a later poll.
+  if [ -f "$TMUXAI_TEST_PR_STATE.repair" ]; then
+    mv "$TMUXAI_TEST_PR_STATE.repair" "$TMUXAI_TEST_PR_STATE"
+  fi
+  exit 0
+fi
 if [ "$1 $2 $3 $4 $5 $7 $8" = 'api --hostname github.com graphql -f -f url=https://github.com/owner/repo/pull/333' ]; then
   printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":false,"isInMergeQueue":false,"headRefOid":"%s","labels":{"nodes":[]}}}}' "$TMUXAI_TEST_PR_HEAD"
   exit 0
@@ -449,6 +459,9 @@ while True:
             assert "gh pr ready" in prompt
         else:
             assert prompt.startswith(f"/repair {number} ")
+        if mode == "repair":
+            assert count == 1
+            assert "for repair at HEAD " + os.environ["TMUXAI_TEST_PR_HEAD"] + " with this finding: invalid probabilities stop the collector." in prompt
         if count == 2:
             assert '"CI / ci-success" (FAILURE)' in prompt
         if count == 3:
@@ -457,7 +470,7 @@ while True:
             assert "CI checks passed at HEAD " + "d" * 40 in prompt
             assert "all repository Ready requirements" in prompt
         log_line(f"/repair {number} turn {count}")
-        if count < 4:
+        if count < 4 and mode != "repair":
             handoff = pathlib.Path(json.loads(prompt.split("atomically write ", 1)[1].split(" as ", 1)[0]))
             tmp_handoff = handoff.with_suffix(".tmp")
             tmp_handoff.write_text(json.dumps({
@@ -480,6 +493,22 @@ while True:
                     "reason": "PR has a merge conflict",
                 }))
                 os.replace(tmp, blocker)
+                continue
+            if mode == "repair" and number == 333 and count == 1:
+                report = pathlib.Path(json.loads(prompt.split("first atomically write ", 1)[1].split(" as ", 1)[0]))
+                assert report.name == "repair.json"
+                tmp = report.with_suffix(".tmp")
+                tmp.write_text(json.dumps({
+                    "pr": number,
+                    "head_sha": os.environ["TMUXAI_TEST_PR_HEAD"],
+                    "reason": "invalid probabilities stop the collector",
+                }))
+                os.replace(tmp, report)
+                # Publish the Draft conversion that GitHub reports later.
+                with open(path + ".repair.tmp", "w") as out:
+                    json.dump({"number": number, "state": "OPEN", "isDraft": True, "labels": []}, out)
+                os.replace(path + ".repair.tmp", path + ".repair")
+                log_line(f"repair {number}")
                 continue
         else:
             assert prompt == f"$review {number}"
@@ -559,6 +588,20 @@ while True:
 		for file, want := range map[string]string{state: firstState, state + "-next": `{"number":334,"state":"OPEN","isDraft":false}`} {
 			if contents, err := os.ReadFile(file); err != nil || string(contents) != want {
 				t.Fatalf("PR state = %q, want %q, err = %v", contents, want, err)
+			}
+		}
+		return
+	}
+	if mode == "repair" {
+		want := []string{"ready:start:pr-333", "ready:repair 333", "draft:start:pr-333", "draft:/repair 333 turn 1",
+			"ready:$review 333", "ready:start:pr-334", "ready:$review 334"}
+		if got := strings.Split(strings.TrimSpace(string(data)), "\n"); !reflect.DeepEqual(got, want) {
+			t.Fatalf("repair handoff lifecycle = %v, want %v\n%s", got, want, out.String())
+		}
+		for _, want := range []string{"waiting for GitHub to report Draft", "to Draft for repair: invalid probabilities stop the collector",
+			"[2/2] PR #334", "PR #334 is in the merge train"} {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("repair handoff output is missing %q:\n%s", want, out.String())
 			}
 		}
 		return

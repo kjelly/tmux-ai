@@ -23,6 +23,13 @@ type genericPRTask struct {
 	blockerWarning string
 	staleClose     *genericCloseRecommendation
 	closeWarning   string
+	// Repair handoff state; see pr_generic_repair.go.
+	repair, pendingRepair, staleRepair *genericReadyBlocker
+	repairSince                        time.Time
+	repairTimeout                      time.Duration
+	repairInTime                       bool
+	repairWarning                      string
+	now                                func() time.Time
 }
 
 // Generic reports are small, atomically published files in the active task.
@@ -79,7 +86,7 @@ func (t *genericPRTask) cleanup(out io.Writer) {
 
 func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt string, options prLoopOptions, out io.Writer) error {
 	t.pane = pane
-	prompt += t.closeRecommendationInstructions() + t.blockerInstructions()
+	prompt += t.closeRecommendationInstructions() + t.blockerInstructions() + t.repairInstructions()
 	if t.phase == prReady && options.ReadyToMergeLabel != "" {
 		prompt += t.readyToMergeInstructions()
 	}
