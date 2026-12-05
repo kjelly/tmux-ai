@@ -127,9 +127,8 @@ func testLiveIssueLoop(t *testing.T, mode string) {
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	source := initPRCheckoutRepository(t, filepath.Join(dir, "source"))
-	t.Setenv("GIT_CONFIG_COUNT", "1")
-	t.Setenv("GIT_CONFIG_KEY_0", "url."+source+".insteadOf")
-	t.Setenv("GIT_CONFIG_VALUE_0", "https://github.com/owner/repo")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(dir, "git-config"))
+	checkoutGit(t, source, "config", "--global", "url."+source+".insteadOf", "https://github.com/owner/repo")
 	write := func(name, contents string) string {
 		t.Helper()
 		path := filepath.Join(dir, name)
@@ -184,9 +183,9 @@ elif action == ["api", "graphql"]:
         (root / "draft-observed").touch()
     print(json.dumps(dict(data=dict(node=dict(issue=issue)))))
 elif action == ["pr", "view"] and args[2] == repo + "/pull/40":
-    assert args[-1] == "headRefOid,headRefName,headRepository"
+    assert args[-1] == "headRefOid,headRefName,headRepository,headRepositoryOwner"
     head = subprocess.check_output(["git", "-C", root / "source", "rev-parse", "refs/heads/tmux-ai/issue-12"], text=True).strip()
-    print(json.dumps(dict(headRefOid=head, headRefName="tmux-ai/issue-12", headRepository=dict(nameWithOwner="owner/repo"))))
+    print(json.dumps(dict(headRefOid=head, headRefName="tmux-ai/issue-12", headRepository=dict(name="repo"), headRepositoryOwner=dict(login="owner"))))
 elif action == ["pr", "view"]:
     number = int(args[2])
     if number == 41:

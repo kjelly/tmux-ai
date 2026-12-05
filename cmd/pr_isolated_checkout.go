@@ -19,14 +19,14 @@ func prBaseURL(target prCheckoutTarget) (string, error) {
 }
 
 // Fetch the base repository's PR ref, including for PRs from forks.
-func fetchPRHead(ctx context.Context, dir, baseURL string, number int) (string, error) {
+func (a *managedPRAgents) fetchPRHead(ctx context.Context, baseURL string, number int) (string, error) {
 	ref := fmt.Sprintf("refs/pull/%d/head", number)
 	credential := "credential." + baseURL + ".helper=!gh auth git-credential"
-	if _, err := runPRCheckoutCommand(ctx, dir, "git", "-c", credential, "fetch",
+	if _, err := a.runCheckoutCommand(ctx, "git", "-c", credential, "fetch",
 		"--no-tags", "--no-prune", "--no-recurse-submodules", "--refmap=", baseURL, ref); err != nil {
 		return "", fmt.Errorf("fetch PR head: %w", err)
 	}
-	data, err := runPRCheckoutCommand(ctx, dir, "git", "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+	data, err := a.runCheckoutCommand(ctx, "git", "rev-parse", "--verify", "FETCH_HEAD^{commit}")
 	return strings.TrimSpace(string(data)), err
 }
 
@@ -34,13 +34,16 @@ type isolatedPRRevision struct {
 	Head       string `json:"headRefOid"`
 	Branch     string `json:"headRefName"`
 	Repository struct {
-		NameWithOwner string `json:"nameWithOwner"`
+		Name string `json:"name"`
 	} `json:"headRepository"`
+	Owner struct {
+		Login string `json:"login"`
+	} `json:"headRepositoryOwner"`
 }
 
 func queryIsolatedPRRevision(ctx context.Context, target prCheckoutTarget) (isolatedPRRevision, error) {
 	var revision isolatedPRRevision
-	data, err := runPRCheckoutCommand(ctx, "", "gh", "pr", "view", target.URL, "--json", "headRefOid,headRefName,headRepository")
+	data, err := runPRCheckoutCommand(ctx, "", "gh", "pr", "view", target.URL, "--json", "headRefOid,headRefName,headRepository,headRepositoryOwner")
 	if err != nil {
 		return revision, err
 	}
@@ -54,18 +57,20 @@ func queryIsolatedPRRevision(ctx context.Context, target prCheckoutTarget) (isol
 }
 
 func (r isolatedPRRevision) sourceURL(target prCheckoutTarget) (string, error) {
-	name := r.Repository.NameWithOwner
-	owner, repo, ok := strings.Cut(name, "/")
-	if !ok || owner == "" || repo == "" || owner == "." || owner == ".." || repo == "." || repo == ".." ||
-		strings.ContainsAny(name, "\\?#:%\r\n\t ") || strings.Contains(repo, "/") {
+	owner, repo := r.Owner.Login, r.Repository.Name
+	if !validPRRepositorySegment(owner) || !validPRRepositorySegment(repo) {
 		return "", fmt.Errorf("PR #%d has no usable head repository", target.Number)
 	}
 	source, err := url.Parse(target.URL)
 	if err != nil {
 		return "", err
 	}
-	source.Path, source.RawPath, source.RawQuery, source.Fragment = "/"+name, "", "", ""
+	source.Path, source.RawPath, source.RawQuery, source.Fragment = "/"+owner+"/"+repo, "", "", ""
 	return source.String(), nil
+}
+
+func validPRRepositorySegment(segment string) bool {
+	return segment != "" && segment != "." && segment != ".." && !strings.ContainsAny(segment, "/\\?#:%\r\n\t ")
 }
 
 func (a *managedPRAgents) prepareIsolatedCheckout(ctx context.Context, number int) (prCheckoutTarget, string, error) {
@@ -93,7 +98,7 @@ func (a *managedPRAgents) prepareIsolatedCheckout(ctx context.Context, number in
 		if err != nil {
 			return target, "", err
 		}
-		fetched, err := fetchPRHead(ctx, a.checkout, baseURL, number)
+		fetched, err := a.fetchPRHead(ctx, baseURL, number)
 		if err != nil {
 			return target, "", err
 		}
@@ -121,11 +126,11 @@ func (a *managedPRAgents) verifyCheckoutOwnership(ctx context.Context) error {
 	if !a.ownedCheckout {
 		return fmt.Errorf("checkout %q was not created by this runner", a.checkout)
 	}
-	root, err := runPRCheckoutCommand(ctx, a.checkout, "git", "rev-parse", "--show-toplevel")
+	root, err := a.runCheckoutCommand(ctx, "git", "rev-parse", "--show-toplevel")
 	if err != nil {
 		return err
 	}
-	gitDir, err := runPRCheckoutCommand(ctx, a.checkout, "git", "rev-parse", "--absolute-git-dir")
+	gitDir, err := a.runCheckoutCommand(ctx, "git", "rev-parse", "--absolute-git-dir")
 	if err != nil {
 		return err
 	}
@@ -144,10 +149,10 @@ func (a *managedPRAgents) checkIsolatedCheckout(ctx context.Context) error {
 	if err := a.verifyCheckoutOwnership(ctx); err != nil {
 		return err
 	}
-	if _, err := runPRCheckoutCommand(ctx, a.checkout, "git", "symbolic-ref", "--quiet", "HEAD"); err != nil {
+	if _, err := a.runCheckoutCommand(ctx, "git", "symbolic-ref", "--quiet", "HEAD"); err != nil {
 		return fmt.Errorf("cannot preserve the current branch in %q: %w", a.checkout, err)
 	}
-	status, err := runPRCheckoutCommand(ctx, a.checkout, "git", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none")
+	status, err := a.runCheckoutCommand(ctx, "git", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none")
 	if err != nil {
 		return err
 	}
@@ -165,11 +170,11 @@ func (a *managedPRAgents) switchIsolatedCheckout(ctx context.Context, target prC
 	remote := fmt.Sprintf("tmux-ai-pr-%d-%d", target.Number, a.checkoutSequence)
 	branch := fmt.Sprintf("tmux-ai/pr-%d-%d", target.Number, a.checkoutSequence)
 	sourceRef := "refs/heads/" + target.HeadRefName
-	if _, err := runPRCheckoutCommand(ctx, a.checkout, "git", "check-ref-format", sourceRef); err != nil {
+	if _, err := a.runCheckoutCommand(ctx, "git", "check-ref-format", sourceRef); err != nil {
 		return err
 	}
 	published := fmt.Sprintf("refs/tmux-ai/pr/%d/%s", target.Number, head)
-	if _, err := runPRCheckoutCommand(ctx, a.checkout, "git", "update-ref", published, head); err != nil {
+	if _, err := a.runCheckoutCommand(ctx, "git", "update-ref", published, head); err != nil {
 		return err
 	}
 	// Keep earlier branches reachable. A per-dispatch remote makes a plain
@@ -183,14 +188,14 @@ func (a *managedPRAgents) switchIsolatedCheckout(ctx context.Context, target prC
 		{"branch." + branch + ".pushRemote", remote},
 		{"credential." + source + ".helper", "!gh auth git-credential"},
 	} {
-		if _, err := runPRCheckoutCommand(ctx, a.checkout, "git", "config", "--local", setting[0], setting[1]); err != nil {
+		if _, err := a.runCheckoutCommand(ctx, "git", "config", "--local", setting[0], setting[1]); err != nil {
 			return err
 		}
 	}
-	if _, err := runPRCheckoutCommand(ctx, a.checkout, "git", "update-ref", "refs/remotes/"+remote+"/head", head); err != nil {
+	if _, err := a.runCheckoutCommand(ctx, "git", "update-ref", "refs/remotes/"+remote+"/head", head); err != nil {
 		return err
 	}
-	if _, err := runPRCheckoutCommand(ctx, a.checkout, "git", "switch", "--no-track", "--no-overwrite-ignore", "-c", branch, head); err != nil {
+	if _, err := a.runCheckoutCommand(ctx, "git", "switch", "--no-track", "--no-overwrite-ignore", "-c", branch, head); err != nil {
 		return err
 	}
 	a.checkedOutPR = target.Number
@@ -207,9 +212,9 @@ func (a *managedPRAgents) verifyIsolatedCheckout(ctx context.Context, target prC
 		return err
 	}
 	if current != a.isolatedRevision {
-		return fmt.Errorf("PR head changed during agent startup: expected %s:%s at %s, found %s:%s at %s",
-			a.isolatedRevision.Repository.NameWithOwner, a.isolatedRevision.Branch, head,
-			current.Repository.NameWithOwner, current.Branch, current.Head)
+		return fmt.Errorf("PR head changed during agent startup: expected %s/%s:%s at %s, found %s/%s:%s at %s",
+			a.isolatedRevision.Owner.Login, a.isolatedRevision.Repository.Name, a.isolatedRevision.Branch, head,
+			current.Owner.Login, current.Repository.Name, current.Branch, current.Head)
 	}
 	branch := fmt.Sprintf("tmux-ai/pr-%d-%d", target.Number, a.checkoutSequence)
 	local, err := a.cleanPRBranchHead(ctx, branch)

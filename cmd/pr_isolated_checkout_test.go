@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -23,11 +24,9 @@ func TestPRLoopIsolatedCheckoutFollowsRewrittenForkHead(t *testing.T) {
 			useManagedPRWorkingDirectory(t, base)
 			t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
 			t.Setenv("TMUXAI_TEST_PR_SOURCE", base)
-			t.Setenv("GIT_CONFIG_COUNT", "2")
-			t.Setenv("GIT_CONFIG_KEY_0", "url."+base+".insteadOf")
-			t.Setenv("GIT_CONFIG_VALUE_0", "https://github.com/owner/repo")
-			t.Setenv("GIT_CONFIG_KEY_1", "url."+fork+".insteadOf")
-			t.Setenv("GIT_CONFIG_VALUE_1", "https://github.com/fork/repo")
+			t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(dir, "git-config"))
+			checkoutGit(t, base, "config", "--global", "url."+base+".insteadOf", "https://github.com/owner/repo")
+			checkoutGit(t, base, "config", "--global", "url."+fork+".insteadOf", "https://github.com/fork/repo")
 			mainHead := checkoutGit(t, base, "rev-parse", "HEAD")
 			checkoutGit(t, base, "switch", "pr-333")
 			oldHead := commitIsolatedPRTest(t, base, "original head")
@@ -119,6 +118,39 @@ func TestPRLoopIsolatedCheckoutFollowsRewrittenForkHead(t *testing.T) {
 				t.Fatalf("clone containing only published work was kept: %v", err)
 			}
 		})
+	}
+}
+
+func TestPRLoopOwnedCheckoutPreservesInheritedIndex(t *testing.T) {
+	dir := fakePRGH(t)
+	source := initPRCheckoutRepository(t, filepath.Join(dir, "source"))
+	caller := initPRCheckoutRepository(t, filepath.Join(dir, "caller"))
+	staged := filepath.Join(caller, "staged.txt")
+	if err := os.WriteFile(staged, []byte("local work"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkoutGit(t, caller, "add", "staged.txt")
+	index := filepath.Join(caller, ".git", "index")
+	before, err := os.ReadFile(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_INDEX_FILE", index)
+	t.Setenv("TMUXAI_TEST_PR_SOURCE", source)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
+
+	ctx := context.Background()
+	agents := managedPRAgents{out: io.Discard}
+	if err := agents.cloneRepository(ctx, "https://github.com/owner/repo", "PR"); err != nil {
+		t.Fatal(err)
+	}
+	status, err := agents.runCheckoutCommand(ctx, "git", "status", "--porcelain")
+	if err != nil || len(status) != 0 {
+		t.Fatalf("dedicated status = %q, err = %v", status, err)
+	}
+	after, err := os.ReadFile(index)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("caller's index changed during dedicated clone or status: %v", err)
 	}
 }
 

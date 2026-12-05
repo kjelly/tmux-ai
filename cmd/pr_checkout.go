@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -156,12 +157,33 @@ func prBranchWorktree(ctx context.Context, dir, branch string) (string, error) {
 	return "", nil
 }
 
+// Git inherits these even when a subprocess starts in a different directory.
+var checkoutGitEnvironment = []string{
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG",
+	"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_DIR", "GIT_GRAFT_FILE",
+	"GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE",
+	"GIT_NO_REPLACE_OBJECTS", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX",
+	"GIT_QUARANTINE_PATH", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE", "GIT_WORK_TREE",
+}
+
+func runOwnedCheckoutCommand(ctx context.Context, dir, name string, args ...string) ([]byte, error) {
+	env := slices.DeleteFunc(os.Environ(), func(entry string) bool {
+		key, _, _ := strings.Cut(entry, "=")
+		return slices.Contains(checkoutGitEnvironment, key)
+	})
+	return runPRCheckoutCommandWithEnv(ctx, dir, env, name, args...)
+}
+
 func runPRCheckoutCommand(ctx context.Context, dir, name string, args ...string) ([]byte, error) {
+	return runPRCheckoutCommandWithEnv(ctx, dir, os.Environ(), name, args...)
+}
+
+func runPRCheckoutCommandWithEnv(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	command := exec.CommandContext(ctx, name, args...)
 	command.Dir = dir
-	command.Env = append(os.Environ(), "GH_PROMPT_DISABLED=1", "GIT_TERMINAL_PROMPT=0")
+	command.Env = append(env, "GH_PROMPT_DISABLED=1", "GIT_TERMINAL_PROMPT=0")
 	command.WaitDelay = 2 * time.Second
 	data, err := command.Output()
 	if err != nil {

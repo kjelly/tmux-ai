@@ -285,11 +285,11 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	checkoutGit(t, repo, "update-ref", "refs/pull/333/head", "pr-333")
 	checkoutGit(t, repo, "update-ref", "refs/pull/334/head", "pr-334")
 	t.Setenv("TMUXAI_TEST_PR_SOURCE", repo)
-	t.Setenv("GIT_CONFIG_COUNT", "1")
-	t.Setenv("GIT_CONFIG_KEY_0", "url."+repo+".insteadOf")
-	t.Setenv("GIT_CONFIG_VALUE_0", "https://github.com/owner/repo")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(dir, "git-config"))
+	checkoutGit(t, repo, "config", "--global", "url."+repo+".insteadOf", "https://github.com/owner/repo")
 	useManagedPRWorkingDirectory(t, repo)
 	t.Setenv("TMUXAI_TEST_PR_HEAD", checkoutGit(t, repo, "rev-parse", "HEAD"))
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(repo, ".git", "index"))
 	state := filepath.Join(dir, "state")
 	logPath := filepath.Join(dir, "commands")
 	cache := filepath.Join(dir, "cache")
@@ -393,6 +393,7 @@ assert flag == "--dangerously-skip-permissions"
 if role == "draft":
     assert os.environ["TMUXAI_TEST_AGENT_MODE"] == "draft mode"
 assert not os.path.samefile(os.getcwd(), repo)
+assert "GIT_INDEX_FILE" not in os.environ
 local = subprocess.check_output(["git", "branch", "--show-current"], text=True).strip()
 branch = subprocess.check_output(["git", "config", f"branch.{local}.merge"], text=True).strip().removeprefix("refs/heads/")
 number = int(branch.removeprefix("pr-"))
