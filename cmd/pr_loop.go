@@ -66,8 +66,8 @@ Draft and Ready PRs receive built-in instructions by default; merged PRs are don
 Set both --draft-command and --ready-command to use your own agent commands.
 Ready PRs labeled merge-queue wait for the merge train without dispatching a command.
 PRs are processed in the given order. A merge or a verified generic close recommendation advances the batch.
-Use --draft-agent and --ready-agent to launch fresh agents in the current PR repository, with a clean working directory.
-Use --isolated-checkout to prepare a dedicated clone for the PR stages.
+Use --draft-agent and --ready-agent to launch agents in a dedicated clone.
+Use --isolated-checkout=false to opt into the current working directory.
 Use --wait-draft-ci to let the runner poll CI after the managed draft agent hands off a verified revision.
 Use --ready-to-merge-label to use the built-in prompts and label a reviewed PR for manual merge.
 Repeat --review-command and --review-agent to add reviewers before the Ready prompt.
@@ -119,6 +119,9 @@ Example:
 			if customDraft != customReady {
 				return fmt.Errorf("--draft-command and --ready-command must be specified together")
 			}
+			if !cmd.Flags().Changed("isolated-checkout") {
+				runOptions.IsolatedCheckout = runOptions.launchAgents()
+			}
 			runOptions.GenericPrompts = !customDraft
 			if runOptions.GenericPrompts {
 				runOptions.DraftCommand, runOptions.ReadyCommand = genericDraftPRPrompt, genericReadyPRPrompt
@@ -161,7 +164,7 @@ Example:
 launch an agent to implement the issue and create a Draft PR. Run the same
 Draft, Ready and merge flow as pr-loop before starting the next issue.
 The issue agent works in a dedicated clone and defaults to --draft-agent.
-The PR stages use the current PR repository by default. Use --isolated-checkout for a dedicated PR clone.
+The PR stages also use a dedicated clone. Use --isolated-checkout=false to opt into the current working directory.
 Use --dry-run to query GitHub and show the plan without launching agents.`
 	}
 	flags := command.Flags()
@@ -179,7 +182,7 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	flags.StringVar(&options.DraftAgent, "draft-agent", "", "Shell command to launch for draft PRs, e.g. claude")
 	flags.StringVar(&options.ReadyAgent, "ready-agent", "", "Shell command to launch for ready PRs, e.g. codex")
 	flags.BoolVar(&options.WaitDraftCI, "wait-draft-ci", false, "Poll CI after the managed draft agent hands off a verified revision")
-	flags.BoolVar(&options.IsolatedCheckout, "isolated-checkout", false, "Use a dedicated clone for managed PR agents")
+	flags.BoolVar(&options.IsolatedCheckout, "isolated-checkout", false, "Use a dedicated clone for managed PR agents (enabled by default for launched agents)")
 	flags.BoolVar(&options.GenericPrompts, "generic-prompts", false, "Explicitly select the built-in prompts, also used without custom commands")
 	flags.StringVar(&options.CloseRecommendationLabel, "recommend-close-label", "", "Apply this existing GitHub label to a verified generic close recommendation")
 	flags.DurationVar(&options.AgentStartTimeout, "agent-start-timeout", time.Minute, "Maximum wait for agent startup or a generic prompt receipt")

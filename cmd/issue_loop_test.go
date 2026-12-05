@@ -87,7 +87,7 @@ esac
 	before, after, ok := strings.Cut(out.String(), "[2/2] Issue #15")
 	if !ok || !strings.Contains(before, "Would implement issue #12 with claude") ||
 		!strings.Contains(after, "existing PR https://github.com/owner/repo/pull/40") || !strings.Contains(after, "built-in draft prompt") ||
-		!strings.Contains(after, "Would check out the PR in the current working directory") {
+		!strings.Contains(after, "Would prepare a dedicated clone") {
 		t.Fatalf("unexpected plan:\n%s", &out)
 	}
 }
@@ -127,6 +127,8 @@ func testLiveIssueLoop(t *testing.T, mode string) {
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	source := initPRCheckoutRepository(t, filepath.Join(dir, "source"))
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(dir, "git-config"))
+	checkoutGit(t, source, "config", "--global", "url."+source+".insteadOf", "https://github.com/owner/repo")
 	write := func(name, contents string) string {
 		t.Helper()
 		path := filepath.Join(dir, name)
@@ -180,6 +182,10 @@ elif action == ["api", "graphql"]:
             issue["closedByPullRequestsReferences"] = dict(totalCount=1, nodes=[pr(40, 12)])
         (root / "draft-observed").touch()
     print(json.dumps(dict(data=dict(node=dict(issue=issue)))))
+elif action == ["pr", "view"] and args[2] == repo + "/pull/40":
+    assert args[-1] == "headRefOid,headRefName,headRepository,headRepositoryOwner"
+    head = subprocess.check_output(["git", "-C", root / "source", "rev-parse", "refs/heads/tmux-ai/issue-12"], text=True).strip()
+    print(json.dumps(dict(headRefOid=head, headRefName="tmux-ai/issue-12", headRepository=dict(name="repo"), headRepositoryOwner=dict(login="owner"))))
 elif action == ["pr", "view"]:
     number = int(args[2])
     if number == 41:
@@ -213,7 +219,7 @@ root = pathlib.Path(sys.argv[1])
 role = sys.argv[2]
 prompt = input("> ")
 branch = subprocess.check_output(["git", "branch", "--show-current"], text=True).strip()
-assert branch == "tmux-ai/issue-12", branch
+assert branch == "tmux-ai/issue-12" if role == "issue" else branch.startswith("tmux-ai/pr-40-"), branch
 def set_state(state):
     tmp = root / "agent-state"
     tmp.write_text(state)
@@ -227,7 +233,7 @@ if role == "issue":
     subprocess.run(["git", "add", "tracked.txt"], check=True)
     subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                     "-c", "commit.gpgsign=false", "commit", "-qm", "fix issue 12"], check=True)
-    subprocess.run(["git", "push", "-u", "origin", branch], check=True)
+    subprocess.run(["git", "push", "-u", "origin", branch, "HEAD:refs/pull/40/head"], check=True)
     print("working (esc to interrupt)")
     set_state("draft")
     deadline = time.monotonic() + 8
