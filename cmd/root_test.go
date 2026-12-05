@@ -75,8 +75,8 @@ func TestPRLoopDoesNotAdvertiseUnusedLLMThroughRoot(t *testing.T) {
 	if strings.Contains(stdout.String()+stderr.String(), "LLM 設定") {
 		t.Fatalf("pr-loop advertised an unused LLM: stdout=%s stderr=%s", stdout.String(), stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "$pr-review-merge 333") {
-		t.Fatalf("native command decision was lost: %s", stdout.String())
+	if !strings.Contains(stdout.String(), "built-in ready prompt") {
+		t.Fatalf("built-in prompt decision was lost: %s", stdout.String())
 	}
 }
 

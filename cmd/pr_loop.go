@@ -31,21 +31,21 @@ const (
 )
 
 type prLoopOptions struct {
-	Number                             int
-	Repo, DraftPane, ReadyPane         string
-	DraftAgent, ReadyAgent             string
-	ReviewAgents, ReviewCommands       []string
-	DraftCommand, ReadyCommand         string
-	CloseRecommendationLabel           string
-	ReadyToMergeLabel                  string
-	PollInterval, PhaseTimeout         time.Duration
-	SubmitDelay, AgentStartTimeout     time.Duration
-	DiagnoseIdleAfter                  time.Duration
-	StablePolls, MaxActions            int
-	MaxAutoDrafts                      int
-	Observe, DryRun, WatchPane         bool
-	PilotSkills, WaitDraftCI           bool
-	GenericPrompts, UseCurrentCheckout bool
+	Number                           int
+	Repo, DraftPane, ReadyPane       string
+	DraftAgent, ReadyAgent           string
+	ReviewAgents, ReviewCommands     []string
+	DraftCommand, ReadyCommand       string
+	CloseRecommendationLabel         string
+	ReadyToMergeLabel                string
+	PollInterval, PhaseTimeout       time.Duration
+	SubmitDelay, AgentStartTimeout   time.Duration
+	DiagnoseIdleAfter                time.Duration
+	StablePolls, MaxActions          int
+	MaxAutoDrafts                    int
+	Observe, DryRun, WatchPane       bool
+	WaitDraftCI                      bool
+	GenericPrompts, IsolatedCheckout bool
 }
 
 func init() { rootCmd.AddCommand(newPRLoopCommand(), newIssueLoopCommand()) }
@@ -62,14 +62,13 @@ func newLoopCommand(issues bool) *cobra.Command {
 		Short:       "Dispatch coding agents according to GitHub PR state",
 		Annotations: map[string]string{noLLMAnnotation: "true"},
 		Long: `Poll GitHub PR state with gh, without an LLM.
-Draft PRs receive --draft-command; ready PRs receive --ready-command; merged PRs are done.
+Draft and Ready PRs receive built-in instructions by default; merged PRs are done.
+Set both --draft-command and --ready-command to use your own agent commands.
 Ready PRs labeled merge-queue wait for the merge train without dispatching a command.
 PRs are processed in the given order. A merge or a verified generic close recommendation advances the batch.
-Use --draft-agent and --ready-agent to launch fresh agents in a dedicated checkout.
-Use --use-current-checkout to run in the current PR repository instead, with a clean working directory.
-Use --pilot-skills to launch from the verified default branch in a dedicated checkout and let Pilot's skills own checkout and report results.
+Use --draft-agent and --ready-agent to launch fresh agents in the current PR repository, with a clean working directory.
+Use --isolated-checkout to prepare a dedicated clone for the PR stages.
 Use --wait-draft-ci to let the runner poll CI after the managed draft agent hands off a verified revision.
-Use --generic-prompts to send built-in Draft and Ready instructions to any supported coding agent.
 Use --ready-to-merge-label to use the built-in prompts and label a reviewed PR for manual merge.
 Repeat --review-command and --review-agent to add reviewers before the Ready prompt.
 External commands run first, then interactive reviewers. Each reviewer publishes its findings to the PR.
@@ -92,8 +91,7 @@ Bare window numbers select windows in the session containing $TMUX_PANE.
 
 Example:
   tmux-ai pr-loop 333 334 335 \
-    --draft-pane 1 --ready-pane 2 \
-    --draft-command '/pr-ready {pr}' --ready-command '$pr-review-merge {pr}'`,
+    --draft-pane 1 --ready-pane 2`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			kind := "PR"
@@ -105,19 +103,24 @@ Example:
 				return err
 			}
 			runOptions := options
+			customDraft := cmd.Flags().Changed("draft-command")
+			customReady := cmd.Flags().Changed("ready-command")
 			if cmd.Flags().Changed("ready-to-merge-label") {
 				if runOptions.ReadyToMergeLabel == "" {
 					return fmt.Errorf("--ready-to-merge-label requires a label name")
 				}
-				if runOptions.PilotSkills || cmd.Flags().Changed("draft-command") || cmd.Flags().Changed("ready-command") {
-					return fmt.Errorf("--ready-to-merge-label cannot be combined with --pilot-skills, --draft-command, or --ready-command")
+				if customDraft || customReady {
+					return fmt.Errorf("--ready-to-merge-label cannot be combined with --draft-command or --ready-command")
 				}
-				runOptions.GenericPrompts = true
 			}
+			if runOptions.GenericPrompts && (customDraft || customReady) {
+				return fmt.Errorf("--generic-prompts cannot be combined with --draft-command or --ready-command")
+			}
+			if customDraft != customReady {
+				return fmt.Errorf("--draft-command and --ready-command must be specified together")
+			}
+			runOptions.GenericPrompts = !customDraft
 			if runOptions.GenericPrompts {
-				if cmd.Flags().Changed("draft-command") || cmd.Flags().Changed("ready-command") {
-					return fmt.Errorf("--generic-prompts cannot be combined with --draft-command or --ready-command")
-				}
 				runOptions.DraftCommand, runOptions.ReadyCommand = genericDraftPRPrompt, genericReadyPRPrompt
 				if runOptions.ReadyToMergeLabel != "" {
 					runOptions.ReadyCommand = genericLabelReadyPRPrompt
@@ -158,6 +161,7 @@ Example:
 launch an agent to implement the issue and create a Draft PR. Run the same
 Draft, Ready and merge flow as pr-loop before starting the next issue.
 The issue agent works in a dedicated clone and defaults to --draft-agent.
+The PR stages use the current PR repository by default. Use --isolated-checkout for a dedicated PR clone.
 Use --dry-run to query GitHub and show the plan without launching agents.`
 	}
 	flags := command.Flags()
@@ -174,14 +178,13 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	flags.StringVar(&options.Repo, "repo", "", "GitHub repository: [HOST/]OWNER/REPO (default: gh's current repository)")
 	flags.StringVar(&options.DraftAgent, "draft-agent", "", "Shell command to launch for draft PRs, e.g. claude")
 	flags.StringVar(&options.ReadyAgent, "ready-agent", "", "Shell command to launch for ready PRs, e.g. codex")
-	flags.BoolVar(&options.PilotSkills, "pilot-skills", false, "Start managed agents on the verified default branch and read Pilot skill results")
 	flags.BoolVar(&options.WaitDraftCI, "wait-draft-ci", false, "Poll CI after the managed draft agent hands off a verified revision")
-	flags.BoolVar(&options.UseCurrentCheckout, "use-current-checkout", false, "Use the current working directory for managed agents")
-	flags.BoolVar(&options.GenericPrompts, "generic-prompts", false, "Use built-in Draft and Ready prompts for coding agents")
+	flags.BoolVar(&options.IsolatedCheckout, "isolated-checkout", false, "Use a dedicated clone for managed PR agents")
+	flags.BoolVar(&options.GenericPrompts, "generic-prompts", false, "Explicitly select the built-in prompts, also used without custom commands")
 	flags.StringVar(&options.CloseRecommendationLabel, "recommend-close-label", "", "Apply this existing GitHub label to a verified generic close recommendation")
 	flags.DurationVar(&options.AgentStartTimeout, "agent-start-timeout", time.Minute, "Maximum wait for agent startup or a generic prompt receipt")
-	flags.StringVar(&options.DraftCommand, "draft-command", "/pr-ready {pr}", "Native draft-phase skill/command; {pr} is replaced by the PR number")
-	flags.StringVar(&options.ReadyCommand, "ready-command", "$pr-review-merge {pr}", "Native ready-phase skill/command; {pr} is replaced by the PR number")
+	flags.StringVar(&options.DraftCommand, "draft-command", "", "Custom Draft agent command; requires --ready-command; {pr} is replaced by the PR number")
+	flags.StringVar(&options.ReadyCommand, "ready-command", "", "Custom Ready agent command; requires --draft-command; {pr} is replaced by the PR number")
 	flags.DurationVar(&options.PollInterval, "poll-interval", 10*time.Second, "Interval between GitHub state queries")
 	flags.IntVar(&options.StablePolls, "stable-polls", 2, "Consecutive observations required before dispatch")
 	flags.DurationVar(&options.PhaseTimeout, "phase-timeout", 24*time.Hour, "Maximum wait for a workflow phase or for panes to return to a prompt between PRs (0 disables)")
@@ -334,11 +337,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				return "", err
 			}
 			if managed != nil {
-				if runOptions.PilotSkills {
-					if err := managed.checkPilotResult(ctx, phase); err != nil {
-						return "", err
-					}
-				}
 				if phase == prDraft && managed.draftCI != nil {
 					followup, waiting, err := managed.pollDraftCI(ctx, number)
 					if waiting || err != nil {
@@ -357,13 +355,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			return "", watch.poll(ctx, phase, pane, time.Now())
 		}
 		query := queryPRPhase
-		if runOptions.PilotSkills {
-			query = queryPilotPRPhase
-		}
 		if issues != nil {
-			queryPhase := query
 			query = func(ctx context.Context, repo string, pr int) (prPhase, error) {
-				phase, err := queryPhase(ctx, repo, pr)
+				phase, err := queryPRPhase(ctx, repo, pr)
 				if err == nil && phase == prMerged {
 					err = issues.verifyHandoff(ctx, item, pr, true)
 				}
@@ -475,15 +469,12 @@ func resolvePRLoopTargets(ex tmux.Executor, alias func(string) string, draft, re
 }
 
 func (o prLoopOptions) validate() error {
-	if o.UseCurrentCheckout && (!o.launchAgents() || o.PilotSkills) {
-		return fmt.Errorf("--use-current-checkout requires --draft-agent and --ready-agent, and cannot be combined with --pilot-skills")
-	}
-	if o.GenericPrompts && o.PilotSkills {
-		return fmt.Errorf("--generic-prompts cannot be combined with --pilot-skills")
+	if o.IsolatedCheckout && !o.launchAgents() {
+		return fmt.Errorf("--isolated-checkout requires --draft-agent and --ready-agent")
 	}
 	if label := o.CloseRecommendationLabel; label != "" {
 		if !o.GenericPrompts {
-			return fmt.Errorf("--recommend-close-label requires --generic-prompts")
+			return fmt.Errorf("--recommend-close-label requires built-in prompts")
 		}
 		if strings.TrimSpace(label) != label || strings.IndexFunc(label, unicode.IsControl) >= 0 || strings.EqualFold(label, "merge-queue") {
 			return fmt.Errorf("--recommend-close-label must be a non-queue label without surrounding whitespace or control characters")
@@ -497,11 +488,8 @@ func (o prLoopOptions) validate() error {
 			return fmt.Errorf("--ready-to-merge-label and --recommend-close-label must use different labels")
 		}
 	}
-	if o.WaitDraftCI && (!o.launchAgents() || o.PilotSkills) {
-		return fmt.Errorf("--wait-draft-ci requires --draft-agent and --ready-agent, and cannot be combined with --pilot-skills")
-	}
-	if o.PilotSkills && !o.launchAgents() {
-		return fmt.Errorf("--pilot-skills requires --draft-agent and --ready-agent")
+	if o.WaitDraftCI && !o.launchAgents() {
+		return fmt.Errorf("--wait-draft-ci requires --draft-agent and --ready-agent")
 	}
 	if o.Repo != "" {
 		parts := strings.Split(o.Repo, "/")
@@ -621,21 +609,9 @@ type prPhaseQuery func(context.Context, string, int) (prPhase, error)
 type prCommandSender func(context.Context, prPhase, string) error
 
 type prWorkflowView struct {
-	URL    string `json:"url"`
-	Head   string `json:"headRefOid"`
-	Labels []struct {
-		Name string `json:"name"`
-	} `json:"labels"`
+	URL   string `json:"url"`
+	Head  string `json:"headRefOid"`
 	phase prPhase
-}
-
-func (v prWorkflowView) hasLabel(name string) bool {
-	for _, label := range v.Labels {
-		if label.Name == name {
-			return true
-		}
-	}
-	return false
 }
 
 var prHeadSHA = regexp.MustCompile("^[a-f0-9]{40}$")
@@ -761,13 +737,11 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 							shown = "built-in " + string(phase) + " prompt"
 						}
 						fmt.Fprintf(out, "PR %s#%d: %s -> %s: %s\n", o.Repo, o.Number, phase, pane, shown)
-						if o.DryRun && o.PilotSkills {
-							fmt.Fprintln(out, "Would launch on the verified default branch and let the Pilot skill check out the PR.")
-						} else if o.DryRun && o.launchAgents() {
-							if o.UseCurrentCheckout {
-								fmt.Fprintln(out, "Would check out the PR in the current working directory and verify its head before launching the agent.")
-							} else {
+						if o.DryRun && o.launchAgents() {
+							if o.IsolatedCheckout {
 								fmt.Fprintln(out, "Would prepare a dedicated clone before launching the agent.")
+							} else {
+								fmt.Fprintln(out, "Would check out the PR in the current working directory and verify its head before launching the agent.")
 							}
 							if phase == prDraft && o.WaitDraftCI {
 								fmt.Fprintln(out, "Would poll CI after the draft agent hands off a verified revision.")

@@ -471,7 +471,7 @@ func TestPRLoopBatchCommand(t *testing.T) {
 		{
 			name: "dry-run in argument order", args: []string{"335", "334", "333", "--observe", "--dry-run"},
 			wantQueries: "335\n334\n333\n",
-			wantOutput:  []string{"[1/3] PR #335", "initial command skipped", "[2/3] PR #334", "$pr-review-merge 334", "[3/3] PR #333", "merged"},
+			wantOutput:  []string{"[1/3] PR #335", "initial command skipped", "[2/3] PR #334", "built-in ready prompt", "[3/3] PR #333", "merged"},
 		},
 		{
 			name: "closed stops before next PR", args: []string{"333", "336", "334"},
@@ -585,14 +585,15 @@ func TestPRLoopGenericPromptsDryRun(t *testing.T) {
 	fakePRGH(t)
 	t.Setenv("TMUXAI_TEST_PR_JSON", `{"number":333,"state":"OPEN","isDraft":true}`)
 	args := []string{"333", "--repo", "owner/repo", "--draft-agent", "claude", "--ready-agent", "codex",
-		"--generic-prompts", "--wait-draft-ci", "--dry-run", "--stable-polls", "1"}
+		"--wait-draft-ci", "--dry-run", "--stable-polls", "1"}
 	for _, tt := range []struct {
-		extra []string
-		want  string
+		extra     []string
+		wantError string
 	}{
-		{nil, "draft -> claude: built-in draft prompt"},
-		{[]string{"--draft-command", "/custom"}, "cannot be combined with --draft-command"},
-		{[]string{"--pilot-skills"}, "cannot be combined with --pilot-skills"},
+		{nil, ""},
+		{[]string{"--generic-prompts"}, ""},
+		{[]string{"--generic-prompts", "--draft-command", "/custom"}, "cannot be combined with --draft-command"},
+		{[]string{"--draft-command", "/custom"}, "must be specified together"},
 	} {
 		cmd := newPRLoopCommand()
 		cmd.SetArgs(append(args, tt.extra...))
@@ -600,12 +601,12 @@ func TestPRLoopGenericPromptsDryRun(t *testing.T) {
 		cmd.SetOut(&out)
 		cmd.SetErr(&out)
 		err := cmd.Execute()
-		if tt.extra == nil {
-			if err != nil || !strings.Contains(out.String(), tt.want) || !strings.Contains(out.String(), "Would poll CI") {
+		if tt.wantError == "" {
+			if err != nil || !strings.Contains(out.String(), "draft -> claude: built-in draft prompt") || !strings.Contains(out.String(), "Would poll CI") {
 				t.Fatalf("dry run output = %q, err = %v", out.String(), err)
 			}
-		} else if err == nil || !strings.Contains(err.Error(), tt.want) {
-			t.Fatalf("args %v: err = %v, want %q", tt.extra, err, tt.want)
+		} else if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+			t.Fatalf("args %v: err = %v, want %q", tt.extra, err, tt.wantError)
 		}
 	}
 }
@@ -685,7 +686,7 @@ func TestPRLoopCommandWithFakeGH(t *testing.T) {
 			if err := command.Execute(); err != nil {
 				t.Fatal(err)
 			}
-			want := "$pr-review-merge 333"
+			want := "built-in ready prompt"
 			if state == "MERGED" {
 				want = "merged; stopped"
 			}

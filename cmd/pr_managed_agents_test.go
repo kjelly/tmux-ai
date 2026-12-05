@@ -21,7 +21,7 @@ func TestPRLoopManagedDryRun(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
 	t.Setenv("TMUXAI_TEST_PR_JSON", `{"number":333,"state":"OPEN","isDraft":false}`)
 	args := []string{"333", "--repo", "owner/repo", "--draft-agent", "test-fixer",
-		"--ready-agent", "test-reviewer", "--ready-command", "review {pr}", "--stable-polls", "1", "--dry-run"}
+		"--ready-agent", "test-reviewer", "--draft-command", "/prepare {pr}", "--ready-command", "review {pr}", "--stable-polls", "1", "--dry-run"}
 	command := newPRLoopCommand()
 	command.SetArgs(args)
 	var out bytes.Buffer
@@ -29,8 +29,19 @@ func TestPRLoopManagedDryRun(t *testing.T) {
 	if err := command.Execute(); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "ready -> test-reviewer: review 333") {
+	if !strings.Contains(out.String(), "ready -> test-reviewer: review 333") ||
+		!strings.Contains(out.String(), "Would check out the PR in the current working directory") {
 		t.Fatalf("unexpected dry-run output: %s", out.String())
+	}
+	out.Reset()
+	command = newPRLoopCommand()
+	command.SetArgs(append(args, "--isolated-checkout"))
+	command.SetOut(&out)
+	if err := command.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Would prepare a dedicated clone") {
+		t.Fatalf("unexpected isolated dry-run output: %s", out.String())
 	}
 	if _, err := os.Stat(filepath.Join(dir, "cache")); !os.IsNotExist(err) {
 		t.Fatalf("dry run accessed the managed workspace: %v", err)
@@ -64,7 +75,7 @@ func TestPRLoopManagedStartupRejectsMenu(t *testing.T) {
 	}
 }
 
-func TestPRLoopManagedCheckoutUsesDedicatedCloneByDefault(t *testing.T) {
+func TestPRLoopManagedCheckoutUsesDedicatedCloneWhenRequested(t *testing.T) {
 	dir := fakePRGH(t)
 	repo := initPRCheckoutRepository(t, filepath.Join(dir, "repo"))
 	t.Setenv("TMUXAI_TEST_PR_SOURCE", repo)
@@ -73,7 +84,7 @@ func TestPRLoopManagedCheckoutUsesDedicatedCloneByDefault(t *testing.T) {
 	t.Setenv("TMUXAI_TEST_CHECKOUT_LOG", log)
 	useManagedPRWorkingDirectory(t, repo)
 
-	agents := managedPRAgents{options: prLoopOptions{Repo: "owner/repo"}, out: io.Discard}
+	agents := managedPRAgents{options: prLoopOptions{Repo: "owner/repo", IsolatedCheckout: true}, out: io.Discard}
 	ctx := context.Background()
 	if err := agents.prepareCheckout(ctx, 333); err != nil {
 		t.Fatal(err)
@@ -86,7 +97,7 @@ func TestPRLoopManagedCheckoutUsesDedicatedCloneByDefault(t *testing.T) {
 	}
 }
 
-func TestPRLoopManagedCheckoutUsesCurrentDirectory(t *testing.T) {
+func TestPRLoopManagedCheckoutUsesCurrentDirectoryByDefault(t *testing.T) {
 	dir := fakePRGH(t)
 	repo := initPRCheckoutRepository(t, filepath.Join(dir, "repo"))
 	checkoutGit(t, repo, "update-ref", "refs/remotes/origin/main", "HEAD")
@@ -96,7 +107,7 @@ func TestPRLoopManagedCheckoutUsesCurrentDirectory(t *testing.T) {
 	t.Setenv("TMUXAI_TEST_CHECKOUT_LOG", log)
 
 	var out bytes.Buffer
-	agents := managedPRAgents{options: prLoopOptions{Repo: "owner/repo", UseCurrentCheckout: true}, out: &out}
+	agents := managedPRAgents{options: prLoopOptions{Repo: "owner/repo"}, out: &out}
 	ctx := context.Background()
 	if err := agents.prepareCheckout(ctx, 333); err != nil {
 		t.Fatalf("prepare checkout: %v\n%s", err, out.String())
@@ -120,7 +131,7 @@ func TestPRLoopManagedCheckoutRejectsUnpublishedHead(t *testing.T) {
 	checkoutGit(t, repo, "-c", "user.name=PR loop test", "-c", "user.email=pr-loop@example.invalid",
 		"-c", "commit.gpgsign=false", "commit", "-qm", "unpublished", "--allow-empty")
 
-	agents := managedPRAgents{options: prLoopOptions{Repo: "owner/repo", UseCurrentCheckout: true}, out: io.Discard}
+	agents := managedPRAgents{options: prLoopOptions{Repo: "owner/repo"}, out: io.Discard}
 	err := agents.prepareCheckout(context.Background(), 333)
 	if err == nil || !strings.Contains(err.Error(), "does not match PR head") {
 		t.Fatalf("prepare checkout = %v", err)
@@ -202,7 +213,7 @@ func TestPRLoopManagedCurrentCheckoutReadyHandoff(t *testing.T) {
 				return "%2", true, nil
 			}
 			opts := testPRLoopOptions()
-			opts.Repo, opts.UseCurrentCheckout, opts.ReadyAgent = "owner/repo", true, "test-reviewer"
+			opts.Repo, opts.ReadyAgent = "owner/repo", "test-reviewer"
 			opts.AgentStartTimeout = time.Second
 			var out bytes.Buffer
 			agents := managedPRAgents{executor: ex, options: opts, out: &out, checkout: repo, checkedOutPR: 333,
@@ -262,14 +273,14 @@ func useManagedPRWorkingDirectory(t *testing.T, dir string) {
 	})
 }
 
-func TestPRLoopPilotCheckoutKeepsUnpublishedCommit(t *testing.T) {
+func TestPRLoopIsolatedCheckoutKeepsUnpublishedCommit(t *testing.T) {
 	dir := initPRCheckoutRepository(t, filepath.Join(t.TempDir(), "repo"))
 	checkoutGit(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
 	checkoutGit(t, dir, "switch", "-q", "pr-333")
 	checkoutGit(t, dir, "-c", "user.name=PR loop test", "-c", "user.email=pr-loop@example.invalid",
 		"-c", "commit.gpgsign=false", "commit", "-qm", "unpublished", "--allow-empty")
 	var out bytes.Buffer
-	agents := managedPRAgents{options: prLoopOptions{PilotSkills: true}, checkout: dir, out: &out}
+	agents := managedPRAgents{options: prLoopOptions{IsolatedCheckout: true}, checkout: dir, out: &out}
 	agents.cleanupCheckout(context.Background())
 	if _, err := os.Stat(dir); err != nil || !strings.Contains(out.String(), "Retained managed checkout") {
 		t.Fatalf("unpublished work was not retained: %v, %s", err, out.String())
@@ -523,7 +534,7 @@ while True:
 	command := newPRLoopCommand()
 	command.SetContext(ctx)
 	command.SetArgs(append([]string{"333", "334", "--repo", "owner/repo", "--draft-agent", draftAgent,
-		"--ready-agent", readyAgent, "--use-current-checkout", "--wait-draft-ci", "--stable-polls", "1", "--poll-interval", "40ms", "--submit-delay", "30ms"},
+		"--ready-agent", readyAgent, "--wait-draft-ci", "--stable-polls", "1", "--poll-interval", "40ms", "--submit-delay", "30ms"},
 		promptArgs...))
 	var out bytes.Buffer
 	command.SetOut(&out)
