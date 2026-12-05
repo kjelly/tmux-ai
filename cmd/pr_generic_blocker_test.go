@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -138,6 +139,7 @@ fi
 		wantRepairPrompt bool
 		wantIdleWaits    int
 		wantCauseQueries int
+		wantRepairPolls  int
 	}{
 		{
 			// The observed order: the report precedes GitHub's Draft state.
@@ -149,9 +151,29 @@ fi
 			wantDraftSends: 1, wantRepairPrompt: true, wantIdleWaits: 2,
 		},
 		{
+			name: "phase poll reports Draft before the revision query", reportHead: head,
+			views:          []string{view(false, head), view(false, head), view(true, head)},
+			phases:         []prPhase{prReady, prDraft, prDraft, prDraft, prMerged},
+			wantDraftSends: 1, wantRepairPrompt: true, wantIdleWaits: 2,
+			wantRepairPolls: 1,
+		},
+		{
+			name: "revision query temporarily fails after the phase poll reports Draft", reportHead: head,
+			views:          []string{view(false, head), "invalid response", view(true, head)},
+			phases:         []prPhase{prReady, prDraft, prDraft, prDraft, prMerged},
+			wantDraftSends: 1, wantRepairPrompt: true, wantIdleWaits: 2,
+			wantRepairPolls: 1,
+		},
+		{
 			name: "Draft never arrives", reportHead: head,
 			views:     []string{view(false, head)},
 			phases:    []prPhase{prReady},
+			wantError: "PR #333 Ready agent in pane %7 handed HEAD aaaaaaaaaaaa back for repair, but GitHub did not report Draft at that HEAD within 3m0s: " + reason,
+		},
+		{
+			name: "revision query never confirms Draft", reportHead: head,
+			views:     []string{view(false, head)},
+			phases:    []prPhase{prReady, prDraft},
 			wantError: "PR #333 Ready agent in pane %7 handed HEAD aaaaaaaaaaaa back for repair, but GitHub did not report Draft at that HEAD within 3m0s: " + reason,
 		},
 		{
@@ -165,6 +187,18 @@ fi
 			views:          []string{view(true, old)},
 			phases:         []prPhase{prReady, prDraft, prMerged},
 			wantDraftSends: 1, wantCauseQueries: 1,
+		},
+		{
+			name: "HEAD changes after confirmation before delivery", reportHead: head,
+			views:          []string{view(false, head), view(true, head), view(true, head), view(true, old)},
+			phases:         []prPhase{prReady, prDraft, prDraft, prMerged},
+			wantDraftSends: 1, wantIdleWaits: 2,
+		},
+		{
+			name: "PR becomes Ready again before delivery", reportHead: head,
+			views:     []string{view(false, head), view(true, head), view(true, head), view(false, head)},
+			phases:    []prPhase{prReady, prDraft, prDraft},
+			wantError: "verify Ready repair handoff; Draft prompt was not sent: PR #333 is no longer an open Draft",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -191,7 +225,7 @@ fi
 			options := testPRLoopOptions()
 			options.GenericPrompts = true
 			options.StablePolls = 1
-			queries, idleWaits, causeQueries := 0, 0, 0
+			queries, idleWaits, causeQueries, repairPolls := 0, 0, 0, 0
 			var sent []prPhase
 			var draftPrompt string
 			var out bytes.Buffer
@@ -204,8 +238,12 @@ fi
 					idleWaits++
 					return idleWaits == 1, nil
 				},
-				repair: func(ctx context.Context) (bool, error) {
+				repair: func(ctx context.Context) (prRepairStatus, error) {
 					return task.confirmRepairHandoff(ctx, 333, &out)
+				},
+				waitRepair: func(context.Context) error {
+					repairPolls++
+					return nil
 				}}
 			err := runPRLoop(context.Background(), options,
 				func(context.Context, string, int) (prPhase, error) {
@@ -213,11 +251,15 @@ fi
 					queries++
 					return phase, nil
 				},
-				func(_ context.Context, phase prPhase, text string) error {
-					sent = append(sent, phase)
+				func(ctx context.Context, phase prPhase, text string) error {
 					if phase == prDraft {
-						draftPrompt = text + task.repairPrompt(333)
+						finding, err := task.repairPrompt(ctx, 333, &out)
+						if err != nil {
+							return err
+						}
+						draftPrompt = text + finding
 					}
+					sent = append(sent, phase)
 					task = newTask(phase)
 					if phase == prReady {
 						publish("repair.json")
@@ -236,6 +278,9 @@ fi
 				if err == nil || err.Error() != tc.wantError {
 					t.Fatalf("err = %v, want %q\n%s", err, tc.wantError, &out)
 				}
+				if slices.Contains(sent, prDraft) {
+					t.Fatalf("Draft was dispatched despite unverified handoff: %v", sent)
+				}
 				return
 			}
 			if err != nil || !strings.Contains(out.String(), "merged; stopped") {
@@ -247,8 +292,8 @@ fi
 					draftSends++
 				}
 			}
-			if draftSends != tc.wantDraftSends || idleWaits != tc.wantIdleWaits || causeQueries != tc.wantCauseQueries {
-				t.Fatalf("sent = %v, idle waits = %d, cause queries = %d\n%s", sent, idleWaits, causeQueries, &out)
+			if draftSends != tc.wantDraftSends || idleWaits != tc.wantIdleWaits || causeQueries != tc.wantCauseQueries || repairPolls != tc.wantRepairPolls {
+				t.Fatalf("sent = %v, idle waits = %d, cause queries = %d, repair polls = %d\n%s", sent, idleWaits, causeQueries, repairPolls, &out)
 			}
 			wantPrompt := "for repair at HEAD " + head + " with this finding: " + reason
 			if tc.wantRepairPrompt && (!strings.Contains(out.String(), "waiting for GitHub to report Draft") ||

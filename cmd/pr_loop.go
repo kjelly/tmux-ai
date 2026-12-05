@@ -277,16 +277,21 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if issues != nil && phase == prReady {
 					text += fmt.Sprintf(" Before merging or enqueuing, recheck that GitHub still lists %s/issues/%d in the PR's closing issue references. Report a blocker if that link is missing.", issues.repo.URL, item)
 				}
-				if phase == prDraft {
-					text += genericTask.repairPrompt(number)
-				}
 				next, err := newGenericPRTask(number, phase, promptURL)
 				if err != nil {
 					return fmt.Errorf("prepare generic PR task: %w", err)
 				}
-				defer genericTask.cleanup(out)
+				previous := genericTask
+				defer previous.cleanup(out)
 				genericTask = next
 				deliver = func(ctx context.Context, pane, prompt string) error {
+					if phase == prDraft {
+						finding, err := previous.repairPrompt(ctx, number, out)
+						if err != nil {
+							return err
+						}
+						prompt += finding
+					}
 					return next.send(ctx, ex, pane, prompt, runOptions, out)
 				}
 			}
@@ -373,8 +378,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				query: func(ctx context.Context) (prDraftCause, error) {
 					return queryPRDraftCause(ctx, runOptions.Repo, number)
 				},
-				repair: func(ctx context.Context) (bool, error) {
+				repair: func(ctx context.Context) (prRepairStatus, error) {
 					return genericTask.confirmRepairHandoff(ctx, number, out)
+				},
+				waitRepair: func(ctx context.Context) error {
+					return waitPRPoll(ctx, runOptions.PollInterval)
 				}}
 			if managed != nil {
 				guard.waitIdle = managed.waitForIdleAgent
@@ -648,7 +656,7 @@ func readPRWorkflowView(ctx context.Context, repo string, number int) (prWorkflo
 }
 
 // handBack runs before a PR returns from the ready phase to the draft agent. It
-// reports whether it waited, in which case the Draft state is confirmed again.
+// reports whether the Draft state must be confirmed again.
 func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send prCommandSender, reviewReady func(context.Context) error, checkPane func(context.Context, prPhase) (string, error), handBack func(context.Context) (bool, error), wait func(context.Context, time.Duration) error, now func() time.Time, out io.Writer) error {
 	var dispatched, candidate prPhase
 	var phaseStarted time.Time
@@ -704,12 +712,11 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 						o.Observe = false
 					} else {
 						if handBack != nil && !o.DryRun && phase == prDraft && (dispatched == prReady || dispatched == prQueued) {
-							waited, err := handBack(ctx)
+							retry, err := handBack(ctx)
 							if err != nil {
 								return err
 							}
-							if waited {
-								// The PR can change while the ready agent finishes.
+							if retry {
 								fmt.Fprintf(out, "PR %s#%d: confirming Draft again before handing it back.\n", o.Repo, o.Number)
 								candidate, stable, phaseStarted = "", 0, now()
 								continue
@@ -762,7 +769,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 							return nil
 						}
 						if err := send(ctx, phase, text); err != nil {
-							if errors.Is(err, errPRBranchPreparation) || errors.Is(err, errPRAgentStartup) || errors.Is(err, errIssuePRHandoff) || errors.Is(err, errPRReadyReviews) {
+							if errors.Is(err, errPRBranchPreparation) || errors.Is(err, errPRAgentStartup) || errors.Is(err, errIssuePRHandoff) || errors.Is(err, errPRReadyReviews) || errors.Is(err, errPRRepairDelivery) {
 								return err
 							}
 							return fmt.Errorf("PR prompt delivery failed; delivery may be partial, inspect pane before restarting: %w", err)

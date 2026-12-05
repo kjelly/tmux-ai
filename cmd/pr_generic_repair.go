@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -12,6 +13,16 @@ import (
 // genericRepairDraftTimeout bounds the wait for GitHub to report the Draft
 // state after a Ready agent publishes a repair handoff.
 const genericRepairDraftTimeout = 5 * time.Minute
+
+type prRepairStatus uint8
+
+const (
+	prRepairAbsent prRepairStatus = iota
+	prRepairPending
+	prRepairConfirmed
+)
+
+var errPRRepairDelivery = errors.New("verify Ready repair handoff; Draft prompt was not sent")
 
 // A repair handoff uses the blocker report format. Unlike a blocker, it asks
 // the runner to hand the reviewed HEAD back to the Draft agent.
@@ -38,14 +49,21 @@ func readGenericRepairHandoff(path string, number int) (*genericReadyBlocker, er
 // reports true while a current repair handoff waits for GitHub to show Draft,
 // and fails once that wait exceeds its bound.
 func (t *genericPRTask) checkReadyRepair(ctx context.Context, out io.Writer) (bool, error) {
+	status, err := t.inspectRepair(ctx, false, out)
+	return status != prRepairAbsent, err
+}
+
+// The phase poll and revision query can disagree. Once the phase poll sees
+// Draft, keep a valid handoff pending until the revision query catches up.
+func (t *genericPRTask) inspectRepair(ctx context.Context, draftObserved bool, out io.Writer) (prRepairStatus, error) {
 	result, err := readGenericRepairHandoff(filepath.Join(t.dir, "repair.json"), t.number)
 	if err != nil {
 		t.warnRepair(out, fmt.Sprintf("ignoring repair handoff from pane %s: %v", t.pane, err))
-		return false, nil
+		return prRepairAbsent, nil
 	}
 	if result == nil || t.staleRepair != nil && *t.staleRepair == *result {
 		t.pendingRepair = nil
-		return false, nil
+		return prRepairAbsent, nil
 	}
 	now := t.clock()
 	if t.pendingRepair == nil || *t.pendingRepair != *result {
@@ -55,20 +73,22 @@ func (t *genericPRTask) checkReadyRepair(ctx context.Context, out io.Writer) (bo
 	switch {
 	case err != nil:
 		if ctx.Err() != nil {
-			return true, ctx.Err()
+			return prRepairPending, ctx.Err()
 		}
 		t.warnRepair(out, fmt.Sprintf("could not verify repair handoff from pane %s: %v", t.pane, err))
-	case current != prReady && current != prDraft:
-		// Merged, closed or queued: the repair handoff no longer applies.
+	case !draftObserved && current != prReady && current != prDraft:
 		t.pendingRepair = nil
-		return false, nil
-	case head != result.Head:
+		return prRepairAbsent, nil
+	case head != result.Head && (!draftObserved || current == prDraft):
 		t.staleRepair, t.pendingRepair = result, nil
 		t.warnRepair(out, fmt.Sprintf("ignoring repair handoff from pane %s for HEAD %.12s; GitHub reports HEAD %.12s", t.pane, result.Head, head))
-		return false, nil
+		return prRepairAbsent, nil
 	case current == prDraft:
-		// The runner confirms Draft again before handing the PR back.
-		return true, nil
+		if draftObserved {
+			t.repair = result
+			t.warnRepair(out, fmt.Sprintf("Ready agent in pane %s returned HEAD %.12s to Draft for repair: %s", t.pane, result.Head, result.Reason))
+		}
+		return prRepairConfirmed, nil
 	default:
 		t.warnRepair(out, fmt.Sprintf("Ready agent in pane %s handed HEAD %.12s back for repair; waiting for GitHub to report Draft: %s", t.pane, result.Head, result.Reason))
 	}
@@ -77,56 +97,38 @@ func (t *genericPRTask) checkReadyRepair(ctx context.Context, out io.Writer) (bo
 		limit = genericRepairDraftTimeout
 	}
 	if now.Sub(t.repairSince) >= limit {
-		return true, fmt.Errorf("PR #%d Ready agent in pane %s handed HEAD %.12s back for repair, but GitHub did not report Draft at that HEAD within %s: %s",
+		return prRepairPending, fmt.Errorf("PR #%d Ready agent in pane %s handed HEAD %.12s back for repair, but GitHub did not report Draft at that HEAD within %s: %s",
 			t.number, t.pane, result.Head, limit, result.Reason)
 	}
-	return true, nil
+	return prRepairPending, nil
 }
 
-// confirmRepairHandoff runs when the runner observes Draft after the Ready
-// phase. It reports true only if GitHub shows Draft at the HEAD named by the
-// repair handoff, and records the handoff for the Draft prompt.
-func (t *genericPRTask) confirmRepairHandoff(ctx context.Context, number int, out io.Writer) (bool, error) {
+func (t *genericPRTask) confirmRepairHandoff(ctx context.Context, number int, out io.Writer) (prRepairStatus, error) {
 	if t == nil || number != t.number || t.phase != prReady {
-		return false, nil
+		return prRepairAbsent, nil
 	}
 	t.repair = nil
-	result, err := readGenericRepairHandoff(filepath.Join(t.dir, "repair.json"), number)
-	if err != nil {
-		t.warnRepair(out, fmt.Sprintf("ignoring repair handoff from pane %s: %v", t.pane, err))
-		return false, nil
-	}
-	if result == nil {
-		return false, nil
-	}
-	current, head, err := queryGenericPRRevision(ctx, t.url, number)
-	if err != nil {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
-		t.warnRepair(out, fmt.Sprintf("could not verify repair handoff from pane %s: %v", t.pane, err))
-		return false, nil
-	}
-	if current != prDraft {
-		return false, nil
-	}
-	if head != result.Head {
-		t.staleRepair = result
-		t.warnRepair(out, fmt.Sprintf("ignoring repair handoff from pane %s for HEAD %.12s; the Draft PR is at HEAD %.12s", t.pane, result.Head, head))
-		return false, nil
-	}
-	t.repair = result
-	t.warnRepair(out, fmt.Sprintf("Ready agent in pane %s returned HEAD %.12s to Draft for repair: %s", t.pane, result.Head, result.Reason))
-	return true, nil
+	return t.inspectRepair(ctx, true, out)
 }
 
-// repairPrompt describes a confirmed repair handoff for the Draft agent.
-func (t *genericPRTask) repairPrompt(number int) string {
+// Resolve the finding at delivery time because checkout and agent startup can
+// outlast the revision that was confirmed before dispatch.
+func (t *genericPRTask) repairPrompt(ctx context.Context, number int, out io.Writer) (string, error) {
 	if t == nil || t.repair == nil || number != t.number {
-		return ""
+		return "", nil
 	}
-	return fmt.Sprintf(" The Ready review returned this PR to Draft for repair at HEAD %s with this finding: %s. Confirm it still applies to the current PR head before relying on it.",
-		t.repair.Head, t.repair.Reason)
+	current, head, err := queryGenericPRRevision(ctx, t.url, t.number)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", errPRRepairDelivery, err)
+	}
+	if current != prDraft {
+		return "", fmt.Errorf("%w: PR #%d is no longer an open Draft", errPRRepairDelivery, number)
+	}
+	if head != t.repair.Head {
+		t.warnRepair(out, fmt.Sprintf("ignoring repair handoff from pane %s for HEAD %.12s; the Draft PR is now at HEAD %.12s", t.pane, t.repair.Head, head))
+		return "", nil
+	}
+	return fmt.Sprintf(" The Ready review returned this PR to Draft for repair at HEAD %s with this finding: %s. Confirm it still applies to the current PR head before relying on it.", t.repair.Head, t.repair.Reason), nil
 }
 
 func (t *genericPRTask) clock() time.Time {
