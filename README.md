@@ -1116,6 +1116,13 @@ agent 確認已讀取後，runner 才開始等待 GitHub 狀態變化。若在
 Ready agent 遇到具體的審查阻礙時會回報原因。runner 向 GitHub 確認 PR 仍是 Ready、
 尚未入列且 head 相符後，會顯示原因並停止整批，保留 pane 供檢查。
 
+若問題可由 Draft 階段修正，Ready agent 會改寫 repair 交接檔，記錄審查的 head SHA 和原因，
+再把 PR 轉回 Draft。GitHub 可能稍後才顯示 Draft，runner 會在最多五分鐘內持續確認同一支 PR
+是否在該 head 轉為 Draft。確認後，runner 等 Ready agent 回到輸入提示，再派送 Draft 指令，
+並在提示詞附上審查的 head 和原因。五分鐘期限同時涵蓋 GitHub 查詢（包括 runner 每輪的 PR 狀態查詢）與輪詢間隔：
+查詢會在期限到時中止，輪詢也不會睡過期限。若期限內沒有轉為 Draft，或 GitHub 在期限後才回報 Draft，
+runner 會停止整批，並顯示 PR、審查的 head 和原因。PR head 已改變時，runner 會忽略這份交接，不把原因交給 Draft agent。
+
 若要自己決定何時合併，先在 GitHub 儲存庫建立 `ready-to-merge` 標籤，再執行：
 
 ```bash
@@ -1134,19 +1141,20 @@ PR URL。Runner 核對 GitHub 上的版本和階段後，會輸出建議並繼�
 此結果保留 PR 的原有狀態。若指定 `--recommend-close-label recommended-close`，
 runner 也會嘗試加上儲存庫中已有的標籤。加標籤失敗時會顯示原因，批次仍可繼續。
 
-請在 PR 所屬 repository 的乾淨工作目錄執行。Runner 預設會在目前目錄 checkout PR 分支，
-核對本機 HEAD 與 GitHub PR head，再啟動新的 tmux session。批次結束後留在最後一次 checkout 的分支。
-同一支 PR 可以重用 agent，換下一支 PR 時會啟動新程序和對話。runner 會印出 session
-名稱和工作目錄。若 agent 顯示登入或信任目錄提示，可進入該 session 處理。
-`--agent-start-timeout` 預設為一分鐘，可延長啟動等待時間。
+使用 `--draft-agent` / `--ready-agent` 時，runner 預設會在使用者的 cache 目錄建立
+專用 clone。每次派工前抓取 PR head，核對 GitHub SHA，並從該 SHA 建立新的本機分支。
+分支已設定直接用 `git push` 推送到 PR 的來源分支，包含 fork PR。遠端 rebase 或
+force-push 後，下一次派工可以使用新版 head，先前的本機分支仍保留在 clone。
+Runner 會在送指令前再核對版本，避免派工到 agent 啟動期間已被取代的版本。
 
-加上 `--isolated-checkout` 可在使用者的 cache 目錄建立專用 clone，並在其中 checkout PR 分支。
-發生錯誤或中斷時，runner 會保留 pane 和專用 clone 供檢查。成功後只有在確認 clone
-沒有本地變更、未發佈的 commit 或 stash 時才會移除。
+Runner 會印出 session 名稱和工作目錄。若 agent 顯示登入或信任目錄提示，可進入該
+session 處理。 `--agent-start-timeout` 預設為一分鐘，可延長啟動等待時間。發生錯誤或
+中斷時會保留 pane 和 clone。成功後只有在確認沒有未提交變更、未發佈的 commit 或
+stash 時才會移除 clone。
 
-同一支 PR 從 Draft 交接到 Ready 時，如果目前 checkout 位於乾淨的 PR 分支，
-且本機 HEAD 是 GitHub PR head 的祖先，runner 會 fast-forward 並在派工前重新核對。
-分支不符、本機有未提交變更、歷史分岔或 PR head 在同步期間變動時，runner 會停止交接並回報原因。
+若需要沿用目前工作目錄，使用 `--isolated-checkout=false`。選用此模式時，runner
+只會 fast-forward 與 PR head 相容的分支。有未提交變更、目標分支含本機獨有提交，
+或目標分支已在另一個 worktree 使用時，runner 會停止並回報原因。
 
 加上 `--wait-draft-ci` 可讓 runner 接手等待 Draft PR 的 CI。派送 draft 指令時，runner
 會附上交接檔路徑和格式。draft agent 完成送審前的修正、push、審查和本機驗證後，
@@ -1252,7 +1260,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--review-command` | 空 | 在 runner 的目錄執行並將審查結果發佈到 PR 的 shell 命令，可重複指定 |
 | `--review-agent` | 空 | 將審查結果發佈到 PR 的互動 coding agent 啟動指令，可重複指定 |
 | `--wait-draft-ci` | `false` | draft agent 交接已驗證的候選版本後，由 runner 等待 CI |
-| `--isolated-checkout` | `false` | 為受管理的 PR agent 建立專用 clone |
+| `--isolated-checkout` | 啟動 agent 時為 `true` | 為 PR agent 建立專用 clone，設為 `false` 可使用目前目錄 |
 | `--generic-prompts` | 未指定自訂指令時啟用 | 明確選擇內建 Draft／Ready 提示詞 |
 | `--ready-to-merge-label` | 空 | 審查通過後貼上既有的 GitHub 標籤，供手動合併。啟用內建提示詞，與自訂階段指令擇一 |
 | `--recommend-close-label` | 空 | 對已核實的關閉建議加上既有的 GitHub 標籤，適用於內建提示詞 |
@@ -1330,7 +1338,9 @@ GitHub 確認 PR 與 Issue 的關聯，且實作 agent 收尾後，同一次執�
 [`pr-loop`](#pr-loop--依-pr-狀態派工) 的流程，包含 Draft、Ready 與 merge train。
 派送各階段指令前會重新核對關聯。上一支 PR 合併並經 GitHub 確認已關閉對應的 Issue，
 或收到已核實的關閉建議後，才處理下一個 Issue。關閉建議保留 Issue
-與 PR 的狀態。可核實為同一 repository 的已合併 PR 所關閉的 Issue 會跳過。
+與 PR 的狀態。PR 合併後最多等 10 秒，讓 GitHub 更新 Issue 和關閉事件。若關閉事件
+記錄的是 commit，runner 會核對該 commit 是否關聯到同一 repository 中唯一一支已合併、
+且具有該 Issue 關閉連結的 PR。已能核實合併關係的關閉 Issue 會跳過。
 
 有多支候選 PR、同一支 PR 關聯到清單中的多個 Issue、Issue 已關閉但無法核實對應的
 合併 PR，或流程失敗時，整批會停止。恢復前先確認先前的 agent 已停止，再從當前
@@ -1338,8 +1348,8 @@ Issue 和後續編號重跑。Runner 會先查 GitHub，以接回已建立的 PR
 既有的 agent pane 與 checkout 供檢查。
 
 此指令需要受管理的 `--draft-agent` 與 `--ready-agent`。需要建立 PR 時，實作 agent
-也需要 repo 的 push 與建立 PR 權限。PR 階段預設使用目前工作目錄，並自動切到 PR 分支。
-加上 `--isolated-checkout` 可讓 Issue 實作與 PR 階段分別使用專用 clone。
+也需要 repo 的 push 與建立 PR 權限。Draft／Ready 階段也預設使用目前工作目錄。
+加上 `--isolated-checkout` 可讓 Issue 實作與 Draft／Ready 分別使用專用 clone。
 加上 `--dry-run` 可查詢現有關聯並預覽動作，期間只會讀取 GitHub。
 
 ---

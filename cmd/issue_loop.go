@@ -19,6 +19,9 @@ import (
 
 const issueImplementation prPhase = "issue"
 
+// GitHub can report a PR merge before the Issue's closing event is visible.
+const issueMergeVerificationTimeout = 10 * time.Second
+
 type issueLoopRepository struct {
 	ID      string
 	URL     string
@@ -80,6 +83,12 @@ type issueLoopConnection struct {
 	Nodes      []issueLoopPR
 }
 
+type issueLoopCloser struct {
+	issueLoopPR
+	Type       string              `json:"__typename"`
+	Associated issueLoopConnection `json:"associatedPullRequests"`
+}
+
 type issueLoopStatus struct {
 	Issue struct {
 		Number int
@@ -87,7 +96,7 @@ type issueLoopStatus struct {
 		State  string
 		Linked issueLoopConnection `json:"closedByPullRequestsReferences"`
 		Events struct {
-			Nodes []struct{ Closer issueLoopPR }
+			Nodes []struct{ Closer issueLoopCloser }
 		} `json:"timelineItems"`
 	}
 	BranchPRs issueLoopConnection `json:"pullRequests"`
@@ -101,7 +110,17 @@ query($repo: ID!, $issue: Int!, $branch: String!) {
         number url state
         closedByPullRequestsReferences(first: 10) { totalCount nodes { ...IssueLoopPR } }
         timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) {
-          nodes { ... on ClosedEvent { closer { ...IssueLoopPR } } }
+          nodes {
+            ... on ClosedEvent {
+              closer {
+                __typename
+                ...IssueLoopPR
+                ... on Commit {
+                  associatedPullRequests(first: 10) { totalCount nodes { ...IssueLoopPR } }
+                }
+              }
+            }
+          }
         }
       }
       pullRequests(headRefName: $branch, first: 10) { totalCount nodes { ...IssueLoopPR } }
@@ -159,13 +178,10 @@ func (l *issueLoop) query(ctx context.Context, number int) (issueLoopStatus, err
 func (l *issueLoop) selectPR(status issueLoopStatus) (issueLoopPR, error) {
 	issue := status.Issue
 	if issue.State == "CLOSED" {
-		if len(issue.Events.Nodes) == 1 {
-			pr := issue.Events.Nodes[0].Closer
-			if pr.State == "MERGED" && pr.BaseRepo.ID == l.repo.ID && pr.Number > 0 {
-				return pr, nil
-			}
+		if len(issue.Events.Nodes) != 1 {
+			return issueLoopPR{}, fmt.Errorf("%w in %s", errIssueClosureUnverified, l.repo.path)
 		}
-		return issueLoopPR{}, fmt.Errorf("issue is closed without a verified merged PR in %s", l.repo.path)
+		return l.selectClosingPR(issue.Events.Nodes[0].Closer, issue.Number)
 	}
 	if issue.State != "OPEN" {
 		return issueLoopPR{}, fmt.Errorf("unexpected issue state %q", issue.State)
@@ -194,6 +210,47 @@ func (l *issueLoop) selectPR(status issueLoopStatus) (issueLoopPR, error) {
 		}
 		return issueLoopPR{}, fmt.Errorf("multiple candidate PRs for issue #%d: %s", issue.Number, strings.Join(urls, ", "))
 	}
+}
+
+var errIssueClosureUnverified = errors.New("issue is closed without a verified merged PR")
+
+func (l *issueLoop) selectClosingPR(closer issueLoopCloser, issue int) (issueLoopPR, error) {
+	isMergedHere := func(pr issueLoopPR) bool {
+		return pr.State == "MERGED" && pr.BaseRepo.ID == l.repo.ID && pr.Number > 0
+	}
+	if isMergedHere(closer.issueLoopPR) {
+		return closer.issueLoopPR, nil
+	}
+	if closer.Type == "Commit" {
+		// Association with a commit alone does not establish which PR closed
+		// the Issue. Require the same repository and an explicit closing link.
+		if closer.Associated.TotalCount > len(closer.Associated.Nodes) {
+			return issueLoopPR{}, fmt.Errorf("too many PRs associated with the closing commit for issue #%d", issue)
+		}
+		var candidate issueLoopPR
+		for _, pr := range closer.Associated.Nodes {
+			if !isMergedHere(pr) || !pr.closesIssue(l.repo.ID, issue) {
+				continue
+			}
+			if candidate.Number != 0 && candidate.Number != pr.Number {
+				return issueLoopPR{}, fmt.Errorf("multiple merged PRs associated with the closing commit for issue #%d", issue)
+			}
+			candidate = pr
+		}
+		if candidate.Number != 0 {
+			return candidate, nil
+		}
+	}
+	return issueLoopPR{}, fmt.Errorf("%w in %s", errIssueClosureUnverified, l.repo.path)
+}
+
+func (p issueLoopPR) closesIssue(repoID string, issue int) bool {
+	for _, ref := range p.Closes.Nodes {
+		if ref.Repository.ID == repoID && ref.Number == issue {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *issueLoop) verifyPR(pr issueLoopPR, issue int) error {
@@ -225,26 +282,62 @@ func (l *issueLoop) verifyPR(pr issueLoopPR, issue int) error {
 
 var errIssuePRHandoff = errors.New("issue-to-PR link could not be verified before dispatch")
 
-func (l *issueLoop) verifyHandoff(ctx context.Context, issue, number int, merged bool) error {
+func (l *issueLoop) verifyHandoff(ctx context.Context, issue, number int) error {
 	status, err := l.query(ctx, issue)
 	if err != nil {
 		return err
-	}
-	if merged && status.Issue.State != "CLOSED" {
-		return fmt.Errorf("PR #%d merged but issue #%d is %s; verify the issue before continuing", number, issue, status.Issue.State)
 	}
 	pr, err := l.selectPR(status)
 	if err != nil {
 		return err
 	}
-	wantState := "OPEN"
-	if merged {
-		wantState = "MERGED"
-	}
-	if pr.Number != number || pr.State != wantState {
-		return fmt.Errorf("could not verify %s PR #%d for issue #%d", wantState, number, issue)
+	if pr.Number != number || pr.State != "OPEN" {
+		return fmt.Errorf("could not verify OPEN PR #%d for issue #%d", number, issue)
 	}
 	return nil
+}
+
+func (l *issueLoop) waitForIssueClosure(ctx context.Context, issue, number int) error {
+	waitCtx, cancel := context.WithTimeout(ctx, issueMergeVerificationTimeout)
+	defer cancel()
+	var pending error
+	for {
+		status, err := l.query(waitCtx, issue)
+		if waitCtx.Err() != nil {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		switch status.Issue.State {
+		case "OPEN":
+			pending = fmt.Errorf("PR #%d merged but issue #%d is OPEN", number, issue)
+		case "CLOSED":
+			pr, err := l.selectPR(status)
+			if err == nil {
+				if pr.Number != number {
+					return fmt.Errorf("issue #%d was closed by PR #%d; expected merged PR #%d", issue, pr.Number, number)
+				}
+				return nil
+			}
+			if !errors.Is(err, errIssueClosureUnverified) {
+				return err
+			}
+			pending = fmt.Errorf("PR #%d merged but issue #%d closure could not be verified: %w", number, issue, err)
+		default:
+			return fmt.Errorf("unexpected issue state %q", status.Issue.State)
+		}
+		if err := waitPRPoll(waitCtx, min(l.options.PollInterval, time.Second)); err != nil {
+			break
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if pending == nil {
+		return fmt.Errorf("timed out verifying issue #%d closure after PR #%d merged", issue, number)
+	}
+	return fmt.Errorf("%w after waiting %s; verify the issue before continuing", pending, issueMergeVerificationTimeout)
 }
 
 // resolve runs for just the current batch item. Zero means that no PR work is
@@ -343,14 +436,15 @@ func (l *issueLoop) prepareCheckout(ctx context.Context, agent *managedPRAgents,
 		if err := agent.cloneRepository(ctx, l.repo.URL, "Issue"); err != nil {
 			return err
 		}
-		return l.prepareBranch(ctx, agent.checkout, number)
+		return l.prepareBranch(ctx, agent, number)
 	}
 	dir, err := os.Getwd()
 	if err != nil {
 		return fmt.Errorf("read current working directory: %w", err)
 	}
+	agent.checkout = dir
 	for _, args := range [][]string{{"remote", "get-url", "--all", "origin"}, {"remote", "get-url", "--push", "--all", "origin"}} {
-		data, err := runPRCheckoutCommand(ctx, dir, "git", args...)
+		data, err := agent.runCheckoutCommand(ctx, "git", args...)
 		if err != nil {
 			return fmt.Errorf("issue checkout requires an origin for %s (or use --isolated-checkout): %w", l.repo.selector(), err)
 		}
@@ -358,22 +452,23 @@ func (l *issueLoop) prepareCheckout(ctx context.Context, agent *managedPRAgents,
 			return fmt.Errorf("origin fetch and push URLs in %q must both point to %s; use --isolated-checkout for a dedicated clone", dir, l.repo.selector())
 		}
 	}
-	status, err := runPRCheckoutCommand(ctx, dir, "git", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none")
+	status, err := agent.runCheckoutCommand(ctx, "git", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none")
 	if err != nil {
 		return err
 	}
 	if len(status) != 0 {
 		return fmt.Errorf("issue checkout %q has uncommitted changes; commit or stash them before retrying, or use --isolated-checkout", dir)
 	}
-	// Refresh the origin refs used for branch selection even in a checkout with
-	// a custom fetch refspec. Only remote-tracking refs may be updated by fetch.
-	if _, err := runPRCheckoutCommand(ctx, dir, "git", "fetch", "--prune", "--no-tags", "--no-prune-tags",
-		"--refmap=", "origin", "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+	// Refresh the default branch and Issue branch namespace without using the
+	// caller's configured fetch refspecs or pruning unrelated origin refs.
+	defaultRef := l.repo.Default.Name
+	if _, err := agent.runCheckoutCommand(ctx, "git", "fetch", "--prune", "--no-tags", "--no-prune-tags",
+		"--refmap=", "origin", "+refs/heads/"+defaultRef+":refs/remotes/origin/"+defaultRef,
+		"+refs/heads/tmux-ai/issue-*:refs/remotes/origin/tmux-ai/issue-*"); err != nil {
 		return err
 	}
-	agent.checkout = dir
 	fmt.Fprintf(l.out, "Managed Issue checkout: %s\n", dir)
-	return l.prepareBranch(ctx, dir, number)
+	return l.prepareBranch(ctx, agent, number)
 }
 
 func (r issueLoopRepository) matchesRemote(remote string) bool {
@@ -404,11 +499,11 @@ func (r issueLoopRepository) matchesRemote(remote string) bool {
 		strings.EqualFold(strings.TrimSuffix(strings.Trim(parsed.Path, "/"), ".git"), r.path)
 }
 
-func (l *issueLoop) prepareBranch(ctx context.Context, dir string, number int) error {
+func (l *issueLoop) prepareBranch(ctx context.Context, agent *managedPRAgents, number int) error {
 	branch := issueLoopBranch(number)
 	localBranch := "refs/heads/" + branch
 	remoteBranch := "refs/remotes/origin/" + branch
-	data, err := runPRCheckoutCommand(ctx, dir, "git", "for-each-ref", "--format=%(refname)", localBranch, remoteBranch)
+	data, err := agent.runCheckoutCommand(ctx, "git", "for-each-ref", "--format=%(refname)", localBranch, remoteBranch)
 	if err != nil {
 		return err
 	}
@@ -420,7 +515,7 @@ func (l *issueLoop) prepareBranch(ctx context.Context, dir string, number int) e
 	case hasLocal:
 		args = append(args, branch)
 		if hasRemote {
-			counts, err := runPRCheckoutCommand(ctx, dir, "git", "rev-list", "--left-right", "--count", localBranch+"..."+remoteBranch)
+			counts, err := agent.runCheckoutCommand(ctx, "git", "rev-list", "--left-right", "--count", localBranch+"..."+remoteBranch)
 			if err != nil {
 				return err
 			}
@@ -438,11 +533,11 @@ func (l *issueLoop) prepareBranch(ctx context.Context, dir string, number int) e
 	default:
 		args = append(args, "--no-track", "-c", branch, "refs/remotes/origin/"+l.repo.Default.Name)
 	}
-	if _, err := runPRCheckoutCommand(ctx, dir, "git", args...); err != nil {
+	if _, err := agent.runCheckoutCommand(ctx, "git", args...); err != nil {
 		return err
 	}
 	if fastForward {
-		_, err = runPRCheckoutCommand(ctx, dir, "git", "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", remoteBranch)
+		_, err = agent.runCheckoutCommand(ctx, "git", "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", remoteBranch)
 	}
 	return err
 }

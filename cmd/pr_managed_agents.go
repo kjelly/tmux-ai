@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -21,12 +20,15 @@ type managedPRAgents struct {
 	options  prLoopOptions
 	out      io.Writer
 
-	checkout     string
-	checkedOutPR int
-	session      string
-	panes        map[prPhase]string
-	activePane   string
-	draftCI      *prDraftCI
+	checkout         string
+	ownedCheckout    bool
+	checkoutSequence int
+	isolatedRevision isolatedPRRevision
+	checkedOutPR     int
+	session          string
+	panes            map[prPhase]string
+	activePane       string
+	draftCI          *prDraftCI
 }
 
 var errPRAgentStartup = errors.New("agent startup failed; PR prompt was not sent")
@@ -53,6 +55,12 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 	if readyHandoff {
 		var err error
 		target, head, err = a.prepareReadyHandoff(ctx, number)
+		if err != nil {
+			return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
+		}
+	} else if !resumingDraft && a.options.IsolatedCheckout {
+		var err error
+		target, head, err = a.prepareIsolatedCheckout(ctx, number)
 		if err != nil {
 			return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
 		}
@@ -85,6 +93,11 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 			return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
 		}
 	}
+	if a.options.IsolatedCheckout && !resumingDraft {
+		if err := a.verifyIsolatedCheckout(ctx, target, head); err != nil {
+			return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
+		}
+	}
 	if err := deliver(ctx, pane, prompt); err != nil {
 		return err
 	}
@@ -97,43 +110,84 @@ func (a *managedPRAgents) prepareCheckout(ctx context.Context, number int) error
 	if err != nil {
 		return err
 	}
-	if a.checkout == "" && a.options.IsolatedCheckout {
-		baseURL, ok := strings.CutSuffix(target.URL, "/pull/"+strconv.Itoa(number))
-		if !ok {
-			return fmt.Errorf("cannot determine repository to clone from %q", target.URL)
-		}
-		if err := a.cloneRepository(ctx, baseURL, "PR"); err != nil {
-			return err
-		}
-	}
 	if a.checkout == "" {
 		a.checkout, err = os.Getwd()
 		if err != nil {
 			return fmt.Errorf("read current working directory: %w", err)
 		}
-		fmt.Fprintf(a.out, "Managed PR checkout: %s\n", a.checkout)
+		fmt.Fprintf(a.out, "Using caller PR checkout: %s\n", a.checkout)
 	}
-	branch, err := runPRCheckoutCommand(ctx, a.checkout, "git", "branch", "--show-current")
+	current, err := a.runCheckoutCommand(ctx, "git", "branch", "--show-current")
 	if err != nil {
 		return err
 	}
-	if a.checkedOutPR != number || strings.TrimSpace(string(branch)) != target.HeadRefName {
-		// A new PR may come from a fork whose head branch happens to have
-		// the same name as a branch already in the local checkout.
-		if err := switchPRBranch(ctx, a.checkout, target, a.out); err != nil {
-			return err
-		}
-		a.checkedOutPR = number
-		return a.verifyCurrentCheckoutHead(ctx, target.URL)
+	if strings.TrimSpace(string(current)) == "" {
+		return fmt.Errorf("checkout %q has detached HEAD; select a branch before preparing PR #%d", a.checkout, number)
 	}
-	status, err := runPRCheckoutCommand(ctx, a.checkout, "git", "status", "--porcelain=v1", "--untracked-files=normal")
+	status, err := a.runCheckoutCommand(ctx, "git", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none")
 	if err != nil {
+		return err
+	}
+	branchRef := "refs/heads/" + target.HeadRefName
+	if _, err := a.runCheckoutCommand(ctx, "git", "check-ref-format", branchRef); err != nil {
 		return err
 	}
 	if len(status) != 0 {
-		return fmt.Errorf("managed checkout %q has uncommitted changes", a.checkout)
+		return fmt.Errorf("checkout %q has uncommitted changes; cannot prepare %s", a.checkout, branchRef)
 	}
-	return a.verifyCurrentCheckoutHead(ctx, target.URL)
+	worktree, err := prBranchWorktree(ctx, a.checkout, target.HeadRefName)
+	if err != nil {
+		return err
+	}
+	if worktree != "" {
+		root, err := a.runCheckoutCommand(ctx, "git", "rev-parse", "--show-toplevel")
+		if err != nil {
+			return err
+		}
+		if filepath.Clean(strings.TrimSuffix(string(root), "\n")) != filepath.Clean(worktree) {
+			return fmt.Errorf("%s is checked out in worktree %q", branchRef, worktree)
+		}
+	}
+	head, err := queryPRCheckoutHead(ctx, target.URL)
+	if err != nil {
+		return err
+	}
+	local, err := a.runCheckoutCommand(ctx, "git", "rev-parse", "--verify", "--quiet", branchRef)
+	if err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+			return err
+		}
+		if err := switchPRBranch(ctx, a.checkout, target, a.out); err != nil {
+			return err
+		}
+	} else {
+		localHead := strings.TrimSpace(string(local))
+		if localHead != head {
+			if err := a.checkPRFastForward(ctx, target, localHead, head); err != nil {
+				return err
+			}
+		}
+		if strings.TrimSpace(string(current)) != target.HeadRefName {
+			if _, err := a.runCheckoutCommand(ctx, "git", "switch", "--no-overwrite-ignore", "--", target.HeadRefName); err != nil {
+				return err
+			}
+		}
+		if localHead != head {
+			if err := a.mergePRFastForward(ctx, target, localHead, head); err != nil {
+				return err
+			}
+		}
+	}
+	a.checkedOutPR = number
+	return a.verifyReadyHandoff(ctx, target, head)
+}
+
+func (a *managedPRAgents) runCheckoutCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if a.ownedCheckout {
+		return runOwnedCheckoutCommand(ctx, a.checkout, name, args...)
+	}
+	return runPRCheckoutCommand(ctx, a.checkout, name, args...)
 }
 
 func (a *managedPRAgents) cloneRepository(ctx context.Context, baseURL, kind string) error {
@@ -149,27 +203,10 @@ func (a *managedPRAgents) cloneRepository(ctx context.Context, baseURL, kind str
 	if err != nil {
 		return err
 	}
+	a.ownedCheckout = true
 	fmt.Fprintf(a.out, "Managed %s checkout: %s\n", kind, a.checkout)
-	if _, err := runPRCheckoutCommand(ctx, "", "gh", "repo", "clone", baseURL, a.checkout); err != nil {
+	if _, err := runOwnedCheckoutCommand(ctx, "", "gh", "repo", "clone", baseURL, a.checkout); err != nil {
 		return err
-	}
-	return nil
-}
-
-func (a *managedPRAgents) verifyCurrentCheckoutHead(ctx context.Context, url string) error {
-	if a.options.IsolatedCheckout {
-		return nil
-	}
-	head, err := queryPRCheckoutHead(ctx, url)
-	if err != nil {
-		return err
-	}
-	local, err := runPRCheckoutCommand(ctx, a.checkout, "git", "rev-parse", "HEAD")
-	if err != nil {
-		return err
-	}
-	if local := strings.TrimSpace(string(local)); local != head {
-		return fmt.Errorf("local HEAD %s does not match PR head %q in %q; reconcile the branch before retrying", local, head, a.checkout)
 	}
 	return nil
 }
@@ -208,21 +245,21 @@ func (a *managedPRAgents) prepareReadyHandoff(ctx context.Context, number int) (
 }
 
 func (a *managedPRAgents) cleanPRBranchHead(ctx context.Context, branch string) (string, error) {
-	current, err := runPRCheckoutCommand(ctx, a.checkout, "git", "branch", "--show-current")
+	current, err := a.runCheckoutCommand(ctx, "git", "branch", "--show-current")
 	if err != nil {
 		return "", err
 	}
 	if current := strings.TrimSpace(string(current)); current != branch {
 		return "", fmt.Errorf("managed checkout %q is on branch %q; expected PR branch %q", a.checkout, current, branch)
 	}
-	status, err := runPRCheckoutCommand(ctx, a.checkout, "git", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none")
+	status, err := a.runCheckoutCommand(ctx, "git", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none")
 	if err != nil {
 		return "", err
 	}
 	if len(status) != 0 {
 		return "", fmt.Errorf("managed checkout %q has uncommitted changes", a.checkout)
 	}
-	head, err := runPRCheckoutCommand(ctx, a.checkout, "git", "rev-parse", "HEAD")
+	head, err := a.runCheckoutCommand(ctx, "git", "rev-parse", "HEAD")
 	if err != nil {
 		return "", err
 	}
@@ -230,36 +267,35 @@ func (a *managedPRAgents) cleanPRBranchHead(ctx context.Context, branch string) 
 }
 
 func (a *managedPRAgents) fastForwardReadyCheckout(ctx context.Context, target prCheckoutTarget, local, head string) error {
-	number := strconv.Itoa(target.Number)
-	baseURL, ok := strings.CutSuffix(target.URL, "/pull/"+number)
-	if !ok {
-		return fmt.Errorf("cannot determine repository to fetch from %q", target.URL)
+	if err := a.checkPRFastForward(ctx, target, local, head); err != nil {
+		return err
 	}
-	// The base repository publishes the PR ref even for fork PRs. Fetch it
-	// without updating local branches or their configured tracking refs.
-	ref := "refs/pull/" + number + "/head"
-	credential := "credential." + baseURL + ".helper=!gh auth git-credential"
-	if _, err := runPRCheckoutCommand(ctx, a.checkout, "git", "-c", credential, "fetch",
-		"--no-tags", "--no-prune", "--no-recurse-submodules", "--refmap=", baseURL, ref); err != nil {
-		return fmt.Errorf("fetch PR head: %w", err)
-	}
-	fetched, err := runPRCheckoutCommand(ctx, a.checkout, "git", "rev-parse", "--verify", "FETCH_HEAD")
+	return a.mergePRFastForward(ctx, target, local, head)
+}
+
+func (a *managedPRAgents) checkPRFastForward(ctx context.Context, target prCheckoutTarget, local, head string) error {
+	baseURL, err := prBaseURL(target)
 	if err != nil {
 		return err
 	}
-	if fetched := strings.TrimSpace(string(fetched)); fetched != head {
+	fetched, err := a.fetchPRHead(ctx, baseURL, target.Number)
+	if err != nil {
+		return err
+	}
+	if fetched != head {
 		return fmt.Errorf("PR head changed during checkout synchronization: expected %s, fetched %s", head, fetched)
 	}
-	if _, err := runPRCheckoutCommand(ctx, a.checkout, "git", "merge-base", "--is-ancestor", local, head); err != nil {
+	if _, err := a.runCheckoutCommand(ctx, "git", "merge-base", "--is-ancestor", local, head); err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && exit.ExitCode() == 1 {
-			return fmt.Errorf("local HEAD %s in %q is not an ancestor of PR head %s; reconcile the branch before retrying", local, a.checkout, head)
+			return fmt.Errorf("refs/heads/%s at %s in %q is not an ancestor of PR head %s; reconcile the branch before retrying", target.HeadRefName, local, a.checkout, head)
 		}
 		return fmt.Errorf("check local HEAD ancestry: %w", err)
 	}
-	if err := verifyPRHeadUnchanged(ctx, target.URL, head); err != nil {
-		return err
-	}
+	return verifyPRHeadUnchanged(ctx, target.URL, head)
+}
+
+func (a *managedPRAgents) mergePRFastForward(ctx context.Context, target prCheckoutTarget, local, head string) error {
 	current, err := a.cleanPRBranchHead(ctx, target.HeadRefName)
 	if err != nil {
 		return err
@@ -267,7 +303,7 @@ func (a *managedPRAgents) fastForwardReadyCheckout(ctx context.Context, target p
 	if current != local {
 		return fmt.Errorf("local HEAD in %q changed during checkout synchronization: expected %s, found %s", a.checkout, local, current)
 	}
-	if _, err := runPRCheckoutCommand(ctx, a.checkout, "git", "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", head); err != nil {
+	if _, err := a.runCheckoutCommand(ctx, "git", "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", head); err != nil {
 		return fmt.Errorf("fast-forward managed checkout to PR head %s: %w", head, err)
 	}
 	fmt.Fprintf(a.out, "Fast-forwarded PR branch %q in %q to %s.\n", target.HeadRefName, a.checkout, head)
@@ -319,6 +355,11 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 			return "", err
 		}
 		command = "exec " + shellQuote(path)
+	}
+	if a.ownedCheckout {
+		// A running tmux server can still export Git variables from another
+		// repository. Strip them before starting the shell that runs the agent.
+		command = "exec env -u " + strings.Join(checkoutGitEnvironment, " -u ") + " \"$SHELL\" -c " + shellQuote(command)
 	}
 	paneName := string(phase)
 	kind := "PR"
@@ -432,23 +473,49 @@ func (a *managedPRAgents) finishPR(ctx context.Context) error {
 }
 
 func (a *managedPRAgents) cleanupCheckout(ctx context.Context) {
-	if a.checkout == "" || !a.options.IsolatedCheckout {
+	if a.checkout == "" || !a.ownedCheckout {
 		return
 	}
-	for _, args := range [][]string{
-		{"status", "--porcelain=v1", "--untracked-files=normal"},
-		{"rev-list", "--max-count=1", "HEAD", "--branches", "--not", "--remotes"},
-		{"stash", "list"},
-	} {
-		data, err := runPRCheckoutCommand(ctx, a.checkout, "git", args...)
-		if err != nil || len(data) != 0 {
-			fmt.Fprintf(a.out, "Retained managed checkout at %s (local work is present or could not be ruled out).\n", a.checkout)
-			return
-		}
+	if err := a.checkCheckoutCleanup(ctx); err != nil {
+		fmt.Fprintf(a.out, "Retained managed checkout at %s: %v\n", a.checkout, err)
+		return
 	}
 	if err := os.RemoveAll(a.checkout); err != nil {
 		fmt.Fprintf(a.out, "Could not remove managed checkout at %s: %v\n", a.checkout, err)
 	}
+}
+
+func (a *managedPRAgents) checkCheckoutCleanup(ctx context.Context) error {
+	if err := a.verifyCheckoutOwnership(ctx); err != nil {
+		return err
+	}
+	worktrees, err := a.runCheckoutCommand(ctx, "git", "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return err
+	}
+	count := 0
+	for _, field := range strings.Split(string(worktrees), "\x00") {
+		if strings.HasPrefix(field, "worktree ") {
+			count++
+		}
+	}
+	if count != 1 {
+		return fmt.Errorf("expected a single worktree, found %d", count)
+	}
+	for _, args := range [][]string{
+		{"status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none"},
+		{"rev-list", "--max-count=1", "HEAD", "--branches", "--tags", "--not", "--remotes", "--glob=refs/tmux-ai/pr/*"},
+		{"stash", "list"},
+	} {
+		data, err := a.runCheckoutCommand(ctx, "git", args...)
+		if err != nil {
+			return err
+		}
+		if len(data) != 0 {
+			return errors.New("local work is present")
+		}
+	}
+	return nil
 }
 
 // waitForIdleAgent lets a bot-made Draft hand-back wait for the active agent,

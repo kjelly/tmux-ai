@@ -66,8 +66,8 @@ Draft and Ready PRs receive built-in instructions by default; merged PRs are don
 Set both --draft-command and --ready-command to use your own agent commands.
 Ready PRs labeled merge-queue wait for the merge train without dispatching a command.
 PRs are processed in the given order. A merge or a verified generic close recommendation advances the batch.
-Use --draft-agent and --ready-agent to launch fresh agents in the current PR repository, with a clean working directory.
-Use --isolated-checkout to prepare a dedicated clone for the PR stages.
+Use --draft-agent and --ready-agent to launch agents in a dedicated clone.
+Use --isolated-checkout=false to opt into the current working directory.
 Use --wait-draft-ci to let the runner poll CI after the managed draft agent hands off a verified revision.
 Use --ready-to-merge-label to use the built-in prompts and label a reviewed PR for manual merge.
 Repeat --review-command and --review-agent to add reviewers before the Ready prompt.
@@ -119,6 +119,9 @@ Example:
 			if customDraft != customReady {
 				return fmt.Errorf("--draft-command and --ready-command must be specified together")
 			}
+			if !cmd.Flags().Changed("isolated-checkout") {
+				runOptions.IsolatedCheckout = !issues && runOptions.launchAgents()
+			}
 			runOptions.GenericPrompts = !customDraft
 			if runOptions.GenericPrompts {
 				runOptions.DraftCommand, runOptions.ReadyCommand = genericDraftPRPrompt, genericReadyPRPrompt
@@ -161,9 +164,9 @@ Example:
 launch an agent to implement the issue and create a Draft PR. Run the same
 Draft, Ready and merge flow as pr-loop before starting the next issue.
 The issue agent defaults to --draft-agent.
-Issue implementation and PR stages use the current working directory by default.
+Issue implementation, Draft and Ready use the current working directory by default.
 Issue implementation requires a clean checkout with origin pointing to the target repository.
-Use --isolated-checkout for dedicated clones in both stages.
+Use --isolated-checkout for dedicated clones in all stages.
 Use --dry-run to query GitHub and show the plan without launching agents.`
 	}
 	flags := command.Flags()
@@ -181,7 +184,7 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	flags.StringVar(&options.DraftAgent, "draft-agent", "", "Shell command to launch for draft PRs, e.g. claude")
 	flags.StringVar(&options.ReadyAgent, "ready-agent", "", "Shell command to launch for ready PRs, e.g. codex")
 	flags.BoolVar(&options.WaitDraftCI, "wait-draft-ci", false, "Poll CI after the managed draft agent hands off a verified revision")
-	checkoutHelp := "Use a dedicated clone for managed PR agents"
+	checkoutHelp := "Use a dedicated clone for managed PR agents (enabled by default for launched agents)"
 	if issues {
 		checkoutHelp = "Use dedicated clones for Issue implementation and PR stages"
 	}
@@ -287,9 +290,17 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if err != nil {
 					return fmt.Errorf("prepare generic PR task: %w", err)
 				}
-				defer genericTask.cleanup(out)
+				previous := genericTask
+				defer previous.cleanup(out)
 				genericTask = next
 				deliver = func(ctx context.Context, pane, prompt string) error {
+					if phase == prDraft {
+						finding, err := previous.repairPrompt(ctx, number, out)
+						if err != nil {
+							return err
+						}
+						prompt += finding
+					}
 					return next.send(ctx, ex, pane, prompt, runOptions, out)
 				}
 			}
@@ -305,7 +316,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			if issues != nil {
 				sendPrompt := deliver
 				deliver = func(ctx context.Context, pane, prompt string) error {
-					if err := issues.verifyHandoff(ctx, item, number, false); err != nil {
+					if err := issues.verifyHandoff(ctx, item, number); err != nil {
 						return fmt.Errorf("%w: %w", errIssuePRHandoff, err)
 					}
 					return sendPrompt(ctx, pane, prompt)
@@ -333,7 +344,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			var beforeAccept func(context.Context) error
 			if issues != nil {
 				beforeAccept = func(ctx context.Context) error {
-					return issues.verifyHandoff(ctx, item, number, false)
+					return issues.verifyHandoff(ctx, item, number)
 				}
 			}
 			if err := genericTask.checkCloseRecommendation(ctx, number, phase, runOptions.CloseRecommendationLabel, beforeAccept, out); err != nil {
@@ -360,12 +371,13 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			return "", watch.poll(ctx, phase, pane, time.Now())
 		}
-		query := queryPRPhase
+		queryPhase := boundPRPhaseQuery(func() *genericPRTask { return genericTask }, queryPRPhase)
+		query := queryPhase
 		if issues != nil {
 			query = func(ctx context.Context, repo string, pr int) (prPhase, error) {
-				phase, err := queryPRPhase(ctx, repo, pr)
+				phase, err := queryPhase(ctx, repo, pr)
 				if err == nil && phase == prMerged {
-					err = issues.verifyHandoff(ctx, item, pr, true)
+					err = issues.waitForIssueClosure(ctx, item, pr)
 				}
 				return phase, err
 			}
@@ -375,6 +387,12 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			guard := &prDraftHandBack{number: number, limit: runOptions.MaxAutoDrafts, out: out,
 				query: func(ctx context.Context) (prDraftCause, error) {
 					return queryPRDraftCause(ctx, runOptions.Repo, number)
+				},
+				repair: func(ctx context.Context) (prRepairStatus, error) {
+					return genericTask.confirmRepairHandoff(ctx, number, out)
+				},
+				waitRepair: func(ctx context.Context) error {
+					return waitPRPoll(ctx, genericTask.repairPollDelay(runOptions.PollInterval))
 				}}
 			if managed != nil {
 				guard.waitIdle = managed.waitForIdleAgent
@@ -389,7 +407,10 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			handBack = guard.beforeDraft
 		}
-		if err := runPRLoop(ctx, runOptions, query, send, reviewReady, checkPane, handBack, waitPRPoll, time.Now, out); err != nil {
+		wait := func(ctx context.Context, delay time.Duration) error {
+			return waitPRPoll(ctx, genericTask.repairPollDelay(delay))
+		}
+		if err := runPRLoop(ctx, runOptions, query, send, reviewReady, checkPane, handBack, wait, time.Now, out); err != nil {
 			if issues != nil {
 				return fmt.Errorf("Issue #%d -> PR #%d [%d/%d]: %w", item, number, index+1, len(numbers), err)
 			}
@@ -648,7 +669,7 @@ func readPRWorkflowView(ctx context.Context, repo string, number int) (prWorkflo
 }
 
 // handBack runs before a PR returns from the ready phase to the draft agent. It
-// reports whether it waited, in which case the Draft state is confirmed again.
+// reports whether the Draft state must be confirmed again.
 func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send prCommandSender, reviewReady func(context.Context) error, checkPane func(context.Context, prPhase) (string, error), handBack func(context.Context) (bool, error), wait func(context.Context, time.Duration) error, now func() time.Time, out io.Writer) error {
 	var dispatched, candidate prPhase
 	var phaseStarted time.Time
@@ -704,12 +725,11 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 						o.Observe = false
 					} else {
 						if handBack != nil && !o.DryRun && phase == prDraft && (dispatched == prReady || dispatched == prQueued) {
-							waited, err := handBack(ctx)
+							retry, err := handBack(ctx)
 							if err != nil {
 								return err
 							}
-							if waited {
-								// The PR can change while the ready agent finishes.
+							if retry {
 								fmt.Fprintf(out, "PR %s#%d: confirming Draft again before handing it back.\n", o.Repo, o.Number)
 								candidate, stable, phaseStarted = "", 0, now()
 								continue
@@ -762,7 +782,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 							return nil
 						}
 						if err := send(ctx, phase, text); err != nil {
-							if errors.Is(err, errPRBranchPreparation) || errors.Is(err, errPRAgentStartup) || errors.Is(err, errIssuePRHandoff) || errors.Is(err, errPRReadyReviews) {
+							if errors.Is(err, errPRBranchPreparation) || errors.Is(err, errPRAgentStartup) || errors.Is(err, errIssuePRHandoff) || errors.Is(err, errPRReadyReviews) || errors.Is(err, errPRRepairDelivery) {
 								return err
 							}
 							return fmt.Errorf("PR prompt delivery failed; delivery may be partial, inspect pane before restarting: %w", err)

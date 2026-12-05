@@ -173,15 +173,31 @@ type prDraftHandBack struct {
 	out    io.Writer
 	query  func(context.Context) (prDraftCause, error)
 	// waitIdle reports whether it had to wait for the ready agent.
-	waitIdle func(context.Context) (bool, error)
+	waitIdle   func(context.Context) (bool, error)
+	repair     func(context.Context) (prRepairStatus, error)
+	waitRepair func(context.Context) error
 
 	lastEvent string
 	count     int
 }
 
-// beforeDraft returns true when it waited, so the runner reconfirms the PR
-// state before dispatching the draft command.
+// beforeDraft returns true if the runner should poll again before dispatching.
 func (h *prDraftHandBack) beforeDraft(ctx context.Context) (bool, error) {
+	if h.repair != nil {
+		repair, err := h.repair(ctx)
+		if err != nil {
+			return false, err
+		}
+		switch repair {
+		case prRepairPending:
+			return true, h.waitRepair(ctx)
+		case prRepairConfirmed:
+			if h.waitIdle == nil {
+				return false, nil
+			}
+			return h.waitIdle(ctx)
+		}
+	}
 	cause, err := h.query(ctx)
 	if err != nil {
 		if ctx.Err() != nil {

@@ -18,6 +18,11 @@ import (
 func TestIssueLoopSelectPR(t *testing.T) {
 	const linked = `{"number":40,"url":"https://github.com/owner/repo/pull/40","state":"OPEN","baseRepository":{"id":"repo"},"closingIssuesReferences":{"totalCount":1,"nodes":[{"number":12,"repository":{"id":"repo"}}]}}`
 	const merged = `{"number":40,"state":"MERGED","baseRepository":{"id":"repo"}}`
+	mergedWithLink := strings.Replace(linked, `"state":"OPEN"`, `"state":"MERGED"`, 1)
+	closedByCommit := func(total int, prs string) string {
+		return `{"issue":{"number":12,"state":"CLOSED","timelineItems":{"nodes":[{"closer":{"__typename":"Commit",
+			"associatedPullRequests":{"totalCount":` + strconv.Itoa(total) + `,"nodes":[` + prs + `]}}}]}}}`
+	}
 	loop := issueLoop{repo: issueLoopRepository{ID: "repo", URL: "https://github.com/owner/repo"}, numbers: []int{12, 15}}
 	for _, tt := range []struct {
 		name, data, wantError string
@@ -36,6 +41,11 @@ func TestIssueLoopSelectPR(t *testing.T) {
 		{"closed PR", `{"issue":{"number":12,"state":"OPEN"},"pullRequests":{"totalCount":1,"nodes":[{"number":40,
 			"url":"https://github.com/owner/repo/pull/40","state":"CLOSED","headRepository":{"id":"repo"},"baseRepository":{"id":"repo"}}]}}`, "is CLOSED while issue #12 is open", 0},
 		{"merged issue", `{"issue":{"number":12,"state":"CLOSED","timelineItems":{"nodes":[{"closer":` + merged + `}]}}}`, "", 40},
+		{"closing commit with linked PR", closedByCommit(1, mergedWithLink), "", 40},
+		{"closing commit with unrelated PR", closedByCommit(1, merged), "closed without a verified merged PR", 0},
+		{"closing commit with foreign PR", closedByCommit(1, strings.Replace(mergedWithLink, `"baseRepository":{"id":"repo"}`, `"baseRepository":{"id":"foreign"}`, 1)), "closed without a verified merged PR", 0},
+		{"closing commit with ambiguous PRs", closedByCommit(2, mergedWithLink+","+strings.Replace(mergedWithLink, `"number":40`, `"number":41`, 1)), "multiple merged PRs", 0},
+		{"closing commit with truncated PRs", closedByCommit(11, mergedWithLink), "too many PRs associated", 0},
 		{"manually closed issue", `{"issue":{"number":12,"state":"CLOSED","timelineItems":{"nodes":[{"closer":null}]}}}`, "closed without a verified merged PR", 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -136,7 +146,7 @@ func TestIssueLoopPrepareExistingBranch(t *testing.T) {
 			}
 			checkoutGit(t, dir, "update-ref", "refs/remotes/origin/"+branch, remote)
 			loop := issueLoop{}
-			err := loop.prepareBranch(context.Background(), dir, 12)
+			err := loop.prepareBranch(context.Background(), &managedPRAgents{checkout: dir}, 12)
 			wantBranch, wantHead := branch, local
 			switch mode {
 			case "diverged":
@@ -199,6 +209,8 @@ func testLiveIssueLoop(t *testing.T, mode string) {
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	source := initPRCheckoutRepository(t, filepath.Join(dir, "source"))
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(dir, "git-config"))
+	checkoutGit(t, source, "config", "--global", "url."+source+".insteadOf", "https://github.com/owner/repo")
 	write := func(name, contents string) string {
 		t.Helper()
 		path := filepath.Join(dir, name)
@@ -213,6 +225,7 @@ exec "$ISSUE_TEST_TMUX" -S "$ISSUE_TEST_SOCKET" -f /dev/null "$@"
 	if mode == "success-current" {
 		repo := filepath.Join(dir, "current")
 		checkoutGit(t, dir, "clone", "-q", source, repo)
+		checkoutGit(t, repo, "update-ref", "refs/remotes/origin/unrelated", "HEAD")
 		useManagedPRWorkingDirectory(t, repo)
 		t.Setenv("ISSUE_TEST_GIT", realGit)
 		write("git", `#!/bin/sh
@@ -253,23 +266,35 @@ elif action == ["api", "graphql"]:
     if n == 15:
         (root / "second-issue-queried").touch()
         assert (root / "merge-confirmed").exists(), "queried next issue before first PR merged"
+        assert (root / "first-closure-verified").exists(), "queried next issue before first Issue closure"
         if (root / "second-merge-confirmed").exists():
             issue.update(state="CLOSED", timelineItems=dict(nodes=[dict(closer=pr(41, 15, "MERGED"))]))
         else:
             issue["closedByPullRequestsReferences"] = dict(totalCount=1, nodes=[pr(41, 15)])
     elif read_state() == "merged":
         if mode != "merged-without-closing":
-            issue.update(state="CLOSED", timelineItems=dict(nodes=[dict(closer=pr(40, 12, "MERGED"))]))
+            if not (root / "merge-saw-open-issue").exists():
+                (root / "merge-saw-open-issue").touch()
+            elif not (root / "merge-saw-missing-closer").exists():
+                (root / "merge-saw-missing-closer").touch()
+                issue.update(state="CLOSED", timelineItems=dict(nodes=[]))
+            else:
+                closer = dict(__typename="Commit", associatedPullRequests=dict(totalCount=1, nodes=[pr(40, 12, "MERGED")]))
+                issue.update(state="CLOSED", timelineItems=dict(nodes=[dict(closer=closer)]))
+                (root / "first-closure-verified").touch()
     elif read_state() in ("draft", "ready", "queued"):
         if read_state() != "ready" or mode != "unlink-during-draft":
             issue["closedByPullRequestsReferences"] = dict(totalCount=1, nodes=[pr(40, 12)])
         (root / "draft-observed").touch()
     print(json.dumps(dict(data=dict(node=dict(issue=issue)))))
-elif action == ["pr", "view"]:
+elif action == ["pr", "view"] and args[2] == repo + "/pull/40":
+    head = subprocess.check_output(["git", "-C", root / "source", "rev-parse", "refs/heads/tmux-ai/issue-12"], text=True).strip()
     if args[-1] == "headRefOid":
-        head = subprocess.check_output(["git", "-C", root / "source", "rev-parse", "refs/heads/tmux-ai/issue-12"], text=True).strip()
         print(json.dumps(dict(headRefOid=head)))
-        sys.exit()
+    else:
+        assert args[-1] == "headRefOid,headRefName,headRepository,headRepositoryOwner"
+        print(json.dumps(dict(headRefOid=head, headRefName="tmux-ai/issue-12", headRepository=dict(name="repo"), headRepositoryOwner=dict(login="owner"))))
+elif action == ["pr", "view"]:
     number = int(args[2])
     if number == 41:
         assert (root / "merge-confirmed").exists()
@@ -300,11 +325,18 @@ else:
 import json, os, pathlib, subprocess, sys, time
 root = pathlib.Path(sys.argv[1])
 role = sys.argv[2]
-if os.environ["ISSUE_TEST_MODE"] == "success-current":
-    assert pathlib.Path.cwd() == (root / "current").resolve(), pathlib.Path.cwd()
+mode = os.environ["ISSUE_TEST_MODE"]
+current = (root / "current").resolve()
+if mode == "success-current":
+    assert pathlib.Path.cwd() == current, pathlib.Path.cwd()
+else:
+    assert (root / "cache").resolve() in pathlib.Path.cwd().parents, pathlib.Path.cwd()
 prompt = input("> ")
 branch = subprocess.check_output(["git", "branch", "--show-current"], text=True).strip()
-assert branch == "tmux-ai/issue-12", branch
+if role == "issue" or mode == "success-current":
+    assert branch == "tmux-ai/issue-12", branch
+else:
+    assert branch.startswith("tmux-ai/pr-40-"), branch
 def set_state(state):
     tmp = root / "agent-state"
     tmp.write_text(state)
@@ -318,7 +350,7 @@ if role == "issue":
     subprocess.run(["git", "add", "tracked.txt"], check=True)
     subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                     "-c", "commit.gpgsign=false", "commit", "-qm", "fix issue 12"], check=True)
-    subprocess.run(["git", "push", "-u", "origin", branch], check=True)
+    subprocess.run(["git", "push", "-u", "origin", branch, "HEAD:refs/pull/40/head"], check=True)
     print("working (esc to interrupt)")
     set_state("draft")
     deadline = time.monotonic() + 8
@@ -353,7 +385,7 @@ input("> ")
 	var out bytes.Buffer
 	command.SetOut(&out)
 	err = command.Execute()
-	if mode != "success" && mode != "success-current" {
+	if !strings.HasPrefix(mode, "success") {
 		want := "could not verify OPEN PR #40 for issue #12"
 		if mode == "merged-without-closing" {
 			want = "PR #40 merged but issue #12 is OPEN"
@@ -384,6 +416,12 @@ input("> ")
 	}
 	if head := checkoutGit(t, source, "log", "-1", "--format=%s", "tmux-ai/issue-12"); head != "fix issue 12" {
 		t.Fatalf("issue branch commit = %q", head)
+	}
+	if mode == "success-current" {
+		current := filepath.Join(dir, "current")
+		if got := checkoutGit(t, current, "rev-parse", "refs/remotes/origin/unrelated"); got != checkoutGit(t, source, "rev-parse", "main") {
+			t.Fatalf("unrelated origin ref changed to %q", got)
+		}
 	}
 	command = newIssueLoopCommand()
 	command.SetContext(ctx)

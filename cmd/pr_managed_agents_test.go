@@ -30,17 +30,17 @@ func TestPRLoopManagedDryRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "ready -> test-reviewer: review 333") ||
-		!strings.Contains(out.String(), "Would check out the PR in the current working directory") {
+		!strings.Contains(out.String(), "Would prepare a dedicated clone") {
 		t.Fatalf("unexpected dry-run output: %s", out.String())
 	}
 	out.Reset()
 	command = newPRLoopCommand()
-	command.SetArgs(append(args, "--isolated-checkout"))
+	command.SetArgs(append(args, "--isolated-checkout=false"))
 	command.SetOut(&out)
 	if err := command.Execute(); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "Would prepare a dedicated clone") {
+	if !strings.Contains(out.String(), "Would check out the PR in the current working directory") {
 		t.Fatalf("unexpected isolated dry-run output: %s", out.String())
 	}
 	if _, err := os.Stat(filepath.Join(dir, "cache")); !os.IsNotExist(err) {
@@ -75,45 +75,25 @@ func TestPRLoopManagedStartupRejectsMenu(t *testing.T) {
 	}
 }
 
-func TestPRLoopManagedCheckoutUsesDedicatedCloneWhenRequested(t *testing.T) {
+func TestPRLoopManagedCallerCheckout(t *testing.T) {
 	dir := fakePRGH(t)
 	repo := initPRCheckoutRepository(t, filepath.Join(dir, "repo"))
-	t.Setenv("TMUXAI_TEST_PR_SOURCE", repo)
-	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
-	log := filepath.Join(dir, "checkout-log")
-	t.Setenv("TMUXAI_TEST_CHECKOUT_LOG", log)
-	useManagedPRWorkingDirectory(t, repo)
-
-	agents := managedPRAgents{options: prLoopOptions{Repo: "owner/repo", IsolatedCheckout: true}, out: io.Discard}
-	ctx := context.Background()
-	if err := agents.prepareCheckout(ctx, 333); err != nil {
-		t.Fatal(err)
-	}
-	if checkout, err := os.ReadFile(log); err != nil || string(checkout) != agents.checkout+"\n" || agents.checkout == repo {
-		t.Fatalf("checkout directory = %q, agent checkout = %q, err = %v", checkout, agents.checkout, err)
-	}
-	if branch := checkoutGit(t, repo, "branch", "--show-current"); branch != "main" {
-		t.Fatalf("branch in caller's repo = %q, want main", branch)
-	}
-}
-
-func TestPRLoopManagedCheckoutUsesCurrentDirectoryByDefault(t *testing.T) {
-	dir := fakePRGH(t)
-	repo := initPRCheckoutRepository(t, filepath.Join(dir, "repo"))
-	checkoutGit(t, repo, "update-ref", "refs/remotes/origin/main", "HEAD")
 	useManagedPRWorkingDirectory(t, repo)
 	t.Setenv("TMUXAI_TEST_PR_HEAD", checkoutGit(t, repo, "rev-parse", "HEAD"))
-	log := filepath.Join(dir, "checkout-log")
-	t.Setenv("TMUXAI_TEST_CHECKOUT_LOG", log)
 
-	var out bytes.Buffer
-	agents := managedPRAgents{options: prLoopOptions{Repo: "owner/repo"}, out: &out}
+	agents := managedPRAgents{options: prLoopOptions{Repo: "owner/repo"}, out: io.Discard}
 	ctx := context.Background()
-	if err := agents.prepareCheckout(ctx, 333); err != nil {
-		t.Fatalf("prepare checkout: %v\n%s", err, out.String())
+	worktree := filepath.Join(dir, "other-worktree")
+	checkoutGit(t, repo, "worktree", "add", worktree, "pr-333")
+	if err := agents.prepareCheckout(ctx, 333); err == nil || !strings.Contains(err.Error(), worktree) {
+		t.Fatalf("expected occupied worktree in error, got %v", err)
 	}
-	if data, err := os.ReadFile(log); err != nil || string(data) != repo+"\n" {
-		t.Fatalf("checkout directory = %q, err = %v", data, err)
+	if branch := checkoutGit(t, repo, "branch", "--show-current"); branch != "main" {
+		t.Fatalf("caller branch after refusal = %q, want main", branch)
+	}
+	checkoutGit(t, repo, "worktree", "remove", worktree)
+	if err := agents.prepareCheckout(ctx, 333); err != nil {
+		t.Fatal(err)
 	}
 	agents.cleanupCheckout(ctx)
 	if branch := checkoutGit(t, repo, "branch", "--show-current"); branch != "pr-333" {
@@ -125,7 +105,8 @@ func TestPRLoopManagedCheckoutRejectsUnpublishedHead(t *testing.T) {
 	dir := fakePRGH(t)
 	repo := initPRCheckoutRepository(t, filepath.Join(dir, "repo"))
 	useManagedPRWorkingDirectory(t, repo)
-	t.Setenv("TMUXAI_TEST_CHECKOUT_LOG", filepath.Join(dir, "checkout-log"))
+	checkoutGit(t, repo, "update-ref", "refs/pull/333/head", "pr-333")
+	checkoutGit(t, repo, "config", "url."+repo+".insteadOf", "https://github.com/owner/repo")
 	t.Setenv("TMUXAI_TEST_PR_HEAD", checkoutGit(t, repo, "rev-parse", "pr-333"))
 	checkoutGit(t, repo, "switch", "pr-333")
 	checkoutGit(t, repo, "-c", "user.name=PR loop test", "-c", "user.email=pr-loop@example.invalid",
@@ -133,7 +114,7 @@ func TestPRLoopManagedCheckoutRejectsUnpublishedHead(t *testing.T) {
 
 	agents := managedPRAgents{options: prLoopOptions{Repo: "owner/repo"}, out: io.Discard}
 	err := agents.prepareCheckout(context.Background(), 333)
-	if err == nil || !strings.Contains(err.Error(), "does not match PR head") {
+	if err == nil || !strings.Contains(err.Error(), "is not an ancestor") {
 		t.Fatalf("prepare checkout = %v", err)
 	}
 }
@@ -280,7 +261,7 @@ func TestPRLoopIsolatedCheckoutKeepsUnpublishedCommit(t *testing.T) {
 	checkoutGit(t, dir, "-c", "user.name=PR loop test", "-c", "user.email=pr-loop@example.invalid",
 		"-c", "commit.gpgsign=false", "commit", "-qm", "unpublished", "--allow-empty")
 	var out bytes.Buffer
-	agents := managedPRAgents{options: prLoopOptions{IsolatedCheckout: true}, checkout: dir, out: &out}
+	agents := managedPRAgents{options: prLoopOptions{IsolatedCheckout: true}, checkout: dir, ownedCheckout: true, out: &out}
 	agents.cleanupCheckout(context.Background())
 	if _, err := os.Stat(dir); err != nil || !strings.Contains(out.String(), "Retained managed checkout") {
 		t.Fatalf("unpublished work was not retained: %v, %s", err, out.String())
@@ -291,7 +272,7 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
-	for _, mode := range []string{"native", "generic", "blocked", "recommend-close", "manual-merge"} {
+	for _, mode := range []string{"native", "generic", "blocked", "repair", "recommend-close", "manual-merge"} {
 		t.Run(mode, func(t *testing.T) { testLivePRLoopManagedAgents(t, mode) })
 	}
 }
@@ -301,8 +282,14 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	dir := fakePRGH(t)
 	repo := initPRCheckoutRepository(t, filepath.Join(dir, "repo"))
 	checkoutGit(t, repo, "branch", "pr-334")
+	checkoutGit(t, repo, "update-ref", "refs/pull/333/head", "pr-333")
+	checkoutGit(t, repo, "update-ref", "refs/pull/334/head", "pr-334")
+	t.Setenv("TMUXAI_TEST_PR_SOURCE", repo)
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(dir, "git-config"))
+	checkoutGit(t, repo, "config", "--global", "url."+repo+".insteadOf", "https://github.com/owner/repo")
 	useManagedPRWorkingDirectory(t, repo)
 	t.Setenv("TMUXAI_TEST_PR_HEAD", checkoutGit(t, repo, "rev-parse", "HEAD"))
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(repo, ".git", "index"))
 	state := filepath.Join(dir, "state")
 	logPath := filepath.Join(dir, "commands")
 	cache := filepath.Join(dir, "cache")
@@ -376,6 +363,16 @@ if [ "$1 $2 $3 $4 $5" = 'api --hostname github.com graphql --paginate' ]; then
   printf '{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":"%s","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"commits":{"nodes":[{"commit":{"oid":"%s","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","checkSuite":{"workflowRun":{"workflow":{"name":"CI"}}},"name":"ci-success","status":"%s","conclusion":"%s"}]}}}}]}}}}}' "$head" "$head" "$status" "$conclusion"
   exit 0
 fi
+if [ "$TMUXAI_TEST_PR_LOOP_MODE" = repair ] && [ "$1 $2 $3 $4 $5 $7 $8" = 'api --hostname github.com graphql -f -f url=https://github.com/owner/repo/pull/333' ]; then
+  draft=false
+  case "$(cat "$TMUXAI_TEST_PR_STATE")" in *'"isDraft": true'*) draft=true ;; esac
+  printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMergeQueue":false,"headRefOid":"%s","labels":{"nodes":[]}}}}' "$draft" "$TMUXAI_TEST_PR_HEAD"
+  # GitHub reports the Ready agent's Draft conversion on a later poll.
+  if [ -f "$TMUXAI_TEST_PR_STATE.repair" ]; then
+    mv "$TMUXAI_TEST_PR_STATE.repair" "$TMUXAI_TEST_PR_STATE"
+  fi
+  exit 0
+fi
 if [ "$1 $2 $3 $4 $5 $7 $8" = 'api --hostname github.com graphql -f -f url=https://github.com/owner/repo/pull/333' ]; then
   printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":false,"isInMergeQueue":false,"headRefOid":"%s","labels":{"nodes":[]}}}}' "$TMUXAI_TEST_PR_HEAD"
   exit 0
@@ -396,8 +393,6 @@ if [ "$*" = 'pr view 334 --repo owner/repo --json number,state,isDraft,labels' ]
 fi
 `
 	script := strings.Replace(string(gh), "case \"$*\" in", checksAndMergeTrain+"case \"$*\" in", 1)
-	checkoutLog := filepath.Join(dir, "checkout-log")
-	t.Setenv("TMUXAI_TEST_CHECKOUT_LOG", checkoutLog)
 	if err := os.WriteFile(ghPath, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -407,8 +402,10 @@ flag, role, first, log, repo, mode = sys.argv[1:]
 assert flag == "--dangerously-skip-permissions"
 if role == "draft":
     assert os.environ["TMUXAI_TEST_AGENT_MODE"] == "draft mode"
-assert os.path.samefile(os.getcwd(), repo)
-branch = subprocess.check_output(["git", "branch", "--show-current"], text=True).strip()
+assert not os.path.samefile(os.getcwd(), repo)
+assert "GIT_INDEX_FILE" not in os.environ
+local = subprocess.check_output(["git", "branch", "--show-current"], text=True).strip()
+branch = subprocess.check_output(["git", "config", f"branch.{local}.merge"], text=True).strip().removeprefix("refs/heads/")
 number = int(branch.removeprefix("pr-"))
 path = first if number == 333 else first + "-next"
 def log_line(message):
@@ -462,6 +459,9 @@ while True:
             assert "gh pr ready" in prompt
         else:
             assert prompt.startswith(f"/repair {number} ")
+        if mode == "repair":
+            assert count == 1
+            assert "for repair at HEAD " + os.environ["TMUXAI_TEST_PR_HEAD"] + " with this finding: invalid probabilities stop the collector." in prompt
         if count == 2:
             assert '"CI / ci-success" (FAILURE)' in prompt
         if count == 3:
@@ -470,7 +470,7 @@ while True:
             assert "CI checks passed at HEAD " + "d" * 40 in prompt
             assert "all repository Ready requirements" in prompt
         log_line(f"/repair {number} turn {count}")
-        if count < 4:
+        if count < 4 and mode != "repair":
             handoff = pathlib.Path(json.loads(prompt.split("atomically write ", 1)[1].split(" as ", 1)[0]))
             tmp_handoff = handoff.with_suffix(".tmp")
             tmp_handoff.write_text(json.dumps({
@@ -493,6 +493,22 @@ while True:
                     "reason": "PR has a merge conflict",
                 }))
                 os.replace(tmp, blocker)
+                continue
+            if mode == "repair" and number == 333 and count == 1:
+                report = pathlib.Path(json.loads(prompt.split("first atomically write ", 1)[1].split(" as ", 1)[0]))
+                assert report.name == "repair.json"
+                tmp = report.with_suffix(".tmp")
+                tmp.write_text(json.dumps({
+                    "pr": number,
+                    "head_sha": os.environ["TMUXAI_TEST_PR_HEAD"],
+                    "reason": "invalid probabilities stop the collector",
+                }))
+                os.replace(tmp, report)
+                # Publish the Draft conversion that GitHub reports later.
+                with open(path + ".repair.tmp", "w") as out:
+                    json.dump({"number": number, "state": "OPEN", "isDraft": True, "labels": []}, out)
+                os.replace(path + ".repair.tmp", path + ".repair")
+                log_line(f"repair {number}")
                 continue
         else:
             assert prompt == f"$review {number}"
@@ -576,6 +592,20 @@ while True:
 		}
 		return
 	}
+	if mode == "repair" {
+		want := []string{"ready:start:pr-333", "ready:repair 333", "draft:start:pr-333", "draft:/repair 333 turn 1",
+			"ready:$review 333", "ready:start:pr-334", "ready:$review 334"}
+		if got := strings.Split(strings.TrimSpace(string(data)), "\n"); !reflect.DeepEqual(got, want) {
+			t.Fatalf("repair handoff lifecycle = %v, want %v\n%s", got, want, out.String())
+		}
+		for _, want := range []string{"waiting for GitHub to report Draft", "to Draft for repair: invalid probabilities stop the collector",
+			"[2/2] PR #334", "PR #334 is in the merge train"} {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("repair handoff output is missing %q:\n%s", want, out.String())
+			}
+		}
+		return
+	}
 	want := []string{"ready:start:pr-333", "ready:$review 333", "draft:start:pr-333", "draft:/repair 333 turn 1",
 		"draft:/repair 333 turn 2", "draft:/repair 333 turn 3", "draft:/repair 333 turn 4",
 		"ready:$review 333", "ready:start:pr-334", "ready:$review 334"}
@@ -588,13 +618,10 @@ while True:
 	if count, err := os.ReadFile(state + ".ci-count"); err != nil || string(count) != "5" {
 		t.Fatalf("CI polls = %q, err = %v", count, err)
 	}
-	if data, err := os.ReadFile(checkoutLog); err != nil || string(data) != strings.Repeat(repo+"\n", 2) {
-		t.Fatalf("batch checkout directories = %q, err = %v", data, err)
+	if entries, err := os.ReadDir(filepath.Join(cache, "tmux-ai")); err != nil || len(entries) != 0 {
+		t.Fatalf("successful batch left managed clones: %v, %v\n%s", entries, err, out.String())
 	}
-	if _, err := os.Stat(filepath.Join(cache, "tmux-ai")); !os.IsNotExist(err) {
-		t.Fatalf("batch accessed the managed clone cache: %v\n%s", err, out.String())
-	}
-	if branch := checkoutGit(t, repo, "branch", "--show-current"); branch != "pr-334" {
-		t.Fatalf("branch after batch = %q, want pr-334", branch)
+	if branch := checkoutGit(t, repo, "branch", "--show-current"); branch != "main" {
+		t.Fatalf("caller branch after batch = %q, want main", branch)
 	}
 }
