@@ -15,6 +15,7 @@
   - [repl](#repl--互動式對話)
   - [popup](#popup--tmux-快捷鍵彈出視窗)
   - [list](#list--查看目前-tmux-狀態)
+  - [sessions](#sessions--查看-loop-session-清理候選)
   - [alias](#alias--pane-別名管理)
   - [watch](#watch--監控-pane-觸發動作)
   - [relay](#relay--將-pane-輸出轉送給-agent)
@@ -318,6 +319,20 @@ Session: github
 - `*` — 目前 active 的 pane
 - `[active]` — 目前 active 的 window
 - `[busy]` / `[idle]` — pane 是否在執行程式
+
+---
+
+### `sessions` — 查看 loop session 清理候選
+
+```bash
+tmux-ai sessions
+```
+
+列出 `pr-loop`、`issue-loop` 和補充 reviewer 建立的 session。符合命名格式的舊 session 也會列出。
+`CANDIDATE` 排在最前面，表示所有 pane 的程序都已退出、無 client 連線，且 session 名稱裡的
+runner PID 已不存在。有活 pane、仍有 client、PID 仍存在或無法確認狀態時，會標示 `KEEP` 並顯示原因。
+
+這個指令只讀取當下狀態。關閉前請重新查看清單，再用 `tmux choose-tree -s` 選取要清理的 session。
 
 ---
 
