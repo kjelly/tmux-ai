@@ -267,8 +267,12 @@ func (l *issueLoop) resolve(ctx context.Context, number int) (int, error) {
 		return pr.Number, nil
 	}
 	if l.options.DryRun {
-		fmt.Fprintf(l.out, "Would implement issue #%d with %s, create a Draft PR from %s and run the PR loop.\n",
-			number, l.agent, issueLoopBranch(number))
+		checkout := "the current working directory"
+		if l.options.IsolatedCheckout {
+			checkout = "a dedicated clone"
+		}
+		fmt.Fprintf(l.out, "Would implement issue #%d with %s in %s, create a Draft PR from %s and run the PR loop.\n",
+			number, l.agent, checkout, issueLoopBranch(number))
 		return 0, nil
 	}
 	pr, err = l.implement(ctx, number, status.Issue.URL)
@@ -287,11 +291,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string) 
 	agent := &managedPRAgents{executor: ex, options: l.options, out: l.out}
 	agent.options.DraftAgent = l.agent
 	agent.options.GenericPrompts = true
-	agent.options.IsolatedCheckout = true
-	if err := agent.cloneRepository(ctx, l.repo.URL, "Issue"); err != nil {
-		return issueLoopPR{}, err
-	}
-	if err := l.prepareBranch(ctx, agent.checkout, number); err != nil {
+	if err := l.prepareCheckout(ctx, agent, number); err != nil {
 		return issueLoopPR{}, err
 	}
 
@@ -338,18 +338,112 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string) 
 	return pr, nil
 }
 
-func (l *issueLoop) prepareBranch(ctx context.Context, dir string, number int) error {
-	branch := issueLoopBranch(number)
-	remoteBranch := "refs/remotes/origin/" + branch
-	refs, err := runPRCheckoutCommand(ctx, dir, "git", "for-each-ref", "--format=%(refname)", remoteBranch)
+func (l *issueLoop) prepareCheckout(ctx context.Context, agent *managedPRAgents, number int) error {
+	if agent.options.IsolatedCheckout {
+		if err := agent.cloneRepository(ctx, l.repo.URL, "Issue"); err != nil {
+			return err
+		}
+		return l.prepareBranch(ctx, agent.checkout, number)
+	}
+	dir, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("read current working directory: %w", err)
+	}
+	for _, args := range [][]string{{"remote", "get-url", "--all", "origin"}, {"remote", "get-url", "--push", "--all", "origin"}} {
+		data, err := runPRCheckoutCommand(ctx, dir, "git", args...)
+		if err != nil {
+			return fmt.Errorf("issue checkout requires an origin for %s (or use --isolated-checkout): %w", l.repo.selector(), err)
+		}
+		if !l.repo.matchesRemote(strings.TrimSuffix(string(data), "\n")) {
+			return fmt.Errorf("origin fetch and push URLs in %q must both point to %s; use --isolated-checkout for a dedicated clone", dir, l.repo.selector())
+		}
+	}
+	status, err := runPRCheckoutCommand(ctx, dir, "git", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none")
 	if err != nil {
 		return err
 	}
-	args := []string{"switch", "--no-track", "-c", branch, "refs/remotes/origin/" + l.repo.Default.Name}
-	if slices.Contains(strings.Fields(string(refs)), remoteBranch) {
-		args = []string{"switch", "--track", "-c", branch, remoteBranch}
+	if len(status) != 0 {
+		return fmt.Errorf("issue checkout %q has uncommitted changes; commit or stash them before retrying, or use --isolated-checkout", dir)
 	}
-	_, err = runPRCheckoutCommand(ctx, dir, "git", args...)
+	// Refresh the origin refs used for branch selection even in a checkout with
+	// a custom fetch refspec. Only remote-tracking refs may be updated by fetch.
+	if _, err := runPRCheckoutCommand(ctx, dir, "git", "fetch", "--prune", "--no-tags", "--no-prune-tags",
+		"--refmap=", "origin", "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+		return err
+	}
+	agent.checkout = dir
+	fmt.Fprintf(l.out, "Managed Issue checkout: %s\n", dir)
+	return l.prepareBranch(ctx, dir, number)
+}
+
+func (r issueLoopRepository) matchesRemote(remote string) bool {
+	if strings.ContainsAny(remote, "\r\n") {
+		return false
+	}
+	if !strings.Contains(remote, "://") {
+		host, path, ok := strings.Cut(remote, ":")
+		if !ok {
+			return false
+		}
+		// Git's scp-style SSH syntax accepts an optional user before the host.
+		return r.matchesRemote("ssh://" + host + "/" + path)
+	}
+	parsed, err := url.Parse(remote)
+	if err != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return false
+	}
+	host := parsed.Host
+	switch parsed.Scheme {
+	case "ssh":
+		host = parsed.Hostname()
+	case "https", "http":
+	default:
+		return false
+	}
+	return strings.EqualFold(host, r.host) &&
+		strings.EqualFold(strings.TrimSuffix(strings.Trim(parsed.Path, "/"), ".git"), r.path)
+}
+
+func (l *issueLoop) prepareBranch(ctx context.Context, dir string, number int) error {
+	branch := issueLoopBranch(number)
+	localBranch := "refs/heads/" + branch
+	remoteBranch := "refs/remotes/origin/" + branch
+	data, err := runPRCheckoutCommand(ctx, dir, "git", "for-each-ref", "--format=%(refname)", localBranch, remoteBranch)
+	if err != nil {
+		return err
+	}
+	refs := strings.Fields(string(data))
+	hasLocal, hasRemote := slices.Contains(refs, localBranch), slices.Contains(refs, remoteBranch)
+	args := []string{"switch", "--no-guess", "--no-overwrite-ignore"}
+	fastForward := false
+	switch {
+	case hasLocal:
+		args = append(args, branch)
+		if hasRemote {
+			counts, err := runPRCheckoutCommand(ctx, dir, "git", "rev-list", "--left-right", "--count", localBranch+"..."+remoteBranch)
+			if err != nil {
+				return err
+			}
+			ahead, behind, ok := strings.Cut(strings.TrimSpace(string(counts)), "\t")
+			if !ok {
+				return fmt.Errorf("could not compare issue branch %q with origin", branch)
+			}
+			if ahead != "0" && behind != "0" {
+				return fmt.Errorf("issue branch %q has diverged from origin; reconcile it before retrying", branch)
+			}
+			fastForward = behind != "0"
+		}
+	case hasRemote:
+		args = append(args, "--track", "-c", branch, remoteBranch)
+	default:
+		args = append(args, "--no-track", "-c", branch, "refs/remotes/origin/"+l.repo.Default.Name)
+	}
+	if _, err := runPRCheckoutCommand(ctx, dir, "git", args...); err != nil {
+		return err
+	}
+	if fastForward {
+		_, err = runPRCheckoutCommand(ctx, dir, "git", "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", remoteBranch)
+	}
 	return err
 }
 
