@@ -117,7 +117,7 @@ func exercisePRLoopHandBack(t *testing.T, o prLoopOptions, observations []prObse
 			sent = append(sent, string(phase)+":"+text)
 			return sendErr
 		},
-		nil, nil, handBack,
+		nil, nil, handBack, nil,
 		func(_ context.Context, delay time.Duration) error { now = now.Add(delay); return nil },
 		func() time.Time { return now }, &out)
 	return sent, out.String(), err
@@ -197,6 +197,16 @@ func TestPRLoopQueryFailuresNeverDispatchStaleState(t *testing.T) {
 	sent, _, err = exercisePRLoop(t, o, []prObservation{{err: errors.New("closed without merge")}}, nil)
 	if len(sent) != 0 || err == nil || err.Error() != "closed without merge" {
 		t.Fatalf("terminal response should fail immediately: sent=%v, err=%v", sent, err)
+	}
+}
+
+func TestQueryPRPhaseReportsGHStderr(t *testing.T) {
+	fakePRGH(t)
+	t.Setenv("TMUXAI_TEST_GH_ARGS", "unexpected")
+	_, err := queryPRPhase(context.Background(), "owner/repo", 333)
+	var queryErr *prQueryError
+	if !errors.As(err, &queryErr) || !strings.Contains(err.Error(), "unexpected gh arguments") {
+		t.Fatalf("expected a retryable query error with gh stderr, got %v", err)
 	}
 }
 
@@ -396,7 +406,7 @@ func TestPRLoopCancellation(t *testing.T) {
 	}
 	err := runPRLoop(ctx, testPRLoopOptions(),
 		func(context.Context, string, int) (prPhase, error) { t.Fatal("queried after cancel"); return "", nil },
-		nil, nil, nil, nil, nil, time.Now, &bytes.Buffer{})
+		nil, nil, nil, nil, nil, nil, time.Now, &bytes.Buffer{})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("loop did not cancel: %v", err)
 	}

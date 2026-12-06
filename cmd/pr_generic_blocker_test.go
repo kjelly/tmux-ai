@@ -84,7 +84,7 @@ fi
 					}
 					return "", task.checkReadyBlocker(ctx, options.Number, phase, &out)
 				},
-				nil, func(context.Context, time.Duration) error { return nil }, time.Now, &out)
+				nil, nil, func(context.Context, time.Duration) error { return nil }, time.Now, &out)
 			if tc.wantError {
 				wantQueries := 1
 				if tc.replacement {
@@ -273,7 +273,7 @@ fi
 				func(ctx context.Context, phase prPhase) (string, error) {
 					return "", task.checkReadyBlocker(ctx, 333, phase, &out)
 				},
-				guard.beforeDraft, func(context.Context, time.Duration) error { return nil }, time.Now, &out)
+				guard.beforeDraft, nil, func(context.Context, time.Duration) error { return nil }, time.Now, &out)
 			if tc.wantError != "" {
 				if err == nil || err.Error() != tc.wantError {
 					t.Fatalf("err = %v, want %q\n%s", err, tc.wantError, &out)
@@ -408,7 +408,7 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":true,"isInMer
 		started := time.Now()
 		err := runPRLoop(context.Background(), options, boundPRPhaseQuery(func() *genericPRTask { return task }, slow),
 			func(context.Context, prPhase, string) error { t.Fatal("no command may be sent"); return nil },
-			nil, nil, nil, func(context.Context, time.Duration) error { return nil }, time.Now, &out)
+			nil, nil, nil, nil, func(context.Context, time.Duration) error { return nil }, time.Now, &out)
 		if elapsed := time.Since(started); elapsed > time.Second {
 			t.Fatalf("phase poll ran for %s past the 100ms deadline", elapsed)
 		}

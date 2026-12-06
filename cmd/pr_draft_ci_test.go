@@ -1,11 +1,14 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -99,13 +102,77 @@ func TestPRLoopCountsDraftCIContinuation(t *testing.T) {
 					}
 					return "", nil
 				},
-				nil, func(context.Context, time.Duration) error { return nil }, time.Now, io.Discard)
+				nil, nil, func(context.Context, time.Duration) error { return nil }, time.Now, io.Discard)
 			if maxActions == 1 {
 				if len(sent) != 1 || err == nil || !strings.Contains(err.Error(), "--max-actions=1") {
 					t.Fatalf("sent %q, err = %v", sent, err)
 				}
 			} else if err != nil || len(sent) != 3 || sent[1] != "/pr-ready 333 CI passed" {
 				t.Fatalf("sent %q, err = %v", sent, err)
+			}
+		})
+	}
+}
+
+func TestPRLoopKeepsDraftCIHandoffDuringPhaseQueryFailures(t *testing.T) {
+	queryFailure := prObservation{err: &prQueryError{errors.New("GitHub temporarily unavailable")}}
+	for _, tc := range []struct {
+		name       string
+		recovery   []prObservation
+		wantResume bool
+		wantError  string
+	}{
+		{"draft recovery", phaseObservations(prDraft, prMerged), true, ""},
+		{"merged during outage", phaseObservations(prMerged), false, ""},
+		{"terminal response", []prObservation{{err: errors.New("closed without being merged")}}, false, "closed without being merged"},
+		{"phase deadline", nil, false, "stayed in draft"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := testPRLoopOptions()
+			o.StablePolls = 1
+			o.PhaseTimeout = 4 * o.PollInterval
+			if len(tc.recovery) != 0 {
+				o.PhaseTimeout += 2 * o.PollInterval
+			}
+			observations := append([]prObservation{{phase: prDraft}, queryFailure, queryFailure, queryFailure}, tc.recovery...)
+			now := time.Unix(100, 0)
+			var out bytes.Buffer
+			var sent []string
+			handedOff := false
+			err := runPRLoop(context.Background(), o,
+				func(context.Context, string, int) (prPhase, error) {
+					if len(observations) == 0 {
+						t.Fatal("queried past the expected observations")
+					}
+					observation := observations[0]
+					observations = observations[1:]
+					return observation.phase, observation.err
+				},
+				func(_ context.Context, _ prPhase, text string) error {
+					sent = append(sent, text)
+					return nil
+				}, nil,
+				func(context.Context, prPhase) (string, error) {
+					if !handedOff {
+						handedOff = true
+						return "", nil
+					}
+					if len(observations) != 1 || observations[0].phase != prMerged {
+						t.Fatal("polled CI without a fresh Draft observation")
+					}
+					return "CI did not pass", nil
+				}, nil, func() bool { return handedOff },
+				func(_ context.Context, delay time.Duration) error { now = now.Add(delay); return nil },
+				func() time.Time { return now }, &out)
+			wantSent := []string{"/pr-ready 333"}
+			if tc.wantResume {
+				wantSent = append(wantSent, "/pr-ready 333 CI did not pass")
+			}
+			if !reflect.DeepEqual(sent, wantSent) || strings.Count(out.String(), "retrying while waiting for Draft CI") != 3 {
+				t.Fatalf("sent %q, output %q", sent, &out)
+			}
+			if tc.wantError == "" && err != nil || tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
+				t.Fatalf("error = %v, want %q", err, tc.wantError)
 			}
 		})
 	}

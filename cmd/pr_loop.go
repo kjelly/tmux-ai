@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"os/signal"
 	"regexp"
 	"strconv"
@@ -407,7 +406,10 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		wait := func(ctx context.Context, delay time.Duration) error {
 			return waitPRPoll(ctx, genericTask.repairPollDelay(delay))
 		}
-		if err := runPRLoop(ctx, runOptions, query, send, reviewReady, checkPane, handBack, wait, time.Now, out); err != nil {
+		waitingForDraftCI := func() bool {
+			return managed != nil && managed.draftCI != nil && managed.draftCI.handoff != nil
+		}
+		if err := runPRLoop(ctx, runOptions, query, send, reviewReady, checkPane, handBack, waitingForDraftCI, wait, time.Now, out); err != nil {
 			if issues != nil {
 				return fmt.Errorf("Issue #%d -> PR #%d [%d/%d]: %w", item, number, index+1, len(numbers), err)
 			}
@@ -615,12 +617,9 @@ func queryPRPhase(ctx context.Context, repo string, number int) (prPhase, error)
 		args = append(args, "--repo", repo)
 	}
 	args = append(args, "--json", "number,state,isDraft,labels")
-	command := exec.CommandContext(ctx, "gh", args...)
-	// gh must never open a browser or prompt for credentials inside the runner.
-	command.Env = append(os.Environ(), "GH_PROMPT_DISABLED=1")
-	data, err := command.Output()
+	data, err := runPRCheckoutCommand(ctx, "", "gh", args...)
 	if err != nil {
-		return "", &prQueryError{fmt.Errorf("gh pr view failed (check gh authentication and repository access): %w", err)}
+		return "", &prQueryError{err}
 	}
 	return parsePRPhase(data, number)
 }
@@ -667,7 +666,7 @@ func readPRWorkflowView(ctx context.Context, repo string, number int) (prWorkflo
 
 // handBack runs before a PR returns from the ready phase to the draft agent. It
 // reports whether the Draft state must be confirmed again.
-func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send prCommandSender, reviewReady func(context.Context) error, checkPane func(context.Context, prPhase) (string, error), handBack func(context.Context) (bool, error), wait func(context.Context, time.Duration) error, now func() time.Time, out io.Writer) error {
+func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send prCommandSender, reviewReady func(context.Context) error, checkPane func(context.Context, prPhase) (string, error), handBack func(context.Context) (bool, error), waitingForDraftCI func() bool, wait func(context.Context, time.Duration) error, now func() time.Time, out io.Writer) error {
 	var dispatched, candidate prPhase
 	var phaseStarted time.Time
 	stable, actions, queryErrors := 0, 0, 0
@@ -675,7 +674,17 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		phase, err := query(ctx, o.Repo, o.Number)
+		keepCIHandoff := dispatched == prDraft && waitingForDraftCI != nil && waitingForDraftCI()
+		queryCtx, cancelQuery := ctx, func() {}
+		if keepCIHandoff && o.PhaseTimeout > 0 {
+			remaining := o.PhaseTimeout - now().Sub(phaseStarted)
+			if remaining <= 0 {
+				return fmt.Errorf("PR #%d stayed in %s for %s; no command resent", o.Number, dispatched, o.PhaseTimeout)
+			}
+			queryCtx, cancelQuery = context.WithTimeout(ctx, remaining)
+		}
+		phase, err := query(queryCtx, o.Repo, o.Number)
+		cancelQuery()
 		var inspect prPhase
 		if err != nil {
 			if ctx.Err() != nil {
@@ -687,10 +696,13 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 			}
 			queryErrors++
 			candidate, stable = "", 0
-			if queryErrors >= 3 {
+			if keepCIHandoff {
+				fmt.Fprintf(out, "PR #%d: PR query failed (%d consecutive); retrying while waiting for Draft CI: %v\n", o.Number, queryErrors, err)
+			} else if queryErrors >= 3 {
 				return fmt.Errorf("PR query failed 3 consecutive times; no command resent: %w", err)
+			} else {
+				fmt.Fprintf(out, "PR query failed (%d/3): %v\n", queryErrors, err)
 			}
-			fmt.Fprintf(out, "PR query failed (%d/3): %v\n", queryErrors, err)
 		} else {
 			queryErrors = 0
 			switch phase {
