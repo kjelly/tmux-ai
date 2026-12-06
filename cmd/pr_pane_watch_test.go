@@ -91,7 +91,7 @@ func TestPRPaneWatchFollowsStablePhase(t *testing.T) {
 				watched = append(watched, phase)
 				return "", nil
 			},
-			nil, func(context.Context, time.Duration) error { return nil }, time.Now, io.Discard)
+			nil, nil, func(context.Context, time.Duration) error { return nil }, time.Now, io.Discard)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -131,7 +131,7 @@ func TestPRLoopAgentExitVersusMergeTrain(t *testing.T) {
 			func(ctx context.Context, phase prPhase) (string, error) {
 				return "", watch.poll(ctx, phase, "%1", time.Now())
 			},
-			nil, func(context.Context, time.Duration) error { return nil }, time.Now, io.Discard)
+			nil, nil, func(context.Context, time.Duration) error { return nil }, time.Now, io.Discard)
 		if enqueued && err != nil || !enqueued && (err == nil || !strings.Contains(err.Error(), "agent exited")) {
 			t.Fatalf("enqueued=%v: unexpected result %v", enqueued, err)
 		}

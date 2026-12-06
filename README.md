@@ -1169,6 +1169,8 @@ runner 會把同一 head 上重複出現的 check 名稱視為尚未完成。交
 CI 通過後，runner 會喚回 draft agent 重核專案的送審條件並視情況轉 Ready。
 CI 失敗或 head/base 變動時，runner 會把原因交回 draft agent。缺少或尚未完成的
 checks 會繼續等待，受 `--phase-timeout` 限制。每次喚回都計入 `--max-actions`。
+等待已交接的 CI 時，若 `gh pr view` 執行失敗，runner 會保留交接並在階段時限內
+重試。GitHub 再次確認 PR 仍為 Draft 後，才會繼續查 CI 和派工。
 需要轉 Ready 才會開始的 checks 須依專案規則處理。`--wait-draft-ci` 適用於
 `--draft-agent` / `--ready-agent` 啟動模式。
 
