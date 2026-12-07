@@ -1217,7 +1217,8 @@ func tmuxSubmitRejected(err error) bool {
 	var startErr *os.PathError
 	var exitErr *exec.ExitError
 	// A signaled client might already have delivered Enter to the tmux server.
-	return errors.As(err, &lookupErr) || errors.As(err, &startErr) && startErr.Op == "fork/exec" ||
+	return errors.Is(err, tmux.ErrClientNotStarted) || errors.As(err, &lookupErr) ||
+		errors.As(err, &startErr) && startErr.Op == "fork/exec" ||
 		errors.As(err, &exitErr) && exitErr.ExitCode() > 0
 }
 

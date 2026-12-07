@@ -1,9 +1,11 @@
 package tmux
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -24,6 +26,10 @@ type PaneInfo struct {
 	PaneActive   bool
 	WindowActive bool
 }
+
+// ErrClientNotStarted marks a tmux command whose client process never ran, so
+// the tmux server cannot have received it.
+var ErrClientNotStarted = errors.New("tmux client did not start")
 
 type executorImpl struct {
 	options Options
@@ -74,11 +80,16 @@ func (e *executorImpl) exec(args ...string) (string, error) {
 		return e.command(args...)
 	}
 	cmd := exec.Command("tmux", args...)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("tmux %s: %w, output: %s", strings.Join(args, " "), err, string(out))
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("tmux %s: %w: %w", strings.Join(args, " "), ErrClientNotStarted, err)
 	}
-	return string(out), nil
+	if err := cmd.Wait(); err != nil {
+		return "", fmt.Errorf("tmux %s: %w, output: %s", strings.Join(args, " "), err, out.String())
+	}
+	return out.String(), nil
 }
 
 func (e *executorImpl) Exec(args ...string) (string, error) {

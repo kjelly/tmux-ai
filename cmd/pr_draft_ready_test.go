@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -211,7 +212,7 @@ esac
 		}
 		t.Cleanup(func() { next.cleanup(io.Discard) })
 		rejected := exec.Command("sh", "-c", "exit 1").Run()
-		for _, failAt := range []string{"query", "paste", "enter", "lookup", "start"} {
+		for _, failAt := range []string{"query", "paste", "enter", "lookup", "start", "unstarted"} {
 			t.Setenv("TMUXAI_GATE_QUERY_FAIL", fmt.Sprint(failAt == "query"))
 			var sender tmux.Executor = ex
 			if failAt == "paste" {
@@ -224,6 +225,8 @@ esac
 						return "", true, &exec.Error{Name: "tmux", Err: exec.ErrNotFound}
 					case "start":
 						return "", true, &os.PathError{Op: "fork/exec", Path: "/usr/bin/tmux", Err: os.ErrPermission}
+					case "unstarted":
+						return "", true, fmt.Errorf("tmux send-keys: %w: %w", tmux.ErrClientNotStarted, syscall.EMFILE)
 					}
 					return "", true, rejected
 				}
