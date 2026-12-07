@@ -100,7 +100,13 @@ case "$1 $2" in
     fi
     draft_transitions=null
     if [ "$TMUXAI_GATE_MISSING_DRAFT_HISTORY" != true ]; then
-      draft_transitions=$(printf '{"nodes":[{"id":"%s"}]}' "$draft_event")
+      if [ "$TMUXAI_GATE_MISSING_DRAFT_ID" = true ]; then
+        draft_transitions='{"nodes":[{}]}'
+      elif [ -z "$draft_event" ]; then
+        draft_transitions='{"nodes":[]}'
+      else
+        draft_transitions=$(printf '{"nodes":[{"id":"%s"}]}' "$draft_event")
+      fi
     fi
     printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"mergeQueueEntry":{"id":"%s"},"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"draftTransitions":%s,"timelineItems":%s}}}' "$TMUXAI_GATE_STATE" "$draft" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_QUEUE_ENTRY" "$head" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_LABELS" "$draft_transitions" "$timeline";;
   "pr checks")
@@ -159,6 +165,7 @@ esac
 		t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "false")
 		t.Setenv("TMUXAI_GATE_MISSING_TIMELINE", "false")
 		t.Setenv("TMUXAI_GATE_MISSING_DRAFT_HISTORY", "false")
+		t.Setenv("TMUXAI_GATE_MISSING_DRAFT_ID", "false")
 		t.Setenv("TMUXAI_GATE_PREVIOUS_EVENT", "")
 		t.Setenv("TMUXAI_GATE_PREVIOUS_TIMELINE_NODES", "")
 		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", "")
@@ -447,6 +454,30 @@ esac
 		}
 	})
 	const advanced = "cccccccccccccccccccccccccccccccccccccccc"
+	t.Run("a Draft transition node without an ID cannot authorize a merge", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_MISSING_DRAFT_ID", "true")
+		var queryErr *prQueryError
+		if phase, err := gate.poll(ctx, false); phase == prMerged || !errors.As(err, &queryErr) {
+			t.Fatalf("unidentified Draft transition: %s, %v", phase, err)
+		}
+	})
+	t.Run("queue entry observed during Ready verification survives a base advance", func(t *testing.T) {
+		gate, task, _ := seed(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-event")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "native-entry")
+		acceptTask(t, gate, task)
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("entry confirmed during Ready was lost: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if phase, err := gate.poll(ctx, false); phase != prMerged || err != nil {
+			t.Fatalf("entry confirmed during Ready could not complete: %s, %v", phase, err)
+		}
+	})
 	t.Run("an unusable snapshot after Ready does not abandon rollback", func(t *testing.T) {
 		for _, mode := range []string{"cursor", "malformed"} {
 			t.Run(mode, func(t *testing.T) {

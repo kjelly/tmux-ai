@@ -369,6 +369,10 @@ func (g *draftReadyGate) verifyQueue(revision genericPRRevision) error {
 	if err != nil || approval.Head == "" {
 		return err
 	}
+	return g.verifyAcceptedQueueRevision(revision, approval)
+}
+
+func (g *draftReadyGate) verifyAcceptedQueueRevision(revision genericPRRevision, approval draftReadyCandidate) error {
 	expected := queueConfirmation{draftReadyCandidate: approval, Event: revision.queueEvent, Entry: revision.queueEntry,
 		DraftEvent: revision.draftEvent, Transition: revision.queueTransition}
 	path := filepath.Join(g.dir, queueConfirmedFile)
@@ -556,6 +560,11 @@ func (g *draftReadyGate) confirmReadyTransition(ctx context.Context, revision ge
 	sameDraft := revision.draftEvent == approval.DraftEvent
 	if approval.ReadyRequestConfirmed && sameDraft && revision.head == approval.Head &&
 		(revision.phase == prMerged || ready && revision.base == approval.Base) {
+		if revision.phase == prQueued {
+			if err := g.verifyAcceptedQueueRevision(revision, approval.draftReadyCandidate); err != nil {
+				return err
+			}
+		}
 		approval.AwaitingReadyVerification = false
 		approval.ReadyRequestConfirmed = false
 		return g.saveApproval(approval)

@@ -269,6 +269,9 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 		revision.queueEvents = timeline.Nodes
 	}
 	for _, event := range pr.DraftTransitions.Nodes {
+		if event.ID == "" {
+			revision.draftHistoryKnown = false
+		}
 		revision.draftEvent = event.ID
 	}
 	for _, label := range pr.Labels.Nodes {
