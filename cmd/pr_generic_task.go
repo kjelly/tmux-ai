@@ -16,17 +16,19 @@ import (
 type prPaneSender func(context.Context, string, string) error
 
 type genericPRTask struct {
-	dir, url, pane  string
-	number          int
-	phase           prPhase
-	staleBlocker    *genericPRBlocker
-	blockerWarning  string
-	staleClose      *genericCloseRecommendation
-	closeWarning    string
-	draftIdle       prPaneIdle
-	recordFinding   func(genericPRBlocker) error
-	readyAccepted   bool
-	readyDraftEvent string
+	dir, url, pane   string
+	number           int
+	phase            prPhase
+	staleBlocker     *genericPRBlocker
+	blockerWarning   string
+	staleClose       *genericCloseRecommendation
+	closeWarning     string
+	draftIdle        prPaneIdle
+	recordFinding    func(genericPRBlocker) error
+	readyAccepted    bool
+	readyDraftEvent  string
+	resumeReceipt    string
+	resumeDraftEvent string
 	// Repair handoff state; see pr_generic_repair.go.
 	repair, pendingRepair, staleRepair *genericPRBlocker
 	repairSince                        time.Time
@@ -82,6 +84,7 @@ func newAgentTaskDir(prefix string) (string, error) {
 
 func (t *genericPRTask) cleanup(out io.Writer) {
 	if t != nil {
+		t.forgetDraftTask(out)
 		if err := os.RemoveAll(t.dir); err != nil {
 			fmt.Fprintf(out, "Could not remove generic PR task directory %q: %v\n", t.dir, err)
 		}

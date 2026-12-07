@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/llmore/tmux-ai/internal/tmux"
 )
 
 func TestDraftReadyGate(t *testing.T) {
@@ -123,6 +126,64 @@ esac
 		acceptTask(t, gate, task)
 		return gate
 	}
+	t.Run("observe resumes the delivered Draft handoff from its saved pane", func(t *testing.T) {
+		gate, source, _ := seed(t)
+		t.Setenv("TMPDIR", t.TempDir())
+		task, err := newGenericPRTask(gate.number, prDraft, prURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { task.cleanup(io.Discard) })
+		task.pane = "%33"
+		if err := os.Mkdir(filepath.Join(task.dir, "received"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(source.dir, readyCandidateFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(task.dir, readyCandidateFile), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		ex := tmux.NewFakeExecutor()
+		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
+		const identityCommand = "display-message -p -t %33 #{socket_path}\n#{session_id}\n#{pane_pid}"
+		ex.ExecResult[identityCommand] = "/tmp/tmux/socket\n$42\n401"
+		if err := gate.rememberDraftTask(ctx, ex, task, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gate.resumeDraftTask(ctx, ex, "%34", nil, io.Discard); err == nil {
+			t.Fatal("observe accepted a different pane")
+		}
+		ex.ExecResult[identityCommand] = "/tmp/tmux/socket\n$42\n402"
+		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, nil, io.Discard); err == nil {
+			t.Fatal("observe accepted a replacement process")
+		}
+		ex.ExecResult[identityCommand] = "/tmp/tmux/socket\n$42\n401"
+		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "different-draft-assignment")
+		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, nil, io.Discard); err == nil {
+			t.Fatal("observe accepted an earlier Draft assignment")
+		}
+		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "")
+		restarted, err := newDraftReadyGate(prURL, gate.number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resumed, err := restarted.resumeDraftTask(ctx, ex, task.pane, nil, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok, err := restarted.accept(ctx, resumed, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			approved := true
+			return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: "approved"}, nil
+		}, io.Discard)
+		if err != nil || !ok {
+			t.Fatalf("ready handoff from resumed task: %v, %v", ok, err)
+		}
+	})
 	const advanced = "cccccccccccccccccccccccccccccccccccccccc"
 	t.Run("confirmed queue entry survives base advances", func(t *testing.T) {
 		gate := accepted(t)

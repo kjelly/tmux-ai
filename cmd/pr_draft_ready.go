@@ -389,6 +389,9 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	if err != nil {
 		return false, err
 	}
+	if task.resumeReceipt != "" && task.resumeDraftEvent != draftEvent {
+		return false, fmt.Errorf("PR #%d Draft report belongs to an earlier assignment; rerun to send a fresh task", g.number)
+	}
 	findings, digest, err := g.findings()
 	if err != nil {
 		return false, err

@@ -231,15 +231,26 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	if issues != nil {
 		issues.systemOne = systemOne
 	}
+	var genericTask *genericPRTask
+	preserveDraftHandoff := func() bool {
+		return ctx.Err() != nil && genericTask != nil && genericTask.phase == prDraft && genericTask.resumeReceipt != ""
+	}
 	var managed *managedPRAgents
 	if runOptions.launchAgents() {
 		managed = &managedPRAgents{executor: ex, options: runOptions, out: out}
-		defer managed.clearDraftCI()
+		defer func() {
+			if !preserveDraftHandoff() {
+				managed.clearDraftCI()
+			}
+		}()
 	}
 	aliases := newResolver().Aliases
 	var draftPane, readyPane string
-	var genericTask *genericPRTask
-	defer func() { genericTask.cleanup(out) }()
+	defer func() {
+		if !preserveDraftHandoff() {
+			genericTask.cleanup(out)
+		}
+	}()
 	paneForPhase := func(phase prPhase) (string, error) {
 		if draftPane == "" {
 			draft, ready, err := resolvePRLoopTargets(ex, aliases.Resolve, runOptions.DraftPane, runOptions.ReadyPane, os.Getenv("TMUX_PANE"))
@@ -368,7 +379,15 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 							prompt += fmt.Sprintf(" This dispatch is authorized only for the accepted HEAD %s and live base %s. If either revision differs, report a blocker and do not merge or enqueue.", approved.Head, approved.Base)
 						}
 					}
-					return next.send(ctx, ex, pane, prompt, runOptions, out)
+					if err := next.send(ctx, ex, pane, prompt, runOptions, out); err != nil {
+						return err
+					}
+					if phase == prDraft && draftGate != nil {
+						if err := draftGate.rememberDraftTask(ctx, ex, next, managed); err != nil {
+							fmt.Fprintf(out, "Could not save Draft task for --observe: %v\n", err)
+						}
+					}
+					return nil
 				}
 			}
 			if phase == prReady && reviews != nil {
@@ -405,6 +424,20 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			diagnoseAfter: runOptions.DiagnoseIdleAfter, diagnose: diagnose, systemOne: systemOne, systemOneContext: ctx}
 		checkPane := func(ctx context.Context, phase prPhase) (string, error) {
 			prActive = true
+			if phase == prDraft && runOptions.Observe && draftGate != nil && genericTask == nil {
+				var pane string
+				var err error
+				if managed == nil {
+					pane, err = paneForPhase(prDraft)
+					if err != nil {
+						return "", err
+					}
+				}
+				genericTask, err = draftGate.resumeDraftTask(ctx, ex, pane, managed, out)
+				if err != nil {
+					return "", err
+				}
+			}
 			if phase == prDraft && draftGate != nil && genericTask.draftApprovalSuperseded(draftGate.lastDraftEvent) {
 				return "GitHub reports a new return to Draft after the previous Ready approval. Verify the new Draft assignment and submit a fresh Ready candidate.", nil
 			}
