@@ -833,8 +833,8 @@ func queryPRPhase(ctx context.Context, repo string, number int) (prPhase, error)
 	return parsePRPhase(data, number)
 }
 
-// Only execution failures are retryable; a valid CLOSED response or invalid
-// JSON must stop immediately rather than participate in state selection.
+// Retry execution failures and incomplete snapshots. Invalid JSON and
+// definitive GitHub states are handled without retrying the query.
 type prQueryError struct{ error }
 
 type prPhaseQuery func(context.Context, string, int) (prPhase, error)

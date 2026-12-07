@@ -250,6 +250,9 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 		return genericPRRevision{}, fmt.Errorf("decode PR #%d state: %w", number, err)
 	}
 	pr := response.Data.Resource
+	if pr.Number == 0 || pr.State == "" {
+		return genericPRRevision{}, &prQueryError{fmt.Errorf("GitHub state response is missing PR #%d identity or state", number)}
+	}
 	if pr.Number != number {
 		return genericPRRevision{}, fmt.Errorf("GitHub returned PR #%d, expected #%d", pr.Number, number)
 	}
@@ -274,10 +277,10 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 		return genericPRRevision{}, nil
 	case "OPEN":
 		if pr.IsDraft == nil || pr.IsInMergeQueue == nil {
-			return genericPRRevision{}, fmt.Errorf("PR #%d state response is missing Draft or merge queue information", number)
+			return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d state response is missing Draft or merge queue information", number)}
 		}
 		if !genericPRSHA.MatchString(pr.HeadRefOid) {
-			return genericPRRevision{}, fmt.Errorf("PR #%d state response is missing a valid HEAD SHA", number)
+			return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d state response is missing a valid HEAD SHA", number)}
 		}
 		revision.phase = prReady
 		if *pr.IsDraft {

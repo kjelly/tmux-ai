@@ -54,6 +54,10 @@ case "$1 $2" in
       *'baseRef { target { oid } }'*) ;;
       *) exit 45;;
     esac
+    if [ "$TMUXAI_GATE_QUERY_PARTIAL" = true ]; then
+      printf '%s' '{"data":{"resource":{"number":104,"state":"OPEN"}}}'
+      exit 0
+    fi
     if [ -z "$nodes" ]; then
       if [ -n "$event" ]; then
         nodes=$(printf '[{"__typename":"%s","id":"%s","label":{"name":"merge-queue"}}]' "$TMUXAI_GATE_QUEUE_EVENT_KIND" "$event")
@@ -66,8 +70,12 @@ case "$1 $2" in
     draft_event="$TMUXAI_GATE_DRAFT_EVENT"
     if [ -e "$TMUXAI_GATE_MUTATIONS.ready" ]; then
       draft_event="${TMUXAI_GATE_DRAFT_EVENT_AFTER_READY:-$draft_event}"
-      if [ "$TMUXAI_GATE_FAIL_FIRST_READY_READ" = true ] && [ ! -e "$TMUXAI_GATE_MUTATIONS.lost" ]; then
+      if [ "$TMUXAI_GATE_FAIL_FIRST_READY_READ" != false ] && [ ! -e "$TMUXAI_GATE_MUTATIONS.lost" ]; then
         touch "$TMUXAI_GATE_MUTATIONS.lost"
+        if [ "$TMUXAI_GATE_FAIL_FIRST_READY_READ" = partial ]; then
+          printf '%s' '{"data":{"resource":{"number":104,"state":"OPEN"}}}'
+          exit 0
+        fi
         exit 1
       fi
       if [ "$TMUXAI_GATE_DELAY_READY" = true ] && [ ! -e "$TMUXAI_GATE_MUTATIONS.delayed" ]; then
@@ -121,6 +129,7 @@ esac
 		t.Setenv("XDG_STATE_HOME", t.TempDir())
 		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
 		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "false")
+		t.Setenv("TMUXAI_GATE_QUERY_PARTIAL", "false")
 		t.Setenv("TMUXAI_GATE_READY_FAIL", "false")
 		t.Setenv("TMUXAI_GATE_HEAD_AFTER_READY", "")
 		t.Setenv("TMUXAI_GATE_FAIL_FIRST_READY_READ", "false")
@@ -345,6 +354,16 @@ esac
 		if err == nil || !task.canResumeDraftAfter(ctx, fmt.Errorf("Draft acceptance: %w", err)) {
 			t.Fatalf("transient acceptance failure must preserve the Draft handoff: %v", err)
 		}
+		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "false")
+		t.Setenv("TMUXAI_GATE_QUERY_PARTIAL", "true")
+		_, err = gate.accept(ctx, task, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			t.Fatal("review started from an incomplete GitHub revision")
+			return draftReadyReview{}, nil
+		}, io.Discard)
+		if err == nil || !task.canResumeDraftAfter(ctx, err) {
+			t.Fatalf("an incomplete GitHub snapshot must preserve the handoff: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_QUERY_PARTIAL", "false")
 		if task.canResumeDraftAfter(ctx, fmt.Errorf("independent review rejected the candidate")) || task.canResumeDraftAfter(ctx, nil) {
 			t.Fatal("a terminal result must clean the Draft handoff")
 		}
@@ -455,7 +474,7 @@ esac
 			t.Fatal(err)
 		}
 		t.Setenv("TMUXAI_GATE_HEAD_AFTER_READY", advanced)
-		t.Setenv("TMUXAI_GATE_FAIL_FIRST_READY_READ", "true")
+		t.Setenv("TMUXAI_GATE_FAIL_FIRST_READY_READ", "partial")
 		var out bytes.Buffer
 		ok, err := gate.accept(ctx, task, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
 			approved := true

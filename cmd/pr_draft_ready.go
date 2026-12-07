@@ -146,8 +146,26 @@ func (c draftReadyCandidate) valid(number int) bool {
 	return c.PR == number && genericPRSHA.MatchString(c.Head) && genericPRSHA.MatchString(c.Base)
 }
 
-func (g *draftReadyGate) checkedDraft(ctx context.Context, candidate draftReadyCandidate) (string, error) {
+func (g *draftReadyGate) readRevision(ctx context.Context) (genericPRRevision, error) {
 	revision, err := readGenericPRRevision(ctx, g.url, g.number)
+	if err != nil {
+		return revision, err
+	}
+	switch revision.phase {
+	case prDraft, prReady, prQueued:
+		if !genericPRSHA.MatchString(revision.base) {
+			return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d state response is missing a valid live base SHA", g.number)}
+		}
+	case prMerged:
+		if !genericPRSHA.MatchString(revision.head) {
+			return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d state response is missing a valid merged HEAD SHA", g.number)}
+		}
+	}
+	return revision, nil
+}
+
+func (g *draftReadyGate) checkedDraft(ctx context.Context, candidate draftReadyCandidate) (string, error) {
+	revision, err := g.readRevision(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -223,7 +241,7 @@ func (g *draftReadyGate) verified(ctx context.Context, phase prPhase) (draftRead
 	if err != nil || !tracked {
 		return draftReadyCandidate{}, err
 	}
-	revision, err := readGenericPRRevision(ctx, g.url, g.number)
+	revision, err := g.readRevision(ctx)
 	if err != nil {
 		return draftReadyCandidate{}, err
 	}
@@ -247,7 +265,7 @@ func (g *draftReadyGate) verifyManualMergeApproval(ctx context.Context, head, ba
 
 // poll checks the phase and revision from one GitHub observation.
 func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhase, error) {
-	revision, err := readGenericPRRevision(ctx, g.url, g.number)
+	revision, err := g.readRevision(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -508,7 +526,7 @@ func (g *draftReadyGate) markReady(ctx context.Context, approval draftReadyAppro
 	verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	for {
-		revision, queryErr := readGenericPRRevision(verifyCtx, g.url, g.number)
+		revision, queryErr := g.readRevision(verifyCtx)
 		var retryable *prQueryError
 		if queryErr != nil && !errors.As(queryErr, &retryable) {
 			return errors.Join(updateErr, queryErr)
