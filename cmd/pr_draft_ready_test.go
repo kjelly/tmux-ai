@@ -308,6 +308,12 @@ esac
 		// replace the saved task. The old receipt is still the rollback target.
 		next.pane = "%34"
 		ex.ExecResult["display-message -p -t %34 #{socket_path}\n#{session_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$43\n403"
+		ex.ExecHook = func(args []string) (string, bool, error) {
+			if strings.Join(args, " ") == identityCommand {
+				return "", true, errors.New("old Draft pane is temporarily unreachable")
+			}
+			return "", false, nil
+		}
 		saveReplacement, restorePrevious, err := gate.prepareDraftTaskReceipt(ctx, ex, next, nil)
 		if err != nil || restorePrevious == nil {
 			t.Fatalf("prepare replacement after restart: %v", err)
@@ -318,6 +324,10 @@ esac
 		if err := restorePrevious(); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := gate.resumeDraftTask(ctx, ex, "%33", nil, io.Discard); err == nil {
+			t.Fatal("observe resumed a pane whose identity could not be verified")
+		}
+		ex.ExecHook = nil
 		if restored, err := gate.resumeDraftTask(ctx, ex, "%33", nil, io.Discard); err != nil || restored.dir != task.dir {
 			t.Fatalf("previous Draft handoff was lost after restart: %v", err)
 		}
