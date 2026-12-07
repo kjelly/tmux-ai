@@ -18,7 +18,11 @@ func TestManualMergeLabelRequiresCurrentReviewAndSuccessfulMutation(t *testing.T
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	const gh = `#!/bin/sh
 case "$6" in
-  *'query($url: URI!, $label:'*) printf '%s' "$TMUXAI_TEST_LABEL_STATE" ;;
+  *'query($url: URI!, $label:'*)
+    if [ -n "$TMUXAI_TEST_LATE_REPAIR" ]; then
+      printf '%s' "$TMUXAI_TEST_LATE_REPAIR" > "$TMUXAI_TEST_REPAIR_PATH"
+    fi
+    printf '%s' "$TMUXAI_TEST_LABEL_STATE" ;;
   *addLabelsToLabelable*)
     touch "$TMUXAI_TEST_LABEL_MUTATION"
     echo 'label permission denied' >&2
@@ -31,13 +35,14 @@ esac
 	}
 	for _, tc := range []struct {
 		name, head, base, labelID, wantErr string
-		mutation, pending, revoked         bool
+		mutation, pending, revoked, late   bool
 	}{
 		{name: "head changed", head: stale, base: base, labelID: "label", wantErr: "head or base changed"},
 		{name: "base changed", head: head, base: stale, labelID: "label", wantErr: "head or base changed"},
 		{name: "label missing", head: head, base: base, wantErr: "repository label not found"},
 		{name: "label denied", head: head, base: base, labelID: "label", wantErr: "label permission denied", mutation: true},
 		{name: "repair pending", head: head, base: base, labelID: "label", pending: true},
+		{name: "repair published during label lookup", head: head, base: base, labelID: "label", late: true, wantErr: "repair before merge"},
 		{name: "approval revoked", head: head, base: base, labelID: "label", revoked: true, wantErr: "approval revoked"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -47,6 +52,11 @@ esac
 				t.Fatal(err)
 			}
 			mutation := filepath.Join(task.dir, "mutation")
+			t.Setenv("TMUXAI_TEST_LATE_REPAIR", "")
+			if tc.late {
+				t.Setenv("TMUXAI_TEST_LATE_REPAIR", fmt.Sprintf(`{"pr":333,"head_sha":%q,"reason":"repair before merge"}`, head))
+				t.Setenv("TMUXAI_TEST_REPAIR_PATH", filepath.Join(task.dir, "repair.json"))
+			}
 			t.Setenv("TMUXAI_TEST_LABEL_MUTATION", mutation)
 			t.Setenv("TMUXAI_TEST_LABEL_STATE", fmt.Sprintf(`{"data":{"resource":{
 				"id":"pr","number":333,"state":"OPEN","isDraft":false,"isInMergeQueue":false,

@@ -81,6 +81,9 @@ func (t *genericPRTask) checkReadyToMerge(ctx context.Context, phase prPhase, la
 			return err
 		}
 	}
+	if err := t.verifyReadyOutcome(t.number, "manual merge readiness", report.Head); err != nil {
+		return err
+	}
 	if _, err := runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", target.Host, "graphql",
 		"-f", "query="+addGenericPRLabel, "-f", "pr="+pr.ID, "-f", "label="+pr.Repository.Label.ID); err != nil {
 		return fmt.Errorf("PR #%d: apply label %q: %w", t.number, label, err)

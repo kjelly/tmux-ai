@@ -547,7 +547,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					return "", err
 				}
 				draftGate.verifyReadyReports = func(phase prPhase, head string) error {
-					return genericTask.verifyReadyCompletion(pr, phase, head)
+					return genericTask.verifyReadyOutcome(pr, string(phase), head)
 				}
 			}
 			readyDispatched := genericTask != nil && genericTask.number == pr && genericTask.phase == prReady

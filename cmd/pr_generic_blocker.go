@@ -115,7 +115,7 @@ func (t *genericPRTask) checkBlocker(ctx context.Context, number int, phase prPh
 	return fmt.Errorf("PR #%d %s agent in pane %s reported a blocker at HEAD %.12s: %s", number, label, t.pane, head, result.Reason)
 }
 
-func (t *genericPRTask) verifyReadyCompletion(number int, phase prPhase, head string) error {
+func (t *genericPRTask) verifyReadyOutcome(number int, outcome, head string) error {
 	if t == nil || t.phase != prReady || t.number != number {
 		return nil
 	}
@@ -129,7 +129,7 @@ func (t *genericPRTask) verifyReadyCompletion(number int, phase prPhase, head st
 				return err
 			}
 		}
-		return fmt.Errorf("PR #%d reached %s with an unresolved Ready report %s at HEAD %.12s: %s", number, phase, name, head, result.Reason)
+		return fmt.Errorf("PR #%d cannot confirm %s with an unresolved Ready report %s at HEAD %.12s: %s", number, outcome, name, head, result.Reason)
 	}
 	return nil
 }

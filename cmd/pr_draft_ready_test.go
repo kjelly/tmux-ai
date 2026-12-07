@@ -344,7 +344,7 @@ esac
 				gate := accepted(t)
 				task := &genericPRTask{dir: t.TempDir(), number: gate.number, phase: prReady, recordFinding: gate.recordFinding}
 				gate.verifyReadyReports = func(phase prPhase, head string) error {
-					return task.verifyReadyCompletion(gate.number, phase, head)
+					return task.verifyReadyOutcome(gate.number, string(phase), head)
 				}
 				if phase, err := gate.poll(ctx, true); phase != prReady || err != nil {
 					t.Fatalf("before the Ready report: phase %s, error %v", phase, err)
