@@ -462,10 +462,10 @@ func draftReadyChecks(ctx context.Context, prURL string, required bool) ([]draft
 			return nil, nil
 		}
 		if len(data) == 0 {
-			return nil, fmt.Errorf("GitHub did not return check results: %w", err)
+			return nil, &prQueryError{fmt.Errorf("GitHub did not return check results: %w", err)}
 		}
 	} else if err != nil {
-		return nil, err
+		return nil, &prQueryError{err}
 	}
 	var checks []draftReadyCheck
 	if err := json.Unmarshal(data, &checks); err != nil {
@@ -497,7 +497,7 @@ func verifyRequiredDraftChecks(ctx context.Context, prURL string, reported []dra
 	}`
 	data, err := runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", parsed.Host, "graphql", "-f", "query="+query, "-f", "url="+prURL)
 	if err != nil {
-		return fmt.Errorf("read base branch CI requirements: %w", err)
+		return &prQueryError{fmt.Errorf("read base branch CI requirements: %w", err)}
 	}
 	var response struct {
 		Data struct {

@@ -213,7 +213,7 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	return command
 }
 
-func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issues *issueLoop, out io.Writer) error {
+func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issues *issueLoop, out io.Writer) (runErr error) {
 	runOptions := options
 	ex := tmux.NewExecutor()
 	var diagnose func(context.Context, string) (prPaneDiagnosis, error)
@@ -232,23 +232,20 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		issues.systemOne = systemOne
 	}
 	var genericTask *genericPRTask
-	preserveDraftHandoff := func() bool {
-		return ctx.Err() != nil && genericTask != nil && genericTask.phase == prDraft && genericTask.resumeReceipt != ""
-	}
 	var managed *managedPRAgents
 	if runOptions.launchAgents() {
 		managed = &managedPRAgents{executor: ex, options: runOptions, out: out}
-		defer func() {
-			if !preserveDraftHandoff() {
-				managed.clearDraftCI()
-			}
-		}()
 	}
 	aliases := newResolver().Aliases
 	var draftPane, readyPane string
 	defer func() {
-		if !preserveDraftHandoff() {
-			genericTask.cleanup(out)
+		if genericTask.canResumeDraftAfter(ctx, runErr) {
+			fmt.Fprintf(out, "PR #%d: saved Draft handoff; rerun with --observe to resume.\n", genericTask.number)
+			return
+		}
+		genericTask.cleanup(out)
+		if managed != nil {
+			managed.clearDraftCI()
 		}
 	}()
 	paneForPhase := func(phase prPhase) (string, error) {

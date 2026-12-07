@@ -164,6 +164,16 @@ esac
 		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, nil, io.Discard); err == nil {
 			t.Fatal("observe did not report the transient GitHub query failure")
 		}
+		_, err = gate.accept(ctx, task, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			t.Fatal("review started without verifying the candidate revision")
+			return draftReadyReview{}, nil
+		}, io.Discard)
+		if err == nil || !task.canResumeDraftAfter(ctx, fmt.Errorf("Draft acceptance: %w", err)) {
+			t.Fatalf("transient acceptance failure must preserve the Draft handoff: %v", err)
+		}
+		if task.canResumeDraftAfter(ctx, fmt.Errorf("independent review rejected the candidate")) || task.canResumeDraftAfter(ctx, nil) {
+			t.Fatal("a terminal result must clean the Draft handoff")
+		}
 		if _, err := os.Stat(task.resumeReceipt); err != nil {
 			t.Fatalf("pre-dispatch recovery receipt was lost after a transient failure: %v", err)
 		}

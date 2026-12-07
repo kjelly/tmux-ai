@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,14 @@ type draftTaskReceipt struct {
 	Dir, Pane, Identity, Session, Checkout, CIDir string
 	DraftEvent                                    string
 	Isolated                                      bool
+}
+
+func (t *genericPRTask) canResumeDraftAfter(ctx context.Context, err error) bool {
+	if t == nil || t.phase != prDraft || t.resumeReceipt == "" {
+		return false
+	}
+	var queryErr *prQueryError
+	return ctx.Err() != nil || errors.As(err, &queryErr)
 }
 
 func draftPaneIdentity(ex tmux.Executor, pane string) (string, error) {
