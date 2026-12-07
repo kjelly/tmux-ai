@@ -111,6 +111,9 @@ func (t *genericPRTask) warnBlocker(out io.Writer, message string) {
 // for a closed PR; the HEAD is set only for an open PR.
 func queryGenericPRRevision(ctx context.Context, prURL string, number int) (prPhase, string, error) {
 	revision, err := readGenericPRRevision(ctx, prURL, number)
+	if revision.phase == prMerged {
+		return prMerged, "", err
+	}
 	return revision.phase, revision.head, err
 }
 
@@ -157,7 +160,7 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 	}
 	switch pr.State {
 	case "MERGED":
-		return genericPRRevision{phase: prMerged}, nil
+		return genericPRRevision{phase: prMerged, head: pr.HeadRefOid}, nil
 	case "CLOSED":
 		return genericPRRevision{}, nil
 	case "OPEN":

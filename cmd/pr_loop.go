@@ -483,9 +483,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					return "", err
 				}
 			} else if phase == prQueued {
-				if err := draftGate.verifiedQueue(ctx); err != nil {
-					return "", err
-				}
+				return draftGate.verifiedQueue(ctx)
 			}
 			return phase, nil
 		}

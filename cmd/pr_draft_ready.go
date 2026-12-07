@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -129,20 +130,14 @@ func (c draftReadyCandidate) valid(number int) bool {
 }
 
 func (g *draftReadyGate) revision(ctx context.Context, want prPhase, candidate draftReadyCandidate) error {
-	return g.liveRevision(ctx, want, candidate, true)
-}
-
-func (g *draftReadyGate) liveRevision(ctx context.Context, want prPhase, candidate draftReadyCandidate, pinBase bool) error {
 	revision, err := readGenericPRRevision(ctx, g.url, g.number)
 	if err != nil {
 		return err
 	}
-	if !pinBase {
-		if revision.phase != want || revision.head != candidate.Head {
-			return fmt.Errorf("PR #%d changed phase or HEAD; expected %s at HEAD %.12s", g.number, want, candidate.Head)
-		}
-		return nil
-	}
+	return g.verifyRevision(revision, want, candidate)
+}
+
+func (g *draftReadyGate) verifyRevision(revision genericPRRevision, want prPhase, candidate draftReadyCandidate) error {
 	if revision.phase != want || revision.head != candidate.Head || revision.base != candidate.Base {
 		return fmt.Errorf("PR #%d changed phase, HEAD or live base; expected %s at HEAD %.12s and base %.12s", g.number, want, candidate.Head, candidate.Base)
 	}
@@ -185,28 +180,38 @@ func (g *draftReadyGate) verified(ctx context.Context, phase prPhase) (draftRead
 
 // verifiedQueue checks a merge queue poll. A candidate not yet confirmed must
 // match the live base; a confirmed one must keep its approved HEAD and findings.
-func (g *draftReadyGate) verifiedQueue(ctx context.Context) error {
+func (g *draftReadyGate) verifiedQueue(ctx context.Context) (prPhase, error) {
 	approval, err := g.approved(prQueued)
 	if err != nil || approval.Head == "" {
-		return err
+		return prQueued, err
+	}
+	revision, err := readGenericPRRevision(ctx, g.url, g.number)
+	if err != nil {
+		return "", err
+	}
+	if revision.phase == prMerged && revision.head == approval.Head {
+		return prMerged, g.leaveQueue()
 	}
 	var confirmed draftReadyCandidate
 	path := filepath.Join(g.dir, queueConfirmedFile)
 	data, err := readGenericPRReport(path)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if data != nil && json.Unmarshal(data, &confirmed) == nil && confirmed == approval {
-		return g.liveRevision(ctx, prQueued, approval, false)
+		if revision.phase != prQueued || revision.head != approval.Head {
+			return "", fmt.Errorf("PR #%d changed phase or HEAD; expected %s at HEAD %.12s", g.number, prQueued, approval.Head)
+		}
+		return prQueued, nil
 	}
-	if err := g.revision(ctx, prQueued, approval); err != nil {
-		return err
+	if err := g.verifyRevision(revision, prQueued, approval); err != nil {
+		return "", err
 	}
 	data, err = json.Marshal(approval)
 	if err != nil {
-		return err
+		return "", err
 	}
-	return atomicReplaceFile(path, data)
+	return prQueued, atomicReplaceFile(path, data)
 }
 
 // leaveQueue forgets the merge queue confirmation once the PR is seen outside
@@ -291,8 +296,10 @@ func draftReadyChecks(ctx context.Context, prURL string, required bool) ([]draft
 	data, err := cmd.Output()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && (exit.ExitCode() == 1 || exit.ExitCode() == 8) {
-		if required && len(data) == 0 && strings.HasPrefix(string(exit.Stderr), "no required checks reported on the ") {
-			return nil, nil
+		stderr := string(exit.Stderr)
+		if required && exit.ExitCode() == 1 && len(data) == 0 &&
+			(strings.HasPrefix(stderr, "no required checks reported on the ") || strings.HasPrefix(stderr, "no checks reported on the ")) {
+			return nil, verifyNoRequiredDraftChecks(ctx, prURL)
 		}
 		if len(data) == 0 {
 			return nil, fmt.Errorf("GitHub did not return check results: %w", err)
@@ -305,6 +312,61 @@ func draftReadyChecks(ctx context.Context, prURL string, required bool) ([]draft
 		return nil, err
 	}
 	return checks, nil
+}
+
+// An empty check rollup can mean that required checks haven't reported yet.
+func verifyNoRequiredDraftChecks(ctx context.Context, prURL string) error {
+	parsed, err := url.Parse(prURL)
+	if err != nil || parsed.Host == "" {
+		return fmt.Errorf("invalid PR URL for required check lookup")
+	}
+	const query = `query($url: URI!) {
+		resource(url: $url) {
+			... on PullRequest {
+				baseRef {
+					branchProtectionRule { requiresStatusChecks }
+					refUpdateRule { requiredStatusCheckContexts }
+					rules(first: 100) { nodes { type } pageInfo { hasNextPage } }
+				}
+			}
+		}
+	}`
+	data, err := runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", parsed.Host, "graphql", "-f", "query="+query, "-f", "url="+prURL)
+	if err != nil {
+		return fmt.Errorf("read base branch CI requirements: %w", err)
+	}
+	var response struct {
+		Data struct {
+			Resource struct {
+				BaseRef *struct {
+					BranchProtectionRule *struct{ RequiresStatusChecks bool }
+					RefUpdateRule        *struct{ RequiredStatusCheckContexts []string }
+					Rules                *struct {
+						Nodes    []struct{ Type string }
+						PageInfo struct{ HasNextPage bool }
+					}
+				}
+			}
+		}
+	}
+	if err := json.Unmarshal(data, &response); err != nil {
+		return fmt.Errorf("decode base branch CI requirements: %w", err)
+	}
+	base := response.Data.Resource.BaseRef
+	if base == nil || base.Rules == nil || base.Rules.PageInfo.HasNextPage {
+		return fmt.Errorf("GitHub did not return all base branch CI requirements")
+	}
+	if (base.BranchProtectionRule != nil && base.BranchProtectionRule.RequiresStatusChecks) ||
+		(base.RefUpdateRule != nil && len(base.RefUpdateRule.RequiredStatusCheckContexts) != 0) {
+		return fmt.Errorf("required checks have not reported")
+	}
+	for _, rule := range base.Rules.Nodes {
+		switch rule.Type {
+		case "REQUIRED_STATUS_CHECKS", "WORKFLOWS", "REQUIRED_WORKFLOW_STATUS_CHECKS", "CODE_SCANNING":
+			return fmt.Errorf("required checks have not reported")
+		}
+	}
+	return nil
 }
 
 func verifyDraftReadyChecks(ctx context.Context, prURL string, names []string) error {

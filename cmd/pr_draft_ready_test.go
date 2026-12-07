@@ -24,13 +24,19 @@ case "$1 $2" in
     [ "$#" -eq 8 ] && [ "$7 $8" = '-f url=https://github.com/owner/repo/pull/104' ] || exit 43
     case "$6" in
       *'$label'*|*'applyLabel'*) exit 44;;
+      *refUpdateRule*) printf '%s' "$TMUXAI_GATE_RULES"; exit;;
       *'baseRef { target { oid } }'*) ;;
       *) exit 45;;
     esac
-    printf '{"data":{"resource":{"number":104,"state":"OPEN","isDraft":%s,"isInMergeQueue":%s,"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}}}}}' "$TMUXAI_GATE_DRAFT" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_HEAD" "$TMUXAI_GATE_BASE";;
+    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}}}}}' "$TMUXAI_GATE_STATE" "$TMUXAI_GATE_DRAFT" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_HEAD" "$TMUXAI_GATE_BASE";;
   "pr checks")
     case "$*" in
-      *--required*) printf '%s' "$TMUXAI_GATE_REQUIRED";;
+      *--required*)
+        if [ -n "$TMUXAI_GATE_CHECKS_ERROR" ]; then
+          printf '%s\n' "$TMUXAI_GATE_CHECKS_ERROR" >&2
+          exit 1
+        fi
+        printf '%s' "$TMUXAI_GATE_REQUIRED";;
       *) printf '%s' "$TMUXAI_GATE_CHECKS";;
     esac;;
   "pr ready") printf '%s\n' "$3" >> "$TMUXAI_GATE_MUTATIONS";;
@@ -46,11 +52,13 @@ esac
 	seed := func(t *testing.T) (*draftReadyGate, *genericPRTask, string) {
 		t.Helper()
 		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
 		t.Setenv("TMUXAI_GATE_DRAFT", "true")
 		t.Setenv("TMUXAI_GATE_HEAD", head)
 		t.Setenv("TMUXAI_GATE_BASE", base)
 		t.Setenv("TMUXAI_GATE_QUEUED", "false")
 		t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"test","Bucket":"pass"}]`)
+		t.Setenv("TMUXAI_GATE_CHECKS_ERROR", "")
 		t.Setenv("TMUXAI_GATE_CHECKS", `[{"Name":"repo verification","Workflow":"CI","Bucket":"pass"}]`)
 		log := filepath.Join(t.TempDir(), "ready-mutations")
 		t.Setenv("TMUXAI_GATE_MUTATIONS", log)
@@ -85,13 +93,13 @@ esac
 	t.Run("confirmed queue entry survives base advances", func(t *testing.T) {
 		gate := accepted(t)
 		t.Setenv("TMUXAI_GATE_QUEUED", "true")
-		if err := gate.verifiedQueue(ctx); err != nil {
+		if _, err := gate.verifiedQueue(ctx); err != nil {
 			t.Fatalf("first queue poll: %v", err)
 		}
 		// An earlier queue entry merges and advances the base branch.
 		t.Setenv("TMUXAI_GATE_BASE", advanced)
 		for poll := 0; poll < 2; poll++ {
-			if err := gate.verifiedQueue(ctx); err != nil {
+			if _, err := gate.verifiedQueue(ctx); err != nil {
 				t.Fatalf("queue poll %d after base advance: %v", poll, err)
 			}
 		}
@@ -99,19 +107,61 @@ esac
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := restarted.verifiedQueue(ctx); err != nil {
+		if _, err := restarted.verifiedQueue(ctx); err != nil {
 			t.Fatalf("queue poll after restart: %v", err)
 		}
 		t.Setenv("TMUXAI_GATE_HEAD", advanced)
-		if err := gate.verifiedQueue(ctx); err == nil || !strings.Contains(err.Error(), "changed phase or HEAD") {
+		if _, err := gate.verifiedQueue(ctx); err == nil || !strings.Contains(err.Error(), "changed phase or HEAD") {
 			t.Fatalf("queued HEAD change: %v", err)
 		}
 		t.Setenv("TMUXAI_GATE_HEAD", head)
 		if err := gate.recordFinding(genericPRBlocker{PR: 104, Head: head, Reason: "queue finding"}); err != nil {
 			t.Fatal(err)
 		}
-		if err := gate.verifiedQueue(ctx); err == nil || !strings.Contains(err.Error(), "findings newer") {
+		if _, err := gate.verifiedQueue(ctx); err == nil || !strings.Contains(err.Error(), "findings newer") {
 			t.Fatalf("queued finding: %v", err)
+		}
+	})
+	t.Run("merge between queue polls returns merged for the approved head", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		if phase, err := gate.verifiedQueue(ctx); err != nil || phase != prQueued {
+			t.Fatalf("first queue poll: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_HEAD", advanced)
+		if _, err := gate.verifiedQueue(ctx); err == nil {
+			t.Fatal("merge of another HEAD passed the queue verification")
+		}
+		t.Setenv("TMUXAI_GATE_HEAD", head)
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if phase, err := gate.verifiedQueue(ctx); err != nil || phase != prMerged {
+			t.Fatalf("merged during queue poll: %s, %v", phase, err)
+		}
+	})
+	t.Run("empty check results require confirmed branch rules", func(t *testing.T) {
+		seed(t)
+		const noRules = `{"data":{"resource":{"baseRef":{"rules":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}`
+		const requiredRule = `{"data":{"resource":{"baseRef":{"rules":{"nodes":[{"type":"REQUIRED_STATUS_CHECKS"}],"pageInfo":{"hasNextPage":false}}}}}}`
+		for _, tc := range []struct{ name, cliError, rules, wantError string }{
+			{"no check reports", "no checks reported on the 'topic' branch", noRules, ""},
+			{"no required reports", "no required checks reported on the 'topic' branch", noRules, ""},
+			{"a required check has not reported", "no checks reported on the 'topic' branch", requiredRule, "required checks have not reported"},
+			{"incomplete branch data", "no checks reported on the 'topic' branch", `{"data":{"resource":null}}`, "all base branch CI requirements"},
+			{"unrelated CLI failure", "not authorized", noRules, "GitHub did not return check results"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("TMUXAI_GATE_CHECKS_ERROR", tc.cliError)
+				t.Setenv("TMUXAI_GATE_RULES", tc.rules)
+				err := verifyDraftReadyChecks(ctx, prURL, nil)
+				if tc.wantError == "" {
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("check error = %v, want %q", err, tc.wantError)
+				}
+			})
 		}
 	})
 	t.Run("Ready verification cannot confirm entry at an advanced base", func(t *testing.T) {
@@ -124,7 +174,7 @@ esac
 			t.Fatal("Ready dispatch accepted a stale base")
 		}
 		t.Setenv("TMUXAI_GATE_QUEUED", "true")
-		if err := gate.verifiedQueue(ctx); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+		if _, err := gate.verifiedQueue(ctx); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
 			t.Fatalf("unconfirmed queue entry: %v", err)
 		}
 		if _, err := os.Stat(filepath.Join(gate.dir, queueConfirmedFile)); !os.IsNotExist(err) {
@@ -134,7 +184,7 @@ esac
 	t.Run("leaving the queue requires a new entry to match the accepted base", func(t *testing.T) {
 		gate := accepted(t)
 		t.Setenv("TMUXAI_GATE_QUEUED", "true")
-		if err := gate.verifiedQueue(ctx); err != nil {
+		if _, err := gate.verifiedQueue(ctx); err != nil {
 			t.Fatal(err)
 		}
 		// The PR leaves the queue, then re-enters after the base advanced.
@@ -145,18 +195,18 @@ esac
 			t.Fatalf("second leaveQueue: %v", err)
 		}
 		t.Setenv("TMUXAI_GATE_BASE", advanced)
-		if err := gate.verifiedQueue(ctx); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+		if _, err := gate.verifiedQueue(ctx); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
 			t.Fatalf("re-entered queue at an unreviewed base: %v", err)
 		}
 		t.Setenv("TMUXAI_GATE_BASE", base)
-		if err := gate.verifiedQueue(ctx); err != nil {
+		if _, err := gate.verifiedQueue(ctx); err != nil {
 			t.Fatalf("re-entered queue at the accepted base: %v", err)
 		}
 	})
 	t.Run("new Draft assignment clears queue confirmation", func(t *testing.T) {
 		gate := accepted(t)
 		t.Setenv("TMUXAI_GATE_QUEUED", "true")
-		if err := gate.verifiedQueue(ctx); err != nil {
+		if _, err := gate.verifiedQueue(ctx); err != nil {
 			t.Fatal(err)
 		}
 		if err := gate.beginDraft(); err != nil {
@@ -165,7 +215,7 @@ esac
 		if _, err := os.Stat(filepath.Join(gate.dir, queueConfirmedFile)); !os.IsNotExist(err) {
 			t.Fatalf("queue confirmation kept across Draft: %v", err)
 		}
-		if err := gate.verifiedQueue(ctx); err == nil || !strings.Contains(err.Error(), "without an accepted Draft candidate") {
+		if _, err := gate.verifiedQueue(ctx); err == nil || !strings.Contains(err.Error(), "without an accepted Draft candidate") {
 			t.Fatalf("queue after new Draft: %v", err)
 		}
 	})
