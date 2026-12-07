@@ -129,6 +129,7 @@ type genericPRRevision struct {
 	phase               prPhase
 	head, base          string
 	queueEvent          string
+	queueEventFromLabel bool
 	queueLabeled        bool
 	queueHistoryPartial bool
 }
@@ -183,12 +184,15 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 		switch event.Type {
 		case "ReadyForReviewEvent", "ConvertToDraftEvent":
 			revision.queueEvent = ""
+			revision.queueEventFromLabel = false
 			revision.queueHistoryPartial = false
 		case "AddedToMergeQueueEvent":
 			revision.queueEvent = event.ID
+			revision.queueEventFromLabel = false
 		case "LabeledEvent":
 			if strings.EqualFold(event.Label.Name, "merge-queue") {
 				revision.queueEvent = event.ID
+				revision.queueEventFromLabel = true
 			}
 		}
 	}

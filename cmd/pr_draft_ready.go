@@ -46,8 +46,9 @@ type draftReadyApproval struct {
 }
 
 type draftReadyGate struct {
-	dir, url string
-	number   int
+	dir, url          string
+	number            int
+	labelRemovedPolls int
 }
 
 func newDraftReadyGate(prURL string, number int) (*draftReadyGate, error) {
@@ -179,15 +180,28 @@ func (g *draftReadyGate) verified(ctx context.Context, phase prPhase) (draftRead
 }
 
 // poll checks the phase and revision from one GitHub observation.
-func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhase, error) {
+func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool, stablePolls int) (prPhase, error) {
 	revision, err := readGenericPRRevision(ctx, g.url, g.number)
 	if err != nil {
 		return "", err
+	}
+	if revision.phase != prReady {
+		g.labelRemovedPolls = 0
 	}
 	switch revision.phase {
 	case prQueued, prMerged:
 		return revision.phase, g.verifyQueue(revision)
 	case prReady, prDraft:
+		if revision.phase == prReady && g.labelRemovedPolls < stablePolls {
+			waiting, err := g.waitForLabeledQueueMerge(revision)
+			if err != nil {
+				return "", err
+			}
+			if waiting {
+				g.labelRemovedPolls++
+				return prQueued, nil
+			}
+		}
 		if err := g.leaveQueue(revision.phase == prDraft); err != nil {
 			return "", err
 		}
@@ -209,6 +223,23 @@ type queueConfirmation struct {
 	Event string `json:"queue_event,omitempty"`
 }
 
+// A label-based queue can clear its label shortly before GitHub reports the merge.
+func (g *draftReadyGate) waitForLabeledQueueMerge(revision genericPRRevision) (bool, error) {
+	if !revision.queueEventFromLabel || revision.queueEvent == "" {
+		return false, nil
+	}
+	data, err := readGenericPRReport(filepath.Join(g.dir, queueConfirmedFile))
+	if err != nil || data == nil {
+		return false, err
+	}
+	var confirmed queueConfirmation
+	if json.Unmarshal(data, &confirmed) != nil || confirmed.Event != revision.queueEvent || confirmed.Head != revision.head {
+		return false, nil
+	}
+	approval, err := g.approved(prReady)
+	return err == nil && confirmed.draftReadyCandidate == approval, err
+}
+
 // verifyQueue pins the live base when first seeing a queue entry. A new
 // GitHub queue event needs its own confirmation, even at an unchanged HEAD.
 func (g *draftReadyGate) verifyQueue(revision genericPRRevision) error {
@@ -223,7 +254,7 @@ func (g *draftReadyGate) verifyQueue(revision genericPRRevision) error {
 		return err
 	}
 	var confirmed queueConfirmation
-	verified := data != nil && json.Unmarshal(data, &confirmed) == nil && confirmed == expected
+	verified := expected.Event != "" && data != nil && json.Unmarshal(data, &confirmed) == nil && confirmed == expected
 	if revision.head != approval.Head {
 		return fmt.Errorf("PR #%d changed phase or HEAD; expected %s at HEAD %.12s", g.number, revision.phase, approval.Head)
 	}

@@ -478,7 +478,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				return queryPRPhase(ctx, repo, pr)
 			}
 			readyDispatched := genericTask != nil && genericTask.number == pr && genericTask.phase == prReady
-			return draftGate.poll(ctx, readyDispatched)
+			return draftGate.poll(ctx, readyDispatched, runOptions.StablePolls)
 		})
 		if issues != nil {
 			guardedQuery := query
