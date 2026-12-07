@@ -1206,11 +1206,19 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 		}
 	}
 	_, err = ex.Exec("send-keys", "-t", pane, "Enter")
-	var exitErr *exec.ExitError
-	if beforeEnter != nil && errors.As(err, &exitErr) && exitErr.ExitCode() > 0 {
+	if beforeEnter != nil && tmuxSubmitRejected(err) {
 		return fmt.Errorf("%w: %w", errPRSubmitRejected, err)
 	}
 	return err
+}
+
+func tmuxSubmitRejected(err error) bool {
+	var lookupErr *exec.Error
+	var startErr *os.PathError
+	var exitErr *exec.ExitError
+	// A signaled client might already have delivered Enter to the tmux server.
+	return errors.As(err, &lookupErr) || errors.As(err, &startErr) && startErr.Op == "fork/exec" ||
+		errors.As(err, &exitErr) && exitErr.ExitCode() > 0
 }
 
 func nativePRPaneState(ex tmux.Executor, pane string) (paneState, error) {

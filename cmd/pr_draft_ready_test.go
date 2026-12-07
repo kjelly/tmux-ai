@@ -211,7 +211,7 @@ esac
 		}
 		t.Cleanup(func() { next.cleanup(io.Discard) })
 		rejected := exec.Command("sh", "-c", "exit 1").Run()
-		for _, failAt := range []string{"query", "paste", "enter"} {
+		for _, failAt := range []string{"query", "paste", "enter", "lookup", "start"} {
 			t.Setenv("TMUXAI_GATE_QUERY_FAIL", fmt.Sprint(failAt == "query"))
 			var sender tmux.Executor = ex
 			if failAt == "paste" {
@@ -219,6 +219,12 @@ esac
 			}
 			ex.ExecHook = func(args []string) (string, bool, error) {
 				if args[0] == "send-keys" {
+					switch failAt {
+					case "lookup":
+						return "", true, &exec.Error{Name: "tmux", Err: exec.ErrNotFound}
+					case "start":
+						return "", true, &os.PathError{Op: "fork/exec", Path: "/usr/bin/tmux", Err: os.ErrPermission}
+					}
 					return "", true, rejected
 				}
 				return "", false, nil
@@ -258,6 +264,9 @@ esac
 			}
 		}
 		ex.ExecHook = nil
+		if interrupted := exec.Command("sh", "-c", "kill -TERM $$").Run(); interrupted == nil || tmuxSubmitRejected(interrupted) {
+			t.Fatalf("interrupted tmux client must leave submission uncertain: %v", interrupted)
+		}
 		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "true")
 		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, nil, io.Discard); err == nil {
 			t.Fatal("observe did not report the transient GitHub query failure")
