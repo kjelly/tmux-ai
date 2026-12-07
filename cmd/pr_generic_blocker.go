@@ -340,6 +340,7 @@ func validPRQueueHistory(events []prQueueEvent) bool {
 func (r *genericPRRevision) resolveQueueEvent() {
 	var nativeEvent, labelEvent, labelTransition string
 	nativeActive, labelActive := false, false
+	uncertainNativeCompletion := false
 	r.queueEvent, r.queueEventFromLabel = "", false
 	r.nativeQueueCompleting = false
 	r.queueTransition = ""
@@ -352,6 +353,7 @@ func (r *genericPRRevision) resolveQueueEvent() {
 		case "ReadyForReviewEvent", "ConvertToDraftEvent":
 			nativeEvent, nativeActive = "", false
 			r.nativeQueueCompleting = false
+			uncertainNativeCompletion = false
 			labelTransition, r.queueTransition = "", ""
 			r.queueEvent, r.queueEventFromLabel = "", false
 			if event.Type == "ReadyForReviewEvent" && labelActive {
@@ -362,9 +364,12 @@ func (r *genericPRRevision) resolveQueueEvent() {
 			r.queueEvent, r.queueEventFromLabel = event.ID, false
 			r.queueTransition = ""
 			r.nativeQueueCompleting = false
+			uncertainNativeCompletion = false
 		case "RemovedFromMergeQueueEvent":
-			if event.Reason == "merged" {
-				// GitHub records successful removal before the merged event.
+			uncertainNativeCompletion = event.Reason == "" && r.phase == prMerged && !labelActive
+			if event.Reason == "merged" || uncertainNativeCompletion {
+				// Without a removal reason, a subsequent merge still needs
+				// evidence of the native entry unless a known label took over.
 				r.nativeQueueCompleting = true
 				nativeActive = true
 				r.queueEvent, r.queueEventFromLabel, r.queueTransition = nativeEvent, false, ""
@@ -384,6 +389,11 @@ func (r *genericPRRevision) resolveQueueEvent() {
 			if strings.EqualFold(event.Label.Name, "merge-queue") {
 				labelEvent, labelActive = event.ID, true
 				labelTransition = ""
+				if uncertainNativeCompletion {
+					nativeActive = false
+					r.nativeQueueCompleting = false
+					uncertainNativeCompletion = false
+				}
 				// A label added during a native entry does not replace that entry.
 				if !nativeActive {
 					r.queueEvent, r.queueEventFromLabel = event.ID, true

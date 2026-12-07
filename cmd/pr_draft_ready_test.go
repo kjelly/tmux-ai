@@ -454,6 +454,28 @@ esac
 		}
 	})
 	const advanced = "cccccccccccccccccccccccccccccccccccccccc"
+	t.Run("a native removal with no reason requires the observed queue entry", func(t *testing.T) {
+		for _, confirmed := range []bool{false, true} {
+			t.Run(fmt.Sprint(confirmed), func(t *testing.T) {
+				gate := accepted(t)
+				if confirmed {
+					t.Setenv("TMUXAI_GATE_QUEUED", "true")
+					t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-event")
+					t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "native-entry")
+					if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+						t.Fatalf("could not confirm native queue: %s, %v", phase, err)
+					}
+				}
+				t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+				t.Setenv("TMUXAI_GATE_BASE", advanced)
+				t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"AddedToMergeQueueEvent","id":"native-event"},{"__typename":"RemovedFromMergeQueueEvent","id":"removed","reason":null},{"__typename":"MergedEvent"}]`)
+				phase, err := gate.poll(ctx, false)
+				if confirmed && (phase != prMerged || err != nil) || !confirmed && (err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified")) {
+					t.Fatalf("merge with uncertain queue removal: %s, %v", phase, err)
+				}
+			})
+		}
+	})
 	t.Run("queue events without IDs cannot authorize merge or re-entry", func(t *testing.T) {
 		t.Run("native entry", func(t *testing.T) {
 			gate := accepted(t)
@@ -797,7 +819,7 @@ esac
 		if phase, err := gate.poll(ctx, false); err != nil || phase != prMerged {
 			t.Fatalf("confirmed native merge with a later label: %s, %v", phase, err)
 		}
-		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"AddedToMergeQueueEvent","id":"native-event"},{"__typename":"RemovedFromMergeQueueEvent","id":"native-withdrawal"},{"__typename":"LabeledEvent","id":"new-label-entry","label":{"name":"merge-queue"}},{"__typename":"MergedEvent"}]`)
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"AddedToMergeQueueEvent","id":"native-event"},{"__typename":"RemovedFromMergeQueueEvent","id":"native-withdrawal","reason":"removed"},{"__typename":"LabeledEvent","id":"new-label-entry","label":{"name":"merge-queue"}},{"__typename":"MergedEvent"}]`)
 		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
 			t.Fatalf("unconfirmed label queue following a native withdrawal was accepted: %v", err)
 		}
@@ -836,7 +858,7 @@ esac
 		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
 			t.Fatalf("native queue confirmation: %s, %v", phase, err)
 		}
-		const history = `[{"__typename":"AddedToMergeQueueEvent","id":"native-event"},{"__typename":"LabeledEvent","id":"fallback-label","label":{"name":"merge-queue"}},{"__typename":"RemovedFromMergeQueueEvent","id":"native-withdrawal"}`
+		const history = `[{"__typename":"AddedToMergeQueueEvent","id":"native-event"},{"__typename":"LabeledEvent","id":"fallback-label","label":{"name":"merge-queue"}},{"__typename":"RemovedFromMergeQueueEvent","id":"native-withdrawal","reason":"removed"}`
 		t.Setenv("TMUXAI_GATE_QUEUED", "false")
 		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
 		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
@@ -868,7 +890,7 @@ esac
 		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
 			t.Fatalf("initial label queue confirmation: %s, %v", phase, err)
 		}
-		const history = `[{"__typename":"LabeledEvent","id":"label-entry","label":{"name":"merge-queue"}},{"__typename":"AddedToMergeQueueEvent","id":"native-event"},{"__typename":"RemovedFromMergeQueueEvent","id":"native-withdrawal"}`
+		const history = `[{"__typename":"LabeledEvent","id":"label-entry","label":{"name":"merge-queue"}},{"__typename":"AddedToMergeQueueEvent","id":"native-event"},{"__typename":"RemovedFromMergeQueueEvent","id":"native-withdrawal","reason":"removed"}`
 		t.Setenv("TMUXAI_GATE_BASE", advanced)
 		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", history+`]`)
 		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
