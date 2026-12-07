@@ -37,6 +37,7 @@ var (
 	agyRunningTimer     = regexp.MustCompile(`^● +\[[0-9]{2}:[0-9]{2}:[0-9]{2}\] .+ timer running$`)
 	agySpinner          = regexp.MustCompile(`^[⠀-⣿]+\s+`)
 	agyProgressAge      = regexp.MustCompile(`(?: ·)?\s+[0-9]+[hms](?:[0-9]+[ms])*$`)
+	claudeRunningShells = regexp.MustCompile(`(?:^| · )[1-9][0-9]* shells?(?: · |$)`)
 	openCodeBorder      = regexp.MustCompile(`^( *)╹(▀{3,})(?: |$)`)
 	openCodeCommands    = regexp.MustCompile(`(?:^|\s)\S+\s+commands(?:\s|$)`)
 	openCodeInterrupt   = regexp.MustCompile(`(?:^|\s)esc\s+(?:again to )?interrupt(?:\s|$)`)
@@ -134,6 +135,23 @@ func agyIsWorking(lines []string) bool {
 	return false
 }
 
+// Claude shows its input prompt while a background shell is still running.
+// Use the current footer next to its composer, not earlier turn summaries.
+func claudeHasRunningShells(lines []string) bool {
+	footer := len(lines) - 1
+	if footer < 3 || !claudeRunningShells.MatchString(strings.TrimSpace(lines[footer])) {
+		return false
+	}
+	for row := max(1, footer-4); row+1 < footer; row++ {
+		if strings.HasPrefix(strings.TrimSpace(lines[row]), "❯") &&
+			prHorizontalRule.MatchString(strings.TrimSpace(lines[row-1])) &&
+			prHorizontalRule.MatchString(strings.TrimSpace(lines[row+1])) {
+			return true
+		}
+	}
+	return false
+}
+
 // Inspect controls near the bottom of the visible screen so older transcript
 // text is less likely to be mistaken for a current prompt. Compare output
 // separately from recognizable control rows like the busy timer.
@@ -144,7 +162,7 @@ func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
 	composerStart, composerEnd, openCode := inspectOpenCodeComposer(lines)
 	piStart, piEnd, pi := inspectPiEditor(lines)
 	agyWorking := agyIsWorking(lines)
-	working := openCode == prPaneWorking || pi == prPaneWorking || agyWorking
+	working := openCode == prPaneWorking || pi == prPaneWorking || agyWorking || claudeHasRunningShells(lines)
 	needsInput := openCode == prPaneNeedsInput || pi == prPaneNeedsInput
 	prompt := openCode == prPanePrompt || pi == prPanePrompt
 	output := make([]string, 0, len(lines))

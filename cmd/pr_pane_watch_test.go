@@ -58,6 +58,12 @@ func TestInspectPRPaneScreenClaude(t *testing.T) {
 			"⏵⏵ auto mode on (shift+tab to cycle) · PR #32 · esc to interrupt · ← 2 agen…", prPaneWorking},
 		{"idle with agents shortcut", composer + footer +
 			"⏵⏵ auto mode on (shift+tab to cycle) · PR #32 · ← 2 agents", prPanePrompt},
+		{"prompt with a running background shell", "✻ Crunched for 38s · done 8:10 PM · 1 shell still running\n\n" + composer + footer +
+			"⏵⏵ auto mode on · PR #32 · 1 shell · ← 2 agents · ↓ to manage", prPaneWorking},
+		{"truncated footer with background shells", composer + footer +
+			"⏵⏵ auto mode on · PR #32 · 2 shells", prPaneWorking},
+		{"completed background shells with stale transcript", "✻ Crunched for 38s · done 8:10 PM · 1 shell still running\n\n" + composer + footer +
+			"⏵⏵ auto mode on · PR #32 · ← 2 agents", prPanePrompt},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			activity, _ := inspectPRPaneScreen(tc.screen)
