@@ -155,6 +155,7 @@ type genericPRRevision struct {
 	phase                 prPhase
 	head, base            string
 	draftEvent            string
+	draftHistoryKnown     bool
 	queueEvent            string
 	queueEntry            string
 	queueTransition       string
@@ -209,7 +210,7 @@ func readGenericPRRevision(ctx context.Context, prURL string, number int) (gener
 		if !page.queueHistoryKnown {
 			return genericPRRevision{}, &prQueryError{fmt.Errorf("GitHub did not return the requested queue history for PR #%d", number)}
 		}
-		if page.phase != revision.phase || page.head != revision.head || page.draftEvent != revision.draftEvent ||
+		if page.phase != revision.phase || page.head != revision.head || page.draftEvent != revision.draftEvent || page.draftHistoryKnown != revision.draftHistoryKnown ||
 			page.queueLabeled != revision.queueLabeled || page.nativeQueued != revision.nativeQueued || page.queueEntry != revision.queueEntry {
 			return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d changed while reading queue history", number)}
 		}
@@ -251,7 +252,7 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 		}
 	}
 	if err := json.Unmarshal(data, &response); err != nil {
-		return genericPRRevision{}, fmt.Errorf("decode PR #%d state: %w", number, err)
+		return genericPRRevision{}, &prQueryError{fmt.Errorf("decode PR #%d state: %w", number, err)}
 	}
 	pr := response.Data.Resource
 	if pr.Number == 0 || pr.State == "" {
@@ -260,7 +261,7 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 	if pr.Number != number {
 		return genericPRRevision{}, fmt.Errorf("GitHub returned PR #%d, expected #%d", pr.Number, number)
 	}
-	revision := genericPRRevision{head: pr.HeadRefOid, base: pr.BaseRef.Target.Oid}
+	revision := genericPRRevision{head: pr.HeadRefOid, base: pr.BaseRef.Target.Oid, draftHistoryKnown: pr.DraftTransitions.Nodes != nil}
 	if timeline := pr.TimelineItems; timeline != nil && timeline.Nodes != nil && timeline.PageInfo != nil && timeline.PageInfo.HasPreviousPage != nil {
 		revision.queueHistoryKnown = true
 		revision.queueHistoryPartial = *timeline.PageInfo.HasPreviousPage

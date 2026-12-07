@@ -151,6 +151,9 @@ func (g *draftReadyGate) readRevision(ctx context.Context) (genericPRRevision, e
 	if err != nil {
 		return revision, err
 	}
+	if revision.phase != "" && !revision.draftHistoryKnown {
+		return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d state response is missing its Draft transition history", g.number)}
+	}
 	switch revision.phase {
 	case prDraft, prReady, prQueued:
 		if !genericPRSHA.MatchString(revision.base) {

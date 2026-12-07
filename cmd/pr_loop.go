@@ -833,8 +833,8 @@ func queryPRPhase(ctx context.Context, repo string, number int) (prPhase, error)
 	return parsePRPhase(data, number)
 }
 
-// Retry execution failures and incomplete snapshots. Invalid JSON and
-// definitive GitHub states are handled without retrying the query.
+// Retry execution failures and unusable revision snapshots without accepting
+// them as evidence of a phase transition.
 type prQueryError struct{ error }
 
 type prPhaseQuery func(context.Context, string, int) (prPhase, error)

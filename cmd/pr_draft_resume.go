@@ -36,7 +36,7 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 	if err != nil || strings.TrimSpace(identity) == "" {
 		return nil, nil, fmt.Errorf("could not identify Draft pane %s", task.pane)
 	}
-	revision, err := readGenericPRRevision(ctx, g.url, g.number)
+	revision, err := g.readRevision(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -106,7 +106,7 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 	if err != nil || identity != receipt.Identity {
 		return nil, fmt.Errorf("PR #%d Draft pane %s changed; omit --observe to send a new task", g.number, receipt.Pane)
 	}
-	revision, err := readGenericPRRevision(ctx, g.url, g.number)
+	revision, err := g.readRevision(ctx)
 	if err != nil {
 		return nil, err
 	}

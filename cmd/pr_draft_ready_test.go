@@ -76,6 +76,10 @@ case "$1 $2" in
           printf '%s' '{"data":{"resource":{"number":104,"state":"OPEN"}}}'
           exit 0
         fi
+        if [ "$TMUXAI_GATE_FAIL_FIRST_READY_READ" = malformed ]; then
+          printf '%s' '{"data":'
+          exit 0
+        fi
         if [ "$TMUXAI_GATE_FAIL_FIRST_READY_READ" = cursor ]; then
           printf '{"data":{"resource":{"number":104,"state":"OPEN","isDraft":false,"isInMergeQueue":false,"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"timelineItems":{"nodes":[],"pageInfo":{"hasPreviousPage":true}}}}}' "${TMUXAI_GATE_HEAD_AFTER_READY:-$head}" "$TMUXAI_GATE_BASE"
           exit 0
@@ -94,7 +98,11 @@ case "$1 $2" in
     if [ "$TMUXAI_GATE_MISSING_TIMELINE" != true ]; then
       timeline=$(printf '{"nodes":%s,"pageInfo":{"hasPreviousPage":%s,"startCursor":"previous-page"}}' "$nodes" "$previous_page")
     fi
-    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"mergeQueueEntry":{"id":"%s"},"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"draftTransitions":{"nodes":[{"id":"%s"}]},"timelineItems":%s}}}' "$TMUXAI_GATE_STATE" "$draft" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_QUEUE_ENTRY" "$head" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_LABELS" "$draft_event" "$timeline";;
+    draft_transitions=null
+    if [ "$TMUXAI_GATE_MISSING_DRAFT_HISTORY" != true ]; then
+      draft_transitions=$(printf '{"nodes":[{"id":"%s"}]}' "$draft_event")
+    fi
+    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"mergeQueueEntry":{"id":"%s"},"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"draftTransitions":%s,"timelineItems":%s}}}' "$TMUXAI_GATE_STATE" "$draft" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_QUEUE_ENTRY" "$head" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_LABELS" "$draft_transitions" "$timeline";;
   "pr checks")
     case "$*" in
       *--required*)
@@ -150,6 +158,7 @@ esac
 		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
 		t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "false")
 		t.Setenv("TMUXAI_GATE_MISSING_TIMELINE", "false")
+		t.Setenv("TMUXAI_GATE_MISSING_DRAFT_HISTORY", "false")
 		t.Setenv("TMUXAI_GATE_PREVIOUS_EVENT", "")
 		t.Setenv("TMUXAI_GATE_PREVIOUS_TIMELINE_NODES", "")
 		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", "")
@@ -373,6 +382,15 @@ esac
 			t.Fatalf("an incomplete GitHub snapshot must preserve the handoff: %v", err)
 		}
 		t.Setenv("TMUXAI_GATE_QUERY_PARTIAL", "false")
+		t.Setenv("TMUXAI_GATE_MISSING_DRAFT_HISTORY", "true")
+		_, err = gate.accept(ctx, task, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			t.Fatal("review started without Draft transition history")
+			return draftReadyReview{}, nil
+		}, io.Discard)
+		if err == nil || !task.canResumeDraftAfter(ctx, err) {
+			t.Fatalf("missing Draft history must preserve the approved handoff: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_MISSING_DRAFT_HISTORY", "false")
 		if task.canResumeDraftAfter(ctx, fmt.Errorf("independent review rejected the candidate")) || task.canResumeDraftAfter(ctx, nil) {
 			t.Fatal("a terminal result must clean the Draft handoff")
 		}
@@ -429,19 +447,23 @@ esac
 		}
 	})
 	const advanced = "cccccccccccccccccccccccccccccccccccccccc"
-	t.Run("a missing queue cursor after Ready does not abandon rollback", func(t *testing.T) {
-		gate, _, log := seed(t)
-		if err := gate.beginDraft(); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("TMUXAI_GATE_HEAD_AFTER_READY", advanced)
-		t.Setenv("TMUXAI_GATE_FAIL_FIRST_READY_READ", "cursor")
-		err := gate.markReady(ctx, draftReadyApproval{draftReadyCandidate: candidate, AwaitingReadyVerification: true})
-		if err == nil || !strings.Contains(err.Error(), "returned to Draft") {
-			t.Fatalf("incomplete Ready snapshot prevented rollback: %v", err)
-		}
-		if data, err := os.ReadFile(log + ".undo"); err != nil || string(data) != prURL+"\n" {
-			t.Fatalf("undo Ready mutation: %q, %v", data, err)
+	t.Run("an unusable snapshot after Ready does not abandon rollback", func(t *testing.T) {
+		for _, mode := range []string{"cursor", "malformed"} {
+			t.Run(mode, func(t *testing.T) {
+				gate, _, log := seed(t)
+				if err := gate.beginDraft(); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("TMUXAI_GATE_HEAD_AFTER_READY", advanced)
+				t.Setenv("TMUXAI_GATE_FAIL_FIRST_READY_READ", mode)
+				err := gate.markReady(ctx, draftReadyApproval{draftReadyCandidate: candidate, AwaitingReadyVerification: true})
+				if err == nil || !strings.Contains(err.Error(), "returned to Draft") {
+					t.Fatalf("unusable Ready snapshot prevented rollback: %v", err)
+				}
+				if data, err := os.ReadFile(log + ".undo"); err != nil || string(data) != prURL+"\n" {
+					t.Fatalf("undo Ready mutation: %q, %v", data, err)
+				}
+			})
 		}
 	})
 	t.Run("a missing merge timeline is not an empty timeline", func(t *testing.T) {
