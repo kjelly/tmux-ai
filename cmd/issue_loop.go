@@ -140,11 +140,12 @@ fragment IssueLoopPR on PullRequest {
 `
 
 type issueLoop struct {
-	repo    issueLoopRepository
-	numbers []int
-	agent   string
-	options prLoopOptions
-	out     io.Writer
+	repo      issueLoopRepository
+	numbers   []int
+	agent     string
+	options   prLoopOptions
+	out       io.Writer
+	systemOne prSystemOneDiagnoser
 }
 
 func issueLoopBranch(number int) string { return fmt.Sprintf("tmux-ai/issue-%d", number) }
@@ -559,7 +560,9 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, ex tmux.Exec
 		defer cancel()
 	}
 	fmt.Fprintf(l.out, "Waiting for a Draft PR for issue #%d.\n", number)
-	watch := prPaneWatch{executor: ex, number: number, out: l.out, quiet: !l.options.WatchPane}
+	watch := prPaneWatch{executor: ex, number: number, out: l.out, quiet: !l.options.WatchPane,
+		diagnoseAfter: l.options.DiagnoseIdleAfter, systemOne: l.systemOne}
+	defer watch.resetSystemOne()
 	for {
 		status, err := l.query(ctx, number)
 		if err != nil {

@@ -32,7 +32,39 @@ var (
 	prInputLine         = regexp.MustCompile(`(?i)^[│\s]*(?:waiting for (?:your )?(?:approval|input)[.!…]?|would you like to run (?:the following|this) command\?|do you want to proceed\?|press enter to confirm or esc to cancel\.?)[│\s]*$`)
 	prPromptLine        = regexp.MustCompile(`^(?:[›❯](?:` + prHorizontalSpace + `.*)?|>)$`)
 	prNumberedSelection = regexp.MustCompile(`^[›❯>]` + prHorizontalSpace + `*[0-9]+[.)](?:` + prHorizontalSpace + `|$)`)
+	prHorizontalRule    = regexp.MustCompile(`^─{3,}$`)
+	agyWorkingFooter    = regexp.MustCompile(`(?i)^esc to cancel(?:` + prHorizontalSpace + `{2,}\S.*)?$`)
+	agyRunningTimer     = regexp.MustCompile(`^● +\[[0-9]{2}:[0-9]{2}:[0-9]{2}\] .+ timer running$`)
+	agySpinner          = regexp.MustCompile(`^[⠀-⣿]+\s+`)
+	agyProgressAge      = regexp.MustCompile(`(?: ·)?\s+[0-9]+[hms](?:[0-9]+[ms])*$`)
 )
+
+// agy leaves the composer visible while working. Its shortcut footer can even
+// return to the idle label while the panel above shows a subagent or timer.
+func agyIsWorking(lines []string) bool {
+	footer := len(lines) - 1
+	if footer < 1 || !prHorizontalRule.MatchString(strings.TrimSpace(lines[footer-1])) {
+		return false
+	}
+	label := strings.TrimSpace(lines[footer])
+	if agyWorkingFooter.MatchString(label) {
+		return true
+	}
+	if !strings.HasPrefix(label, "? for shortcuts") ||
+		!(strings.HasSuffix(label, " subagent(s)") || strings.HasSuffix(label, " task(s) · /tasks")) {
+		return false
+	}
+	for row := footer - 2; row >= 0; row-- {
+		line := strings.TrimSpace(lines[row])
+		if prHorizontalRule.MatchString(line) {
+			break
+		}
+		if strings.HasPrefix(line, "● Agent(") || agyRunningTimer.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
 
 // Inspect controls near the bottom of the visible screen so older transcript
 // text is less likely to be mistaken for a current prompt. Compare output
@@ -41,7 +73,9 @@ func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
 	lines := strings.Split(strings.TrimRight(screen, " \t\r\n"), "\n")
 	firstControlRow := max(0, len(lines)-16)
 	firstPromptRow := max(0, len(lines)-6)
-	var working, needsInput, prompt bool
+	agyWorking := agyIsWorking(lines)
+	working := agyWorking
+	var needsInput, prompt bool
 	output := make([]string, 0, len(lines))
 	for row, line := range lines {
 		switch trimmed := strings.TrimSpace(line); {
@@ -50,6 +84,9 @@ func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
 			needsInput = true
 		case row >= firstPromptRow && prNumberedSelection.MatchString(trimmed):
 			needsInput = true
+		case row == len(lines)-1 && agyWorking:
+		case agyWorking && (agySpinner.MatchString(trimmed) || strings.HasPrefix(trimmed, "● Agent(")):
+			output = append(output, agyProgressAge.ReplaceAllString(agySpinner.ReplaceAllString(trimmed, ""), ""))
 		case row >= firstControlRow && prWorkingLine.MatchString(trimmed):
 			working = true
 		case row >= firstPromptRow && prPromptLine.MatchString(trimmed):
@@ -76,10 +113,13 @@ type prPaneWatch struct {
 	out      io.Writer
 	quiet    bool
 
-	diagnoseAfter time.Duration
-	diagnose      func(context.Context, string) (prPaneDiagnosis, error)
+	diagnoseAfter    time.Duration
+	diagnose         func(context.Context, string) (prPaneDiagnosis, error)
+	systemOne        prSystemOneDiagnoser
+	systemOneContext context.Context // outlives an individual PR state poll
 
 	phase        prPhase
+	pane         string
 	last         prPaneActivity
 	lastActivity prPaneActivity
 	lastOutput   string
@@ -88,10 +128,16 @@ type prPaneWatch struct {
 	sawActivity  bool
 	diagnosed    bool
 	unavailable  int
+
+	systemOneFrame  string
+	systemOneCancel context.CancelFunc
+	systemOneResult <-chan prSystemOneResult
 }
 
 func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, now time.Time) error {
-	if w.phase != phase {
+	if w.phase != phase || w.pane != paneID {
+		w.resetSystemOne()
+		w.pane = paneID
 		w.phase, w.last, w.lastActivity, w.lastOutput = phase, 0, 0, ""
 		w.haveCapture, w.sawActivity, w.diagnosed = false, false, false
 		w.unavailable = 0
@@ -108,6 +154,7 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		unavailable = prPaneShell
 	}
 	if unavailable != 0 {
+		w.resetSystemOne()
 		w.report(phase, paneID, unavailable)
 		w.unavailable++
 		// Recheck GitHub before treating an exit as fatal. A successful
@@ -119,21 +166,27 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 	}
 	w.unavailable = 0
 	if state.InMode {
+		w.resetSystemOne()
 		w.report(phase, paneID, prPaneInMode)
 		return nil
 	}
-	if w.quiet && w.diagnose == nil {
+	if w.quiet && w.diagnose == nil && w.systemOne == nil {
 		return nil
 	}
 	screen, err := w.executor.CaptureScreenClean(paneID)
 	if err != nil {
+		w.resetSystemOne()
 		w.report(phase, paneID, prPaneUnavailable)
 		return nil
 	}
 	activity, output := inspectPRPaneScreen(screen)
 	changed := w.haveCapture && output != "" && output != w.lastOutput
-	if !w.haveCapture || output != w.lastOutput || activity != w.lastActivity {
+	if !w.haveCapture || output != w.lastOutput || activity != w.lastActivity || w.systemOne != nil && w.systemOneFrame == "" {
 		w.lastProgress, w.diagnosed = now, false
+		if w.systemOne != nil {
+			w.resetSystemOne()
+			w.systemOneFrame = boundedPRPaneScreen(screen)
+		}
 	}
 	w.haveCapture, w.lastActivity, w.lastOutput = true, activity, output
 	if changed && !w.quiet {
@@ -144,6 +197,9 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		activity = prPaneReturnedToPrompt
 	}
 	w.report(phase, paneID, activity)
+	if w.systemOne != nil && activity != prPaneNeedsInput {
+		w.pollSystemOne(ctx, state.Command, screen, now)
+	}
 	if w.diagnose != nil && !w.diagnosed && strings.TrimSpace(screen) != "" &&
 		now.Sub(w.lastProgress) >= w.diagnoseAfter && ctx.Err() == nil {
 		w.diagnosed = true
@@ -155,6 +211,52 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		}
 	}
 	return nil
+}
+
+type prSystemOneResult struct {
+	diagnosis prPaneDiagnosis
+	err       error
+}
+
+func (w *prPaneWatch) resetSystemOne() {
+	if w.systemOneCancel != nil {
+		w.systemOneCancel()
+	}
+	w.systemOneCancel, w.systemOneResult, w.systemOneFrame = nil, nil, ""
+}
+
+func (w *prPaneWatch) pollSystemOne(ctx context.Context, command, screen string, now time.Time) {
+	select {
+	case result := <-w.systemOneResult:
+		w.systemOneCancel()
+		w.systemOneCancel, w.systemOneResult = nil, nil
+		if result.err != nil {
+			fmt.Fprintf(w.out, "%s pane %s: Ollama System One diagnostic unavailable: %v\n", w.label(w.phase), w.pane, result.err)
+		} else {
+			fmt.Fprintf(w.out, "%s pane %s: Ollama System One diagnostic (%s): %s\n", w.label(w.phase), w.pane, result.diagnosis.State, result.diagnosis.Summary)
+		}
+	default:
+	}
+	if w.diagnosed || strings.TrimSpace(screen) == "" || now.Sub(w.lastProgress) < w.diagnoseAfter || ctx.Err() != nil {
+		return
+	}
+	w.diagnosed = true
+	input := prPaneEvidence{Agent: command, Observations: []prPaneObservation{
+		{SecondsAgo: int64(now.Sub(w.lastProgress) / time.Second), Pane: w.systemOneFrame},
+		{Pane: boundedPRPaneScreen(screen)},
+	}}
+	if w.systemOneContext != nil {
+		ctx = w.systemOneContext
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	result := make(chan prSystemOneResult, 1)
+	w.systemOneCancel, w.systemOneResult = cancel, result
+	classify := w.systemOne
+	go func() {
+		defer cancel()
+		diagnosis, err := classify(requestCtx, input)
+		result <- prSystemOneResult{diagnosis: diagnosis, err: err}
+	}()
 }
 
 func prPaneUnavailableReason(activity prPaneActivity) string {

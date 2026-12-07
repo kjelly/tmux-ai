@@ -14,6 +14,39 @@ import (
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
 
+const agyComposerFixture = "────────────────────────────────────────────────────────────\n>\n────────────────────────────────────────────────────────────\n"
+const agyRunningFixture = agyComposerFixture + "esc to cancel               Orchestrator · Gemini 4 Neon · medium"
+const agyWaitingForSubagentFixture = agyComposerFixture + "  ● Agent(research) Reading file · 31s\n" +
+	"────────────────────────────────────────────────────────────\n? for shortcuts  Orchestrator · Gemini 4 Neon · medium · 1 subagent(s)"
+const agyWaitingForTimerFixture = agyComposerFixture + "  ● [08:15:21] 5m timer running\n" +
+	"────────────────────────────────────────────────────────────\n? for shortcuts  Orchestrator · Gemini 4 Neon · medium · 1 task(s) · /tasks"
+
+func TestInspectPRPaneScreenAgy(t *testing.T) {
+	for _, tc := range []struct {
+		name, screen string
+		want         prPaneActivity
+	}{
+		{"running with visible input prompt", "⣟ Running command... 1s\n" + agyRunningFixture, prPaneWorking},
+		{"running in narrow pane", agyComposerFixture + "esc to cancel", prPaneWorking},
+		{"running with a subagent panel", agyComposerFixture + "  ● Agent(research) Reading file · 31s\n" +
+			"────────────────────────────────────────────────────────────\nesc to cancel  Orchestrator · Gemini 4 Neon · medium · 1 subagent(s)", prPaneWorking},
+		{"idle shortcut while subagent is working", agyWaitingForSubagentFixture, prPaneWorking},
+		{"completed subagent", strings.Replace(agyWaitingForSubagentFixture, "● Agent(research) Reading file · 31s", "✓ Agent(research) Done", 1), prPanePrompt},
+		{"idle shortcut while CI timer is running", agyWaitingForTimerFixture, prPaneWorking},
+		{"completed timer", strings.Replace(agyWaitingForTimerFixture, "5m timer running", "5m timer complete", 1), prPanePrompt},
+		{"idle", agyComposerFixture + "? for shortcuts             Orchestrator · Gemini 4 Neon · medium", prPanePrompt},
+		{"cancel text in transcript", "esc to cancel\n" + agyComposerFixture + "? for shortcuts", prPanePrompt},
+		{"approval stays actionable", "Would you like to run this command?\n" + agyRunningFixture, prPaneNeedsInput},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			activity, _ := inspectPRPaneScreen(tc.screen)
+			if activity != tc.want || managedPRStartupReady(tc.screen) != (tc.want == prPanePrompt) {
+				t.Fatalf("activity = %v, want %v", activity, tc.want)
+			}
+		})
+	}
+}
+
 func TestPRPaneWatchReportsActivityAndAlerts(t *testing.T) {
 	ex := tmux.NewFakeExecutor()
 	for _, id := range []string{"%1", "%2"} {
@@ -170,5 +203,118 @@ func TestPRPaneIdleDiagnosisIsAdvisory(t *testing.T) {
 		!strings.Contains(out.String(), "diagnostic (needs_input): Waiting on GitHub login") ||
 		!strings.Contains(out.String(), "diagnostic unavailable: invalid diagnostic state") || len(ex.SendLinesCalls) != 0 {
 		t.Fatalf("unexpected diagnosis calls or output: %d, %s", len(client.Calls), out.String())
+	}
+}
+
+func TestPRPaneSystemOneDiagnosisFollowsVisibleProgress(t *testing.T) {
+	ex := tmux.NewFakeExecutor()
+	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||agy"
+	started := make(chan prPaneEvidence, 2)
+	release := make(chan struct{})
+	var out bytes.Buffer
+	watch := prPaneWatch{executor: ex, number: 333, out: &out, quiet: true,
+		diagnoseAfter: time.Minute, systemOneContext: context.Background(),
+		systemOne: func(ctx context.Context, evidence prPaneEvidence) (prPaneDiagnosis, error) {
+			started <- evidence
+			select {
+			case <-ctx.Done():
+				return prPaneDiagnosis{}, ctx.Err()
+			case <-release:
+				return prPaneDiagnosis{State: "working", Summary: "model confidence 0.80"}, nil
+			}
+		}}
+	t.Cleanup(watch.resetSystemOne)
+	now := time.Unix(100, 0)
+	poll := func(seconds int, screen string) {
+		t.Helper()
+		ex.Captures["%1"] = screen
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel() // runPRLoop releases its individual poll context this way.
+		if err := watch.poll(ctx, prDraft, "%1", now.Add(time.Duration(seconds)*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	early := "⣟ Running command... 4s\n" + agyRunningFixture
+	late := "⣷ Running command... 64s\n" + agyRunningFixture
+	poll(0, early)
+	poll(59, late)
+	if watch.systemOneResult != nil {
+		t.Fatal("diagnosed before the inactivity threshold")
+	}
+	poll(60, late)
+	select {
+	case input := <-started:
+		if input.Agent != "agy" || len(input.Observations) != 2 ||
+			input.Observations[0] != (prPaneObservation{SecondsAgo: 60, Pane: early}) ||
+			input.Observations[1] != (prPaneObservation{Pane: late}) {
+			t.Fatalf("unexpected observations: %+v", input)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("diagnosis did not start")
+	}
+	result := watch.systemOneResult
+	poll(61, late)
+	if watch.systemOneResult != result || out.Len() != 0 {
+		t.Fatalf("poll changed in-flight diagnosis or printed a premature result: %s", &out)
+	}
+	close(release)
+	// Wait for the goroutine to publish, then let the poll consume its result.
+	select {
+	case completed := <-result:
+		inbox := make(chan prSystemOneResult, 1)
+		inbox <- completed
+		watch.systemOneResult = inbox
+	case <-time.After(time.Second):
+		t.Fatal("diagnosis did not finish")
+	}
+	poll(62, late)
+	poll(130, late)
+	if !strings.Contains(out.String(), "System One diagnostic (working): model confidence 0.80") ||
+		watch.systemOneResult != nil || len(ex.SendLinesCalls) != 0 {
+		t.Fatalf("unexpected repeated or non-advisory diagnosis: %s", &out)
+	}
+}
+
+func TestPRPaneSystemOneDropsStaleDiagnosis(t *testing.T) {
+	ex := tmux.NewFakeExecutor()
+	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||agy"
+	var out bytes.Buffer
+	watch := prPaneWatch{executor: ex, number: 333, out: &out, quiet: true,
+		diagnoseAfter: time.Second, systemOne: func(ctx context.Context, _ prPaneEvidence) (prPaneDiagnosis, error) {
+			<-ctx.Done()
+			return prPaneDiagnosis{}, ctx.Err()
+		}}
+	t.Cleanup(watch.resetSystemOne)
+	now := time.Unix(100, 0)
+	poll := func(phase prPhase, at int, screen string) {
+		t.Helper()
+		ex.Captures["%1"] = screen
+		if err := watch.poll(context.Background(), phase, "%1", now.Add(time.Duration(at)*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	approval := "Would you like to run this command?"
+	poll(prDraft, 0, approval)
+	poll(prDraft, 2, approval)
+	if watch.systemOneResult != nil {
+		t.Fatal("diagnosed an already recognized approval request")
+	}
+	poll(prDraft, 3, agyRunningFixture)
+	poll(prDraft, 4, agyRunningFixture)
+	old := watch.systemOneResult
+	if old == nil {
+		t.Fatal("did not schedule diagnosis")
+	}
+	poll(prReady, 5, "New output")
+	select {
+	case result := <-old:
+		if !errors.Is(result.err, context.Canceled) {
+			t.Fatalf("stale call: %v", result.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stale call was not canceled")
+	}
+	if out.Len() != 0 || watch.systemOneResult != nil {
+		t.Fatalf("stale result survived the phase change: %q", out.String())
 	}
 }

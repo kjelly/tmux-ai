@@ -21,11 +21,12 @@ const prSupplementalReview prPhase = "review"
 var errPRReadyReviews = errors.New("supplemental PR review failed; Ready prompt was not sent")
 
 type prReadyReviews struct {
-	options  prLoopOptions
-	executor tmux.Executor
-	out      io.Writer
-	diagnose func(context.Context, string) (prPaneDiagnosis, error)
-	target   prWorkflowView
+	options   prLoopOptions
+	executor  tmux.Executor
+	out       io.Writer
+	diagnose  func(context.Context, string) (prPaneDiagnosis, error)
+	systemOne prSystemOneDiagnoser
+	target    prWorkflowView
 }
 
 func showPRReviewPlan(o prLoopOptions, out io.Writer) {
@@ -174,7 +175,8 @@ func (r *prReadyReviews) runAgent(ctx context.Context, program string) (result e
 	}
 
 	watch := prPaneWatch{executor: r.executor, number: r.options.Number, out: r.out, quiet: !r.options.WatchPane,
-		diagnoseAfter: r.options.DiagnoseIdleAfter, diagnose: r.diagnose}
+		diagnoseAfter: r.options.DiagnoseIdleAfter, diagnose: r.diagnose, systemOne: r.systemOne}
+	defer watch.resetSystemOne()
 	fmt.Fprintf(r.out, "Waiting for review agent pane %s to publish its review.\n", pane)
 	for ctx.Err() == nil {
 		info, err := os.Lstat(receipt)
