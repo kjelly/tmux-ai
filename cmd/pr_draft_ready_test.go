@@ -64,6 +64,10 @@ case "$1 $2" in
     draft="$TMUXAI_GATE_DRAFT"
     head="$TMUXAI_GATE_HEAD"
     if [ -e "$TMUXAI_GATE_MUTATIONS.ready" ]; then
+      if [ "$TMUXAI_GATE_FAIL_FIRST_READY_READ" = true ] && [ ! -e "$TMUXAI_GATE_MUTATIONS.lost" ]; then
+        touch "$TMUXAI_GATE_MUTATIONS.lost"
+        exit 1
+      fi
       rm "$TMUXAI_GATE_MUTATIONS.ready"
       draft=false
       head="${TMUXAI_GATE_HEAD_AFTER_READY:-$head}"
@@ -109,6 +113,7 @@ esac
 		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "false")
 		t.Setenv("TMUXAI_GATE_READY_FAIL", "false")
 		t.Setenv("TMUXAI_GATE_HEAD_AFTER_READY", "")
+		t.Setenv("TMUXAI_GATE_FAIL_FIRST_READY_READ", "false")
 		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
@@ -356,6 +361,7 @@ esac
 			t.Fatal(err)
 		}
 		t.Setenv("TMUXAI_GATE_HEAD_AFTER_READY", advanced)
+		t.Setenv("TMUXAI_GATE_FAIL_FIRST_READY_READ", "true")
 		var out bytes.Buffer
 		ok, err := gate.accept(ctx, task, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
 			approved := true
@@ -366,6 +372,49 @@ esac
 		}
 		if data, err := os.ReadFile(log + ".undo"); err != nil || string(data) != prURL+"\n" {
 			t.Fatalf("undo Ready mutation: %q, %v", data, err)
+		}
+	})
+	t.Run("a restarted poll confirms or undoes a pending Ready transition", func(t *testing.T) {
+		for _, observed := range []string{head, advanced} {
+			t.Run(observed[:1], func(t *testing.T) {
+				gate, _, log := seed(t)
+				if err := gate.beginDraft(); err != nil {
+					t.Fatal(err)
+				}
+				_, digest, err := gate.findings()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := gate.saveApproval(draftReadyApproval{draftReadyCandidate: candidate, Findings: digest, AwaitingReadyVerification: true}); err != nil {
+					t.Fatal(err)
+				}
+				restarted, err := newDraftReadyGate(prURL, gate.number)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if phase, err := restarted.poll(ctx, false); err != nil || phase != prDraft {
+					t.Fatalf("pending transition while still Draft: %s, %v", phase, err)
+				}
+				t.Setenv("TMUXAI_GATE_DRAFT", "false")
+				t.Setenv("TMUXAI_GATE_HEAD", observed)
+				phase, err := restarted.poll(ctx, false)
+				if observed != head {
+					if err == nil || !strings.Contains(err.Error(), "returned to Draft") {
+						t.Fatalf("pending transition for unreviewed HEAD: %s, %v", phase, err)
+					}
+					if data, err := os.ReadFile(log + ".undo"); err != nil || string(data) != prURL+"\n" {
+						t.Fatalf("undo Ready mutation: %q, %v", data, err)
+					}
+					return
+				}
+				if err != nil || phase != prReady {
+					t.Fatalf("pending transition for reviewed HEAD: %s, %v", phase, err)
+				}
+				approval, err := restarted.readApproval()
+				if err != nil || approval == nil || approval.AwaitingReadyVerification {
+					t.Fatalf("approval was not confirmed: %v, %v", approval, err)
+				}
+			})
 		}
 	})
 	t.Run("completion checks reports published after the last Ready poll", func(t *testing.T) {

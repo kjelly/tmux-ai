@@ -46,8 +46,9 @@ type draftReadyReview struct {
 
 type draftReadyApproval struct {
 	draftReadyCandidate
-	Findings   [32]byte `json:"findings_digest"`
-	DraftEvent string   `json:"draft_event,omitempty"`
+	Findings                  [32]byte `json:"findings_digest"`
+	DraftEvent                string   `json:"draft_event,omitempty"`
+	AwaitingReadyVerification bool     `json:"awaiting_ready_verification,omitempty"`
 }
 
 type draftReadyGate struct {
@@ -192,6 +193,14 @@ func (g *draftReadyGate) readApproval() (*draftReadyApproval, error) {
 	return &approval, nil
 }
 
+func (g *draftReadyGate) saveApproval(approval draftReadyApproval) error {
+	data, err := json.Marshal(approval)
+	if err != nil {
+		return err
+	}
+	return atomicReplaceFile(filepath.Join(g.dir, "approved.json"), data)
+}
+
 func (g *draftReadyGate) verifyApprovalDraft(approval *draftReadyApproval, draftEvent string) error {
 	if approval != nil && approval.DraftEvent != draftEvent {
 		return fmt.Errorf("PR #%d returned to Draft after its accepted candidate; fresh review required", g.number)
@@ -235,6 +244,16 @@ func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhas
 	if revision.nativeQueueCompleting && revision.phase == prReady {
 		revision.phase = prQueued
 	}
+	approval, err := g.readApproval()
+	if err != nil {
+		return "", err
+	}
+	pending := approval != nil && approval.AwaitingReadyVerification
+	if pending && revision.phase != prDraft {
+		if err := g.confirmReadyTransition(ctx, revision, *approval); err != nil {
+			return "", err
+		}
+	}
 	previous, previousDraft := g.lastObserved, g.lastDraftEvent
 	g.lastObserved, g.lastDraftEvent = revision.phase, revision.draftEvent
 	switch revision.phase {
@@ -246,7 +265,7 @@ func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhas
 		}
 		return revision.phase, g.verifyQueue(revision)
 	case prDraft:
-		if previous != prDraft || previousDraft != revision.draftEvent {
+		if (previous != prDraft || previousDraft != revision.draftEvent) && (!pending || approval.DraftEvent != revision.draftEvent) {
 			if err := g.beginDraft(); err != nil {
 				return "", err
 			}
@@ -274,10 +293,6 @@ func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhas
 	if readyDispatched {
 		// A Ready agent can save a finding before GitHub reports its Draft
 		// conversion. Completion still requires an approval with current findings.
-		approval, err := g.readApproval()
-		if err != nil {
-			return "", err
-		}
 		return prReady, g.verifyApprovalDraft(approval, revision.draftEvent)
 	}
 	candidate, err := g.approved(prReady, revision.draftEvent)
@@ -436,17 +451,14 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	if err := verifyDraftReadyChecks(ctx, g.url, result.Checks, result.CoverageChecks); err != nil {
 		return false, fmt.Errorf("PR #%d: verify Ready checks: %w", g.number, err)
 	}
-	approval, err := json.Marshal(draftReadyApproval{draftReadyCandidate: candidate, Findings: digest, DraftEvent: draftEvent})
-	if err != nil {
-		return false, err
-	}
-	if err := atomicReplaceFile(filepath.Join(g.dir, "approved.json"), approval); err != nil {
+	approval := draftReadyApproval{draftReadyCandidate: candidate, Findings: digest, DraftEvent: draftEvent, AwaitingReadyVerification: true}
+	if err := g.saveApproval(approval); err != nil {
 		return false, err
 	}
 	if _, err := g.verified(ctx, prDraft); err != nil {
 		return false, err
 	}
-	if err := g.markReady(ctx, candidate, draftEvent); err != nil {
+	if err := g.markReady(ctx, approval); err != nil {
 		return false, err
 	}
 	g.lastObserved, g.lastDraftEvent = prDraft, draftEvent
@@ -455,7 +467,7 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	return true, nil
 }
 
-func (g *draftReadyGate) markReady(ctx context.Context, candidate draftReadyCandidate, draftEvent string) error {
+func (g *draftReadyGate) markReady(ctx context.Context, approval draftReadyApproval) error {
 	_, updateErr := runPRCheckoutCommand(ctx, "", "gh", "pr", "ready", g.url)
 	if updateErr != nil {
 		updateErr = fmt.Errorf("%w: %w", errDraftReadyUpdate, updateErr)
@@ -465,32 +477,43 @@ func (g *draftReadyGate) markReady(ctx context.Context, candidate draftReadyCand
 	verifyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	for {
-		revision, err := readGenericPRRevision(verifyCtx, g.url, g.number)
-		if err != nil {
-			return errors.Join(updateErr, err)
+		revision, queryErr := readGenericPRRevision(verifyCtx, g.url, g.number)
+		var retryable *prQueryError
+		if queryErr != nil && !errors.As(queryErr, &retryable) {
+			return errors.Join(updateErr, queryErr)
 		}
-		if revision.phase == prDraft && revision.draftEvent == draftEvent {
+		if queryErr == nil {
+			if revision.phase != prDraft || revision.draftEvent != approval.DraftEvent {
+				if err := g.confirmReadyTransition(verifyCtx, revision, approval); err != nil {
+					return errors.Join(updateErr, err)
+				}
+				return nil
+			}
 			if updateErr != nil {
 				return updateErr
 			}
-			if err := waitPRPoll(verifyCtx, 250*time.Millisecond); err != nil {
-				return fmt.Errorf("%w: could not confirm the Ready transition: %w", errDraftReadyUpdate, err)
-			}
-			continue
 		}
-		if revision.draftEvent == draftEvent && revision.head == candidate.Head &&
-			(revision.phase == prMerged || revision.base == candidate.Base && (revision.phase == prReady || revision.phase == prQueued)) {
-			return nil
+		if err := waitPRPoll(verifyCtx, 250*time.Millisecond); err != nil {
+			return errors.Join(updateErr, queryErr, fmt.Errorf("%w: could not confirm the Ready transition: %w", errDraftReadyUpdate, err))
 		}
-		mismatch := fmt.Errorf("PR #%d changed phase, HEAD or live base while being marked Ready at reviewed HEAD %.12s and base %.12s", g.number, candidate.Head, candidate.Base)
-		if revision.draftEvent == draftEvent && (revision.phase == prReady || revision.phase == prQueued) {
-			if _, undoErr := runPRCheckoutCommand(context.WithoutCancel(ctx), "", "gh", "pr", "ready", g.url, "--undo"); undoErr != nil {
-				return errors.Join(updateErr, mismatch, fmt.Errorf("could not return PR #%d to Draft: %w", g.number, undoErr))
-			}
-			mismatch = fmt.Errorf("%w; returned to Draft", mismatch)
-		}
-		return errors.Join(updateErr, mismatch)
 	}
+}
+
+func (g *draftReadyGate) confirmReadyTransition(ctx context.Context, revision genericPRRevision, approval draftReadyApproval) error {
+	ready := revision.phase == prReady || revision.phase == prQueued
+	sameDraft := revision.draftEvent == approval.DraftEvent
+	if sameDraft && revision.head == approval.Head && (revision.phase == prMerged || ready && revision.base == approval.Base) {
+		approval.AwaitingReadyVerification = false
+		return g.saveApproval(approval)
+	}
+	mismatch := fmt.Errorf("PR #%d changed phase, HEAD or live base while being marked Ready at reviewed HEAD %.12s and base %.12s", g.number, approval.Head, approval.Base)
+	if sameDraft && ready {
+		if _, err := runPRCheckoutCommand(context.WithoutCancel(ctx), "", "gh", "pr", "ready", g.url, "--undo"); err != nil {
+			return errors.Join(mismatch, fmt.Errorf("could not return PR #%d to Draft: %w", g.number, err))
+		}
+		return fmt.Errorf("%w; returned to Draft", mismatch)
+	}
+	return mismatch
 }
 
 type draftReadyCheck struct {
