@@ -46,9 +46,9 @@ type draftReadyApproval struct {
 }
 
 type draftReadyGate struct {
-	dir, url          string
-	number            int
-	labelRemovedPolls int
+	dir, url     string
+	number       int
+	lastObserved prPhase
 }
 
 func newDraftReadyGate(prURL string, number int) (*draftReadyGate, error) {
@@ -76,6 +76,7 @@ func (g *draftReadyGate) beginDraft() error {
 			return err
 		}
 	}
+	g.lastObserved = prDraft
 	return nil
 }
 
@@ -180,35 +181,35 @@ func (g *draftReadyGate) verified(ctx context.Context, phase prPhase) (draftRead
 }
 
 // poll checks the phase and revision from one GitHub observation.
-func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool, stablePolls int) (prPhase, error) {
+func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhase, error) {
 	revision, err := readGenericPRRevision(ctx, g.url, g.number)
 	if err != nil {
 		return "", err
 	}
-	if revision.phase != prReady {
-		g.labelRemovedPolls = 0
-	}
+	previous := g.lastObserved
+	g.lastObserved = revision.phase
 	switch revision.phase {
 	case prQueued, prMerged:
 		return revision.phase, g.verifyQueue(revision)
-	case prReady, prDraft:
-		if revision.phase == prReady && g.labelRemovedPolls < stablePolls {
-			waiting, err := g.waitForLabeledQueueMerge(revision)
-			if err != nil {
+	case prDraft:
+		if previous != prDraft {
+			if err := g.beginDraft(); err != nil {
 				return "", err
 			}
-			if waiting {
-				g.labelRemovedPolls++
-				return prQueued, nil
-			}
 		}
-		if err := g.leaveQueue(revision.phase == prDraft); err != nil {
+		return prDraft, nil
+	case prReady:
+		waiting, err := g.waitForLabeledQueueMerge(revision)
+		if err != nil || waiting {
+			return prQueued, err
+		}
+		if err := g.leaveQueue(); err != nil {
 			return "", err
 		}
 	default:
 		return "", fmt.Errorf("PR #%d is closed without being merged; stopping", g.number)
 	}
-	if revision.phase == prReady && !readyDispatched {
+	if !readyDispatched {
 		candidate, err := g.approved(prReady)
 		if err != nil {
 			return "", err
@@ -293,17 +294,15 @@ func (g *draftReadyGate) tracked() (bool, error) {
 // Outside Draft, it keeps a confirmation tied to a GitHub queue event: a
 // re-entry creates a new event, and a queue bot may remove its label before
 // merging the confirmed entry.
-func (g *draftReadyGate) leaveQueue(always bool) error {
+func (g *draftReadyGate) leaveQueue() error {
 	path := filepath.Join(g.dir, queueConfirmedFile)
-	if !always {
-		data, err := readGenericPRReport(path)
-		if err != nil {
-			return err
-		}
-		var confirmed queueConfirmation
-		if data != nil && json.Unmarshal(data, &confirmed) == nil && confirmed.Event != "" {
-			return nil
-		}
+	data, err := readGenericPRReport(path)
+	if err != nil {
+		return err
+	}
+	var confirmed queueConfirmation
+	if data != nil && json.Unmarshal(data, &confirmed) == nil && confirmed.Event != "" {
+		return nil
 	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return err

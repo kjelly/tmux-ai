@@ -98,13 +98,13 @@ esac
 		gate := accepted(t)
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-entry")
 		t.Setenv("TMUXAI_GATE_QUEUED", "true")
-		if _, err := gate.poll(ctx, false, 2); err != nil {
+		if _, err := gate.poll(ctx, false); err != nil {
 			t.Fatalf("first queue poll: %v", err)
 		}
 		// An earlier queue entry merges and advances the base branch.
 		t.Setenv("TMUXAI_GATE_BASE", advanced)
 		for poll := 0; poll < 2; poll++ {
-			if _, err := gate.poll(ctx, false, 2); err != nil {
+			if _, err := gate.poll(ctx, false); err != nil {
 				t.Fatalf("queue poll %d after base advance: %v", poll, err)
 			}
 		}
@@ -112,18 +112,18 @@ esac
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := restarted.poll(ctx, false, 2); err != nil {
+		if _, err := restarted.poll(ctx, false); err != nil {
 			t.Fatalf("queue poll after restart: %v", err)
 		}
 		t.Setenv("TMUXAI_GATE_HEAD", advanced)
-		if _, err := gate.poll(ctx, false, 2); err == nil || !strings.Contains(err.Error(), "changed phase or HEAD") {
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "changed phase or HEAD") {
 			t.Fatalf("queued HEAD change: %v", err)
 		}
 		t.Setenv("TMUXAI_GATE_HEAD", head)
 		if err := gate.recordFinding(genericPRBlocker{PR: 104, Head: head, Reason: "queue finding"}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := gate.poll(ctx, false, 2); err == nil || !strings.Contains(err.Error(), "findings newer") {
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "findings newer") {
 			t.Fatalf("queued finding: %v", err)
 		}
 	})
@@ -132,26 +132,26 @@ esac
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-entry")
 		t.Setenv("TMUXAI_GATE_QUEUED", "true")
 		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
-		if _, err := gate.poll(ctx, false, 2); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
 			t.Fatalf("merge before first queue confirmation: %v", err)
 		}
 		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
-		if phase, err := gate.poll(ctx, false, 2); err != nil || phase != prQueued {
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
 			t.Fatalf("first queue poll: %s, %v", phase, err)
 		}
 		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
 		t.Setenv("TMUXAI_GATE_HEAD", advanced)
-		if _, err := gate.poll(ctx, false, 2); err == nil {
+		if _, err := gate.poll(ctx, false); err == nil {
 			t.Fatal("merge of another HEAD passed the queue verification")
 		}
 		t.Setenv("TMUXAI_GATE_HEAD", head)
 		t.Setenv("TMUXAI_GATE_BASE", advanced)
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "different-entry")
-		if _, err := gate.poll(ctx, false, 2); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
 			t.Fatalf("merge of a different queue entry: %v", err)
 		}
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-entry")
-		if phase, err := gate.poll(ctx, false, 2); err != nil || phase != prMerged {
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prMerged {
 			t.Fatalf("merged during queue poll: %s, %v", phase, err)
 		}
 	})
@@ -161,19 +161,19 @@ esac
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "LabeledEvent")
 		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
 		t.Setenv("TMUXAI_GATE_BASE", advanced)
-		if _, err := gate.poll(ctx, false, 2); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
 			t.Fatalf("merge after removing unconfirmed label: %v", err)
 		}
 		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
 		t.Setenv("TMUXAI_GATE_BASE", base)
 		t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
-		if phase, err := gate.poll(ctx, false, 2); err != nil || phase != prQueued {
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
 			t.Fatalf("first labeled queue poll: %s, %v", phase, err)
 		}
 		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
 		t.Setenv("TMUXAI_GATE_BASE", advanced)
 		t.Setenv("TMUXAI_GATE_LABELS", "[]")
-		if phase, err := gate.poll(ctx, false, 2); err != nil || phase != prMerged {
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prMerged {
 			t.Fatalf("merge after removing confirmed label: %s, %v", phase, err)
 		}
 	})
@@ -182,54 +182,58 @@ esac
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "queue-label-event")
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "LabeledEvent")
 		t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
-		if phase, err := gate.poll(ctx, true, 2); err != nil || phase != prQueued {
+		if phase, err := gate.poll(ctx, true); err != nil || phase != prQueued {
 			t.Fatalf("first labeled queue poll: %s, %v", phase, err)
 		}
 		// The queue bot removes the label, and a poll sees Ready before it merges.
 		t.Setenv("TMUXAI_GATE_LABELS", "[]")
 		t.Setenv("TMUXAI_GATE_BASE", advanced)
-		if phase, err := gate.poll(ctx, true, 2); err != nil || phase != prQueued {
+		if phase, err := gate.poll(ctx, true); err != nil || phase != prQueued {
 			t.Fatalf("poll after label removal: %s, %v", phase, err)
 		}
 		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
-		if phase, err := gate.poll(ctx, true, 2); err != nil || phase != prMerged {
+		if phase, err := gate.poll(ctx, true); err != nil || phase != prMerged {
 			t.Fatalf("bot merge of the confirmed entry: %s, %v", phase, err)
 		}
 		// A new label event is a new queue entry and must match the accepted base.
 		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
 		t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "second-label-event")
-		if _, err := gate.poll(ctx, true, 2); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+		if _, err := gate.poll(ctx, true); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
 			t.Fatalf("re-entry at an unreviewed base: %v", err)
 		}
 	})
-	t.Run("stable Ready polls end the wait after a confirmed label is removed", func(t *testing.T) {
+	t.Run("a confirmed labeled entry keeps waiting across repeated Ready polls", func(t *testing.T) {
 		gate := accepted(t)
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "queue-label-event")
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "LabeledEvent")
 		t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
-		if phase, err := gate.poll(ctx, true, 2); err != nil || phase != prQueued {
+		if phase, err := gate.poll(ctx, true); err != nil || phase != prQueued {
 			t.Fatalf("first labeled queue poll: %s, %v", phase, err)
 		}
 		t.Setenv("TMUXAI_GATE_LABELS", "[]")
-		for _, want := range []prPhase{prQueued, prQueued, prReady} {
-			if phase, err := gate.poll(ctx, true, 2); err != nil || phase != want {
-				t.Fatalf("poll after label removal: %s, %v, want %s", phase, err, want)
+		for poll := 0; poll < 5; poll++ {
+			if phase, err := gate.poll(ctx, true); err != nil || phase != prQueued {
+				t.Fatalf("poll %d after label removal: %s, %v", poll, phase, err)
 			}
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if phase, err := gate.poll(ctx, true); err != nil || phase != prMerged {
+			t.Fatalf("merge after several polls: %s, %v", phase, err)
 		}
 	})
 	t.Run("an anonymous queue observation cannot authorize a later entry", func(t *testing.T) {
 		gate := accepted(t)
 		t.Setenv("TMUXAI_GATE_QUEUED", "true")
-		if _, err := gate.poll(ctx, true, 2); err != nil {
+		if _, err := gate.poll(ctx, true); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("TMUXAI_GATE_BASE", advanced)
-		if _, err := gate.poll(ctx, true, 2); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+		if _, err := gate.poll(ctx, true); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
 			t.Fatalf("unidentified re-entry at an advanced base: %v", err)
 		}
 		t.Setenv("TMUXAI_GATE_QUEUED", "false")
-		if phase, err := gate.poll(ctx, true, 2); err != nil || phase != prReady {
+		if phase, err := gate.poll(ctx, true); err != nil || phase != prReady {
 			t.Fatalf("poll outside the queue: %s, %v", phase, err)
 		}
 		if _, err := os.Stat(filepath.Join(gate.dir, queueConfirmedFile)); !os.IsNotExist(err) {
@@ -240,20 +244,36 @@ esac
 		gate := accepted(t)
 		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
 		t.Setenv("TMUXAI_GATE_BASE", advanced)
-		if phase, err := gate.poll(ctx, false, 2); err != nil || phase != prMerged {
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prMerged {
 			t.Fatalf("direct merge: %s, %v", phase, err)
 		}
 	})
 	t.Run("queue poll forwards a return to Draft for handback", func(t *testing.T) {
 		gate := accepted(t)
 		t.Setenv("TMUXAI_GATE_QUEUED", "true")
-		if phase, err := gate.poll(ctx, false, 2); err != nil || phase != prQueued {
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
 			t.Fatalf("first queue poll: %s, %v", phase, err)
 		}
 		t.Setenv("TMUXAI_GATE_DRAFT", "true")
 		t.Setenv("TMUXAI_GATE_HEAD", advanced)
-		if phase, err := gate.poll(ctx, false, 2); err != nil || phase != prDraft {
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prDraft {
 			t.Fatalf("Draft during queue poll: %s, %v", phase, err)
+		}
+	})
+	t.Run("observing a return to Draft revokes approval before another dispatch", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-entry")
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("queued before Draft: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_DRAFT", "true")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prDraft {
+			t.Fatalf("Draft after queue: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "without an accepted Draft candidate") {
+			t.Fatalf("merge after Draft reused an old approval: %v", err)
 		}
 	})
 	t.Run("required checks must include all configured contexts", func(t *testing.T) {
@@ -301,7 +321,7 @@ esac
 			t.Fatal("Ready dispatch accepted a stale base")
 		}
 		t.Setenv("TMUXAI_GATE_QUEUED", "true")
-		if _, err := gate.poll(ctx, false, 2); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
 			t.Fatalf("unconfirmed queue entry: %v", err)
 		}
 		if _, err := os.Stat(filepath.Join(gate.dir, queueConfirmedFile)); !os.IsNotExist(err) {
@@ -311,29 +331,29 @@ esac
 	t.Run("leaving the queue requires a new entry to match the accepted base", func(t *testing.T) {
 		gate := accepted(t)
 		t.Setenv("TMUXAI_GATE_QUEUED", "true")
-		if _, err := gate.poll(ctx, false, 2); err != nil {
+		if _, err := gate.poll(ctx, false); err != nil {
 			t.Fatal(err)
 		}
 		// The PR leaves the queue, then re-enters after the base advanced.
-		if err := gate.leaveQueue(false); err != nil {
+		if err := gate.leaveQueue(); err != nil {
 			t.Fatal(err)
 		}
-		if err := gate.leaveQueue(false); err != nil {
+		if err := gate.leaveQueue(); err != nil {
 			t.Fatalf("second leaveQueue: %v", err)
 		}
 		t.Setenv("TMUXAI_GATE_BASE", advanced)
-		if _, err := gate.poll(ctx, false, 2); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
 			t.Fatalf("re-entered queue at an unreviewed base: %v", err)
 		}
 		t.Setenv("TMUXAI_GATE_BASE", base)
-		if _, err := gate.poll(ctx, false, 2); err != nil {
+		if _, err := gate.poll(ctx, false); err != nil {
 			t.Fatalf("re-entered queue at the accepted base: %v", err)
 		}
 	})
 	t.Run("new Draft assignment clears queue confirmation", func(t *testing.T) {
 		gate := accepted(t)
 		t.Setenv("TMUXAI_GATE_QUEUED", "true")
-		if _, err := gate.poll(ctx, false, 2); err != nil {
+		if _, err := gate.poll(ctx, false); err != nil {
 			t.Fatal(err)
 		}
 		if err := gate.beginDraft(); err != nil {
@@ -342,7 +362,7 @@ esac
 		if _, err := os.Stat(filepath.Join(gate.dir, queueConfirmedFile)); !os.IsNotExist(err) {
 			t.Fatalf("queue confirmation kept across Draft: %v", err)
 		}
-		if _, err := gate.poll(ctx, false, 2); err == nil || !strings.Contains(err.Error(), "without an accepted Draft candidate") {
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "without an accepted Draft candidate") {
 			t.Fatalf("queue after new Draft: %v", err)
 		}
 	})

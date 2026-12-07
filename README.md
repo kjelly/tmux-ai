@@ -1098,8 +1098,8 @@ CI，驗收通過後才轉 Ready。若 PR 提早轉 Ready，runner 會停止並�
 確認入列後只鎖定 head 與審查發現，因此前面的佇列項目合併、base 前進時仍會繼續監看。
 每次入列都以 GitHub 的入列事件（原生佇列事件或 `merge-queue` 標籤事件）識別，
 重新入列會產生新事件，須再次符合已驗收的 live base。沒有事件 ID 時，每次入列查詢都要重新核對 live base。
-佇列 bot 移除標籤後，runner 會保留已識別的入列確認，並在 `--stable-polls` 次 Ready 觀察期間繼續等待合併。
-PR 轉回 Draft 時會清除入列確認。
+佇列 bot 移除標籤後，runner 會保留已識別的入列確認，並沿用佇列逾時等待合併。
+觀察到 PR 轉回 Draft 時會清除 Ready 核准和入列確認。
 直接以 Ready 開始、且沒有本機 Draft 驗收記錄的 PR，沿用原本的 Ready 流程。
 Runner 在 `${XDG_STATE_HOME:-~/.local/state}/tmux-ai/draft-ready` 保留已收到的審查發現
 及驗收記錄。重跑時會將先前的 findings 交給 Draft agent 與獨立 reviewer 逐項核對。
