@@ -21,8 +21,8 @@ import (
 const (
 	readyCandidateFile = "ready.json"
 	// queueConfirmedFile records the accepted candidate whose HEAD and live base
-	// were verified when Ready was dispatched or the merge queue entry was first
-	// seen. Later queue polls pin only HEAD: earlier entries advance the base.
+	// were verified when the merge queue entry was first seen. Later queue polls
+	// pin only HEAD: earlier entries advance the base.
 	queueConfirmedFile = "queue-confirmed.json"
 )
 
@@ -183,20 +183,6 @@ func (g *draftReadyGate) verified(ctx context.Context, phase prPhase) (draftRead
 	return approval, g.revision(ctx, phase, approval)
 }
 
-// confirmQueue verifies the accepted candidate's HEAD and live base and records
-// it, so the merge queue entry it authorizes survives ordinary base advances.
-func (g *draftReadyGate) confirmQueue(ctx context.Context, phase prPhase) (draftReadyCandidate, error) {
-	approval, err := g.verified(ctx, phase)
-	if err != nil || approval.Head == "" {
-		return approval, err
-	}
-	data, err := json.Marshal(approval)
-	if err != nil {
-		return draftReadyCandidate{}, err
-	}
-	return approval, atomicReplaceFile(filepath.Join(g.dir, queueConfirmedFile), data)
-}
-
 // verifiedQueue checks a merge queue poll. A candidate not yet confirmed must
 // match the live base; a confirmed one must keep its approved HEAD and findings.
 func (g *draftReadyGate) verifiedQueue(ctx context.Context) error {
@@ -205,15 +191,22 @@ func (g *draftReadyGate) verifiedQueue(ctx context.Context) error {
 		return err
 	}
 	var confirmed draftReadyCandidate
-	data, err := readGenericPRReport(filepath.Join(g.dir, queueConfirmedFile))
+	path := filepath.Join(g.dir, queueConfirmedFile)
+	data, err := readGenericPRReport(path)
 	if err != nil {
 		return err
 	}
-	if data == nil || json.Unmarshal(data, &confirmed) != nil || confirmed != approval {
-		_, err := g.confirmQueue(ctx, prQueued)
+	if data != nil && json.Unmarshal(data, &confirmed) == nil && confirmed == approval {
+		return g.liveRevision(ctx, prQueued, approval, false)
+	}
+	if err := g.revision(ctx, prQueued, approval); err != nil {
 		return err
 	}
-	return g.liveRevision(ctx, prQueued, approval, false)
+	data, err = json.Marshal(approval)
+	if err != nil {
+		return err
+	}
+	return atomicReplaceFile(path, data)
 }
 
 func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review func(context.Context, draftReadyCandidate, string) (draftReadyReview, error), out io.Writer) (bool, error) {

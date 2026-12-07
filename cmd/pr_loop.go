@@ -360,7 +360,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 						}
 					}
 					if draftGate != nil && phase == prReady {
-						approved, err := draftGate.confirmQueue(ctx, prReady)
+						approved, err := draftGate.verified(ctx, prReady)
 						if err != nil {
 							return err
 						}
