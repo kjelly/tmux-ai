@@ -25,8 +25,13 @@ case "$6" in
     printf '%s' "$TMUXAI_TEST_LABEL_STATE" ;;
   *addLabelsToLabelable*)
     touch "$TMUXAI_TEST_LABEL_MUTATION"
+    if [ -n "$TMUXAI_TEST_REPAIR_DURING_MUTATION" ]; then
+      printf '%s' "$TMUXAI_TEST_REPAIR_DURING_MUTATION" > "$TMUXAI_TEST_REPAIR_PATH"
+      exit 0
+    fi
     echo 'label permission denied' >&2
     exit 1 ;;
+  *removeLabelsFromLabelable*) touch "$TMUXAI_TEST_LABEL_WITHDRAWAL" ;;
   *) exit 2 ;;
 esac
 `
@@ -34,8 +39,8 @@ esac
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name, head, base, labelID, wantErr string
-		mutation, pending, revoked, late   bool
+		name, head, base, labelID, wantErr         string
+		mutation, pending, revoked, late, withdraw bool
 	}{
 		{name: "head changed", head: stale, base: base, labelID: "label", wantErr: "head or base changed"},
 		{name: "base changed", head: head, base: stale, labelID: "label", wantErr: "head or base changed"},
@@ -43,6 +48,7 @@ esac
 		{name: "label denied", head: head, base: base, labelID: "label", wantErr: "label permission denied", mutation: true},
 		{name: "repair pending", head: head, base: base, labelID: "label", pending: true},
 		{name: "repair published during label lookup", head: head, base: base, labelID: "label", late: true, wantErr: "repair before merge"},
+		{name: "repair published during label mutation", head: head, base: base, labelID: "label", mutation: true, withdraw: true, wantErr: "repair before merge"},
 		{name: "approval revoked", head: head, base: base, labelID: "label", revoked: true, wantErr: "approval revoked"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -52,10 +58,17 @@ esac
 				t.Fatal(err)
 			}
 			mutation := filepath.Join(task.dir, "mutation")
+			withdrawal := filepath.Join(task.dir, "withdrawal")
+			t.Setenv("TMUXAI_TEST_LABEL_WITHDRAWAL", withdrawal)
 			t.Setenv("TMUXAI_TEST_LATE_REPAIR", "")
+			t.Setenv("TMUXAI_TEST_REPAIR_DURING_MUTATION", "")
+			t.Setenv("TMUXAI_TEST_REPAIR_PATH", filepath.Join(task.dir, "repair.json"))
+			repair := fmt.Sprintf(`{"pr":333,"head_sha":%q,"reason":"repair before merge"}`, head)
 			if tc.late {
-				t.Setenv("TMUXAI_TEST_LATE_REPAIR", fmt.Sprintf(`{"pr":333,"head_sha":%q,"reason":"repair before merge"}`, head))
-				t.Setenv("TMUXAI_TEST_REPAIR_PATH", filepath.Join(task.dir, "repair.json"))
+				t.Setenv("TMUXAI_TEST_LATE_REPAIR", repair)
+			}
+			if tc.withdraw {
+				t.Setenv("TMUXAI_TEST_REPAIR_DURING_MUTATION", repair)
 			}
 			t.Setenv("TMUXAI_TEST_LABEL_MUTATION", mutation)
 			t.Setenv("TMUXAI_TEST_LABEL_STATE", fmt.Sprintf(`{"data":{"resource":{
@@ -69,13 +82,17 @@ esac
 			if tc.revoked {
 				verify = func(context.Context, string, string) error { return fmt.Errorf("approval revoked") }
 			}
-			err := task.checkReadyToMerge(context.Background(), prReady, "ready-to-merge", verify, &out)
+			err := task.checkReadyToMerge(context.Background(), prReady, "ready-to-merge", nil, verify, &out)
 			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) || out.Len() != 0 {
 				t.Fatalf("err = %v, want %q; output = %q", err, tc.wantErr, &out)
 			}
 			_, statErr := os.Stat(mutation)
 			if tc.mutation && statErr != nil || !tc.mutation && !os.IsNotExist(statErr) {
 				t.Fatalf("mutation attempted = %t, want %t; stat error = %v", statErr == nil, tc.mutation, statErr)
+			}
+			_, statErr = os.Stat(withdrawal)
+			if tc.withdraw && statErr != nil || !tc.withdraw && !os.IsNotExist(statErr) {
+				t.Fatalf("withdrawal attempted = %t, want %t; stat error = %v", statErr == nil, tc.withdraw, statErr)
 			}
 		})
 	}

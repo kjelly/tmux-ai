@@ -16,6 +16,12 @@ var errPRLabeledForMerge = errors.New("PR labeled for manual merge")
 
 const readyToMergeReportFile = "ready-to-merge.json"
 
+const removeGenericPRLabel = `mutation($pr: ID!, $label: ID!) {
+  removeLabelsFromLabelable(input: {labelableId: $pr, labelIds: [$label]}) {
+    labelable { ... on PullRequest { id } }
+  }
+}`
+
 func (t *genericPRTask) readyToMergeInstructions() string {
 	return "\n\nOnce the current PR meets the repository's merge requirements, atomically write " +
 		strconv.Quote(filepath.Join(t.dir, readyToMergeReportFile)) + " as " +
@@ -23,7 +29,7 @@ func (t *genericPRTask) readyToMergeInstructions() string {
 		" Use this report only when review and required checks pass. Report the outcome and return to your input prompt.\n"
 }
 
-func (t *genericPRTask) checkReadyToMerge(ctx context.Context, phase prPhase, label string, verifyApproval func(context.Context, string, string) error, out io.Writer) error {
+func (t *genericPRTask) checkReadyToMerge(ctx context.Context, phase prPhase, label string, waitForPrompt func(context.Context) error, verifyApproval func(context.Context, string, string) error, out io.Writer) error {
 	if label == "" || t == nil || t.phase != prReady || phase != prReady || t.pendingRepair != nil {
 		return nil
 	}
@@ -42,6 +48,11 @@ func (t *genericPRTask) checkReadyToMerge(ctx context.Context, phase prPhase, la
 	if json.Unmarshal(data, &report) != nil || report.PR != t.number ||
 		!genericPRSHA.MatchString(report.Head) || !genericPRSHA.MatchString(report.Base) {
 		return fmt.Errorf("PR #%d: invalid or mismatched manual merge report", t.number)
+	}
+	if waitForPrompt != nil {
+		if err := waitForPrompt(ctx); err != nil {
+			return err
+		}
 	}
 	target, err := url.Parse(t.url)
 	if err != nil || target.Host == "" {
@@ -65,10 +76,12 @@ func (t *genericPRTask) checkReadyToMerge(ctx context.Context, phase prPhase, la
 	if pr.State != "OPEN" || *pr.IsDraft || *pr.IsInMergeQueue {
 		return nil
 	}
+	alreadyLabeled := false
 	for _, current := range pr.Labels.Nodes {
 		if strings.EqualFold(current.Name, "merge-queue") {
 			return nil
 		}
+		alreadyLabeled = alreadyLabeled || strings.EqualFold(current.Name, label)
 	}
 	if pr.HeadRefOid != report.Head || pr.BaseRef.Target.Oid != report.Base {
 		return fmt.Errorf("PR #%d: head or base changed after review; rerun review before applying label %q", t.number, label)
@@ -84,9 +97,22 @@ func (t *genericPRTask) checkReadyToMerge(ctx context.Context, phase prPhase, la
 	if err := t.verifyReadyOutcome(t.number, "manual merge readiness", report.Head); err != nil {
 		return err
 	}
+	if alreadyLabeled {
+		fmt.Fprintf(out, "PR #%d: label %q already present at HEAD %.12s; ready for manual merge.\n", t.number, label, report.Head)
+		return errPRLabeledForMerge
+	}
 	if _, err := runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", target.Host, "graphql",
 		"-f", "query="+addGenericPRLabel, "-f", "pr="+pr.ID, "-f", "label="+pr.Repository.Label.ID); err != nil {
 		return fmt.Errorf("PR #%d: apply label %q: %w", t.number, label, err)
+	}
+	if err := t.verifyReadyOutcome(t.number, "manual merge readiness", report.Head); err != nil {
+		// Once the add succeeded, cancellation of the runner must not prevent
+		// undoing the label we just added for a now-conflicting report.
+		if _, removeErr := runPRCheckoutCommand(context.WithoutCancel(ctx), "", "gh", "api", "--hostname", target.Host, "graphql",
+			"-f", "query="+removeGenericPRLabel, "-f", "pr="+pr.ID, "-f", "label="+pr.Repository.Label.ID); removeErr != nil {
+			return errors.Join(err, fmt.Errorf("PR #%d: could not withdraw label %q: %w", t.number, label, removeErr))
+		}
+		return err
 	}
 	fmt.Fprintf(out, "PR #%d: applied label %q at HEAD %.12s; ready for manual merge.\n", t.number, label, report.Head)
 	return errPRLabeledForMerge

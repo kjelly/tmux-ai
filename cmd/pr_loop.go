@@ -494,7 +494,10 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			if draftGate != nil {
 				verifyMergeApproval = draftGate.verifyManualMergeApproval
 			}
-			if err := genericTask.checkReadyToMerge(ctx, phase, runOptions.ReadyToMergeLabel, verifyMergeApproval, out); err != nil {
+			waitReadyPrompt := func(ctx context.Context) error {
+				return waitForPRPanePrompt(ctx, ex, genericTask.pane, runOptions, out)
+			}
+			if err := genericTask.checkReadyToMerge(ctx, phase, runOptions.ReadyToMergeLabel, waitReadyPrompt, verifyMergeApproval, out); err != nil {
 				return "", err
 			}
 			if managed != nil && phase == prDraft && managed.draftCI != nil {
