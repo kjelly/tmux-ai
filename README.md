@@ -1275,7 +1275,7 @@ PR 狀態；狀態連續確認後，runner 即可啟動下一階段，即使前�
 同一階段等待期間只送出一次指令，狀態不變、畫面靜止或 head commit 更新都不會
 自動重送。看到 `merge-queue` 標籤後，runner 會開始計算該次排隊的逾時，
 並持續查詢 GitHub。若排隊期間退回 Draft，runner 會交給 fixer。若標籤移除後仍是 Ready，
-runner 會停止並請你確認 GitHub 上的原因。
+runner 會停止並請你確認 GitHub 上的原因；已確認入列的 Draft 驗收 PR 則依前述規則繼續等待合併，直到佇列逾時。
 
 Ready PR 也可能被 bot 轉回 Draft，例如 CI 失敗後由 GitHub Actions 自動轉換。這時
 審查 agent 可能還在工作，不像 skill 自己轉 Draft 時已完成該階段。runner 在交還給
