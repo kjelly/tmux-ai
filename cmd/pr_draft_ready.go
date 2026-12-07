@@ -513,13 +513,13 @@ func (g *draftReadyGate) markReady(ctx context.Context, approval draftReadyAppro
 		if queryErr != nil && !errors.As(queryErr, &retryable) {
 			return errors.Join(updateErr, queryErr)
 		}
-		if queryErr == nil {
-			if revision.phase != prDraft || revision.draftEvent != approval.DraftEvent {
-				if err := g.confirmReadyTransition(verifyCtx, revision, approval); err != nil {
-					return errors.Join(updateErr, err)
-				}
-				return nil
+		// A different Draft event can appear before the outstanding Ready
+		// mutation is applied. Keep polling while GitHub still reports Draft.
+		if queryErr == nil && revision.phase != prDraft {
+			if err := g.confirmReadyTransition(verifyCtx, revision, approval); err != nil {
+				return errors.Join(updateErr, err)
 			}
+			return nil
 		}
 		if err := waitPRPoll(verifyCtx, 250*time.Millisecond); err != nil {
 			return errors.Join(updateErr, queryErr, fmt.Errorf("%w: could not confirm the Ready transition: %w", errDraftReadyUpdate, err))

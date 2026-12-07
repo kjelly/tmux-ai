@@ -63,7 +63,9 @@ case "$1 $2" in
     fi
     draft="$TMUXAI_GATE_DRAFT"
     head="$TMUXAI_GATE_HEAD"
+    draft_event="$TMUXAI_GATE_DRAFT_EVENT"
     if [ -e "$TMUXAI_GATE_MUTATIONS.ready" ]; then
+      draft_event="${TMUXAI_GATE_DRAFT_EVENT_AFTER_READY:-$draft_event}"
       if [ "$TMUXAI_GATE_FAIL_FIRST_READY_READ" = true ] && [ ! -e "$TMUXAI_GATE_MUTATIONS.lost" ]; then
         touch "$TMUXAI_GATE_MUTATIONS.lost"
         exit 1
@@ -76,7 +78,7 @@ case "$1 $2" in
         head="${TMUXAI_GATE_HEAD_AFTER_READY:-$head}"
       fi
     fi
-    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"mergeQueueEntry":{"id":"%s"},"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"draftTransitions":{"nodes":[{"id":"%s"}]},"timelineItems":{"nodes":%s,"pageInfo":{"hasPreviousPage":%s,"startCursor":"previous-page"}}}}}' "$TMUXAI_GATE_STATE" "$draft" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_QUEUE_ENTRY" "$head" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_LABELS" "$TMUXAI_GATE_DRAFT_EVENT" "$nodes" "$previous_page";;
+    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"mergeQueueEntry":{"id":"%s"},"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"draftTransitions":{"nodes":[{"id":"%s"}]},"timelineItems":{"nodes":%s,"pageInfo":{"hasPreviousPage":%s,"startCursor":"previous-page"}}}}}' "$TMUXAI_GATE_STATE" "$draft" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_QUEUE_ENTRY" "$head" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_LABELS" "$draft_event" "$nodes" "$previous_page";;
   "pr checks")
     case "$*" in
       *--required*)
@@ -126,6 +128,7 @@ esac
 		t.Setenv("TMUXAI_GATE_DELAY_READY", "false")
 		t.Setenv("TMUXAI_GATE_LOST_READY_RESPONSE", "false")
 		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "")
+		t.Setenv("TMUXAI_GATE_DRAFT_EVENT_AFTER_READY", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
 		t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "false")
@@ -379,6 +382,7 @@ esac
 		t.Setenv("TMUXAI_GATE_HEAD_AFTER_READY", advanced)
 		t.Setenv("TMUXAI_GATE_LOST_READY_RESPONSE", "true")
 		t.Setenv("TMUXAI_GATE_DELAY_READY", "true")
+		t.Setenv("TMUXAI_GATE_DRAFT_EVENT_AFTER_READY", "new-draft-event")
 		err := gate.markReady(ctx, draftReadyApproval{draftReadyCandidate: candidate, AwaitingReadyVerification: true})
 		if err == nil || !strings.Contains(err.Error(), "returned to Draft") {
 			t.Fatalf("unconfirmed Ready request was not undone: %v", err)
