@@ -38,7 +38,7 @@ case "$1 $2" in
       *'baseRef { target { oid } }'*) ;;
       *) exit 45;;
     esac
-    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"draftTransitions":{"nodes":[{"id":"%s"}]},"timelineItems":{"nodes":[{"__typename":"%s","id":"%s","label":{"name":"merge-queue"}}],"pageInfo":{"hasPreviousPage":%s,"startCursor":"previous-page"}}}}}' "$TMUXAI_GATE_STATE" "$TMUXAI_GATE_DRAFT" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_HEAD" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_LABELS" "$TMUXAI_GATE_DRAFT_EVENT" "$TMUXAI_GATE_QUEUE_EVENT_KIND" "$event" "$previous_page";;
+    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"mergeQueueEntry":{"id":"%s"},"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"draftTransitions":{"nodes":[{"id":"%s"}]},"timelineItems":{"nodes":[{"__typename":"%s","id":"%s","label":{"name":"merge-queue"}}],"pageInfo":{"hasPreviousPage":%s,"startCursor":"previous-page"}}}}}' "$TMUXAI_GATE_STATE" "$TMUXAI_GATE_DRAFT" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_QUEUE_ENTRY" "$TMUXAI_GATE_HEAD" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_LABELS" "$TMUXAI_GATE_DRAFT_EVENT" "$TMUXAI_GATE_QUEUE_EVENT_KIND" "$event" "$previous_page";;
   "pr checks")
     case "$*" in
       *--required*)
@@ -65,6 +65,7 @@ esac
 		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
 		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
 		t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "false")
 		t.Setenv("TMUXAI_GATE_PREVIOUS_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "AddedToMergeQueueEvent")
@@ -162,6 +163,36 @@ esac
 		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
 		if phase, err := gate.poll(ctx, false); err != nil || phase != prMerged {
 			t.Fatalf("merge with older queue history: %s, %v", phase, err)
+		}
+	})
+	t.Run("a native entry cannot reuse a removed label confirmation", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "old-label-event")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "LabeledEvent")
+		t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("initial labeled entry: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_LABELS", "[]")
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "native-entry")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+			t.Fatalf("native entry at an unreviewed base reused a label: %v", err)
+		}
+	})
+	t.Run("a changed native entry cannot reuse an earlier event", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "native-entry")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-event")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("first native entry: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "second-native-entry")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+			t.Fatalf("second native entry at an unreviewed base reused a queue event: %v", err)
 		}
 	})
 	t.Run("merge between queue polls returns merged for the approved head", func(t *testing.T) {
@@ -398,7 +429,7 @@ esac
 				t.Setenv("TMUXAI_GATE_CHECKS_ERROR", tc.cliError)
 				t.Setenv("TMUXAI_GATE_RULES", tc.rules)
 				t.Setenv("TMUXAI_GATE_REQUIRED", tc.reports)
-				err := verifyDraftReadyChecks(ctx, prURL, nil)
+				err := verifyDraftReadyChecks(ctx, prURL, nil, nil)
 				if tc.wantError == "" {
 					if err != nil {
 						t.Fatal(err)
@@ -407,6 +438,23 @@ esac
 					t.Fatalf("check error = %v, want %q", err, tc.wantError)
 				}
 			})
+		}
+	})
+	t.Run("CLEAN does not establish that required coverage was uploaded", func(t *testing.T) {
+		seed(t)
+		t.Setenv("TMUXAI_GATE_RULES", `{"data":{"resource":{"mergeStateStatus":"CLEAN","baseRef":{"rules":{"nodes":[{"type":"CODE_COVERAGE"},{"type":"REQUIRED_STATUS_CHECKS","parameters":{"requiredStatusChecks":[{"context":"coverage upload"}]}}],"pageInfo":{"hasNextPage":false}}}}}}`)
+		t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"coverage upload","Bucket":"pass"}]`)
+		if err := verifyDraftReadyChecks(ctx, prURL, nil, nil); err == nil || !strings.Contains(err.Error(), "not identified") {
+			t.Fatalf("coverage without an independent report: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"coverage upload","Bucket":"skipping"}]`)
+		names := []string{"coverage upload"}
+		if err := verifyDraftReadyChecks(ctx, prURL, nil, names); err == nil || !strings.Contains(err.Error(), "must be configured as required and have a passing result") {
+			t.Fatalf("skipped upload accepted: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"coverage upload","Bucket":"pass"}]`)
+		if err := verifyDraftReadyChecks(ctx, prURL, nil, names); err != nil {
+			t.Fatalf("verified coverage upload: %v", err)
 		}
 	})
 	t.Run("Ready verification cannot confirm entry at an advanced base", func(t *testing.T) {

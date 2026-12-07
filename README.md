@@ -1094,6 +1094,7 @@ tmux-ai pr-loop 333 334 335 --repo owner/repo \
 ready agent 則依 repo 規則審查、合併或入列。Draft 候選須先由 Ready agent 獨立審查，
 啟動模式會為這次審查另開工作階段。Runner 向 GitHub 核對 head、live base 與送審所需的
 CI，驗收通過後才轉 Ready。若 PR 提早轉 Ready，runner 會停止並顯示原因。
+若基底分支啟用了 GitHub 覆蓋率規則，獨立審查還須確認報告已上傳，並列出已通過的必要上傳檢查。
 派送 Ready agent 前與第一次看到入列時，runner 會再核對已驗收的 head 與 live base；
 確認入列後只鎖定 head 與審查發現，因此前面的佇列項目合併、base 前進時仍會繼續監看。
 每次入列都以 GitHub 的入列事件（原生佇列事件或 `merge-queue` 標籤事件）識別，
