@@ -19,12 +19,15 @@ type genericPRTask struct {
 	dir, url, pane string
 	number         int
 	phase          prPhase
-	staleBlocker   *genericReadyBlocker
+	staleBlocker   *genericPRBlocker
 	blockerWarning string
 	staleClose     *genericCloseRecommendation
 	closeWarning   string
+	draftIdleSince time.Time
+	recordFinding  func(genericPRBlocker) error
+	readyAccepted  bool
 	// Repair handoff state; see pr_generic_repair.go.
-	repair, pendingRepair, staleRepair *genericReadyBlocker
+	repair, pendingRepair, staleRepair *genericPRBlocker
 	repairSince                        time.Time
 	repairTimeout                      time.Duration
 	repairInTime                       bool
@@ -87,10 +90,43 @@ func (t *genericPRTask) cleanup(out io.Writer) {
 func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt string, options prLoopOptions, out io.Writer) error {
 	t.pane = pane
 	prompt += t.closeRecommendationInstructions() + t.blockerInstructions() + t.repairInstructions()
+	if t.phase == prDraft {
+		prompt += t.readyCandidateInstructions()
+	}
 	if t.phase == prReady && options.ReadyToMergeLabel != "" {
 		prompt += t.readyToMergeInstructions()
 	}
 	return sendAgentTask(ctx, ex, pane, t.dir, "generic PR", prompt, options, out)
+}
+
+// Call after checking reports and CI handoffs, and only after task delivery.
+// Allow time for the terminal to settle and for a final GitHub update to appear.
+func (t *genericPRTask) checkDraftProgress(ctx context.Context, ex tmux.Executor, phase prPhase, now time.Time) error {
+	if t == nil || phase != prDraft || t.phase != prDraft || t.pane == "" {
+		return nil
+	}
+	if _, err := nativePRPaneState(ex, t.pane); err != nil {
+		t.draftIdleSince = time.Time{}
+		return nil
+	}
+	screen, err := ex.CaptureScreenClean(t.pane)
+	if err != nil || !managedPRStartupReady(screen) {
+		t.draftIdleSince = time.Time{}
+		return nil
+	}
+	if t.draftIdleSince.IsZero() {
+		t.draftIdleSince = now
+		return nil
+	}
+	if now.Sub(t.draftIdleSince) < 10*time.Second {
+		return nil
+	}
+	current, _, err := queryGenericPRRevision(ctx, t.url, t.number)
+	if err != nil || current != prDraft {
+		t.draftIdleSince = time.Time{}
+		return nil
+	}
+	return fmt.Errorf("PR #%d Draft agent in pane %s returned to its input prompt without a handoff or blocker report; PR is still Draft", t.number, t.pane)
 }
 
 func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, prompt string, options prLoopOptions, out io.Writer) error {

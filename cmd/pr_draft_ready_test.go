@@ -1,0 +1,168 @@
+package cmd
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestDraftReadyGate(t *testing.T) {
+	const (
+		prURL = "https://github.com/owner/repo/pull/104"
+		head  = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+		base  = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+	bin := t.TempDir()
+	const gh = `#!/bin/sh
+case "$1 $2" in
+  "api --hostname")
+    [ "$#" -eq 8 ] && [ "$7 $8" = '-f url=https://github.com/owner/repo/pull/104' ] || exit 43
+    case "$6" in
+      *'$label'*|*'applyLabel'*) exit 44;;
+      *'baseRef { target { oid } }'*) ;;
+      *) exit 45;;
+    esac
+    printf '{"data":{"resource":{"number":104,"state":"OPEN","isDraft":%s,"isInMergeQueue":false,"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}}}}}' "$TMUXAI_GATE_DRAFT" "$TMUXAI_GATE_HEAD" "$TMUXAI_GATE_BASE";;
+  "pr checks")
+    case "$*" in
+      *--required*) printf '%s' "$TMUXAI_GATE_REQUIRED";;
+      *) printf '%s' "$TMUXAI_GATE_CHECKS";;
+    esac;;
+  "pr ready") printf '%s\n' "$3" >> "$TMUXAI_GATE_MUTATIONS";;
+  *) exit 42;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(gh), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx := context.Background()
+	candidate := draftReadyCandidate{PR: 104, Head: head, Base: base}
+	seed := func(t *testing.T) (*draftReadyGate, *genericPRTask, string) {
+		t.Helper()
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		t.Setenv("TMUXAI_GATE_DRAFT", "true")
+		t.Setenv("TMUXAI_GATE_HEAD", head)
+		t.Setenv("TMUXAI_GATE_BASE", base)
+		t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"test","Bucket":"pass"}]`)
+		t.Setenv("TMUXAI_GATE_CHECKS", `[{"Name":"repo verification","Workflow":"CI","Bucket":"pass"}]`)
+		log := filepath.Join(t.TempDir(), "ready-mutations")
+		t.Setenv("TMUXAI_GATE_MUTATIONS", log)
+		gate, err := newDraftReadyGate(prURL, 104)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task := &genericPRTask{dir: t.TempDir(), phase: prDraft, number: 104, pane: "%33"}
+		if err := os.WriteFile(filepath.Join(task.dir, readyCandidateFile),
+			[]byte(fmt.Sprintf(`{"pr":104,"head_sha":%q,"base_sha":%q}`, head, base)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return gate, task, log
+	}
+	t.Run("untracked Ready uses normal path", func(t *testing.T) {
+		gate, _, _ := seed(t)
+		if result, err := gate.verified(ctx, prReady); err != nil || result != (draftReadyCandidate{}) {
+			t.Fatalf("initial Ready: result = %+v, err = %v", result, err)
+		}
+	})
+	t.Run("green CI cannot bypass a tracked Draft, including after restart", func(t *testing.T) {
+		gate, _, log := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gate.recordFinding(genericPRBlocker{PR: 104, Head: head, Reason: "recovery drops persisted evidence"}); err != nil {
+			t.Fatal(err)
+		}
+		restarted, err := newDraftReadyGate(prURL, 104)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_DRAFT", "false")
+		if _, err := restarted.verified(ctx, prReady); err == nil || !strings.Contains(err.Error(), "without an accepted Draft candidate") {
+			t.Fatalf("premature Ready: %v", err)
+		}
+		if _, err := os.Stat(log); !os.IsNotExist(err) {
+			t.Fatalf("unexpected Ready mutation: %v", err)
+		}
+	})
+	for _, tc := range []struct {
+		name, wantError string
+		reject, stale   bool
+		checks          []string
+	}{
+		{name: "approved", checks: []string{"CI / repo verification"}},
+		{name: "unresolved finding", reject: true, wantError: "independent review rejected"},
+		{name: "base moved during review", stale: true, wantError: "changed phase, HEAD or live base"},
+		{name: "repository check missing", checks: []string{"missing check"}, wantError: "has no passing result"},
+		{name: "required CI did not pass", wantError: "required check"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate, task, log := seed(t)
+			if err := gate.beginDraft(); err != nil {
+				t.Fatal(err)
+			}
+			if err := gate.recordFinding(genericPRBlocker{PR: 104, Head: head, Reason: "prior finding"}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "required CI did not pass" {
+				t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"test","Bucket":"pending"}]`)
+			}
+			var out bytes.Buffer
+			ok, err := gate.accept(ctx, task, func(_ context.Context, seen draftReadyCandidate, findings string) (draftReadyReview, error) {
+				if seen != candidate || !strings.Contains(findings, "prior finding") {
+					t.Fatalf("review input = %+v, %q", seen, findings)
+				}
+				if tc.stale {
+					t.Setenv("TMUXAI_GATE_BASE", head)
+				}
+				approved := !tc.reject
+				return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: "review outcome", Checks: tc.checks}, nil
+			}, &out)
+			if tc.wantError != "" {
+				if ok || err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("accepted = %v, err = %v", ok, err)
+				}
+				if _, err := os.Stat(log); !os.IsNotExist(err) {
+					t.Fatalf("unexpected Ready mutation: %v", err)
+				}
+				if tc.reject {
+					findings, _, err := gate.findings()
+					if err != nil || !strings.Contains(findings, "review outcome") {
+						t.Fatalf("rejected finding not saved: %q, %v", findings, err)
+					}
+				}
+				return
+			}
+			if !ok || err != nil {
+				t.Fatalf("accept = %v, err = %v", ok, err)
+			}
+			data, err := os.ReadFile(log)
+			if err != nil || string(data) != prURL+"\n" {
+				t.Fatalf("Ready mutation: %q, %v", data, err)
+			}
+			t.Setenv("TMUXAI_GATE_DRAFT", "false")
+			if result, err := gate.verified(ctx, prReady); err != nil || result != candidate {
+				t.Fatalf("Ready verification: result = %+v, err = %v", result, err)
+			}
+			if err := gate.recordFinding(genericPRBlocker{PR: 104, Head: head, Reason: "new finding"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := gate.verified(ctx, prReady); err == nil || !strings.Contains(err.Error(), "findings newer") {
+				t.Fatalf("new finding did not invalidate approval: %v", err)
+			}
+		})
+	}
+}
+
+func TestDraftReadyVerdictJSON(t *testing.T) {
+	var verdict draftReadyReview
+	if err := json.Unmarshal([]byte(`{"pr":104,"head_sha":"head","base_sha":"base","approved":true,"reason":"line","checks":[]}`), &verdict); err != nil ||
+		verdict.PR != 104 || verdict.Head != "head" || verdict.Base != "base" || verdict.Approved == nil || !*verdict.Approved || verdict.Checks == nil {
+		t.Fatalf("verdict = %+v, err = %v", verdict, err)
+	}
+}

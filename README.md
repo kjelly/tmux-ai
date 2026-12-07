@@ -1090,9 +1090,13 @@ tmux-ai pr-loop 333 334 335 --repo owner/repo \
 如需使用自己的 agent 指令，請同時指定 `--draft-command` 和 `--ready-command`。
 兩者都接受單行文字，runner 會將 `{pr}` 換成 PR 編號。
 
-內建提示詞會指定完整的 GitHub PR URL，要求 draft agent 修正並驗證後轉 Ready，
-ready agent 則依 repo 規則審查、合併或入列。runner 仍以 GitHub 狀態判定何時交接。
-遇到阻礙時，agent 會在 pane 回報原因，runner 依 `--phase-timeout` 等待狀態變更。
+內建提示詞會指定完整的 GitHub PR URL，要求 draft agent 修正並驗證後提交 Ready 候選版本，
+ready agent 則依 repo 規則審查、合併或入列。Draft 候選須先由 Ready agent 獨立審查，
+啟動模式會為這次審查另開工作階段。Runner 向 GitHub 核對 head、live base 與送審所需的
+CI，驗收通過後才轉 Ready。若 PR 提早轉 Ready，runner 會停止並顯示原因。
+直接以 Ready 開始、且沒有本機 Draft 驗收記錄的 PR，沿用原本的 Ready 流程。
+Runner 在 `${XDG_STATE_HOME:-~/.local/state}/tmux-ai/draft-ready` 保留已收到的審查發現
+及驗收記錄。重跑時會將先前的 findings 交給 Draft agent 與獨立 reviewer 逐項核對。
 內建提示詞也可搭配已啟動的 pane 使用。
 runner 會把完整提示詞放在本機的私有暫存檔，送給 agent 一段短指令來讀取。
 
@@ -1128,8 +1132,10 @@ tmux-ai pr-loop 91 --repo kjelly/hufu \
 `--dry-run` 會列出 Ready 階段預計執行的 reviewer。
 agent 確認已讀取後，runner 才開始等待 GitHub 狀態變化。若在
 `--agent-start-timeout` 內無法確認，runner 會停下並顯示 pane 供檢查。
-Ready agent 遇到具體的審查阻礙時會回報原因。runner 向 GitHub 確認 PR 仍是 Ready、
-尚未入列且 head 相符後，會顯示原因並停止整批，保留 pane 供檢查。
+Draft agent 會繼續修正可在該 PR 內處理的問題。Draft 或 Ready agent 遇到無法排除的
+阻礙時會回報原因。runner 向 GitHub 核對 PR 階段及 head 後會顯示原因，停止整批並保留
+pane。若 Draft agent 回到輸入提示後持續閒置，且 PR 仍是 Draft、沒有交接或有效的阻礙
+回報，runner 也會停止並指出要檢查的 pane。
 
 若問題可由 Draft 階段修正，Ready agent 會改寫 repair 交接檔，記錄審查的 head SHA 和原因，
 再把 PR 轉回 Draft。GitHub 可能稍後才顯示 Draft，runner 會在最多五分鐘內持續確認同一支 PR
@@ -1160,6 +1166,9 @@ runner 也會嘗試加上儲存庫中已有的標籤。加標籤失敗時會顯�
 fast-forward 與 PR head 相容的分支。有未提交變更、目標分支含本機獨有提交，或
 目標分支已在另一個 worktree 使用時，runner 會停止並回報原因。
 
+Pi 可透過 `--draft-agent 'pi --provider openai --model gpt-6.2-sol'` 啟動。Runner 會在
+Pi 的預設輸入框可接收指令時送出通用提示詞。
+
 加上 `--isolated-checkout` 可在使用者的 cache 目錄建立專用 clone。此模式每次
 派工前會抓取 PR head，核對 GitHub SHA，並從該 SHA 建立新的本機分支。
 分支已設定直接用 `git push` 推送到 PR 的來源分支，包含 fork PR。遠端 rebase 或
@@ -1177,11 +1186,11 @@ stash 時才會移除 clone。
 check 名稱使用 GitHub 顯示的 `workflow / check`、單獨的 check 名稱或 status context。
 runner 會把同一 head 上重複出現的 check 名稱視為尚未完成。交接時只列預期在該 head
 上回報一次的 checks。會因編輯 PR 說明或轉 Ready 而重跑的 checks，
-由 agent 在轉 Ready 前依 repo 規則確認最新一輪。
+依 repo 規則由 agent 在適用的階段確認最新一輪。
 若沒有可交接的 checks，agent 自行等待並核對必要的 CI，跳過交接檔。
 已完成的 `SUCCESS`、`SKIPPED` 與 `NEUTRAL` check 都會喚回 agent 重核 Ready 條件。
 
-CI 通過後，runner 會喚回 draft agent 重核專案的送審條件並視情況轉 Ready。
+CI 通過後，runner 會喚回 draft agent 重核專案的送審條件並提交候選版本。
 CI 失敗或 head/base 變動時，runner 會把原因交回 draft agent。缺少或尚未完成的
 checks 會繼續等待，受 `--phase-timeout` 限制。每次喚回都計入 `--max-actions`。
 等待已交接的 CI 時，若 `gh pr view` 執行失敗，runner 會保留交接並在階段時限內

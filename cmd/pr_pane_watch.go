@@ -37,7 +37,75 @@ var (
 	agyRunningTimer     = regexp.MustCompile(`^● +\[[0-9]{2}:[0-9]{2}:[0-9]{2}\] .+ timer running$`)
 	agySpinner          = regexp.MustCompile(`^[⠀-⣿]+\s+`)
 	agyProgressAge      = regexp.MustCompile(`(?: ·)?\s+[0-9]+[hms](?:[0-9]+[ms])*$`)
+	openCodeBorder      = regexp.MustCompile(`^( *)╹(▀{3,})(?: |$)`)
+	openCodeCommands    = regexp.MustCompile(`(?:^|\s)\S+\s+commands(?:\s|$)`)
+	openCodeInterrupt   = regexp.MustCompile(`(?:^|\s)esc\s+(?:again to )?interrupt(?:\s|$)`)
+	openCodePalette     = regexp.MustCompile(`\bSearch commands[ \t]{2,}esc(?:\s|$)`)
+	piContextUsage      = regexp.MustCompile(`(?:^| )(?:(?:[0-9]+(?:\.[0-9]+)?)%|\?)/[0-9]+(?:\.[0-9]+)?[kKmM]?(?: |$)`)
 )
+
+// OpenCode centers the composer on its home screen and moves it to the
+// bottom of the conversation. Use its border to find the input and shortcut
+// rows in either layout, including panes where a sidebar shares those rows.
+func inspectOpenCodeComposer(lines []string) (start, end int, activity prPaneActivity) {
+	for row := len(lines) - 2; row >= 4; row-- {
+		border := openCodeBorder.FindStringSubmatch(lines[row])
+		if border == nil {
+			continue
+		}
+		left := len(border[1])
+		right := left + 1 + len([]rune(border[2]))
+		composerText := func(line string) string {
+			columns := []rune(line)
+			return string(columns[min(left, len(columns)):min(right, len(columns))])
+		}
+		model := composerText(lines[row-1])
+		if !strings.HasPrefix(model, "┃  ") || !strings.Contains(model, " · ") {
+			continue
+		}
+		footer := composerText(lines[row+1])
+		if openCodeInterrupt.MatchString(footer) {
+			return row + 1, row + 2, prPaneWorking
+		}
+		if !openCodeCommands.MatchString(footer) {
+			continue
+		}
+		// An empty composer has one input row, surrounded by padding. A
+		// session may omit the placeholder after its first prompt.
+		input, bordered := strings.CutPrefix(composerText(lines[row-3]), "┃")
+		input = strings.TrimSpace(input)
+		if bordered && strings.TrimSpace(composerText(lines[row-4])) == "┃" &&
+			strings.TrimSpace(composerText(lines[row-2])) == "┃" &&
+			(input == "" || strings.HasPrefix(input, "Ask anything…")) {
+			return row - 4, row + 2, prPanePrompt
+		}
+		return 0, 0, prPaneNeedsInput
+	}
+	return 0, 0, prPaneUnknown
+}
+
+// Pi's default editor draws a blank input row between two horizontal rules.
+// Its working status can replace the top rule, and its footer may include an
+// extra status row from extensions.
+func inspectPiEditor(lines []string) (start, end int, activity prPaneActivity) {
+	for stats := len(lines) - 1; stats >= max(4, len(lines)-2); stats-- {
+		bottom := stats - 2
+		cwd := lines[stats-1]
+		if !piContextUsage.MatchString(lines[stats]) || !prHorizontalRule.MatchString(lines[bottom]) ||
+			!(strings.HasPrefix(cwd, "/") || strings.HasPrefix(cwd, "~")) {
+			continue
+		}
+		top := lines[bottom-2]
+		if strings.HasPrefix(top, "── ") {
+			return bottom - 2, bottom + 1, prPaneWorking
+		}
+		if top == lines[bottom] && strings.TrimSpace(lines[bottom-1]) == "" {
+			return bottom - 2, bottom + 1, prPanePrompt
+		}
+		return 0, 0, prPaneNeedsInput
+	}
+	return 0, 0, prPaneUnknown
+}
 
 // agy leaves the composer visible while working. Its shortcut footer can even
 // return to the idle label while the panel above shows a subagent or timer.
@@ -73,13 +141,20 @@ func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
 	lines := strings.Split(strings.TrimRight(screen, " \t\r\n"), "\n")
 	firstControlRow := max(0, len(lines)-16)
 	firstPromptRow := max(0, len(lines)-6)
+	composerStart, composerEnd, openCode := inspectOpenCodeComposer(lines)
+	piStart, piEnd, pi := inspectPiEditor(lines)
 	agyWorking := agyIsWorking(lines)
-	working := agyWorking
-	var needsInput, prompt bool
+	working := openCode == prPaneWorking || pi == prPaneWorking || agyWorking
+	needsInput := openCode == prPaneNeedsInput || pi == prPaneNeedsInput
+	prompt := openCode == prPanePrompt || pi == prPanePrompt
 	output := make([]string, 0, len(lines))
 	for row, line := range lines {
 		switch trimmed := strings.TrimSpace(line); {
 		case trimmed == "":
+		case openCodePalette.MatchString(trimmed):
+			needsInput = true
+		case row >= composerStart && row < composerEnd:
+		case row >= piStart && row < piEnd:
 		case row >= firstControlRow && prInputLine.MatchString(trimmed):
 			needsInput = true
 		case row >= firstPromptRow && prNumberedSelection.MatchString(trimmed):
@@ -89,7 +164,7 @@ func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
 			output = append(output, agyProgressAge.ReplaceAllString(agySpinner.ReplaceAllString(trimmed, ""), ""))
 		case row >= firstControlRow && prWorkingLine.MatchString(trimmed):
 			working = true
-		case row >= firstPromptRow && prPromptLine.MatchString(trimmed):
+		case pi == prPaneUnknown && row >= firstPromptRow && prPromptLine.MatchString(trimmed):
 			prompt = true
 		default:
 			output = append(output, line)

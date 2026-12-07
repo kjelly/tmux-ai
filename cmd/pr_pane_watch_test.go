@@ -47,6 +47,66 @@ func TestInspectPRPaneScreenAgy(t *testing.T) {
 	}
 }
 
+func TestInspectPRPaneScreenOpenCode(t *testing.T) {
+	const border = "╹" + "▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀"
+	home := "      ┃\n      ┃  Ask anything… \"Fix a TODO in the codebase\"\n      ┃\n" +
+		"      ┃  Build · glm-5.4:cloud Ollama\n      " + border + "\n" +
+		"                              tab agents  ctrl+p commands\n" + strings.Repeat("\n", 14) + "  ~/hufu1  ⊙ 2 MCP /status  1.19.6"
+	session := "Reply from the agent\n  ┃\n  ┃\n  ┃\n  ┃  Build · Local Test\n  " + border + "\n"
+	idle := session + "  ~/hufu1                                  9.2K (0%)  ctrl+p commands          Sidebar"
+	for _, tc := range []struct {
+		name, screen string
+		want         prPaneActivity
+	}{
+		{"home", home, prPanePrompt},
+		{"idle session", idle, prPanePrompt},
+		{"working", session + "   ■■■⬝⬝⬝ esc interrupt                shift+tab agents  ctrl+p commands", prPaneWorking},
+		{"retrying", session + "   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt", prPaneWorking},
+		{"interrupt confirmation", session + "   ■■■⬝⬝⬝ esc again to interrupt", prPaneWorking},
+		{"draft text already entered", strings.Replace(idle, "  ┃\n  ┃\n", "  ┃\n  ┃  Unsaved text\n", 1), prPaneNeedsInput},
+		{"command palette", "Search commands                         esc\n" + home, prPaneNeedsInput},
+		{"permission dialog", "△ Permission required\n# Edit file\n  Allow once   Always allow   Reject", prPaneUnknown},
+		{"transcript mentioning OpenCode", "Example:\n┃  Ask anything…\ntab agents  ctrl+p commands", prPaneUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if activity, _ := inspectPRPaneScreen(tc.screen); activity != tc.want {
+				t.Fatalf("activity = %v, want %v", activity, tc.want)
+			}
+			if got := managedPRStartupReady(tc.screen); got != (tc.want == prPanePrompt) {
+				t.Fatalf("startup readiness = %t, want activity %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestInspectPRPaneScreenPi(t *testing.T) {
+	const border = "────────────────────────────────────────────────────────────────────────────────"
+	const footer = "\n~/nfs/github/hufu1 (fix/review)\n0.0%/272k (auto)          (openai) gpt-6.2-sol • medium"
+	idle := border + "\n\n" + border + footer
+	for _, tc := range []struct {
+		name, screen string
+		want         prPaneActivity
+	}{
+		{"startup", "Pi v1.8.0\n\n" + idle, prPanePrompt},
+		{"after a turn", "Review complete\n" + border + "\n\n" + border +
+			"\n/home/ubuntu/hufu1\n↑18k ↓2.5k R21k  8.4%/272k    gpt-6.2-sol\nextension status", prPanePrompt},
+		{"working", "── ⠋ Working… (esc to interrupt) ─────\n\n" + border + footer, prPaneWorking},
+		{"unsent input", border + "\n> Draft message\n" + border + footer, prPaneNeedsInput},
+		{"multiline input", border + "\nFirst line\n\n" + border + footer, prPaneNeedsInput},
+		{"approval", "Do you want to proceed?\n" + idle, prPaneNeedsInput},
+		{"unrelated borders", border + "\n\n" + border + "\nSome other application\n0.0%/272k", prPaneUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if activity, _ := inspectPRPaneScreen(tc.screen); activity != tc.want {
+				t.Fatalf("activity = %v, want %v", activity, tc.want)
+			}
+			if got := managedPRStartupReady(tc.screen); got != (tc.want == prPanePrompt) {
+				t.Fatalf("startup readiness = %t, want activity %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestPRPaneWatchReportsActivityAndAlerts(t *testing.T) {
 	ex := tmux.NewFakeExecutor()
 	for _, id := range []string{"%1", "%2"} {

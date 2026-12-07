@@ -275,7 +275,7 @@ func draftCIFollowup(data []byte, number int, handoff *prDraftCIHandoff) (string
 	}
 	if allPassed {
 		return "The handed-off CI checks passed at HEAD " + handoff.Head + " and base " + handoff.Base +
-			". Recheck the current PR revision and all repository Ready requirements, then mark it Ready if eligible." +
+			". Recheck the current PR revision and all repository Ready requirements, then follow your Draft task's Ready instructions if eligible." +
 			" Do not hand off the same completed checks again.", nil
 	}
 	return "", nil
