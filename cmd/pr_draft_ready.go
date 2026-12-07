@@ -51,10 +51,11 @@ type draftReadyApproval struct {
 }
 
 type draftReadyGate struct {
-	dir, url       string
-	number         int
-	lastObserved   prPhase
-	lastDraftEvent string
+	dir, url           string
+	number             int
+	lastObserved       prPhase
+	lastDraftEvent     string
+	verifyReadyReports func(prPhase, string) error
 }
 
 func newDraftReadyGate(prURL string, number int) (*draftReadyGate, error) {
@@ -238,6 +239,11 @@ func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhas
 	g.lastObserved, g.lastDraftEvent = revision.phase, revision.draftEvent
 	switch revision.phase {
 	case prQueued, prMerged:
+		if g.verifyReadyReports != nil {
+			if err := g.verifyReadyReports(revision.phase, revision.head); err != nil {
+				return "", err
+			}
+		}
 		return revision.phase, g.verifyQueue(revision)
 	case prDraft:
 		if previous != prDraft || previousDraft != revision.draftEvent {
@@ -248,8 +254,16 @@ func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhas
 		return prDraft, nil
 	case prReady:
 		waiting, err := g.waitForLabeledQueueMerge(revision)
-		if err != nil || waiting {
+		if err != nil {
 			return prQueued, err
+		}
+		if waiting {
+			if g.verifyReadyReports != nil {
+				if err := g.verifyReadyReports(prQueued, revision.head); err != nil {
+					return "", err
+				}
+			}
+			return prQueued, nil
 		}
 		if err := g.leaveQueue(); err != nil {
 			return "", err

@@ -332,6 +332,52 @@ esac
 		}
 	})
 	const advanced = "cccccccccccccccccccccccccccccccccccccccc"
+	t.Run("completion checks reports published after the last Ready poll", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, file string
+			phase      prPhase
+		}{
+			{"merge with repair handoff", "repair.json", prMerged},
+			{"queue entry with blocker", "blocker.json", prQueued},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				gate := accepted(t)
+				task := &genericPRTask{dir: t.TempDir(), number: gate.number, phase: prReady, recordFinding: gate.recordFinding}
+				gate.verifyReadyReports = func(phase prPhase, head string) error {
+					return task.verifyReadyCompletion(gate.number, phase, head)
+				}
+				if phase, err := gate.poll(ctx, true); phase != prReady || err != nil {
+					t.Fatalf("before the Ready report: phase %s, error %v", phase, err)
+				}
+				if tc.phase == prMerged {
+					t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+				} else {
+					t.Setenv("TMUXAI_GATE_QUEUED", "true")
+					t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-entry")
+				}
+				const reason = "fix required before completion"
+				writeReport := func(reportHead string) {
+					t.Helper()
+					data := fmt.Appendf(nil, `{"pr":104,"head_sha":%q,"reason":%q}`, reportHead, reason)
+					if err := os.WriteFile(filepath.Join(task.dir, tc.file), data, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				writeReport(advanced)
+				if phase, err := gate.poll(ctx, true); phase != tc.phase || err != nil {
+					t.Fatalf("report from an older HEAD prevented completion: %s, %v", phase, err)
+				}
+				writeReport(head)
+				if _, err := gate.poll(ctx, true); err == nil || !strings.Contains(err.Error(), reason) {
+					t.Fatalf("unresolved report did not stop completion: %v", err)
+				}
+				gate.verifyReadyReports = nil
+				if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "findings newer") {
+					t.Fatalf("finding was not retained after the task ended: %v", err)
+				}
+			})
+		}
+	})
 	t.Run("confirmed queue entry survives base advances", func(t *testing.T) {
 		gate := accepted(t)
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-entry")

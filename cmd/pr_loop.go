@@ -546,19 +546,32 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if err != nil {
 					return "", err
 				}
+				draftGate.verifyReadyReports = func(phase prPhase, head string) error {
+					return genericTask.verifyReadyCompletion(pr, phase, head)
+				}
 			}
+			readyDispatched := genericTask != nil && genericTask.number == pr && genericTask.phase == prReady
 			tracked, err := draftGate.tracked()
 			if err != nil {
 				return "", err
 			}
 			if !tracked {
-				phase, err := queryPRPhase(ctx, repo, pr)
+				var phase prPhase
+				if readyDispatched {
+					var view prWorkflowView
+					view, err = readPRWorkflowView(ctx, repo, pr)
+					phase = view.phase
+					if err == nil && (phase == prQueued || phase == prMerged) {
+						err = draftGate.verifyReadyReports(phase, view.Head)
+					}
+				} else {
+					phase, err = queryPRPhase(ctx, repo, pr)
+				}
 				if err == nil && phase == prDraft {
 					err = draftGate.beginDraft()
 				}
 				return phase, err
 			}
-			readyDispatched := genericTask != nil && genericTask.number == pr && genericTask.phase == prReady
 			return draftGate.poll(ctx, readyDispatched)
 		})
 		if issues != nil {

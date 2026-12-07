@@ -115,6 +115,25 @@ func (t *genericPRTask) checkBlocker(ctx context.Context, number int, phase prPh
 	return fmt.Errorf("PR #%d %s agent in pane %s reported a blocker at HEAD %.12s: %s", number, label, t.pane, head, result.Reason)
 }
 
+func (t *genericPRTask) verifyReadyCompletion(number int, phase prPhase, head string) error {
+	if t == nil || t.phase != prReady || t.number != number {
+		return nil
+	}
+	for _, name := range []string{"repair.json", "blocker.json"} {
+		result, err := readGenericPRBlocker(filepath.Join(t.dir, name), number)
+		if err != nil || result == nil || result.Head != head {
+			continue
+		}
+		if t.recordFinding != nil {
+			if err := t.recordFinding(*result); err != nil {
+				return err
+			}
+		}
+		return fmt.Errorf("PR #%d reached %s with an unresolved Ready report %s at HEAD %.12s: %s", number, phase, name, head, result.Reason)
+	}
+	return nil
+}
+
 func (t *genericPRTask) warnBlocker(out io.Writer, message string) {
 	if message != t.blockerWarning {
 		t.blockerWarning = message
