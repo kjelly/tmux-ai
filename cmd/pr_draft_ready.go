@@ -178,49 +178,79 @@ func (g *draftReadyGate) verified(ctx context.Context, phase prPhase) (draftRead
 	return approval, g.revision(ctx, phase, approval)
 }
 
-// verifiedQueue checks a merge queue poll. A candidate not yet confirmed must
-// match the live base; a confirmed one must keep its approved HEAD and findings.
-func (g *draftReadyGate) verifiedQueue(ctx context.Context) (prPhase, error) {
-	approval, approvalErr := g.approved(prQueued)
-	if approvalErr == nil && approval.Head == "" {
-		return prQueued, nil
-	}
+// poll checks the phase and revision from one GitHub observation.
+func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhase, error) {
 	revision, err := readGenericPRRevision(ctx, g.url, g.number)
 	if err != nil {
 		return "", err
 	}
-	if revision.phase == prDraft || revision.phase == prReady {
-		return revision.phase, nil
+	switch revision.phase {
+	case prQueued, prMerged:
+		return revision.phase, g.verifyQueue(revision)
+	case prReady, prDraft:
+		if err := g.leaveQueue(); err != nil {
+			return "", err
+		}
+	default:
+		return "", fmt.Errorf("PR #%d is closed without being merged; stopping", g.number)
 	}
-	if approvalErr != nil {
-		return "", approvalErr
+	if revision.phase == prReady && !readyDispatched {
+		candidate, err := g.approved(prReady)
+		if err != nil {
+			return "", err
+		}
+		return prReady, g.verifyRevision(revision, prReady, candidate)
 	}
-	var confirmed draftReadyCandidate
+	return revision.phase, nil
+}
+
+// verifyQueue pins the live base when first seeing a queue entry. A new
+// GitHub queue event needs its own confirmation, even at an unchanged HEAD.
+func (g *draftReadyGate) verifyQueue(revision genericPRRevision) error {
+	approval, err := g.approved(revision.phase)
+	if err != nil || approval.Head == "" {
+		return err
+	}
+	type queueConfirmation struct {
+		draftReadyCandidate
+		Event string `json:"queue_event,omitempty"`
+	}
+	expected := queueConfirmation{draftReadyCandidate: approval, Event: revision.queueEvent}
 	path := filepath.Join(g.dir, queueConfirmedFile)
 	data, err := readGenericPRReport(path)
 	if err != nil {
-		return "", err
+		return err
 	}
-	if data != nil && json.Unmarshal(data, &confirmed) == nil && confirmed == approval {
-		if revision.phase == prMerged && revision.head == approval.Head {
-			return prMerged, nil
-		}
-		if revision.phase != prQueued || revision.head != approval.Head {
-			return "", fmt.Errorf("PR #%d changed phase or HEAD; expected %s at HEAD %.12s", g.number, prQueued, approval.Head)
-		}
-		return prQueued, nil
+	var confirmed queueConfirmation
+	verified := data != nil && json.Unmarshal(data, &confirmed) == nil && confirmed == expected
+	if revision.head != approval.Head {
+		return fmt.Errorf("PR #%d changed phase or HEAD; expected %s at HEAD %.12s", g.number, revision.phase, approval.Head)
 	}
 	if revision.phase == prMerged {
-		return "", fmt.Errorf("PR #%d merged before its queue entry could be verified at the accepted HEAD and base", g.number)
+		if !verified && (data != nil || revision.queueEvent != "" || revision.queueLabeled) {
+			return fmt.Errorf("PR #%d merged before its queue entry could be verified at the accepted HEAD and base", g.number)
+		}
+		return nil
+	}
+	if verified {
+		return nil
 	}
 	if err := g.verifyRevision(revision, prQueued, approval); err != nil {
-		return "", err
+		return err
 	}
-	data, err = json.Marshal(approval)
+	data, err = json.Marshal(expected)
 	if err != nil {
-		return "", err
+		return err
 	}
-	return prQueued, atomicReplaceFile(path, data)
+	return atomicReplaceFile(path, data)
+}
+
+func (g *draftReadyGate) tracked() (bool, error) {
+	_, err := os.Stat(g.dir)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // leaveQueue forgets the merge queue confirmation once the PR is seen outside
@@ -393,7 +423,7 @@ func verifyRequiredDraftChecks(ctx context.Context, prURL string, reported []dra
 			for _, check := range rule.Parameters.RequiredStatusChecks {
 				contexts = append(contexts, check.Context)
 			}
-		case "WORKFLOWS", "REQUIRED_WORKFLOW_STATUS_CHECKS", "CODE_SCANNING":
+		case "WORKFLOWS", "REQUIRED_WORKFLOW_STATUS_CHECKS", "CODE_SCANNING", "CODE_QUALITY", "CODE_COVERAGE", "LICENSE_COMPLIANCE_SCANNING", "REQUIRED_DEPLOYMENTS":
 			// The check list cannot identify the result for this rule. Rely on
 			// GitHub's assessment of the complete rule set for this PR.
 			if pr.MergeStateStatus != "CLEAN" {

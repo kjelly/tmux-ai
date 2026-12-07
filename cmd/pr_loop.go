@@ -455,11 +455,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			return "", watch.poll(ctx, phase, pane, time.Now())
 		}
-		queryPhase := boundPRPhaseQuery(func() *genericPRTask { return genericTask }, queryPRPhase)
-		query := func(ctx context.Context, repo string, pr int) (prPhase, error) {
-			phase, err := queryPhase(ctx, repo, pr)
-			if err != nil || phase == prMerged || runOptions.DryRun || !runOptions.GenericPrompts {
-				return phase, err
+		query := boundPRPhaseQuery(func() *genericPRTask { return genericTask }, func(ctx context.Context, repo string, pr int) (prPhase, error) {
+			if runOptions.DryRun || !runOptions.GenericPrompts {
+				return queryPRPhase(ctx, repo, pr)
 			}
 			if draftGate == nil {
 				target, err := queryPRCheckoutTarget(ctx, repo, pr)
@@ -472,25 +470,16 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					return "", err
 				}
 			}
+			tracked, err := draftGate.tracked()
+			if err != nil {
+				return "", err
+			}
+			if !tracked {
+				return queryPRPhase(ctx, repo, pr)
+			}
 			readyDispatched := genericTask != nil && genericTask.number == pr && genericTask.phase == prReady
-			if phase == prQueued {
-				phase, err = draftGate.verifiedQueue(ctx)
-				if err != nil {
-					return "", err
-				}
-			}
-			if phase != prQueued {
-				if err := draftGate.leaveQueue(); err != nil {
-					return "", err
-				}
-			}
-			if phase == prReady && !readyDispatched {
-				if _, err := draftGate.verified(ctx, phase); err != nil {
-					return "", err
-				}
-			}
-			return phase, nil
-		}
+			return draftGate.poll(ctx, readyDispatched)
+		})
 		if issues != nil {
 			guardedQuery := query
 			query = func(ctx context.Context, repo string, pr int) (prPhase, error) {

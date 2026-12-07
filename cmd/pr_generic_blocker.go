@@ -19,6 +19,9 @@ const genericPRRevisionQuery = `query($url: URI!) {
       number state isDraft isInMergeQueue headRefOid
       baseRef { target { oid } }
       labels(first: 100) { nodes { name } }
+      timelineItems(last: 1, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
+        nodes { __typename ... on AddedToMergeQueueEvent { id } }
+      }
     }
   }
 }`
@@ -118,8 +121,10 @@ func queryGenericPRRevision(ctx context.Context, prURL string, number int) (prPh
 }
 
 type genericPRRevision struct {
-	phase      prPhase
-	head, base string
+	phase        prPhase
+	head, base   string
+	queueEvent   string
+	queueLabeled bool
 }
 
 func readGenericPRRevision(ctx context.Context, prURL string, number int) (genericPRRevision, error) {
@@ -130,7 +135,7 @@ func readGenericPRRevision(ctx context.Context, prURL string, number int) (gener
 	data, err := runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", parsed.Host, "graphql",
 		"-f", "query="+genericPRRevisionQuery, "-f", "url="+prURL)
 	if err != nil {
-		return genericPRRevision{}, err
+		return genericPRRevision{}, &prQueryError{err}
 	}
 	return parseGenericPRRevision(data, number)
 }
@@ -148,6 +153,12 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 				Labels         struct {
 					Nodes []struct{ Name string }
 				}
+				TimelineItems struct {
+					Nodes []struct {
+						Type string `json:"__typename"`
+						ID   string
+					}
+				}
 			}
 		}
 	}
@@ -158,9 +169,22 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 	if pr.Number != number {
 		return genericPRRevision{}, fmt.Errorf("GitHub returned PR #%d, expected #%d", pr.Number, number)
 	}
+	revision := genericPRRevision{head: pr.HeadRefOid, base: pr.BaseRef.Target.Oid}
+	for _, event := range pr.TimelineItems.Nodes {
+		if event.Type == "AddedToMergeQueueEvent" {
+			revision.queueEvent = event.ID
+		}
+	}
+	for _, label := range pr.Labels.Nodes {
+		if strings.EqualFold(label.Name, "merge-queue") {
+			revision.queueLabeled = true
+			break
+		}
+	}
 	switch pr.State {
 	case "MERGED":
-		return genericPRRevision{phase: prMerged, head: pr.HeadRefOid}, nil
+		revision.phase = prMerged
+		return revision, nil
 	case "CLOSED":
 		return genericPRRevision{}, nil
 	case "OPEN":
@@ -170,20 +194,13 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 		if !genericPRSHA.MatchString(pr.HeadRefOid) {
 			return genericPRRevision{}, fmt.Errorf("PR #%d state response is missing a valid HEAD SHA", number)
 		}
-		revision := genericPRRevision{phase: prReady, head: pr.HeadRefOid, base: pr.BaseRef.Target.Oid}
+		revision.phase = prReady
 		if *pr.IsDraft {
 			revision.phase = prDraft
 			return revision, nil
 		}
-		if *pr.IsInMergeQueue {
+		if *pr.IsInMergeQueue || revision.queueLabeled {
 			revision.phase = prQueued
-			return revision, nil
-		}
-		for _, label := range pr.Labels.Nodes {
-			if strings.EqualFold(label.Name, "merge-queue") {
-				revision.phase = prQueued
-				break
-			}
 		}
 		return revision, nil
 	default:
