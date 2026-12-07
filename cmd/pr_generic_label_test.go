@@ -27,6 +27,10 @@ case "$6" in
     touch "$TMUXAI_TEST_LABEL_MUTATION"
     if [ -n "$TMUXAI_TEST_REPAIR_DURING_MUTATION" ]; then
       printf '%s' "$TMUXAI_TEST_REPAIR_DURING_MUTATION" > "$TMUXAI_TEST_REPAIR_PATH"
+      if [ "$TMUXAI_TEST_FAIL_LABEL_RESPONSE" = true ]; then
+        echo 'label response lost' >&2
+        exit 1
+      fi
       exit 0
     fi
     echo 'label permission denied' >&2
@@ -39,8 +43,8 @@ esac
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name, head, base, labelID, wantErr         string
-		mutation, pending, revoked, late, withdraw bool
+		name, head, base, labelID, wantErr                      string
+		mutation, pending, revoked, late, withdraw, failedReply bool
 	}{
 		{name: "head changed", head: stale, base: base, labelID: "label", wantErr: "head or base changed"},
 		{name: "base changed", head: head, base: stale, labelID: "label", wantErr: "head or base changed"},
@@ -49,6 +53,7 @@ esac
 		{name: "repair pending", head: head, base: base, labelID: "label", pending: true},
 		{name: "repair published during label lookup", head: head, base: base, labelID: "label", late: true, wantErr: "repair before merge"},
 		{name: "repair published during label mutation", head: head, base: base, labelID: "label", mutation: true, withdraw: true, wantErr: "repair before merge"},
+		{name: "repair published during mutation with lost response", head: head, base: base, labelID: "label", mutation: true, withdraw: true, failedReply: true, wantErr: "repair before merge"},
 		{name: "approval revoked", head: head, base: base, labelID: "label", revoked: true, wantErr: "approval revoked"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -62,6 +67,7 @@ esac
 			t.Setenv("TMUXAI_TEST_LABEL_WITHDRAWAL", withdrawal)
 			t.Setenv("TMUXAI_TEST_LATE_REPAIR", "")
 			t.Setenv("TMUXAI_TEST_REPAIR_DURING_MUTATION", "")
+			t.Setenv("TMUXAI_TEST_FAIL_LABEL_RESPONSE", fmt.Sprint(tc.failedReply))
 			t.Setenv("TMUXAI_TEST_REPAIR_PATH", filepath.Join(task.dir, "repair.json"))
 			repair := fmt.Sprintf(`{"pr":333,"head_sha":%q,"reason":"repair before merge"}`, head)
 			if tc.late {
@@ -85,6 +91,9 @@ esac
 			err := task.checkReadyToMerge(context.Background(), prReady, "ready-to-merge", nil, verify, &out)
 			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) || out.Len() != 0 {
 				t.Fatalf("err = %v, want %q; output = %q", err, tc.wantErr, &out)
+			}
+			if tc.failedReply && !strings.Contains(err.Error(), "label response lost") {
+				t.Fatalf("mutation response error was lost: %v", err)
 			}
 			_, statErr := os.Stat(mutation)
 			if tc.mutation && statErr != nil || !tc.mutation && !os.IsNotExist(statErr) {

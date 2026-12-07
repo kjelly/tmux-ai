@@ -101,18 +101,23 @@ func (t *genericPRTask) checkReadyToMerge(ctx context.Context, phase prPhase, la
 		fmt.Fprintf(out, "PR #%d: label %q already present at HEAD %.12s; ready for manual merge.\n", t.number, label, report.Head)
 		return errPRLabeledForMerge
 	}
-	if _, err := runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", target.Host, "graphql",
-		"-f", "query="+addGenericPRLabel, "-f", "pr="+pr.ID, "-f", "label="+pr.Repository.Label.ID); err != nil {
-		return fmt.Errorf("PR #%d: apply label %q: %w", t.number, label, err)
+	_, applyErr := runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", target.Host, "graphql",
+		"-f", "query="+addGenericPRLabel, "-f", "pr="+pr.ID, "-f", "label="+pr.Repository.Label.ID)
+	if applyErr != nil {
+		applyErr = fmt.Errorf("PR #%d: apply label %q: %w", t.number, label, applyErr)
 	}
 	if err := t.verifyReadyOutcome(t.number, "manual merge readiness", report.Head); err != nil {
-		// Once the add succeeded, cancellation of the runner must not prevent
-		// undoing the label we just added for a now-conflicting report.
+		// GitHub may have added the label even when the CLI lost its response.
+		// Withdraw it even if the runner was canceled in the meantime.
+		result := errors.Join(applyErr, err)
 		if _, removeErr := runPRCheckoutCommand(context.WithoutCancel(ctx), "", "gh", "api", "--hostname", target.Host, "graphql",
 			"-f", "query="+removeGenericPRLabel, "-f", "pr="+pr.ID, "-f", "label="+pr.Repository.Label.ID); removeErr != nil {
-			return errors.Join(err, fmt.Errorf("PR #%d: could not withdraw label %q: %w", t.number, label, removeErr))
+			return errors.Join(result, fmt.Errorf("PR #%d: could not withdraw label %q: %w", t.number, label, removeErr))
 		}
-		return err
+		return result
+	}
+	if applyErr != nil {
+		return applyErr
 	}
 	fmt.Fprintf(out, "PR #%d: applied label %q at HEAD %.12s; ready for manual merge.\n", t.number, label, report.Head)
 	return errPRLabeledForMerge
