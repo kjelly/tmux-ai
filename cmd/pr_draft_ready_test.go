@@ -68,9 +68,13 @@ case "$1 $2" in
         touch "$TMUXAI_GATE_MUTATIONS.lost"
         exit 1
       fi
-      rm "$TMUXAI_GATE_MUTATIONS.ready"
-      draft=false
-      head="${TMUXAI_GATE_HEAD_AFTER_READY:-$head}"
+      if [ "$TMUXAI_GATE_DELAY_READY" = true ] && [ ! -e "$TMUXAI_GATE_MUTATIONS.delayed" ]; then
+        touch "$TMUXAI_GATE_MUTATIONS.delayed"
+      else
+        rm "$TMUXAI_GATE_MUTATIONS.ready"
+        draft=false
+        head="${TMUXAI_GATE_HEAD_AFTER_READY:-$head}"
+      fi
     fi
     printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"mergeQueueEntry":{"id":"%s"},"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"draftTransitions":{"nodes":[{"id":"%s"}]},"timelineItems":{"nodes":%s,"pageInfo":{"hasPreviousPage":%s,"startCursor":"previous-page"}}}}}' "$TMUXAI_GATE_STATE" "$draft" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_QUEUE_ENTRY" "$head" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_LABELS" "$TMUXAI_GATE_DRAFT_EVENT" "$nodes" "$previous_page";;
   "pr checks")
@@ -90,10 +94,10 @@ case "$1 $2" in
       *) exit 42;;
     esac;;
   "pr ready")
-    [ "$TMUXAI_GATE_READY_FAIL" != true ] || exit 1
     if [ "$4" = --undo ]; then
       printf '%s\n' "$3" >> "$TMUXAI_GATE_MUTATIONS.undo"
     else
+      [ "$TMUXAI_GATE_READY_FAIL" != true ] || exit 1
       printf '%s\n' "$3" >> "$TMUXAI_GATE_MUTATIONS"
       touch "$TMUXAI_GATE_MUTATIONS.ready"
       if [ "$TMUXAI_GATE_CANCEL_READY" = true ]; then
@@ -118,6 +122,7 @@ esac
 		t.Setenv("TMUXAI_GATE_HEAD_AFTER_READY", "")
 		t.Setenv("TMUXAI_GATE_FAIL_FIRST_READY_READ", "false")
 		t.Setenv("TMUXAI_GATE_CANCEL_READY", "false")
+		t.Setenv("TMUXAI_GATE_DELAY_READY", "false")
 		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
@@ -349,7 +354,7 @@ esac
 			t.Fatalf("failed Ready mutation must preserve the Draft handoff: %v, %v", ok, err)
 		}
 		t.Setenv("TMUXAI_GATE_DRAFT", "false")
-		if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "without an accepted Draft candidate") {
+		if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "without a confirmed Ready request") || !strings.Contains(err.Error(), "returned to Draft") {
 			t.Fatalf("external Ready transition reused failed mutation approval: %v", err)
 		}
 		t.Setenv("TMUXAI_GATE_DRAFT", "true")
@@ -371,6 +376,7 @@ esac
 		}
 		t.Setenv("TMUXAI_GATE_HEAD_AFTER_READY", advanced)
 		t.Setenv("TMUXAI_GATE_CANCEL_READY", "true")
+		t.Setenv("TMUXAI_GATE_DELAY_READY", "true")
 		runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		done := make(chan struct{})
@@ -424,7 +430,7 @@ esac
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := gate.saveApproval(draftReadyApproval{draftReadyCandidate: candidate, Findings: digest, AwaitingReadyVerification: true}); err != nil {
+				if err := gate.saveApproval(draftReadyApproval{draftReadyCandidate: candidate, Findings: digest, AwaitingReadyVerification: true, ReadyRequestConfirmed: true}); err != nil {
 					t.Fatal(err)
 				}
 				restarted, err := newDraftReadyGate(prURL, gate.number)

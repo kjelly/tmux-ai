@@ -331,11 +331,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					promptURL = target.URL
 				}
 				text = strings.Replace(text, "{pr-url}", promptURL, 1)
-				if draftGate != nil && phase == prDraft {
-					if err := draftGate.beginDraft(); err != nil {
-						return fmt.Errorf("persist Draft assignment for PR #%d: %w", number, err)
-					}
-				}
 				if reviews != nil && phase == prReady {
 					text += " Read the supplemental reviewers' PR comments and reviews for the current HEAD and evaluate their findings under repository policy."
 				}

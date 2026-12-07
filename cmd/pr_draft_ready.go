@@ -49,6 +49,7 @@ type draftReadyApproval struct {
 	Findings                  [32]byte `json:"findings_digest"`
 	DraftEvent                string   `json:"draft_event,omitempty"`
 	AwaitingReadyVerification bool     `json:"awaiting_ready_verification,omitempty"`
+	ReadyRequestConfirmed     bool     `json:"ready_request_confirmed,omitempty"`
 }
 
 type draftReadyGate struct {
@@ -485,6 +486,11 @@ func (g *draftReadyGate) markReady(ctx context.Context, approval draftReadyAppro
 	_, updateErr := runPRCheckoutCommand(ctx, "", "gh", "pr", "ready", g.url)
 	if updateErr != nil {
 		updateErr = fmt.Errorf("%w: %w", errDraftReadyUpdate, updateErr)
+	} else {
+		approval.ReadyRequestConfirmed = true
+		if err := g.saveApproval(approval); err != nil {
+			return fmt.Errorf("%w: record acknowledged Ready request: %w", errDraftReadyUpdate, err)
+		}
 	}
 	// GitHub's Ready mutation accepts a PR ID rather than an expected HEAD.
 	// Confirm which revision actually transitioned before reporting success.
@@ -505,10 +511,9 @@ func (g *draftReadyGate) markReady(ctx context.Context, approval draftReadyAppro
 				}
 				return nil
 			}
-			if updateErr != nil {
-				if err := g.beginDraft(); err != nil {
-					return errors.Join(updateErr, fmt.Errorf("revoke failed Ready transition: %w", err))
-				}
+			if updateErr != nil && !errors.Is(updateErr, context.Canceled) && !errors.Is(updateErr, context.DeadlineExceeded) {
+				// A later observation can still detect a transition and undo it, but
+				// this attempt cannot authorize Ready without an acknowledgment.
 				return updateErr
 			}
 		}
@@ -521,11 +526,16 @@ func (g *draftReadyGate) markReady(ctx context.Context, approval draftReadyAppro
 func (g *draftReadyGate) confirmReadyTransition(ctx context.Context, revision genericPRRevision, approval draftReadyApproval) error {
 	ready := revision.phase == prReady || revision.phase == prQueued
 	sameDraft := revision.draftEvent == approval.DraftEvent
-	if sameDraft && revision.head == approval.Head && (revision.phase == prMerged || ready && revision.base == approval.Base) {
+	if approval.ReadyRequestConfirmed && sameDraft && revision.head == approval.Head &&
+		(revision.phase == prMerged || ready && revision.base == approval.Base) {
 		approval.AwaitingReadyVerification = false
+		approval.ReadyRequestConfirmed = false
 		return g.saveApproval(approval)
 	}
 	mismatch := fmt.Errorf("PR #%d changed phase, HEAD or live base while being marked Ready at reviewed HEAD %.12s and base %.12s", g.number, approval.Head, approval.Base)
+	if !approval.ReadyRequestConfirmed {
+		mismatch = fmt.Errorf("PR #%d became %s without a confirmed Ready request", g.number, revision.phase)
+	}
 	if sameDraft && ready {
 		if _, err := runPRCheckoutCommand(context.WithoutCancel(ctx), "", "gh", "pr", "ready", g.url, "--undo"); err != nil {
 			return errors.Join(mismatch, fmt.Errorf("could not return PR #%d to Draft: %w", g.number, err))
