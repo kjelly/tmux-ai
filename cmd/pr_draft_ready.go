@@ -195,9 +195,6 @@ func (g *draftReadyGate) verifiedQueue(ctx context.Context) (prPhase, error) {
 	if approvalErr != nil {
 		return "", approvalErr
 	}
-	if revision.phase == prMerged && revision.head == approval.Head {
-		return prMerged, nil
-	}
 	var confirmed draftReadyCandidate
 	path := filepath.Join(g.dir, queueConfirmedFile)
 	data, err := readGenericPRReport(path)
@@ -205,10 +202,16 @@ func (g *draftReadyGate) verifiedQueue(ctx context.Context) (prPhase, error) {
 		return "", err
 	}
 	if data != nil && json.Unmarshal(data, &confirmed) == nil && confirmed == approval {
+		if revision.phase == prMerged && revision.head == approval.Head {
+			return prMerged, nil
+		}
 		if revision.phase != prQueued || revision.head != approval.Head {
 			return "", fmt.Errorf("PR #%d changed phase or HEAD; expected %s at HEAD %.12s", g.number, prQueued, approval.Head)
 		}
 		return prQueued, nil
+	}
+	if revision.phase == prMerged {
+		return "", fmt.Errorf("PR #%d merged before its queue entry could be verified at the accepted HEAD and base", g.number)
 	}
 	if err := g.verifyRevision(revision, prQueued, approval); err != nil {
 		return "", err
@@ -329,6 +332,7 @@ func verifyRequiredDraftChecks(ctx context.Context, prURL string, reported []dra
 	const query = `query($url: URI!) {
 		resource(url: $url) {
 			... on PullRequest {
+				mergeStateStatus
 				baseRef {
 					branchProtectionRule { requiresStatusChecks requiredStatusCheckContexts }
 					refUpdateRule { requiredStatusCheckContexts }
@@ -347,7 +351,8 @@ func verifyRequiredDraftChecks(ctx context.Context, prURL string, reported []dra
 	var response struct {
 		Data struct {
 			Resource struct {
-				BaseRef *struct {
+				MergeStateStatus string
+				BaseRef          *struct {
 					BranchProtectionRule *struct {
 						RequiresStatusChecks        bool
 						RequiredStatusCheckContexts []string
@@ -367,7 +372,8 @@ func verifyRequiredDraftChecks(ctx context.Context, prURL string, reported []dra
 	if err := json.Unmarshal(data, &response); err != nil {
 		return fmt.Errorf("decode base branch CI requirements: %w", err)
 	}
-	base := response.Data.Resource.BaseRef
+	pr := response.Data.Resource
+	base := pr.BaseRef
 	if base == nil || base.Rules == nil || base.Rules.PageInfo.HasNextPage {
 		return fmt.Errorf("GitHub did not return all base branch CI requirements")
 	}
@@ -388,8 +394,10 @@ func verifyRequiredDraftChecks(ctx context.Context, prURL string, reported []dra
 				contexts = append(contexts, check.Context)
 			}
 		case "WORKFLOWS", "REQUIRED_WORKFLOW_STATUS_CHECKS", "CODE_SCANNING":
-			if len(reported) == 0 {
-				return fmt.Errorf("required checks have not reported")
+			// The check list cannot identify the result for this rule. Rely on
+			// GitHub's assessment of the complete rule set for this PR.
+			if pr.MergeStateStatus != "CLEAN" {
+				return fmt.Errorf("GitHub has not confirmed required %s results (merge state %q)", rule.Type, pr.MergeStateStatus)
 			}
 		}
 	}

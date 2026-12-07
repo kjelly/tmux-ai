@@ -126,6 +126,11 @@ esac
 	t.Run("merge between queue polls returns merged for the approved head", func(t *testing.T) {
 		gate := accepted(t)
 		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if _, err := gate.verifiedQueue(ctx); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("merge before first queue confirmation: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
 		if phase, err := gate.verifiedQueue(ctx); err != nil || phase != prQueued {
 			t.Fatalf("first queue poll: %s, %v", phase, err)
 		}
@@ -157,12 +162,16 @@ esac
 		const noRules = `{"data":{"resource":{"baseRef":{"rules":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}`
 		const requiredRule = `{"data":{"resource":{"baseRef":{"rules":{"nodes":[{"type":"REQUIRED_STATUS_CHECKS","parameters":{"requiredStatusChecks":[{"context":"test"},{"context":"build"}]}}],"pageInfo":{"hasNextPage":false}}}}}}`
 		const testPass = `[{"Name":"test","Bucket":"pass"}]`
+		const advancedRules = `{"data":{"resource":{"mergeStateStatus":%q,"baseRef":{"rules":{"nodes":[{"type":"%s"}],"pageInfo":{"hasNextPage":false}}}}}}`
 		for _, tc := range []struct{ name, cliError, rules, reports, wantError string }{
 			{"no check reports", "no checks reported on the 'topic' branch", noRules, "", ""},
 			{"no required reports", "no required checks reported on the 'topic' branch", noRules, "", ""},
 			{"no configured check has reported", "no checks reported on the 'topic' branch", requiredRule, "", `required check "test" has not reported`},
 			{"only some checks reported", "", requiredRule, testPass, `required check "build" has not reported`},
 			{"both configured checks passed", "", requiredRule, `[{"Name":"test","Bucket":"pass"},{"Name":"build","Bucket":"skipping"}]`, ""},
+			{"passing status does not satisfy a pending workflow", "", fmt.Sprintf(advancedRules, "BLOCKED", "WORKFLOWS"), testPass, "has not confirmed required WORKFLOWS results"},
+			{"passing status does not satisfy pending code scanning", "", fmt.Sprintf(advancedRules, "UNSTABLE", "CODE_SCANNING"), testPass, "has not confirmed required CODE_SCANNING results"},
+			{"GitHub confirms full merge state for advanced rules", "", fmt.Sprintf(advancedRules, "CLEAN", "WORKFLOWS"), testPass, ""},
 			{"incomplete branch data", "no checks reported on the 'topic' branch", `{"data":{"resource":null}}`, "", "all base branch CI requirements"},
 			{"unrelated CLI failure", "not authorized", noRules, "", "GitHub did not return check results"},
 		} {
