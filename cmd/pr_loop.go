@@ -40,6 +40,7 @@ type prLoopOptions struct {
 	PollInterval, PhaseTimeout       time.Duration
 	SubmitDelay, AgentStartTimeout   time.Duration
 	DiagnoseIdleAfter                time.Duration
+	DiagnoseSystemOneModel           string
 	StablePolls, MaxActions          int
 	MaxAutoDrafts                    int
 	Observe, DryRun, WatchPane       bool
@@ -85,6 +86,7 @@ When using --draft-pane and --ready-pane, start both agents before invoking pr-l
 Use --observe to wait for the next state change on the first listed PR when resuming.
 Use --watch-pane to report visible agent activity and alert on prompts that may need attention.
 Use --diagnose-idle-after to optionally ask Ollama for a diagnostic when a pane stops progressing.
+Use --diagnose-systemone-model for asynchronous System One classification (default idle interval 1m).
 Without --repo, gh selects the repository from the working directory (or GH_REPO).
 Bare window numbers select windows in the session containing $TMUX_PANE.
 
@@ -102,6 +104,10 @@ Example:
 				return err
 			}
 			runOptions := options
+			runOptions.DiagnoseSystemOneModel = strings.TrimSpace(runOptions.DiagnoseSystemOneModel)
+			if runOptions.DiagnoseSystemOneModel != "" && !cmd.Flags().Changed("diagnose-idle-after") {
+				runOptions.DiagnoseIdleAfter = time.Minute
+			}
 			customDraft := cmd.Flags().Changed("draft-command")
 			customReady := cmd.Flags().Changed("ready-command")
 			if cmd.Flags().Changed("ready-to-merge-label") {
@@ -198,6 +204,7 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	flags.IntVar(&options.MaxAutoDrafts, "max-auto-drafts", 3, "Maximum bot-made Draft conversions per PR, such as after CI failures, handed back to the draft agent")
 	flags.BoolVar(&options.WatchPane, "watch-pane", false, "Report visible activity in the active agent pane and alert when it may need attention")
 	flags.DurationVar(&options.DiagnoseIdleAfter, "diagnose-idle-after", 0, "Ask Ollama for a diagnostic after this long without visible pane progress (0 disables)")
+	flags.StringVar(&options.DiagnoseSystemOneModel, "diagnose-systemone-model", "", "Use this Ollama decision model for idle diagnostics (default interval 1m; 0 disables)")
 	if issues {
 		flags.BoolVar(&options.DryRun, "dry-run", false, "Preview issue and PR actions without launching agents or writing to GitHub")
 	} else {
@@ -210,11 +217,19 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	runOptions := options
 	ex := tmux.NewExecutor()
 	var diagnose func(context.Context, string) (prPaneDiagnosis, error)
+	var systemOne prSystemOneDiagnoser
 	if runOptions.DiagnoseIdleAfter > 0 && !runOptions.DryRun {
-		client := ollama.NewClient(ollamaHost, model)
-		diagnose = func(ctx context.Context, screen string) (prPaneDiagnosis, error) {
-			return diagnosePRPane(ctx, client, screen)
+		if runOptions.DiagnoseSystemOneModel != "" {
+			systemOne = newPRSystemOneDiagnoser(ollamaHost, runOptions.DiagnoseSystemOneModel)
+		} else {
+			client := ollama.NewClient(ollamaHost, model)
+			diagnose = func(ctx context.Context, screen string) (prPaneDiagnosis, error) {
+				return diagnosePRPane(ctx, client, screen)
+			}
 		}
+	}
+	if issues != nil {
+		issues.systemOne = systemOne
 	}
 	var managed *managedPRAgents
 	if runOptions.launchAgents() {
@@ -259,7 +274,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		var reviews *prReadyReviews
 		var reviewReady func(context.Context) error
 		if len(runOptions.ReviewCommands) > 0 || len(runOptions.ReviewAgents) > 0 {
-			reviews = &prReadyReviews{options: runOptions, executor: ex, out: out, diagnose: diagnose}
+			reviews = &prReadyReviews{options: runOptions, executor: ex, out: out, diagnose: diagnose, systemOne: systemOne}
 			reviewReady = reviews.run
 		}
 		var promptURL string
@@ -331,7 +346,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		resetPanes := managed == nil && index+1 < len(numbers) && !runOptions.DryRun
 		prActive := false
 		watch := prPaneWatch{executor: ex, number: number, out: out, quiet: !runOptions.WatchPane,
-			diagnoseAfter: runOptions.DiagnoseIdleAfter, diagnose: diagnose}
+			diagnoseAfter: runOptions.DiagnoseIdleAfter, diagnose: diagnose, systemOne: systemOne, systemOneContext: ctx}
 		checkPane := func(ctx context.Context, phase prPhase) (string, error) {
 			prActive = true
 			if err := genericTask.checkReadyBlocker(ctx, number, phase, out); err != nil {
@@ -353,6 +368,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if phase == prDraft && managed.draftCI != nil {
 					followup, waiting, err := managed.pollDraftCI(ctx, number)
 					if waiting || err != nil {
+						watch.resetSystemOne()
 						return followup, err
 					}
 				}
@@ -409,7 +425,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		waitingForDraftCI := func() bool {
 			return managed != nil && managed.draftCI != nil && managed.draftCI.handoff != nil
 		}
-		if err := runPRLoop(ctx, runOptions, query, send, reviewReady, checkPane, handBack, waitingForDraftCI, wait, time.Now, out); err != nil {
+		err := runPRLoop(ctx, runOptions, query, send, reviewReady, checkPane, handBack, waitingForDraftCI, wait, time.Now, out)
+		watch.resetSystemOne()
+		if err != nil {
 			if issues != nil {
 				return fmt.Errorf("Issue #%d -> PR #%d [%d/%d]: %w", item, number, index+1, len(numbers), err)
 			}
