@@ -360,7 +360,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 						}
 					}
 					if draftGate != nil && phase == prReady {
-						approved, err := draftGate.verified(ctx, prReady)
+						approved, err := draftGate.confirmQueue(ctx, prReady)
 						if err != nil {
 							return err
 						}
@@ -473,8 +473,12 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				}
 			}
 			readyDispatched := genericTask != nil && genericTask.number == pr && genericTask.phase == prReady
-			if phase == prReady && !readyDispatched || phase == prQueued {
+			if phase == prReady && !readyDispatched {
 				if _, err := draftGate.verified(ctx, phase); err != nil {
+					return "", err
+				}
+			} else if phase == prQueued {
+				if err := draftGate.verifiedQueue(ctx); err != nil {
 					return "", err
 				}
 			}

@@ -18,7 +18,13 @@ import (
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
 
-const readyCandidateFile = "ready.json"
+const (
+	readyCandidateFile = "ready.json"
+	// queueConfirmedFile records the accepted candidate whose HEAD and live base
+	// were verified when Ready was dispatched or the merge queue entry was first
+	// seen. Later queue polls pin only HEAD: earlier entries advance the base.
+	queueConfirmedFile = "queue-confirmed.json"
+)
 
 type draftReadyCandidate struct {
 	PR   int    `json:"pr"`
@@ -63,8 +69,10 @@ func (g *draftReadyGate) beginDraft() error {
 		return err
 	}
 	// A new Draft assignment requires a fresh approval, even at the same HEAD.
-	if err := os.Remove(filepath.Join(g.dir, "approved.json")); err != nil && !os.IsNotExist(err) {
-		return err
+	for _, name := range []string{"approved.json", queueConfirmedFile} {
+		if err := os.Remove(filepath.Join(g.dir, name)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 	return nil
 }
@@ -121,9 +129,19 @@ func (c draftReadyCandidate) valid(number int) bool {
 }
 
 func (g *draftReadyGate) revision(ctx context.Context, want prPhase, candidate draftReadyCandidate) error {
+	return g.liveRevision(ctx, want, candidate, true)
+}
+
+func (g *draftReadyGate) liveRevision(ctx context.Context, want prPhase, candidate draftReadyCandidate, pinBase bool) error {
 	revision, err := readGenericPRRevision(ctx, g.url, g.number)
 	if err != nil {
 		return err
+	}
+	if !pinBase {
+		if revision.phase != want || revision.head != candidate.Head {
+			return fmt.Errorf("PR #%d changed phase or HEAD; expected %s at HEAD %.12s", g.number, want, candidate.Head)
+		}
+		return nil
 	}
 	if revision.phase != want || revision.head != candidate.Head || revision.base != candidate.Base {
 		return fmt.Errorf("PR #%d changed phase, HEAD or live base; expected %s at HEAD %.12s and base %.12s", g.number, want, candidate.Head, candidate.Base)
@@ -131,7 +149,9 @@ func (g *draftReadyGate) revision(ctx context.Context, want prPhase, candidate d
 	return nil
 }
 
-func (g *draftReadyGate) verified(ctx context.Context, phase prPhase) (draftReadyCandidate, error) {
+// approved returns the accepted candidate when its findings are still current.
+// It returns an empty candidate when no Draft assignment or finding exists.
+func (g *draftReadyGate) approved(phase prPhase) (draftReadyCandidate, error) {
 	var approval draftReadyApproval
 	if _, err := os.Stat(g.dir); os.IsNotExist(err) {
 		return approval.draftReadyCandidate, nil // No Draft assignment or finding has been recorded.
@@ -152,7 +172,48 @@ func (g *draftReadyGate) verified(ctx context.Context, phase prPhase) (draftRead
 	if digest != approval.Findings {
 		return draftReadyCandidate{}, fmt.Errorf("PR #%d has findings newer than its accepted Draft candidate", g.number)
 	}
-	return approval.draftReadyCandidate, g.revision(ctx, phase, approval.draftReadyCandidate)
+	return approval.draftReadyCandidate, nil
+}
+
+func (g *draftReadyGate) verified(ctx context.Context, phase prPhase) (draftReadyCandidate, error) {
+	approval, err := g.approved(phase)
+	if err != nil || approval.Head == "" {
+		return approval, err
+	}
+	return approval, g.revision(ctx, phase, approval)
+}
+
+// confirmQueue verifies the accepted candidate's HEAD and live base and records
+// it, so the merge queue entry it authorizes survives ordinary base advances.
+func (g *draftReadyGate) confirmQueue(ctx context.Context, phase prPhase) (draftReadyCandidate, error) {
+	approval, err := g.verified(ctx, phase)
+	if err != nil || approval.Head == "" {
+		return approval, err
+	}
+	data, err := json.Marshal(approval)
+	if err != nil {
+		return draftReadyCandidate{}, err
+	}
+	return approval, atomicReplaceFile(filepath.Join(g.dir, queueConfirmedFile), data)
+}
+
+// verifiedQueue checks a merge queue poll. A candidate not yet confirmed must
+// match the live base; a confirmed one must keep its approved HEAD and findings.
+func (g *draftReadyGate) verifiedQueue(ctx context.Context) error {
+	approval, err := g.approved(prQueued)
+	if err != nil || approval.Head == "" {
+		return err
+	}
+	var confirmed draftReadyCandidate
+	data, err := readGenericPRReport(filepath.Join(g.dir, queueConfirmedFile))
+	if err != nil {
+		return err
+	}
+	if data == nil || json.Unmarshal(data, &confirmed) != nil || confirmed != approval {
+		_, err := g.confirmQueue(ctx, prQueued)
+		return err
+	}
+	return g.liveRevision(ctx, prQueued, approval, false)
 }
 
 func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review func(context.Context, draftReadyCandidate, string) (draftReadyReview, error), out io.Writer) (bool, error) {

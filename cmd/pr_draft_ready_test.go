@@ -27,7 +27,7 @@ case "$1 $2" in
       *'baseRef { target { oid } }'*) ;;
       *) exit 45;;
     esac
-    printf '{"data":{"resource":{"number":104,"state":"OPEN","isDraft":%s,"isInMergeQueue":false,"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}}}}}' "$TMUXAI_GATE_DRAFT" "$TMUXAI_GATE_HEAD" "$TMUXAI_GATE_BASE";;
+    printf '{"data":{"resource":{"number":104,"state":"OPEN","isDraft":%s,"isInMergeQueue":%s,"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}}}}}' "$TMUXAI_GATE_DRAFT" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_HEAD" "$TMUXAI_GATE_BASE";;
   "pr checks")
     case "$*" in
       *--required*) printf '%s' "$TMUXAI_GATE_REQUIRED";;
@@ -49,6 +49,7 @@ esac
 		t.Setenv("TMUXAI_GATE_DRAFT", "true")
 		t.Setenv("TMUXAI_GATE_HEAD", head)
 		t.Setenv("TMUXAI_GATE_BASE", base)
+		t.Setenv("TMUXAI_GATE_QUEUED", "false")
 		t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"test","Bucket":"pass"}]`)
 		t.Setenv("TMUXAI_GATE_CHECKS", `[{"Name":"repo verification","Workflow":"CI","Bucket":"pass"}]`)
 		log := filepath.Join(t.TempDir(), "ready-mutations")
@@ -64,6 +65,94 @@ esac
 		}
 		return gate, task, log
 	}
+	accepted := func(t *testing.T) *draftReadyGate {
+		t.Helper()
+		gate, task, _ := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		ok, err := gate.accept(ctx, task, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			approved := true
+			return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: "approved"}, nil
+		}, &bytes.Buffer{})
+		if !ok || err != nil {
+			t.Fatalf("accept = %v, err = %v", ok, err)
+		}
+		t.Setenv("TMUXAI_GATE_DRAFT", "false")
+		return gate
+	}
+	const advanced = "cccccccccccccccccccccccccccccccccccccccc"
+	t.Run("confirmed queue entry survives base advances", func(t *testing.T) {
+		for _, dispatched := range []bool{false, true} {
+			gate := accepted(t)
+			if dispatched {
+				if result, err := gate.confirmQueue(ctx, prReady); err != nil || result != candidate {
+					t.Fatalf("Ready dispatch: result = %+v, err = %v", result, err)
+				}
+			}
+			t.Setenv("TMUXAI_GATE_QUEUED", "true")
+			if !dispatched {
+				if err := gate.verifiedQueue(ctx); err != nil {
+					t.Fatalf("first queue poll: %v", err)
+				}
+			}
+			// An earlier queue entry merges and advances the base branch.
+			t.Setenv("TMUXAI_GATE_BASE", advanced)
+			for poll := 0; poll < 2; poll++ {
+				if err := gate.verifiedQueue(ctx); err != nil {
+					t.Fatalf("dispatched=%v: queue poll %d after base advance: %v", dispatched, poll, err)
+				}
+			}
+			restarted, err := newDraftReadyGate(prURL, 104)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := restarted.verifiedQueue(ctx); err != nil {
+				t.Fatalf("dispatched=%v: queue poll after restart: %v", dispatched, err)
+			}
+			t.Setenv("TMUXAI_GATE_HEAD", advanced)
+			if err := gate.verifiedQueue(ctx); err == nil || !strings.Contains(err.Error(), "changed phase or HEAD") {
+				t.Fatalf("dispatched=%v: queued HEAD change: %v", dispatched, err)
+			}
+			t.Setenv("TMUXAI_GATE_HEAD", head)
+			if err := gate.recordFinding(genericPRBlocker{PR: 104, Head: head, Reason: "queue finding"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := gate.verifiedQueue(ctx); err == nil || !strings.Contains(err.Error(), "findings newer") {
+				t.Fatalf("dispatched=%v: queued finding: %v", dispatched, err)
+			}
+		}
+	})
+	t.Run("unconfirmed queue entry must match the live base", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if err := gate.verifiedQueue(ctx); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+			t.Fatalf("unconfirmed queue entry: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(gate.dir, queueConfirmedFile)); !os.IsNotExist(err) {
+			t.Fatalf("failed check recorded a queue confirmation: %v", err)
+		}
+		if _, err := gate.confirmQueue(ctx, prReady); err == nil {
+			t.Fatal("Ready dispatch confirmed a stale base")
+		}
+	})
+	t.Run("new Draft assignment clears queue confirmation", func(t *testing.T) {
+		gate := accepted(t)
+		if _, err := gate.confirmQueue(ctx, prReady); err != nil {
+			t.Fatal(err)
+		}
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(gate.dir, queueConfirmedFile)); !os.IsNotExist(err) {
+			t.Fatalf("queue confirmation kept across Draft: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		if err := gate.verifiedQueue(ctx); err == nil || !strings.Contains(err.Error(), "without an accepted Draft candidate") {
+			t.Fatalf("queue after new Draft: %v", err)
+		}
+	})
 	t.Run("untracked Ready uses normal path", func(t *testing.T) {
 		gate, _, _ := seed(t)
 		if result, err := gate.verified(ctx, prReady); err != nil || result != (draftReadyCandidate{}) {
