@@ -79,8 +79,14 @@ func (g *draftReadyGate) beginDraft() error {
 	if err := os.MkdirAll(g.dir, 0o700); err != nil {
 		return err
 	}
-	// A new Draft assignment requires a fresh approval, even at the same HEAD.
-	for _, name := range []string{"approved.json", queueConfirmedFile} {
+	// Revoke a settled approval for a new assignment, but keep the record of an
+	// outstanding mutation that GitHub may still apply after this observation.
+	obsolete := []string{queueConfirmedFile}
+	approval, err := g.readApproval()
+	if err != nil || approval == nil || !approval.AwaitingReadyVerification {
+		obsolete = append(obsolete, "approved.json")
+	}
+	for _, name := range obsolete {
 		if err := os.Remove(filepath.Join(g.dir, name)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -168,6 +174,9 @@ func (g *draftReadyGate) approved(phase prPhase, draftEvent string) (draftReadyC
 	}
 	if approval == nil {
 		return draftReadyCandidate{}, fmt.Errorf("PR #%d became %s without an accepted Draft candidate; return it to Draft and rerun the workflow", g.number, phase)
+	}
+	if approval.AwaitingReadyVerification && phase != prDraft {
+		return draftReadyCandidate{}, fmt.Errorf("PR #%d cannot proceed while its Ready transition is unverified", g.number)
 	}
 	if err := g.verifyApprovalDraft(approval, draftEvent); err != nil {
 		return draftReadyCandidate{}, err
@@ -511,11 +520,6 @@ func (g *draftReadyGate) markReady(ctx context.Context, approval draftReadyAppro
 				}
 				return nil
 			}
-			if updateErr != nil && !errors.Is(updateErr, context.Canceled) && !errors.Is(updateErr, context.DeadlineExceeded) {
-				// A later observation can still detect a transition and undo it, but
-				// this attempt cannot authorize Ready without an acknowledgment.
-				return updateErr
-			}
 		}
 		if err := waitPRPoll(verifyCtx, 250*time.Millisecond); err != nil {
 			return errors.Join(updateErr, queryErr, fmt.Errorf("%w: could not confirm the Ready transition: %w", errDraftReadyUpdate, err))
@@ -536,11 +540,14 @@ func (g *draftReadyGate) confirmReadyTransition(ctx context.Context, revision ge
 	if !approval.ReadyRequestConfirmed {
 		mismatch = fmt.Errorf("PR #%d became %s without a confirmed Ready request", g.number, revision.phase)
 	}
-	if sameDraft && ready {
+	if ready {
 		if _, err := runPRCheckoutCommand(context.WithoutCancel(ctx), "", "gh", "pr", "ready", g.url, "--undo"); err != nil {
 			return errors.Join(mismatch, fmt.Errorf("could not return PR #%d to Draft: %w", g.number, err))
 		}
-		return fmt.Errorf("%w; returned to Draft", mismatch)
+		mismatch = fmt.Errorf("%w; returned to Draft", mismatch)
+		if err := os.Remove(filepath.Join(g.dir, "approved.json")); err != nil && !os.IsNotExist(err) {
+			return errors.Join(mismatch, fmt.Errorf("clear recovered Ready transition: %w", err))
+		}
 	}
 	return mismatch
 }

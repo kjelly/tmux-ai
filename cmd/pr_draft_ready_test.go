@@ -103,6 +103,7 @@ case "$1 $2" in
       if [ "$TMUXAI_GATE_CANCEL_READY" = true ]; then
         exec sleep 15
       fi
+      [ "$TMUXAI_GATE_LOST_READY_RESPONSE" != true ] || exit 1
     fi;;
   *) exit 42;;
 esac
@@ -123,6 +124,7 @@ esac
 		t.Setenv("TMUXAI_GATE_FAIL_FIRST_READY_READ", "false")
 		t.Setenv("TMUXAI_GATE_CANCEL_READY", "false")
 		t.Setenv("TMUXAI_GATE_DELAY_READY", "false")
+		t.Setenv("TMUXAI_GATE_LOST_READY_RESPONSE", "false")
 		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
@@ -369,6 +371,22 @@ esac
 		}
 	})
 	const advanced = "cccccccccccccccccccccccccccccccccccccccc"
+	t.Run("a lost Ready response with a stale Draft read still rolls back", func(t *testing.T) {
+		gate, _, log := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_HEAD_AFTER_READY", advanced)
+		t.Setenv("TMUXAI_GATE_LOST_READY_RESPONSE", "true")
+		t.Setenv("TMUXAI_GATE_DELAY_READY", "true")
+		err := gate.markReady(ctx, draftReadyApproval{draftReadyCandidate: candidate, AwaitingReadyVerification: true})
+		if err == nil || !strings.Contains(err.Error(), "returned to Draft") {
+			t.Fatalf("unconfirmed Ready request was not undone: %v", err)
+		}
+		if data, err := os.ReadFile(log + ".undo"); err != nil || string(data) != prURL+"\n" {
+			t.Fatalf("undo Ready mutation: %q, %v", data, err)
+		}
+	})
 	t.Run("a canceled Ready mutation still reconciles a changed head", func(t *testing.T) {
 		gate, _, log := seed(t)
 		if err := gate.beginDraft(); err != nil {
@@ -439,6 +457,12 @@ esac
 				}
 				if phase, err := restarted.poll(ctx, false); err != nil || phase != prDraft {
 					t.Fatalf("pending transition while still Draft: %s, %v", phase, err)
+				}
+				if observed != head {
+					t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "new-draft-assignment")
+					if phase, err := restarted.poll(ctx, false); err != nil || phase != prDraft {
+						t.Fatalf("pending transition in a new Draft assignment: %s, %v", phase, err)
+					}
 				}
 				t.Setenv("TMUXAI_GATE_DRAFT", "false")
 				t.Setenv("TMUXAI_GATE_HEAD", observed)
