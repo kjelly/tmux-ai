@@ -24,11 +24,12 @@ const genericPRRevisionQuery = `query($url: URI!, $queueBefore: String) {
       draftTransitions: timelineItems(last: 1, itemTypes: [CONVERT_TO_DRAFT_EVENT]) {
         nodes { ... on ConvertToDraftEvent { id } }
       }
-      timelineItems(last: 100, before: $queueBefore, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT, LABELED_EVENT, MERGED_EVENT, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
+      timelineItems(last: 100, before: $queueBefore, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT, LABELED_EVENT, UNLABELED_EVENT, MERGED_EVENT, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
         nodes {
           __typename
           ... on AddedToMergeQueueEvent { id }
           ... on LabeledEvent { id label { name } }
+          ... on UnlabeledEvent { label { name } }
         }
         pageInfo { hasPreviousPage startCursor }
       }
@@ -276,7 +277,7 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 
 func (r *genericPRRevision) resolveQueueEvent() {
 	var nativeEvent, labelEvent string
-	nativeActive := false
+	nativeActive, labelActive := false, false
 	r.queueEvent, r.queueEventFromLabel = "", false
 	for _, event := range r.queueEvents {
 		switch event.Type {
@@ -286,19 +287,27 @@ func (r *genericPRRevision) resolveQueueEvent() {
 			}
 		case "ReadyForReviewEvent", "ConvertToDraftEvent":
 			nativeEvent, labelEvent, nativeActive = "", "", false
+			labelActive = false
 			r.queueEvent, r.queueEventFromLabel, r.queueHistoryPartial = "", false, false
 		case "AddedToMergeQueueEvent":
 			nativeEvent, nativeActive = event.ID, true
 			r.queueEvent, r.queueEventFromLabel = event.ID, false
 		case "RemovedFromMergeQueueEvent":
 			nativeEvent, nativeActive = "", false
+			if labelActive {
+				r.queueEvent, r.queueEventFromLabel = labelEvent, true
+			}
 		case "LabeledEvent":
 			if strings.EqualFold(event.Label.Name, "merge-queue") {
-				labelEvent = event.ID
+				labelEvent, labelActive = event.ID, true
 				// A label added during a native entry does not replace that entry.
 				if !nativeActive {
 					r.queueEvent, r.queueEventFromLabel = event.ID, true
 				}
+			}
+		case "UnlabeledEvent":
+			if strings.EqualFold(event.Label.Name, "merge-queue") {
+				labelActive = false
 			}
 		}
 	}

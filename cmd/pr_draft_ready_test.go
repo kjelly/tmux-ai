@@ -224,6 +224,38 @@ esac
 			t.Fatalf("unconfirmed label queue following a native withdrawal was accepted: %v", err)
 		}
 	})
+	t.Run("native withdrawal activates a label that was already present", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-event")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "native-entry")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("native queue confirmation: %s, %v", phase, err)
+		}
+		const history = `[{"__typename":"AddedToMergeQueueEvent","id":"native-event"},{"__typename":"LabeledEvent","id":"fallback-label","label":{"name":"merge-queue"}},{"__typename":"RemovedFromMergeQueueEvent"}`
+		t.Setenv("TMUXAI_GATE_QUEUED", "false")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", history+`,{"__typename":"MergedEvent"}]`)
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("unconfirmed fallback label merge was accepted: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
+		t.Setenv("TMUXAI_GATE_BASE", base)
+		t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", history+`]`)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("fallback label confirmation: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_LABELS", "[]")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", history+`,{"__typename":"UnlabeledEvent","label":{"name":"merge-queue"}},{"__typename":"MergedEvent"}]`)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prMerged {
+			t.Fatalf("confirmed fallback label merge was rejected: %s, %v", phase, err)
+		}
+	})
 	t.Run("merge between queue polls returns merged for the approved head", func(t *testing.T) {
 		gate := accepted(t)
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-entry")
