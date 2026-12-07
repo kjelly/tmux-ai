@@ -209,6 +209,15 @@ func (g *draftReadyGate) verifiedQueue(ctx context.Context) error {
 	return atomicReplaceFile(path, data)
 }
 
+// leaveQueue forgets the merge queue confirmation once the PR is seen outside
+// the queue, so a later queue entry must again match the accepted live base.
+func (g *draftReadyGate) leaveQueue() error {
+	if err := os.Remove(filepath.Join(g.dir, queueConfirmedFile)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review func(context.Context, draftReadyCandidate, string) (draftReadyReview, error), out io.Writer) (bool, error) {
 	if task == nil || task.phase != prDraft {
 		return false, nil

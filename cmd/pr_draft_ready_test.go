@@ -131,6 +131,28 @@ esac
 			t.Fatalf("failed check recorded a queue confirmation: %v", err)
 		}
 	})
+	t.Run("leaving the queue requires a new entry to match the accepted base", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		if err := gate.verifiedQueue(ctx); err != nil {
+			t.Fatal(err)
+		}
+		// The PR leaves the queue, then re-enters after the base advanced.
+		if err := gate.leaveQueue(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gate.leaveQueue(); err != nil {
+			t.Fatalf("second leaveQueue: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if err := gate.verifiedQueue(ctx); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+			t.Fatalf("re-entered queue at an unreviewed base: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", base)
+		if err := gate.verifiedQueue(ctx); err != nil {
+			t.Fatalf("re-entered queue at the accepted base: %v", err)
+		}
+	})
 	t.Run("new Draft assignment clears queue confirmation", func(t *testing.T) {
 		gate := accepted(t)
 		t.Setenv("TMUXAI_GATE_QUEUED", "true")
