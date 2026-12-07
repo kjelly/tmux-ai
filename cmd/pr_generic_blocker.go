@@ -19,8 +19,13 @@ const genericPRRevisionQuery = `query($url: URI!) {
       number state isDraft isInMergeQueue headRefOid
       baseRef { target { oid } }
       labels(first: 100) { nodes { name } }
-      timelineItems(last: 1, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
-        nodes { __typename ... on AddedToMergeQueueEvent { id } }
+      timelineItems(last: 100, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, LABELED_EVENT, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
+        nodes {
+          __typename
+          ... on AddedToMergeQueueEvent { id }
+          ... on LabeledEvent { id label { name } }
+        }
+        pageInfo { hasPreviousPage }
       }
     }
   }
@@ -121,10 +126,11 @@ func queryGenericPRRevision(ctx context.Context, prURL string, number int) (prPh
 }
 
 type genericPRRevision struct {
-	phase        prPhase
-	head, base   string
-	queueEvent   string
-	queueLabeled bool
+	phase               prPhase
+	head, base          string
+	queueEvent          string
+	queueLabeled        bool
+	queueHistoryPartial bool
 }
 
 func readGenericPRRevision(ctx context.Context, prURL string, number int) (genericPRRevision, error) {
@@ -155,9 +161,11 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 				}
 				TimelineItems struct {
 					Nodes []struct {
-						Type string `json:"__typename"`
-						ID   string
+						Type  string `json:"__typename"`
+						ID    string
+						Label struct{ Name string }
 					}
+					PageInfo struct{ HasPreviousPage bool }
 				}
 			}
 		}
@@ -169,10 +177,19 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 	if pr.Number != number {
 		return genericPRRevision{}, fmt.Errorf("GitHub returned PR #%d, expected #%d", pr.Number, number)
 	}
-	revision := genericPRRevision{head: pr.HeadRefOid, base: pr.BaseRef.Target.Oid}
+	revision := genericPRRevision{head: pr.HeadRefOid, base: pr.BaseRef.Target.Oid,
+		queueHistoryPartial: pr.TimelineItems.PageInfo.HasPreviousPage}
 	for _, event := range pr.TimelineItems.Nodes {
-		if event.Type == "AddedToMergeQueueEvent" {
+		switch event.Type {
+		case "ReadyForReviewEvent", "ConvertToDraftEvent":
+			revision.queueEvent = ""
+			revision.queueHistoryPartial = false
+		case "AddedToMergeQueueEvent":
 			revision.queueEvent = event.ID
+		case "LabeledEvent":
+			if strings.EqualFold(event.Label.Name, "merge-queue") {
+				revision.queueEvent = event.ID
+			}
 		}
 	}
 	for _, label := range pr.Labels.Nodes {

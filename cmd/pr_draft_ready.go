@@ -230,6 +230,9 @@ func (g *draftReadyGate) verifyQueue(revision genericPRRevision) error {
 		if !verified && (data != nil || revision.queueEvent != "" || revision.queueLabeled) {
 			return fmt.Errorf("PR #%d merged before its queue entry could be verified at the accepted HEAD and base", g.number)
 		}
+		if !verified && revision.queueHistoryPartial {
+			return fmt.Errorf("PR #%d merged with incomplete queue history; cannot verify if it used the queue", g.number)
+		}
 		return nil
 	}
 	if verified {

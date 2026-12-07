@@ -28,7 +28,7 @@ case "$1 $2" in
       *'baseRef { target { oid } }'*) ;;
       *) exit 45;;
     esac
-    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"timelineItems":{"nodes":[{"__typename":"AddedToMergeQueueEvent","id":"%s"}]}}}}' "$TMUXAI_GATE_STATE" "$TMUXAI_GATE_DRAFT" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_HEAD" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_QUEUE_EVENT";;
+    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"timelineItems":{"nodes":[{"__typename":"%s","id":"%s","label":{"name":"merge-queue"}}]}}}}' "$TMUXAI_GATE_STATE" "$TMUXAI_GATE_DRAFT" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_HEAD" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_LABELS" "$TMUXAI_GATE_QUEUE_EVENT_KIND" "$TMUXAI_GATE_QUEUE_EVENT";;
   "pr checks")
     case "$*" in
       *--required*)
@@ -54,6 +54,8 @@ esac
 		t.Setenv("XDG_STATE_HOME", t.TempDir())
 		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "AddedToMergeQueueEvent")
+		t.Setenv("TMUXAI_GATE_LABELS", "[]")
 		t.Setenv("TMUXAI_GATE_DRAFT", "true")
 		t.Setenv("TMUXAI_GATE_HEAD", head)
 		t.Setenv("TMUXAI_GATE_BASE", base)
@@ -150,6 +152,28 @@ esac
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-entry")
 		if phase, err := gate.poll(ctx, false); err != nil || phase != prMerged {
 			t.Fatalf("merged during queue poll: %s, %v", phase, err)
+		}
+	})
+	t.Run("merged after the queue label was removed", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "queue-label-event")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "LabeledEvent")
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("merge after removing unconfirmed label: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
+		t.Setenv("TMUXAI_GATE_BASE", base)
+		t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("first labeled queue poll: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_LABELS", "[]")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prMerged {
+			t.Fatalf("merge after removing confirmed label: %s, %v", phase, err)
 		}
 	})
 	t.Run("a direct merge of the approved head does not require a queue confirmation", func(t *testing.T) {
