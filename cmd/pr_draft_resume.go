@@ -68,9 +68,11 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 		return nil
 	}
 	var old draftTaskReceipt
-	if previous != nil && json.Unmarshal(previous, &old) == nil && old.Pane == receipt.Pane &&
-		old.Identity == receipt.Identity && old.DraftEvent == receipt.DraftEvent && validDraftTempDir(old.Dir, "tmux-ai-pr-task-") {
-		if received, err := os.Lstat(filepath.Join(old.Dir, "received")); err == nil && received.IsDir() {
+	if previous != nil && json.Unmarshal(previous, &old) == nil && old.DraftEvent == receipt.DraftEvent &&
+		validDraftTempDir(old.Dir, "tmux-ai-pr-task-") {
+		oldIdentity, identityErr := draftPaneIdentity(ex, old.Pane)
+		if received, err := os.Lstat(filepath.Join(old.Dir, "received")); err == nil && received.IsDir() &&
+			identityErr == nil && oldIdentity == old.Identity && oldIdentity != "" {
 			rollback = func() error {
 				if err := atomicReplaceFile(path, previous); err != nil {
 					return err

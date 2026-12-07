@@ -397,11 +397,14 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 						genericTask = next
 						return nil
 					}); err != nil {
-						if errors.Is(err, errPRSubmitRejected) && previous != nil && previous.resumeReceipt != "" && restoreReceipt != nil {
+						if errors.Is(err, errPRSubmitRejected) && restoreReceipt != nil {
 							if restoreErr := restoreReceipt(); restoreErr != nil {
 								err = errors.Join(err, fmt.Errorf("restore previous Draft handoff: %w", restoreErr))
 							} else {
 								genericTask = previous
+								if previous == nil {
+									fmt.Fprintf(out, "PR #%d: restored the previous Draft handoff; rerun with --observe to resume.\n", number)
+								}
 							}
 						}
 						return fmt.Errorf("%w: %w", errPRPromptDelivery, err)

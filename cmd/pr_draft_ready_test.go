@@ -304,6 +304,23 @@ esac
 		}
 		ex.CaptureError = nil
 		ex.ExecHook = nil
+		// A fresh runner may have launched a different pane before it tries to
+		// replace the saved task. The old receipt is still the rollback target.
+		next.pane = "%34"
+		ex.ExecResult["display-message -p -t %34 #{socket_path}\n#{session_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$43\n403"
+		saveReplacement, restorePrevious, err := gate.prepareDraftTaskReceipt(ctx, ex, next, nil)
+		if err != nil || restorePrevious == nil {
+			t.Fatalf("prepare replacement after restart: %v", err)
+		}
+		if err := saveReplacement(); err != nil {
+			t.Fatal(err)
+		}
+		if err := restorePrevious(); err != nil {
+			t.Fatal(err)
+		}
+		if restored, err := gate.resumeDraftTask(ctx, ex, "%33", nil, io.Discard); err != nil || restored.dir != task.dir {
+			t.Fatalf("previous Draft handoff was lost after restart: %v", err)
+		}
 		if interrupted := exec.Command("sh", "-c", "kill -TERM $$").Run(); interrupted == nil || tmuxSubmitRejected(interrupted) {
 			t.Fatalf("interrupted tmux client must leave submission uncertain: %v", interrupted)
 		}

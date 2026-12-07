@@ -58,29 +58,15 @@ func (t *genericPRTask) checkReadyToMerge(ctx context.Context, phase prPhase, la
 	if err != nil || target.Host == "" {
 		return fmt.Errorf("invalid URL for PR #%d", t.number)
 	}
-	data, err = runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", target.Host, "graphql",
-		"-f", "query="+genericPRLabelQuery, "-f", "url="+t.url, "-f", "label="+label, "-F", "applyLabel=true")
+	pr, err := t.readManualMergeState(ctx, target.Host, label)
 	if err != nil {
-		return fmt.Errorf("PR #%d: verify review and look up label %q: %w", t.number, label, err)
+		return err
 	}
-	var response struct {
-		Data struct{ Resource genericPRLabelState }
-	}
-	if err := json.Unmarshal(data, &response); err != nil {
-		return fmt.Errorf("PR #%d: decode GitHub state for manual merge: %w", t.number, err)
-	}
-	pr := response.Data.Resource
-	if pr.Number != t.number || pr.State == "" || pr.IsDraft == nil || pr.IsInMergeQueue == nil {
-		return fmt.Errorf("PR #%d: could not verify GitHub PR identity and phase for manual merge", t.number)
-	}
-	if pr.State != "OPEN" || *pr.IsDraft || *pr.IsInMergeQueue {
+	if !pr.isOpenForManualMerge() {
 		return nil
 	}
 	alreadyLabeled := false
 	for _, current := range pr.Labels.Nodes {
-		if strings.EqualFold(current.Name, "merge-queue") {
-			return nil
-		}
 		alreadyLabeled = alreadyLabeled || strings.EqualFold(current.Name, label)
 	}
 	if pr.HeadRefOid != report.Head || pr.BaseRef.Target.Oid != report.Base {
@@ -106,11 +92,20 @@ func (t *genericPRTask) checkReadyToMerge(ctx context.Context, phase prPhase, la
 	if applyErr != nil {
 		applyErr = fmt.Errorf("PR #%d: apply label %q: %w", t.number, label, applyErr)
 	}
-	if err := t.verifyReadyOutcome(t.number, "manual merge readiness", report.Head); err != nil {
+	verifyCtx := context.WithoutCancel(ctx)
+	current, verifyErr := t.readManualMergeState(verifyCtx, target.Host, label)
+	if verifyErr == nil {
+		if !current.isOpenForManualMerge() || current.HeadRefOid != report.Head || current.BaseRef.Target.Oid != report.Base {
+			verifyErr = fmt.Errorf("PR #%d: phase, head or base changed during label mutation", t.number)
+		} else if verifyApproval != nil {
+			verifyErr = verifyApproval(verifyCtx, report.Head, report.Base)
+		}
+	}
+	if err := errors.Join(verifyErr, t.verifyReadyOutcome(t.number, "manual merge readiness", report.Head)); err != nil {
 		// GitHub may have added the label even when the CLI lost its response.
 		// Withdraw it even if the runner was canceled in the meantime.
 		result := errors.Join(applyErr, err)
-		if _, removeErr := runPRCheckoutCommand(context.WithoutCancel(ctx), "", "gh", "api", "--hostname", target.Host, "graphql",
+		if _, removeErr := runPRCheckoutCommand(verifyCtx, "", "gh", "api", "--hostname", target.Host, "graphql",
 			"-f", "query="+removeGenericPRLabel, "-f", "pr="+pr.ID, "-f", "label="+pr.Repository.Label.ID); removeErr != nil {
 			return errors.Join(result, fmt.Errorf("PR #%d: could not withdraw label %q: %w", t.number, label, removeErr))
 		}
@@ -121,4 +116,35 @@ func (t *genericPRTask) checkReadyToMerge(ctx context.Context, phase prPhase, la
 	}
 	fmt.Fprintf(out, "PR #%d: applied label %q at HEAD %.12s; ready for manual merge.\n", t.number, label, report.Head)
 	return errPRLabeledForMerge
+}
+
+func (t *genericPRTask) readManualMergeState(ctx context.Context, host, label string) (genericPRLabelState, error) {
+	data, err := runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", host, "graphql",
+		"-f", "query="+genericPRLabelQuery, "-f", "url="+t.url, "-f", "label="+label, "-F", "applyLabel=true")
+	if err != nil {
+		return genericPRLabelState{}, fmt.Errorf("PR #%d: verify review and look up label %q: %w", t.number, label, err)
+	}
+	var response struct {
+		Data struct{ Resource genericPRLabelState }
+	}
+	if err := json.Unmarshal(data, &response); err != nil {
+		return genericPRLabelState{}, fmt.Errorf("PR #%d: decode GitHub state for manual merge: %w", t.number, err)
+	}
+	pr := response.Data.Resource
+	if pr.Number != t.number || pr.State == "" || pr.IsDraft == nil || pr.IsInMergeQueue == nil {
+		return genericPRLabelState{}, fmt.Errorf("PR #%d: could not verify GitHub PR identity and phase for manual merge", t.number)
+	}
+	return pr, nil
+}
+
+func (pr genericPRLabelState) isOpenForManualMerge() bool {
+	if pr.State != "OPEN" || *pr.IsDraft || *pr.IsInMergeQueue {
+		return false
+	}
+	for _, label := range pr.Labels.Nodes {
+		if strings.EqualFold(label.Name, "merge-queue") {
+			return false
+		}
+	}
+	return true
 }

@@ -22,9 +22,14 @@ case "$6" in
     if [ -n "$TMUXAI_TEST_LATE_REPAIR" ]; then
       printf '%s' "$TMUXAI_TEST_LATE_REPAIR" > "$TMUXAI_TEST_REPAIR_PATH"
     fi
-    printf '%s' "$TMUXAI_TEST_LABEL_STATE" ;;
+    if [ -e "$TMUXAI_TEST_LABEL_MUTATION" ] && [ -n "$TMUXAI_TEST_POST_LABEL_STATE" ]; then
+      printf '%s' "$TMUXAI_TEST_POST_LABEL_STATE"
+    else
+      printf '%s' "$TMUXAI_TEST_LABEL_STATE"
+    fi ;;
   *addLabelsToLabelable*)
     touch "$TMUXAI_TEST_LABEL_MUTATION"
+    [ -z "$TMUXAI_TEST_POST_LABEL_STATE" ] || exit 0
     if [ -n "$TMUXAI_TEST_REPAIR_DURING_MUTATION" ]; then
       printf '%s' "$TMUXAI_TEST_REPAIR_DURING_MUTATION" > "$TMUXAI_TEST_REPAIR_PATH"
       if [ "$TMUXAI_TEST_FAIL_LABEL_RESPONSE" = true ]; then
@@ -43,13 +48,14 @@ esac
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name, head, base, labelID, wantErr                      string
-		mutation, pending, revoked, late, withdraw, failedReply bool
+		name, head, base, labelID, wantErr                                 string
+		mutation, pending, revoked, late, withdraw, failedReply, postStale bool
 	}{
 		{name: "head changed", head: stale, base: base, labelID: "label", wantErr: "head or base changed"},
 		{name: "base changed", head: head, base: stale, labelID: "label", wantErr: "head or base changed"},
 		{name: "label missing", head: head, base: base, wantErr: "repository label not found"},
 		{name: "label denied", head: head, base: base, labelID: "label", wantErr: "label permission denied", mutation: true},
+		{name: "head changed during mutation", head: head, base: base, labelID: "label", mutation: true, withdraw: true, postStale: true, wantErr: "changed during label mutation"},
 		{name: "repair pending", head: head, base: base, labelID: "label", pending: true},
 		{name: "repair published during label lookup", head: head, base: base, labelID: "label", late: true, wantErr: "repair before merge"},
 		{name: "repair published during label mutation", head: head, base: base, labelID: "label", mutation: true, withdraw: true, wantErr: "repair before merge"},
@@ -73,13 +79,18 @@ esac
 			if tc.late {
 				t.Setenv("TMUXAI_TEST_LATE_REPAIR", repair)
 			}
-			if tc.withdraw {
+			if tc.withdraw && !tc.postStale {
 				t.Setenv("TMUXAI_TEST_REPAIR_DURING_MUTATION", repair)
 			}
 			t.Setenv("TMUXAI_TEST_LABEL_MUTATION", mutation)
-			t.Setenv("TMUXAI_TEST_LABEL_STATE", fmt.Sprintf(`{"data":{"resource":{
+			const state = `{"data":{"resource":{
 				"id":"pr","number":333,"state":"OPEN","isDraft":false,"isInMergeQueue":false,
-				"headRefOid":%q,"baseRef":{"target":{"oid":%q}},"repository":{"label":{"id":%q}}}}}`, tc.head, tc.base, tc.labelID))
+				"headRefOid":%q,"baseRef":{"target":{"oid":%q}},"repository":{"label":{"id":%q}}}}}`
+			t.Setenv("TMUXAI_TEST_LABEL_STATE", fmt.Sprintf(state, tc.head, tc.base, tc.labelID))
+			t.Setenv("TMUXAI_TEST_POST_LABEL_STATE", "")
+			if tc.postStale {
+				t.Setenv("TMUXAI_TEST_POST_LABEL_STATE", fmt.Sprintf(state, stale, tc.base, tc.labelID))
+			}
 			var out bytes.Buffer
 			if tc.pending {
 				task.pendingRepair = &genericPRBlocker{PR: task.number, Head: head, Reason: "repair before merge"}
