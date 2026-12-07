@@ -78,9 +78,8 @@ esac
 		}
 		return gate, task, log
 	}
-	accepted := func(t *testing.T) *draftReadyGate {
+	acceptTask := func(t *testing.T, gate *draftReadyGate, task *genericPRTask) {
 		t.Helper()
-		gate, task, _ := seed(t)
 		if err := gate.beginDraft(); err != nil {
 			t.Fatal(err)
 		}
@@ -91,7 +90,13 @@ esac
 		if !ok || err != nil {
 			t.Fatalf("accept = %v, err = %v", ok, err)
 		}
+		task.readyAccepted = true
 		t.Setenv("TMUXAI_GATE_DRAFT", "false")
+	}
+	accepted := func(t *testing.T) *draftReadyGate {
+		t.Helper()
+		gate, task, _ := seed(t)
+		acceptTask(t, gate, task)
 		return gate
 	}
 	const advanced = "cccccccccccccccccccccccccccccccccccccccc"
@@ -277,8 +282,9 @@ esac
 			t.Fatalf("merge after Draft reused an old approval: %v", err)
 		}
 	})
-	t.Run("a Draft handback before the first Ready poll revokes approval", func(t *testing.T) {
-		gate := accepted(t)
+	t.Run("a Draft handback before the first Ready poll revokes approval and needs a fresh task", func(t *testing.T) {
+		gate, task, _ := seed(t)
+		acceptTask(t, gate, task)
 		t.Setenv("TMUXAI_GATE_DRAFT", "true")
 		if phase, err := gate.poll(ctx, false); err != nil || phase != prDraft {
 			t.Fatalf("same Draft still visible after marking Ready: %s, %v", phase, err)
@@ -286,9 +292,15 @@ esac
 		if _, err := os.Stat(filepath.Join(gate.dir, "approved.json")); err != nil {
 			t.Fatalf("unchanged Draft event should preserve approval: %v", err)
 		}
+		if task.draftApprovalSuperseded(gate.lastDraftEvent) {
+			t.Fatal("an unchanged Draft event requested a fresh task")
+		}
 		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "new-draft-event")
 		if phase, err := gate.poll(ctx, false); err != nil || phase != prDraft {
 			t.Fatalf("new Draft event after marking Ready: %s, %v", phase, err)
+		}
+		if !task.draftApprovalSuperseded(gate.lastDraftEvent) {
+			t.Fatal("the new Draft event did not request a fresh task")
 		}
 		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
 		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "without an accepted Draft candidate") {
@@ -306,6 +318,31 @@ esac
 			t.Fatalf("merge after unobserved Draft conversion reused approval: %v", err)
 		}
 	})
+	for _, startedDraft := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a pending repair can wait for Draft (initially Draft=%t)", startedDraft), func(t *testing.T) {
+			gate, task, _ := seed(t)
+			if startedDraft {
+				acceptTask(t, gate, task)
+			} else {
+				t.Setenv("TMUXAI_GATE_DRAFT", "false")
+			}
+			if err := gate.recordFinding(genericPRBlocker{PR: 104, Head: head, Reason: "repair in progress"}); err != nil {
+				t.Fatal(err)
+			}
+			if phase, err := gate.poll(ctx, true); err != nil || phase != prReady {
+				t.Fatalf("Ready agent should be allowed to finish its handback: %s, %v", phase, err)
+			}
+			t.Setenv("TMUXAI_GATE_DRAFT", "true")
+			t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "repair-draft")
+			if phase, err := gate.poll(ctx, true); err != nil || phase != prDraft {
+				t.Fatalf("handback after pending repair: %s, %v", phase, err)
+			}
+			t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+			if _, err := gate.poll(ctx, true); err == nil {
+				t.Fatal("merge without resolving the repair finding was accepted")
+			}
+		})
+	}
 	t.Run("required checks must include all configured contexts", func(t *testing.T) {
 		seed(t)
 		const noRules = `{"data":{"resource":{"baseRef":{"rules":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}`

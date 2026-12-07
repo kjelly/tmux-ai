@@ -151,21 +151,19 @@ func (g *draftReadyGate) verifyRevision(revision genericPRRevision, want prPhase
 // approved returns the accepted candidate when its findings are still current.
 // It returns an empty candidate when no Draft assignment or finding exists.
 func (g *draftReadyGate) approved(phase prPhase, draftEvent string) (draftReadyCandidate, error) {
-	var approval draftReadyApproval
-	if _, err := os.Stat(g.dir); os.IsNotExist(err) {
-		return approval.draftReadyCandidate, nil // No Draft assignment or finding has been recorded.
-	} else if err != nil {
-		return approval.draftReadyCandidate, err
+	tracked, err := g.tracked()
+	if err != nil || !tracked {
+		return draftReadyCandidate{}, err
 	}
-	data, err := readGenericPRReport(filepath.Join(g.dir, "approved.json"))
+	approval, err := g.readApproval()
 	if err != nil {
-		return approval.draftReadyCandidate, err
+		return draftReadyCandidate{}, err
 	}
-	if data == nil || json.Unmarshal(data, &approval) != nil || !approval.draftReadyCandidate.valid(g.number) {
+	if approval == nil {
 		return draftReadyCandidate{}, fmt.Errorf("PR #%d became %s without an accepted Draft candidate; return it to Draft and rerun the workflow", g.number, phase)
 	}
-	if approval.DraftEvent != draftEvent {
-		return draftReadyCandidate{}, fmt.Errorf("PR #%d returned to Draft after its accepted candidate; fresh review required", g.number)
+	if err := g.verifyApprovalDraft(approval, draftEvent); err != nil {
+		return draftReadyCandidate{}, err
 	}
 	_, digest, err := g.findings()
 	if err != nil {
@@ -175,6 +173,25 @@ func (g *draftReadyGate) approved(phase prPhase, draftEvent string) (draftReadyC
 		return draftReadyCandidate{}, fmt.Errorf("PR #%d has findings newer than its accepted Draft candidate", g.number)
 	}
 	return approval.draftReadyCandidate, nil
+}
+
+func (g *draftReadyGate) readApproval() (*draftReadyApproval, error) {
+	data, err := readGenericPRReport(filepath.Join(g.dir, "approved.json"))
+	if err != nil || data == nil {
+		return nil, err
+	}
+	var approval draftReadyApproval
+	if json.Unmarshal(data, &approval) != nil || !approval.valid(g.number) {
+		return nil, fmt.Errorf("PR #%d has an invalid accepted Draft candidate", g.number)
+	}
+	return &approval, nil
+}
+
+func (g *draftReadyGate) verifyApprovalDraft(approval *draftReadyApproval, draftEvent string) error {
+	if approval != nil && approval.DraftEvent != draftEvent {
+		return fmt.Errorf("PR #%d returned to Draft after its accepted candidate; fresh review required", g.number)
+	}
+	return nil
 }
 
 func (g *draftReadyGate) verified(ctx context.Context, phase prPhase) (draftReadyCandidate, error) {
@@ -222,14 +239,20 @@ func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhas
 	default:
 		return "", fmt.Errorf("PR #%d is closed without being merged; stopping", g.number)
 	}
+	if readyDispatched {
+		// A Ready agent can save a finding before GitHub reports its Draft
+		// conversion. Completion still requires an approval with current findings.
+		approval, err := g.readApproval()
+		if err != nil {
+			return "", err
+		}
+		return prReady, g.verifyApprovalDraft(approval, revision.draftEvent)
+	}
 	candidate, err := g.approved(prReady, revision.draftEvent)
 	if err != nil {
 		return "", err
 	}
-	if !readyDispatched {
-		return prReady, g.verifyRevision(revision, prReady, candidate)
-	}
-	return revision.phase, nil
+	return prReady, g.verifyRevision(revision, prReady, candidate)
 }
 
 type queueConfirmation struct {
@@ -382,6 +405,7 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 		return false, err
 	}
 	g.lastObserved, g.lastDraftEvent = prDraft, draftEvent
+	task.readyDraftEvent = draftEvent
 	fmt.Fprintf(out, "PR #%d: independent review and checks accepted HEAD %.12s; marked Ready.\n", g.number, candidate.Head)
 	return true, nil
 }

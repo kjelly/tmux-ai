@@ -16,16 +16,17 @@ import (
 type prPaneSender func(context.Context, string, string) error
 
 type genericPRTask struct {
-	dir, url, pane string
-	number         int
-	phase          prPhase
-	staleBlocker   *genericPRBlocker
-	blockerWarning string
-	staleClose     *genericCloseRecommendation
-	closeWarning   string
-	draftIdle      prPaneIdle
-	recordFinding  func(genericPRBlocker) error
-	readyAccepted  bool
+	dir, url, pane  string
+	number          int
+	phase           prPhase
+	staleBlocker    *genericPRBlocker
+	blockerWarning  string
+	staleClose      *genericCloseRecommendation
+	closeWarning    string
+	draftIdle       prPaneIdle
+	recordFinding   func(genericPRBlocker) error
+	readyAccepted   bool
+	readyDraftEvent string
 	// Repair handoff state; see pr_generic_repair.go.
 	repair, pendingRepair, staleRepair *genericPRBlocker
 	repairSince                        time.Time
@@ -97,6 +98,10 @@ func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt
 		prompt += t.readyToMergeInstructions()
 	}
 	return sendAgentTask(ctx, ex, pane, t.dir, "generic PR", prompt, options, out)
+}
+
+func (t *genericPRTask) draftApprovalSuperseded(draftEvent string) bool {
+	return t != nil && t.phase == prDraft && t.readyAccepted && t.readyDraftEvent != draftEvent
 }
 
 // Call after checking reports and CI handoffs, and only after task delivery.

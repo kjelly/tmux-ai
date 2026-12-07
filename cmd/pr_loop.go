@@ -405,6 +405,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			diagnoseAfter: runOptions.DiagnoseIdleAfter, diagnose: diagnose, systemOne: systemOne, systemOneContext: ctx}
 		checkPane := func(ctx context.Context, phase prPhase) (string, error) {
 			prActive = true
+			if phase == prDraft && draftGate != nil && genericTask.draftApprovalSuperseded(draftGate.lastDraftEvent) {
+				return "GitHub reports a new return to Draft after the previous Ready approval. Verify the new Draft assignment and submit a fresh Ready candidate.", nil
+			}
 			if err := genericTask.checkBlocker(ctx, number, phase, out); err != nil {
 				return "", err
 			}
@@ -938,7 +941,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 					text := strings.ReplaceAll(o.DraftCommand, "{pr}", strconv.Itoa(o.Number))
 					err = send(checkCtx, prDraft, text+" "+followup)
 					if err != nil {
-						err = fmt.Errorf("resume draft agent after CI: %w", err)
+						err = fmt.Errorf("dispatch Draft follow-up: %w", err)
 					}
 					actions++
 					phaseStarted = now()
