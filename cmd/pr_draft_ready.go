@@ -210,6 +210,17 @@ func (g *draftReadyGate) verified(ctx context.Context, phase prPhase) (draftRead
 	return approval, g.verifyRevision(revision, phase, approval)
 }
 
+func (g *draftReadyGate) verifyManualMergeApproval(ctx context.Context, head, base string) error {
+	approval, err := g.verified(ctx, prReady)
+	if err != nil {
+		return err
+	}
+	if approval.Head != "" && (approval.Head != head || approval.Base != base) {
+		return fmt.Errorf("PR #%d manual merge report no longer matches its accepted Draft candidate", g.number)
+	}
+	return nil
+}
+
 // poll checks the phase and revision from one GitHub observation.
 func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhase, error) {
 	revision, err := readGenericPRRevision(ctx, g.url, g.number)

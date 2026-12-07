@@ -21,14 +21,24 @@ func TestDraftReadyGate(t *testing.T) {
 	const gh = `#!/bin/sh
 case "$1 $2" in
   "api --hostname")
-    [ "$#" -eq 8 ] && [ "$7 $8" = '-f url=https://github.com/owner/repo/pull/104' ] || exit 43
+    [ "$7 $8" = '-f url=https://github.com/owner/repo/pull/104' ] || exit 43
+    event="$TMUXAI_GATE_QUEUE_EVENT"
+    previous_page="${TMUXAI_GATE_PREVIOUS_PAGE:-false}"
+    case "$#" in
+      8) ;;
+      10)
+        [ "$9 ${10}" = '-f queueBefore=previous-page' ] || exit 43
+        event="$TMUXAI_GATE_PREVIOUS_EVENT"
+        previous_page=false ;;
+      *) exit 43 ;;
+    esac
     case "$6" in
       *'$label'*|*'applyLabel'*) exit 44;;
       *refUpdateRule*) printf '%s' "$TMUXAI_GATE_RULES"; exit;;
       *'baseRef { target { oid } }'*) ;;
       *) exit 45;;
     esac
-    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"draftTransitions":{"nodes":[{"id":"%s"}]},"timelineItems":{"nodes":[{"__typename":"%s","id":"%s","label":{"name":"merge-queue"}}]}}}}' "$TMUXAI_GATE_STATE" "$TMUXAI_GATE_DRAFT" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_HEAD" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_LABELS" "$TMUXAI_GATE_DRAFT_EVENT" "$TMUXAI_GATE_QUEUE_EVENT_KIND" "$TMUXAI_GATE_QUEUE_EVENT";;
+    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"draftTransitions":{"nodes":[{"id":"%s"}]},"timelineItems":{"nodes":[{"__typename":"%s","id":"%s","label":{"name":"merge-queue"}}],"pageInfo":{"hasPreviousPage":%s,"startCursor":"previous-page"}}}}}' "$TMUXAI_GATE_STATE" "$TMUXAI_GATE_DRAFT" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_HEAD" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_LABELS" "$TMUXAI_GATE_DRAFT_EVENT" "$TMUXAI_GATE_QUEUE_EVENT_KIND" "$event" "$previous_page";;
   "pr checks")
     case "$*" in
       *--required*)
@@ -55,6 +65,8 @@ esac
 		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
 		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
+		t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "false")
+		t.Setenv("TMUXAI_GATE_PREVIOUS_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "AddedToMergeQueueEvent")
 		t.Setenv("TMUXAI_GATE_LABELS", "[]")
 		t.Setenv("TMUXAI_GATE_DRAFT", "true")
@@ -131,6 +143,25 @@ esac
 		}
 		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "findings newer") {
 			t.Fatalf("queued finding: %v", err)
+		}
+	})
+	t.Run("a confirmed native entry may fall off the first history page", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-entry")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("first queue observation: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
+		t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "true")
+		t.Setenv("TMUXAI_GATE_PREVIOUS_EVENT", "native-entry")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("queue observation after history advanced: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prMerged {
+			t.Fatalf("merge with older queue history: %s, %v", phase, err)
 		}
 	})
 	t.Run("merge between queue polls returns merged for the approved head", func(t *testing.T) {

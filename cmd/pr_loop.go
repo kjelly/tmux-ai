@@ -411,6 +411,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			if err := genericTask.checkBlocker(ctx, number, phase, out); err != nil {
 				return "", err
 			}
+			if phase == prReady && genericTask != nil && genericTask.pendingRepair != nil {
+				return "", nil
+			}
 			var beforeAccept func(context.Context) error
 			if issues != nil {
 				beforeAccept = func(ctx context.Context) error {
@@ -420,7 +423,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			if err := genericTask.checkCloseRecommendation(ctx, number, phase, runOptions.CloseRecommendationLabel, beforeAccept, out); err != nil {
 				return "", err
 			}
-			if err := genericTask.checkReadyToMerge(ctx, phase, runOptions.ReadyToMergeLabel, out); err != nil {
+			var verifyMergeApproval func(context.Context, string, string) error
+			if draftGate != nil {
+				verifyMergeApproval = draftGate.verifyManualMergeApproval
+			}
+			if err := genericTask.checkReadyToMerge(ctx, phase, runOptions.ReadyToMergeLabel, verifyMergeApproval, out); err != nil {
 				return "", err
 			}
 			if managed != nil && phase == prDraft && managed.draftCI != nil {

@@ -23,8 +23,8 @@ func (t *genericPRTask) readyToMergeInstructions() string {
 		" Use this report only when review and required checks pass. Report the outcome and return to your input prompt.\n"
 }
 
-func (t *genericPRTask) checkReadyToMerge(ctx context.Context, phase prPhase, label string, out io.Writer) error {
-	if label == "" || t == nil || t.phase != prReady || phase != prReady {
+func (t *genericPRTask) checkReadyToMerge(ctx context.Context, phase prPhase, label string, verifyApproval func(context.Context, string, string) error, out io.Writer) error {
+	if label == "" || t == nil || t.phase != prReady || phase != prReady || t.pendingRepair != nil {
 		return nil
 	}
 	data, err := readGenericPRReport(filepath.Join(t.dir, readyToMergeReportFile))
@@ -75,6 +75,11 @@ func (t *genericPRTask) checkReadyToMerge(ctx context.Context, phase prPhase, la
 	}
 	if pr.ID == "" || pr.Repository.Label.ID == "" {
 		return fmt.Errorf("PR #%d: could not apply label %q: PR or repository label not found", t.number, label)
+	}
+	if verifyApproval != nil {
+		if err := verifyApproval(ctx, report.Head, report.Base); err != nil {
+			return err
+		}
 	}
 	if _, err := runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", target.Host, "graphql",
 		"-f", "query="+addGenericPRLabel, "-f", "pr="+pr.ID, "-f", "label="+pr.Repository.Label.ID); err != nil {

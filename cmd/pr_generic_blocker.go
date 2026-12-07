@@ -10,10 +10,11 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 )
 
-const genericPRRevisionQuery = `query($url: URI!) {
+const genericPRRevisionQuery = `query($url: URI!, $queueBefore: String) {
   resource(url: $url) {
     ... on PullRequest {
       number state isDraft isInMergeQueue headRefOid
@@ -22,13 +23,13 @@ const genericPRRevisionQuery = `query($url: URI!) {
       draftTransitions: timelineItems(last: 1, itemTypes: [CONVERT_TO_DRAFT_EVENT]) {
         nodes { ... on ConvertToDraftEvent { id } }
       }
-      timelineItems(last: 100, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, LABELED_EVENT, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
+      timelineItems(last: 100, before: $queueBefore, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, LABELED_EVENT, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
         nodes {
           __typename
           ... on AddedToMergeQueueEvent { id }
           ... on LabeledEvent { id label { name } }
         }
-        pageInfo { hasPreviousPage }
+        pageInfo { hasPreviousPage startCursor }
       }
     }
   }
@@ -136,6 +137,7 @@ type genericPRRevision struct {
 	queueEventFromLabel bool
 	queueLabeled        bool
 	queueHistoryPartial bool
+	queueHistoryCursor  string
 }
 
 func readGenericPRRevision(ctx context.Context, prURL string, number int) (genericPRRevision, error) {
@@ -143,12 +145,41 @@ func readGenericPRRevision(ctx context.Context, prURL string, number int) (gener
 	if err != nil || parsed.Host == "" {
 		return genericPRRevision{}, fmt.Errorf("invalid URL for PR #%d", number)
 	}
-	data, err := runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", parsed.Host, "graphql",
-		"-f", "query="+genericPRRevisionQuery, "-f", "url="+prURL)
-	if err != nil {
-		return genericPRRevision{}, &prQueryError{err}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	args := []string{"api", "--hostname", parsed.Host, "graphql", "-f", "query=" + genericPRRevisionQuery, "-f", "url=" + prURL}
+	readPage := func(args []string) (genericPRRevision, error) {
+		data, err := runPRCheckoutCommand(ctx, "", "gh", args...)
+		if err != nil {
+			return genericPRRevision{}, &prQueryError{err}
+		}
+		return parseGenericPRRevision(data, number)
 	}
-	return parseGenericPRRevision(data, number)
+	revision, err := readPage(args)
+	if err != nil {
+		return genericPRRevision{}, err
+	}
+	for revision.phase != "" && revision.phase != prDraft && revision.queueHistoryPartial && revision.queueEvent == "" {
+		cursor := revision.queueHistoryCursor
+		if cursor == "" {
+			return genericPRRevision{}, fmt.Errorf("GitHub did not return an earlier queue history cursor for PR #%d", number)
+		}
+		page, err := readPage(append(args, "-f", "queueBefore="+cursor))
+		if err != nil {
+			return genericPRRevision{}, err
+		}
+		if page.phase != revision.phase || page.head != revision.head || page.draftEvent != revision.draftEvent || page.queueLabeled != revision.queueLabeled {
+			return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d changed while reading queue history", number)}
+		}
+		if page.queueHistoryPartial && page.queueHistoryCursor == cursor {
+			return genericPRRevision{}, fmt.Errorf("GitHub repeated a queue history cursor for PR #%d", number)
+		}
+		revision.queueEvent = page.queueEvent
+		revision.queueEventFromLabel = page.queueEventFromLabel
+		revision.queueHistoryPartial = page.queueHistoryPartial
+		revision.queueHistoryCursor = page.queueHistoryCursor
+	}
+	return revision, nil
 }
 
 func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) {
@@ -171,7 +202,10 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 						ID    string
 						Label struct{ Name string }
 					}
-					PageInfo struct{ HasPreviousPage bool }
+					PageInfo struct {
+						HasPreviousPage bool
+						StartCursor     string
+					}
 				}
 			}
 		}
@@ -184,7 +218,7 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 		return genericPRRevision{}, fmt.Errorf("GitHub returned PR #%d, expected #%d", pr.Number, number)
 	}
 	revision := genericPRRevision{head: pr.HeadRefOid, base: pr.BaseRef.Target.Oid,
-		queueHistoryPartial: pr.TimelineItems.PageInfo.HasPreviousPage}
+		queueHistoryPartial: pr.TimelineItems.PageInfo.HasPreviousPage, queueHistoryCursor: pr.TimelineItems.PageInfo.StartCursor}
 	for _, event := range pr.DraftTransitions.Nodes {
 		revision.draftEvent = event.ID
 	}

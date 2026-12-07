@@ -31,12 +31,14 @@ esac
 	}
 	for _, tc := range []struct {
 		name, head, base, labelID, wantErr string
-		mutation                           bool
+		mutation, pending, revoked         bool
 	}{
 		{name: "head changed", head: stale, base: base, labelID: "label", wantErr: "head or base changed"},
 		{name: "base changed", head: head, base: stale, labelID: "label", wantErr: "head or base changed"},
 		{name: "label missing", head: head, base: base, wantErr: "repository label not found"},
 		{name: "label denied", head: head, base: base, labelID: "label", wantErr: "label permission denied", mutation: true},
+		{name: "repair pending", head: head, base: base, labelID: "label", pending: true},
+		{name: "approval revoked", head: head, base: base, labelID: "label", revoked: true, wantErr: "approval revoked"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			task := &genericPRTask{dir: t.TempDir(), number: 333, phase: prReady, url: "https://github.com/owner/repo/pull/333"}
@@ -50,8 +52,15 @@ esac
 				"id":"pr","number":333,"state":"OPEN","isDraft":false,"isInMergeQueue":false,
 				"headRefOid":%q,"baseRef":{"target":{"oid":%q}},"repository":{"label":{"id":%q}}}}}`, tc.head, tc.base, tc.labelID))
 			var out bytes.Buffer
-			err := task.checkReadyToMerge(context.Background(), prReady, "ready-to-merge", &out)
-			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || out.Len() != 0 {
+			if tc.pending {
+				task.pendingRepair = &genericPRBlocker{PR: task.number, Head: head, Reason: "repair before merge"}
+			}
+			var verify func(context.Context, string, string) error
+			if tc.revoked {
+				verify = func(context.Context, string, string) error { return fmt.Errorf("approval revoked") }
+			}
+			err := task.checkReadyToMerge(context.Background(), prReady, "ready-to-merge", verify, &out)
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) || out.Len() != 0 {
 				t.Fatalf("err = %v, want %q; output = %q", err, tc.wantErr, &out)
 			}
 			_, statErr := os.Stat(mutation)
