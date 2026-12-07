@@ -451,13 +451,21 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	if err := verifyDraftReadyChecks(ctx, g.url, result.Checks, result.CoverageChecks); err != nil {
 		return false, fmt.Errorf("PR #%d: verify Ready checks: %w", g.number, err)
 	}
+	currentDraft, err = g.checkedDraft(ctx, candidate)
+	if err != nil {
+		return false, err
+	}
+	if currentDraft != draftEvent {
+		return false, fmt.Errorf("PR #%d returned to Draft while Ready checks were verified", g.number)
+	}
+	_, currentDigest, err := g.findings()
+	if err != nil {
+		return false, err
+	}
+	if currentDigest != digest {
+		return false, fmt.Errorf("PR #%d has findings newer than its reviewed Draft candidate", g.number)
+	}
 	approval := draftReadyApproval{draftReadyCandidate: candidate, Findings: digest, DraftEvent: draftEvent, AwaitingReadyVerification: true}
-	if err := g.saveApproval(approval); err != nil {
-		return false, err
-	}
-	if _, err := g.verified(ctx, prDraft); err != nil {
-		return false, err
-	}
 	if err := g.markReady(ctx, approval); err != nil {
 		return false, err
 	}
@@ -468,13 +476,21 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 }
 
 func (g *draftReadyGate) markReady(ctx context.Context, approval draftReadyApproval) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := g.saveApproval(approval); err != nil {
+		return err
+	}
 	_, updateErr := runPRCheckoutCommand(ctx, "", "gh", "pr", "ready", g.url)
 	if updateErr != nil {
 		updateErr = fmt.Errorf("%w: %w", errDraftReadyUpdate, updateErr)
 	}
 	// GitHub's Ready mutation accepts a PR ID rather than an expected HEAD.
 	// Confirm which revision actually transitioned before reporting success.
-	verifyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	// A canceled client may have already sent the mutation. Reconcile it within
+	// a separate bound before processing the runner's cancellation.
+	verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	for {
 		revision, queryErr := readGenericPRRevision(verifyCtx, g.url, g.number)
@@ -490,6 +506,9 @@ func (g *draftReadyGate) markReady(ctx context.Context, approval draftReadyAppro
 				return nil
 			}
 			if updateErr != nil {
+				if err := g.beginDraft(); err != nil {
+					return errors.Join(updateErr, fmt.Errorf("revoke failed Ready transition: %w", err))
+				}
 				return updateErr
 			}
 		}

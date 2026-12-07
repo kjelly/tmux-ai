@@ -96,6 +96,9 @@ case "$1 $2" in
     else
       printf '%s\n' "$3" >> "$TMUXAI_GATE_MUTATIONS"
       touch "$TMUXAI_GATE_MUTATIONS.ready"
+      if [ "$TMUXAI_GATE_CANCEL_READY" = true ]; then
+        exec sleep 15
+      fi
     fi;;
   *) exit 42;;
 esac
@@ -114,6 +117,7 @@ esac
 		t.Setenv("TMUXAI_GATE_READY_FAIL", "false")
 		t.Setenv("TMUXAI_GATE_HEAD_AFTER_READY", "")
 		t.Setenv("TMUXAI_GATE_FAIL_FIRST_READY_READ", "false")
+		t.Setenv("TMUXAI_GATE_CANCEL_READY", "false")
 		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
@@ -344,6 +348,11 @@ esac
 		if ok, err := restarted.accept(ctx, resumed, review, io.Discard); ok || err == nil || !resumed.canResumeDraftAfter(ctx, err) {
 			t.Fatalf("failed Ready mutation must preserve the Draft handoff: %v, %v", ok, err)
 		}
+		t.Setenv("TMUXAI_GATE_DRAFT", "false")
+		if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "without an accepted Draft candidate") {
+			t.Fatalf("external Ready transition reused failed mutation approval: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_DRAFT", "true")
 		t.Setenv("TMUXAI_GATE_READY_FAIL", "false")
 		resumed, err = restarted.resumeDraftTask(ctx, ex, task.pane, nil, io.Discard)
 		if err != nil {
@@ -355,6 +364,36 @@ esac
 		}
 	})
 	const advanced = "cccccccccccccccccccccccccccccccccccccccc"
+	t.Run("a canceled Ready mutation still reconciles a changed head", func(t *testing.T) {
+		gate, _, log := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_HEAD_AFTER_READY", advanced)
+		t.Setenv("TMUXAI_GATE_CANCEL_READY", "true")
+		runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for runCtx.Err() == nil {
+				if _, err := os.Stat(log + ".ready"); err == nil {
+					cancel()
+					return
+				}
+				_ = waitPRPoll(runCtx, 10*time.Millisecond)
+			}
+		}()
+		err := gate.markReady(runCtx, draftReadyApproval{draftReadyCandidate: candidate, AwaitingReadyVerification: true})
+		cancel()
+		<-done
+		if err == nil || !strings.Contains(err.Error(), "returned to Draft") {
+			t.Fatalf("canceled mutation was not reconciled: %v", err)
+		}
+		if data, err := os.ReadFile(log + ".undo"); err != nil || string(data) != prURL+"\n" {
+			t.Fatalf("undo Ready mutation: %q, %v", data, err)
+		}
+	})
 	t.Run("a new head during the Ready mutation is returned to Draft", func(t *testing.T) {
 		gate, task, log := seed(t)
 		if err := gate.beginDraft(); err != nil {
