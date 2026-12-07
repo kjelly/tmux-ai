@@ -31,17 +31,17 @@ func draftPaneIdentity(ex tmux.Executor, pane string) (string, error) {
 	return ex.Exec("display-message", "-p", "-t", pane, "#{socket_path}\n#{session_id}\n#{pane_pid}")
 }
 
-func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Executor, task *genericPRTask, managed *managedPRAgents) (func() error, error) {
+func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Executor, task *genericPRTask, managed *managedPRAgents) (save, rollback func() error, err error) {
 	identity, err := draftPaneIdentity(ex, task.pane)
 	if err != nil || strings.TrimSpace(identity) == "" {
-		return nil, fmt.Errorf("could not identify Draft pane %s", task.pane)
+		return nil, nil, fmt.Errorf("could not identify Draft pane %s", task.pane)
 	}
 	revision, err := readGenericPRRevision(ctx, g.url, g.number)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if revision.phase != prDraft {
-		return nil, fmt.Errorf("PR #%d changed phase before the Draft task could be saved", g.number)
+		return nil, nil, fmt.Errorf("PR #%d changed phase before the Draft task could be saved", g.number)
 	}
 	receipt := draftTaskReceipt{Dir: task.dir, Pane: task.pane, Identity: identity, DraftEvent: revision.draftEvent}
 	if managed != nil {
@@ -52,17 +52,35 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 	}
 	data, err := json.Marshal(receipt)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	path := filepath.Join(g.dir, "active-draft.json")
-	return func() error {
+	previous, err := readGenericPRReport(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	save = func() error {
 		if err := atomicReplaceFile(path, data); err != nil {
 			return err
 		}
 		task.resumeReceipt = path
 		task.resumeDraftEvent = receipt.DraftEvent
 		return nil
-	}, nil
+	}
+	var old draftTaskReceipt
+	if previous != nil && json.Unmarshal(previous, &old) == nil && old.Pane == receipt.Pane &&
+		old.Identity == receipt.Identity && old.DraftEvent == receipt.DraftEvent && validDraftTempDir(old.Dir, "tmux-ai-pr-task-") {
+		if received, err := os.Lstat(filepath.Join(old.Dir, "received")); err == nil && received.IsDir() {
+			rollback = func() error {
+				if err := atomicReplaceFile(path, previous); err != nil {
+					return err
+				}
+				task.resumeReceipt = ""
+				return nil
+			}
+		}
+	}
+	return save, rollback, nil
 }
 
 func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, pane string, managed *managedPRAgents, out io.Writer) (*genericPRTask, error) {

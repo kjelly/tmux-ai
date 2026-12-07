@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"regexp"
 	"strconv"
@@ -383,11 +384,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 							prompt += fmt.Sprintf(" This dispatch is authorized only for the accepted HEAD %s and live base %s. If either revision differs, report a blocker and do not merge or enqueue.", approved.Head, approved.Base)
 						}
 					}
-					var saveReceipt func() error
+					var saveReceipt, restoreReceipt func() error
 					if phase == prDraft && draftGate != nil {
 						next.pane = pane
 						var err error
-						saveReceipt, err = draftGate.prepareDraftTaskReceipt(ctx, ex, next, managed)
+						saveReceipt, restoreReceipt, err = draftGate.prepareDraftTaskReceipt(ctx, ex, next, managed)
 						if err != nil {
 							return fmt.Errorf("prepare Draft handoff for --observe before sending: %w", err)
 						}
@@ -401,6 +402,13 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 						genericTask = next
 						return nil
 					}); err != nil {
+						if errors.Is(err, errPRSubmitRejected) && previous != nil && previous.resumeReceipt != "" && restoreReceipt != nil {
+							if restoreErr := restoreReceipt(); restoreErr != nil {
+								err = errors.Join(err, fmt.Errorf("restore previous Draft handoff: %w", restoreErr))
+							} else {
+								genericTask = previous
+							}
+						}
 						return fmt.Errorf("%w: %w", errPRPromptDelivery, err)
 					}
 					return nil
@@ -1159,6 +1167,8 @@ func sendNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text strin
 	return submitNativePRCommand(ctx, ex, pane, text, delay, nil, nil)
 }
 
+var errPRSubmitRejected = errors.New("tmux rejected prompt submission")
+
 func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text string, delay time.Duration, confirmPaste, beforeEnter func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1196,6 +1206,10 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 		}
 	}
 	_, err = ex.Exec("send-keys", "-t", pane, "Enter")
+	var exitErr *exec.ExitError
+	if beforeEnter != nil && errors.As(err, &exitErr) && exitErr.ExitCode() > 0 {
+		return fmt.Errorf("%w: %w", errPRSubmitRejected, err)
+	}
 	return err
 }
 
