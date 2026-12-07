@@ -38,7 +38,15 @@ case "$1 $2" in
       *'baseRef { target { oid } }'*) ;;
       *) exit 45;;
     esac
-    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"mergeQueueEntry":{"id":"%s"},"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"draftTransitions":{"nodes":[{"id":"%s"}]},"timelineItems":{"nodes":[{"__typename":"%s","id":"%s","label":{"name":"merge-queue"}}],"pageInfo":{"hasPreviousPage":%s,"startCursor":"previous-page"}}}}}' "$TMUXAI_GATE_STATE" "$TMUXAI_GATE_DRAFT" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_QUEUE_ENTRY" "$TMUXAI_GATE_HEAD" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_LABELS" "$TMUXAI_GATE_DRAFT_EVENT" "$TMUXAI_GATE_QUEUE_EVENT_KIND" "$event" "$previous_page";;
+    nodes="$TMUXAI_GATE_TIMELINE_NODES"
+    if [ -z "$nodes" ]; then
+      if [ -n "$event" ]; then
+        nodes=$(printf '[{"__typename":"%s","id":"%s","label":{"name":"merge-queue"}}]' "$TMUXAI_GATE_QUEUE_EVENT_KIND" "$event")
+      else
+        nodes='[]'
+      fi
+    fi
+    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"mergeQueueEntry":{"id":"%s"},"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"draftTransitions":{"nodes":[{"id":"%s"}]},"timelineItems":{"nodes":%s,"pageInfo":{"hasPreviousPage":%s,"startCursor":"previous-page"}}}}}' "$TMUXAI_GATE_STATE" "$TMUXAI_GATE_DRAFT" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_QUEUE_ENTRY" "$TMUXAI_GATE_HEAD" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_LABELS" "$TMUXAI_GATE_DRAFT_EVENT" "$nodes" "$previous_page";;
   "pr checks")
     case "$*" in
       *--required*)
@@ -68,6 +76,7 @@ esac
 		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
 		t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "false")
 		t.Setenv("TMUXAI_GATE_PREVIOUS_EVENT", "")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "AddedToMergeQueueEvent")
 		t.Setenv("TMUXAI_GATE_LABELS", "[]")
 		t.Setenv("TMUXAI_GATE_DRAFT", "true")
@@ -193,6 +202,26 @@ esac
 		t.Setenv("TMUXAI_GATE_BASE", advanced)
 		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
 			t.Fatalf("second native entry at an unreviewed base reused a queue event: %v", err)
+		}
+	})
+	t.Run("a later label does not replace a confirmed native merge", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-event")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "native-entry")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("native queue confirmation: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_QUEUED", "false")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"AddedToMergeQueueEvent","id":"native-event"},{"__typename":"LabeledEvent","id":"later-label","label":{"name":"merge-queue"}},{"__typename":"MergedEvent"}]`)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prMerged {
+			t.Fatalf("confirmed native merge with a later label: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"AddedToMergeQueueEvent","id":"native-event"},{"__typename":"RemovedFromMergeQueueEvent"},{"__typename":"LabeledEvent","id":"new-label-entry","label":{"name":"merge-queue"}},{"__typename":"MergedEvent"}]`)
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("unconfirmed label queue following a native withdrawal was accepted: %v", err)
 		}
 	})
 	t.Run("merge between queue polls returns merged for the approved head", func(t *testing.T) {

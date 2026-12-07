@@ -24,7 +24,7 @@ const genericPRRevisionQuery = `query($url: URI!, $queueBefore: String) {
       draftTransitions: timelineItems(last: 1, itemTypes: [CONVERT_TO_DRAFT_EVENT]) {
         nodes { ... on ConvertToDraftEvent { id } }
       }
-      timelineItems(last: 100, before: $queueBefore, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, LABELED_EVENT, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
+      timelineItems(last: 100, before: $queueBefore, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT, LABELED_EVENT, MERGED_EVENT, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
         nodes {
           __typename
           ... on AddedToMergeQueueEvent { id }
@@ -138,8 +138,16 @@ type genericPRRevision struct {
 	queueEntry          string
 	queueEventFromLabel bool
 	queueLabeled        bool
+	nativeQueued        bool
 	queueHistoryPartial bool
 	queueHistoryCursor  string
+	queueEvents         []prQueueEvent
+}
+
+type prQueueEvent struct {
+	Type  string `json:"__typename"`
+	ID    string
+	Label struct{ Name string }
 }
 
 func readGenericPRRevision(ctx context.Context, prURL string, number int) (genericPRRevision, error) {
@@ -161,7 +169,10 @@ func readGenericPRRevision(ctx context.Context, prURL string, number int) (gener
 	if err != nil {
 		return genericPRRevision{}, err
 	}
-	for revision.phase != "" && revision.phase != prDraft && revision.queueHistoryPartial && revision.queueEvent == "" {
+	for revision.phase != "" && revision.phase != prDraft && revision.queueHistoryPartial {
+		if revision.phase == prQueued && revision.queueEvent != "" {
+			break
+		}
 		cursor := revision.queueHistoryCursor
 		if cursor == "" {
 			return genericPRRevision{}, fmt.Errorf("GitHub did not return an earlier queue history cursor for PR #%d", number)
@@ -171,17 +182,18 @@ func readGenericPRRevision(ctx context.Context, prURL string, number int) (gener
 			return genericPRRevision{}, err
 		}
 		if page.phase != revision.phase || page.head != revision.head || page.draftEvent != revision.draftEvent ||
-			page.queueLabeled != revision.queueLabeled || page.queueEntry != revision.queueEntry {
+			page.queueLabeled != revision.queueLabeled || page.nativeQueued != revision.nativeQueued || page.queueEntry != revision.queueEntry {
 			return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d changed while reading queue history", number)}
 		}
 		if page.queueHistoryPartial && page.queueHistoryCursor == cursor {
 			return genericPRRevision{}, fmt.Errorf("GitHub repeated a queue history cursor for PR #%d", number)
 		}
-		revision.queueEvent = page.queueEvent
-		revision.queueEventFromLabel = page.queueEventFromLabel
+		revision.queueEvents = append(page.queueEvents, revision.queueEvents...)
 		revision.queueHistoryPartial = page.queueHistoryPartial
 		revision.queueHistoryCursor = page.queueHistoryCursor
+		revision.resolveQueueEvent()
 	}
+	revision.queueEvents = nil
 	return revision, nil
 }
 
@@ -201,11 +213,7 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 				}
 				DraftTransitions struct{ Nodes []struct{ ID string } }
 				TimelineItems    struct {
-					Nodes []struct {
-						Type  string `json:"__typename"`
-						ID    string
-						Label struct{ Name string }
-					}
+					Nodes    []prQueueEvent
 					PageInfo struct {
 						HasPreviousPage bool
 						StartCursor     string
@@ -222,29 +230,10 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 		return genericPRRevision{}, fmt.Errorf("GitHub returned PR #%d, expected #%d", pr.Number, number)
 	}
 	revision := genericPRRevision{head: pr.HeadRefOid, base: pr.BaseRef.Target.Oid,
-		queueHistoryPartial: pr.TimelineItems.PageInfo.HasPreviousPage, queueHistoryCursor: pr.TimelineItems.PageInfo.StartCursor}
+		queueHistoryPartial: pr.TimelineItems.PageInfo.HasPreviousPage, queueHistoryCursor: pr.TimelineItems.PageInfo.StartCursor,
+		queueEvents: pr.TimelineItems.Nodes}
 	for _, event := range pr.DraftTransitions.Nodes {
 		revision.draftEvent = event.ID
-	}
-	var nativeEvent, labelEvent string
-	for _, event := range pr.TimelineItems.Nodes {
-		switch event.Type {
-		case "ReadyForReviewEvent", "ConvertToDraftEvent":
-			nativeEvent, labelEvent = "", ""
-			revision.queueEvent = ""
-			revision.queueEventFromLabel = false
-			revision.queueHistoryPartial = false
-		case "AddedToMergeQueueEvent":
-			nativeEvent = event.ID
-			revision.queueEvent = event.ID
-			revision.queueEventFromLabel = false
-		case "LabeledEvent":
-			if strings.EqualFold(event.Label.Name, "merge-queue") {
-				labelEvent = event.ID
-				revision.queueEvent = event.ID
-				revision.queueEventFromLabel = true
-			}
-		}
 	}
 	for _, label := range pr.Labels.Nodes {
 		if strings.EqualFold(label.Name, "merge-queue") {
@@ -255,6 +244,7 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 	switch pr.State {
 	case "MERGED":
 		revision.phase = prMerged
+		revision.resolveQueueEvent()
 		return revision, nil
 	case "CLOSED":
 		return genericPRRevision{}, nil
@@ -272,16 +262,51 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 		}
 		if *pr.IsInMergeQueue {
 			revision.phase = prQueued
+			revision.nativeQueued = true
 			revision.queueEntry = pr.MergeQueueEntry.ID
-			revision.queueEvent = nativeEvent
-			revision.queueEventFromLabel = false
 		} else if revision.queueLabeled {
 			revision.phase = prQueued
-			revision.queueEvent = labelEvent
-			revision.queueEventFromLabel = true
 		}
+		revision.resolveQueueEvent()
 		return revision, nil
 	default:
 		return genericPRRevision{}, fmt.Errorf("unknown GitHub PR state %q", pr.State)
+	}
+}
+
+func (r *genericPRRevision) resolveQueueEvent() {
+	var nativeEvent, labelEvent string
+	nativeActive := false
+	r.queueEvent, r.queueEventFromLabel = "", false
+	for _, event := range r.queueEvents {
+		switch event.Type {
+		case "MergedEvent":
+			if r.phase == prMerged {
+				return
+			}
+		case "ReadyForReviewEvent", "ConvertToDraftEvent":
+			nativeEvent, labelEvent, nativeActive = "", "", false
+			r.queueEvent, r.queueEventFromLabel, r.queueHistoryPartial = "", false, false
+		case "AddedToMergeQueueEvent":
+			nativeEvent, nativeActive = event.ID, true
+			r.queueEvent, r.queueEventFromLabel = event.ID, false
+		case "RemovedFromMergeQueueEvent":
+			nativeEvent, nativeActive = "", false
+		case "LabeledEvent":
+			if strings.EqualFold(event.Label.Name, "merge-queue") {
+				labelEvent = event.ID
+				// A label added during a native entry does not replace that entry.
+				if !nativeActive {
+					r.queueEvent, r.queueEventFromLabel = event.ID, true
+				}
+			}
+		}
+	}
+	if r.phase == prQueued {
+		if r.nativeQueued {
+			r.queueEvent, r.queueEventFromLabel = nativeEvent, false
+		} else {
+			r.queueEvent, r.queueEventFromLabel = labelEvent, true
+		}
 	}
 }
