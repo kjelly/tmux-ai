@@ -188,7 +188,7 @@ func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhas
 	case prQueued, prMerged:
 		return revision.phase, g.verifyQueue(revision)
 	case prReady, prDraft:
-		if err := g.leaveQueue(); err != nil {
+		if err := g.leaveQueue(revision.phase == prDraft); err != nil {
 			return "", err
 		}
 	default:
@@ -204,16 +204,17 @@ func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhas
 	return revision.phase, nil
 }
 
+type queueConfirmation struct {
+	draftReadyCandidate
+	Event string `json:"queue_event,omitempty"`
+}
+
 // verifyQueue pins the live base when first seeing a queue entry. A new
 // GitHub queue event needs its own confirmation, even at an unchanged HEAD.
 func (g *draftReadyGate) verifyQueue(revision genericPRRevision) error {
 	approval, err := g.approved(revision.phase)
 	if err != nil || approval.Head == "" {
 		return err
-	}
-	type queueConfirmation struct {
-		draftReadyCandidate
-		Event string `json:"queue_event,omitempty"`
 	}
 	expected := queueConfirmation{draftReadyCandidate: approval, Event: revision.queueEvent}
 	path := filepath.Join(g.dir, queueConfirmedFile)
@@ -258,8 +259,22 @@ func (g *draftReadyGate) tracked() (bool, error) {
 
 // leaveQueue forgets the merge queue confirmation once the PR is seen outside
 // the queue, so a later queue entry must again match the accepted live base.
-func (g *draftReadyGate) leaveQueue() error {
-	if err := os.Remove(filepath.Join(g.dir, queueConfirmedFile)); err != nil && !os.IsNotExist(err) {
+// Outside Draft, it keeps a confirmation tied to a GitHub queue event: a
+// re-entry creates a new event, and a queue bot may remove its label before
+// merging the confirmed entry.
+func (g *draftReadyGate) leaveQueue(always bool) error {
+	path := filepath.Join(g.dir, queueConfirmedFile)
+	if !always {
+		data, err := readGenericPRReport(path)
+		if err != nil {
+			return err
+		}
+		var confirmed queueConfirmation
+		if data != nil && json.Unmarshal(data, &confirmed) == nil && confirmed.Event != "" {
+			return nil
+		}
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return nil

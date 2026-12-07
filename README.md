@@ -1096,7 +1096,9 @@ ready agent 則依 repo 規則審查、合併或入列。Draft 候選須先由 R
 CI，驗收通過後才轉 Ready。若 PR 提早轉 Ready，runner 會停止並顯示原因。
 派送 Ready agent 前與第一次看到入列時，runner 會再核對已驗收的 head 與 live base；
 確認入列後只鎖定 head 與審查發現，因此前面的佇列項目合併、base 前進時仍會繼續監看。
-看到 PR 離開佇列後，runner 會清除入列確認，重新入列時須再次符合已驗收的 live base。
+每次入列都以 GitHub 的入列事件（原生佇列事件或 `merge-queue` 標籤事件）識別，
+重新入列會產生新事件，須再次符合已驗收的 live base。佇列 bot 先移除標籤再合併時，
+runner 仍保留該次入列確認；PR 轉回 Draft 或無法識別入列事件時，則清除入列確認。
 直接以 Ready 開始、且沒有本機 Draft 驗收記錄的 PR，沿用原本的 Ready 流程。
 Runner 在 `${XDG_STATE_HOME:-~/.local/state}/tmux-ai/draft-ready` 保留已收到的審查發現
 及驗收記錄。重跑時會將先前的 findings 交給 Draft agent 與獨立 reviewer 逐項核對。

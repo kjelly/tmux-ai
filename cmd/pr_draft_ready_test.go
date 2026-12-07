@@ -176,6 +176,46 @@ esac
 			t.Fatalf("merge after removing confirmed label: %s, %v", phase, err)
 		}
 	})
+	t.Run("confirmed label entry survives a Ready poll before the bot merges", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "queue-label-event")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "LabeledEvent")
+		t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
+		if phase, err := gate.poll(ctx, true); err != nil || phase != prQueued {
+			t.Fatalf("first labeled queue poll: %s, %v", phase, err)
+		}
+		// The queue bot removes the label, and a poll sees Ready before it merges.
+		t.Setenv("TMUXAI_GATE_LABELS", "[]")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if phase, err := gate.poll(ctx, true); err != nil || phase != prReady {
+			t.Fatalf("poll after label removal: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if phase, err := gate.poll(ctx, true); err != nil || phase != prMerged {
+			t.Fatalf("bot merge of the confirmed entry: %s, %v", phase, err)
+		}
+		// A new label event is a new queue entry and must match the accepted base.
+		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
+		t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "second-label-event")
+		if _, err := gate.poll(ctx, true); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+			t.Fatalf("re-entry at an unreviewed base: %v", err)
+		}
+	})
+	t.Run("a Ready poll drops a confirmation without a queue event", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		if _, err := gate.poll(ctx, true); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_QUEUED", "false")
+		if phase, err := gate.poll(ctx, true); err != nil || phase != prReady {
+			t.Fatalf("poll outside the queue: %s, %v", phase, err)
+		}
+		if _, err := os.Stat(filepath.Join(gate.dir, queueConfirmedFile)); !os.IsNotExist(err) {
+			t.Fatalf("anonymous queue confirmation kept outside the queue: %v", err)
+		}
+	})
 	t.Run("a direct merge of the approved head does not require a queue confirmation", func(t *testing.T) {
 		gate := accepted(t)
 		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
@@ -255,10 +295,10 @@ esac
 			t.Fatal(err)
 		}
 		// The PR leaves the queue, then re-enters after the base advanced.
-		if err := gate.leaveQueue(); err != nil {
+		if err := gate.leaveQueue(false); err != nil {
 			t.Fatal(err)
 		}
-		if err := gate.leaveQueue(); err != nil {
+		if err := gate.leaveQueue(false); err != nil {
 			t.Fatalf("second leaveQueue: %v", err)
 		}
 		t.Setenv("TMUXAI_GATE_BASE", advanced)
