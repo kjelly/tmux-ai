@@ -28,6 +28,7 @@ const genericPRRevisionQuery = `query($url: URI!, $queueBefore: String) {
         nodes {
           __typename
           ... on AddedToMergeQueueEvent { id }
+          ... on RemovedFromMergeQueueEvent { id reason }
           ... on LabeledEvent { id label { name } }
           ... on UnlabeledEvent { label { name } }
         }
@@ -132,23 +133,26 @@ func queryGenericPRRevision(ctx context.Context, prURL string, number int) (prPh
 }
 
 type genericPRRevision struct {
-	phase               prPhase
-	head, base          string
-	draftEvent          string
-	queueEvent          string
-	queueEntry          string
-	queueEventFromLabel bool
-	queueLabeled        bool
-	nativeQueued        bool
-	queueHistoryPartial bool
-	queueHistoryCursor  string
-	queueEvents         []prQueueEvent
+	phase                 prPhase
+	head, base            string
+	draftEvent            string
+	queueEvent            string
+	queueEntry            string
+	queueTransition       string
+	queueEventFromLabel   bool
+	queueLabeled          bool
+	nativeQueued          bool
+	nativeQueueCompleting bool
+	queueHistoryPartial   bool
+	queueHistoryCursor    string
+	queueEvents           []prQueueEvent
 }
 
 type prQueueEvent struct {
-	Type  string `json:"__typename"`
-	ID    string
-	Label struct{ Name string }
+	Type   string `json:"__typename"`
+	ID     string
+	Reason string
+	Label  struct{ Name string }
 }
 
 func readGenericPRRevision(ctx context.Context, prURL string, number int) (genericPRRevision, error) {
@@ -276,9 +280,11 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 }
 
 func (r *genericPRRevision) resolveQueueEvent() {
-	var nativeEvent, labelEvent string
+	var nativeEvent, labelEvent, labelTransition string
 	nativeActive, labelActive := false, false
 	r.queueEvent, r.queueEventFromLabel = "", false
+	r.nativeQueueCompleting = false
+	r.queueTransition = ""
 	for _, event := range r.queueEvents {
 		switch event.Type {
 		case "MergedEvent":
@@ -288,21 +294,40 @@ func (r *genericPRRevision) resolveQueueEvent() {
 		case "ReadyForReviewEvent", "ConvertToDraftEvent":
 			nativeEvent, labelEvent, nativeActive = "", "", false
 			labelActive = false
+			r.nativeQueueCompleting = false
+			labelTransition, r.queueTransition = "", ""
 			r.queueEvent, r.queueEventFromLabel, r.queueHistoryPartial = "", false, false
 		case "AddedToMergeQueueEvent":
 			nativeEvent, nativeActive = event.ID, true
 			r.queueEvent, r.queueEventFromLabel = event.ID, false
+			r.queueTransition = ""
+			r.nativeQueueCompleting = false
 		case "RemovedFromMergeQueueEvent":
+			if event.Reason == "merged" {
+				// GitHub records successful removal before the merged event.
+				r.nativeQueueCompleting = true
+				nativeActive = true
+				r.queueEvent, r.queueEventFromLabel, r.queueTransition = nativeEvent, false, ""
+				continue
+			}
 			nativeEvent, nativeActive = "", false
+			r.nativeQueueCompleting = false
 			if labelActive {
+				labelTransition = event.ID
 				r.queueEvent, r.queueEventFromLabel = labelEvent, true
+				r.queueTransition = labelTransition
+			} else {
+				r.queueEvent, r.queueEventFromLabel = "", false
+				r.queueTransition = ""
 			}
 		case "LabeledEvent":
 			if strings.EqualFold(event.Label.Name, "merge-queue") {
 				labelEvent, labelActive = event.ID, true
+				labelTransition = ""
 				// A label added during a native entry does not replace that entry.
 				if !nativeActive {
 					r.queueEvent, r.queueEventFromLabel = event.ID, true
+					r.queueTransition = ""
 				}
 			}
 		case "UnlabeledEvent":
@@ -311,11 +336,13 @@ func (r *genericPRRevision) resolveQueueEvent() {
 			}
 		}
 	}
-	if r.phase == prQueued {
-		if r.nativeQueued {
+	if r.phase == prQueued || r.nativeQueueCompleting {
+		if r.nativeQueued || r.nativeQueueCompleting {
 			r.queueEvent, r.queueEventFromLabel = nativeEvent, false
+			r.queueTransition = ""
 		} else {
 			r.queueEvent, r.queueEventFromLabel = labelEvent, true
+			r.queueTransition = labelTransition
 		}
 	}
 }

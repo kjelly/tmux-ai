@@ -229,6 +229,9 @@ func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhas
 	if err != nil {
 		return "", err
 	}
+	if revision.nativeQueueCompleting && revision.phase == prReady {
+		revision.phase = prQueued
+	}
 	previous, previousDraft := g.lastObserved, g.lastDraftEvent
 	g.lastObserved, g.lastDraftEvent = revision.phase, revision.draftEvent
 	switch revision.phase {
@@ -272,6 +275,7 @@ type queueConfirmation struct {
 	draftReadyCandidate
 	Event      string `json:"queue_event,omitempty"`
 	Entry      string `json:"queue_entry,omitempty"`
+	Transition string `json:"queue_transition,omitempty"`
 	DraftEvent string `json:"draft_event,omitempty"`
 }
 
@@ -285,7 +289,8 @@ func (g *draftReadyGate) waitForLabeledQueueMerge(revision genericPRRevision) (b
 		return false, err
 	}
 	var confirmed queueConfirmation
-	if json.Unmarshal(data, &confirmed) != nil || confirmed.Event != revision.queueEvent || confirmed.Head != revision.head || confirmed.DraftEvent != revision.draftEvent {
+	if json.Unmarshal(data, &confirmed) != nil || confirmed.Event != revision.queueEvent ||
+		confirmed.Transition != revision.queueTransition || confirmed.Head != revision.head || confirmed.DraftEvent != revision.draftEvent {
 		return false, nil
 	}
 	approval, err := g.approved(prReady, revision.draftEvent)
@@ -299,7 +304,8 @@ func (g *draftReadyGate) verifyQueue(revision genericPRRevision) error {
 	if err != nil || approval.Head == "" {
 		return err
 	}
-	expected := queueConfirmation{draftReadyCandidate: approval, Event: revision.queueEvent, Entry: revision.queueEntry, DraftEvent: revision.draftEvent}
+	expected := queueConfirmation{draftReadyCandidate: approval, Event: revision.queueEvent, Entry: revision.queueEntry,
+		DraftEvent: revision.draftEvent, Transition: revision.queueTransition}
 	path := filepath.Join(g.dir, queueConfirmedFile)
 	data, err := readGenericPRReport(path)
 	if err != nil {
@@ -308,12 +314,13 @@ func (g *draftReadyGate) verifyQueue(revision genericPRRevision) error {
 	var confirmed queueConfirmation
 	verified := expected.Event != "" && data != nil && json.Unmarshal(data, &confirmed) == nil &&
 		confirmed.draftReadyCandidate == expected.draftReadyCandidate && confirmed.Event == expected.Event &&
-		confirmed.DraftEvent == expected.DraftEvent && (revision.phase == prMerged || confirmed.Entry == expected.Entry)
+		confirmed.DraftEvent == expected.DraftEvent && confirmed.Transition == expected.Transition &&
+		(revision.phase == prMerged || revision.nativeQueueCompleting || confirmed.Entry == expected.Entry)
 	if revision.head != approval.Head {
 		return fmt.Errorf("PR #%d changed phase or HEAD; expected %s at HEAD %.12s", g.number, revision.phase, approval.Head)
 	}
 	if revision.phase == prMerged {
-		if !verified && (data != nil || revision.queueEvent != "" || revision.queueLabeled) {
+		if !verified && (data != nil || revision.queueEvent != "" || revision.queueLabeled || revision.nativeQueueCompleting) {
 			return fmt.Errorf("PR #%d merged before its queue entry could be verified at the accepted HEAD and base", g.number)
 		}
 		if !verified && revision.queueHistoryPartial {
@@ -323,6 +330,9 @@ func (g *draftReadyGate) verifyQueue(revision genericPRRevision) error {
 	}
 	if verified {
 		return nil
+	}
+	if revision.nativeQueueCompleting {
+		return fmt.Errorf("PR #%d left the queue to merge before its entry could be verified at the accepted HEAD and base", g.number)
 	}
 	if err := g.verifyRevision(revision, prQueued, approval); err != nil {
 		return err
