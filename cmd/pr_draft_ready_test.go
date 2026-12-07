@@ -172,7 +172,19 @@ esac
 		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
 		const identityCommand = "display-message -p -t %33 #{socket_path}\n#{session_id}\n#{pane_pid}"
 		ex.ExecResult[identityCommand] = "/tmp/tmux/socket\n$42\n401"
-		if err := gate.rememberDraftTask(ctx, ex, task, nil); err != nil {
+		ciDir, err := os.MkdirTemp("", "tmux-ai-pr-ci-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ciFile := filepath.Join(ciDir, "handoff.json")
+		if err := os.WriteFile(ciFile, []byte("saved CI handoff"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		agents := &managedPRAgents{executor: ex, options: prLoopOptions{WaitDraftCI: true}, out: io.Discard,
+			checkout: t.TempDir(), session: "$42", panes: map[prPhase]string{prDraft: task.pane},
+			draftCI: &prDraftCI{dir: ciDir, resume: true}}
+		t.Cleanup(agents.clearDraftCI)
+		if err := gate.rememberDraftTask(ctx, ex, task, agents); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, nil, io.Discard); err == nil {
@@ -182,6 +194,29 @@ esac
 			t.Fatal(err)
 		}
 		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "true")
+		next, err := newGenericPRTask(gate.number, prDraft, prURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { next.cleanup(io.Discard) })
+		var replacementCI string
+		err = agents.send(ctx, gate.number, prDraft, "CI finished", func(ctx context.Context, pane, _ string) error {
+			replacementCI = agents.draftCI.dir
+			next.pane = pane
+			if err := gate.rememberDraftTask(ctx, ex, next, agents); err != nil {
+				return fmt.Errorf("%w: %w", errPRPromptPreparation, err)
+			}
+			return nil
+		})
+		if err == nil || !task.canResumeDraftAfter(ctx, err) || agents.draftCI == nil || agents.draftCI.dir != ciDir {
+			t.Fatalf("failed CI continuation must preserve the preceding task: %v", err)
+		}
+		if _, err := os.Stat(ciFile); err != nil {
+			t.Fatalf("preceding CI handoff was lost: %v", err)
+		}
+		if _, err := os.Stat(replacementCI); !os.IsNotExist(err) {
+			t.Fatalf("unsent CI replacement directory was retained: %v", err)
+		}
 		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, nil, io.Discard); err == nil {
 			t.Fatal("observe did not report the transient GitHub query failure")
 		}
@@ -216,9 +251,13 @@ esac
 		if err != nil {
 			t.Fatal(err)
 		}
-		resumed, err := restarted.resumeDraftTask(ctx, ex, task.pane, nil, io.Discard)
+		restoredAgents := &managedPRAgents{}
+		resumed, err := restarted.resumeDraftTask(ctx, ex, task.pane, restoredAgents, io.Discard)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if restoredAgents.draftCI == nil || restoredAgents.draftCI.dir != ciDir {
+			t.Fatal("observe did not restore the preceding CI handoff")
 		}
 		review := func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
 			approved := true

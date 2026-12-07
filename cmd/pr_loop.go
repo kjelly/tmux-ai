@@ -317,6 +317,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			return runDraftReadyReview(ctx, ex, pane, candidate, promptURL, findings, runOptions, out)
 		}
 		send := func(ctx context.Context, phase prPhase, text string) error {
+			var next *genericPRTask
 			deliver := func(ctx context.Context, pane, prompt string) error {
 				return sendNativePRCommand(ctx, ex, pane, prompt, runOptions.SubmitDelay)
 			}
@@ -340,13 +341,19 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if issues != nil && phase == prReady {
 					text += fmt.Sprintf(" Before merging or enqueuing, recheck that GitHub still lists %s/issues/%d in the PR's closing issue references. Report a blocker if that link is missing.", issues.repo.URL, item)
 				}
-				next, err := newGenericPRTask(number, phase, promptURL)
+				var err error
+				next, err = newGenericPRTask(number, phase, promptURL)
 				if err != nil {
 					return fmt.Errorf("prepare generic PR task: %w", err)
 				}
 				previous := genericTask
-				defer previous.cleanup(out)
-				genericTask = next
+				defer func() {
+					if genericTask == next {
+						previous.cleanup(out)
+					} else {
+						next.cleanup(out)
+					}
+				}()
 				if draftGate != nil {
 					next.recordFinding = draftGate.recordFinding
 				}
@@ -382,6 +389,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 							return fmt.Errorf("prepare Draft handoff for --observe before sending: %w", err)
 						}
 					}
+					genericTask = next
 					return next.send(ctx, ex, pane, prompt, runOptions, out)
 				}
 			}
@@ -404,6 +412,16 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				}
 			}
 			if managed != nil {
+				if next != nil {
+					sendPrompt := deliver
+					deliver = func(ctx context.Context, pane, prompt string) error {
+						err := sendPrompt(ctx, pane, prompt)
+						if err != nil && genericTask != next {
+							return fmt.Errorf("%w: %w", errPRPromptPreparation, err)
+						}
+						return err
+					}
+				}
 				return managed.send(ctx, number, phase, text, deliver)
 			}
 			pane, err := paneForPhase(phase)

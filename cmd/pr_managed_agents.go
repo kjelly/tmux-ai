@@ -32,6 +32,7 @@ type managedPRAgents struct {
 }
 
 var errPRAgentStartup = errors.New("agent startup failed; PR prompt was not sent")
+var errPRPromptPreparation = errors.New("prepare PR task; prompt was not sent")
 
 func managedPRStartupReady(screen string) bool {
 	activity, _ := inspectPRPaneScreen(screen)
@@ -77,15 +78,6 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 			return fmt.Errorf("%w: %w", errPRAgentStartup, err)
 		}
 	}
-	a.clearDraftCI()
-	if phase == prDraft && a.options.WaitDraftCI {
-		dir, err := os.MkdirTemp("", "tmux-ai-pr-ci-")
-		if err != nil {
-			return err
-		}
-		a.draftCI = &prDraftCI{dir: dir}
-		prompt += a.draftCI.prompt()
-	}
 	if readyHandoff {
 		// Agent startup can take time. Verify the pinned head again before
 		// sending the prompt, even when the checkout was already current.
@@ -98,7 +90,25 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 			return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
 		}
 	}
-	if err := deliver(ctx, pane, prompt); err != nil {
+	var nextCI *prDraftCI
+	if phase == prDraft && a.options.WaitDraftCI {
+		dir, err := os.MkdirTemp("", "tmux-ai-pr-ci-")
+		if err != nil {
+			return err
+		}
+		nextCI = &prDraftCI{dir: dir}
+		prompt += nextCI.prompt()
+	}
+	previousCI := a.draftCI
+	a.draftCI = nextCI
+	err := deliver(ctx, pane, prompt)
+	if errors.Is(err, errPRPromptPreparation) {
+		a.clearDraftCI()
+		a.draftCI = previousCI
+		return err
+	}
+	a.removeDraftCI(previousCI)
+	if err != nil {
 		return err
 	}
 	a.activePane = pane

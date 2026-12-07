@@ -43,11 +43,15 @@ func (c *prDraftCI) prompt() string {
 }
 
 func (a *managedPRAgents) clearDraftCI() {
-	if a.draftCI != nil {
-		if err := os.RemoveAll(a.draftCI.dir); err != nil {
-			fmt.Fprintf(a.out, "Could not remove CI handoff directory %q: %v\n", a.draftCI.dir, err)
+	a.removeDraftCI(a.draftCI)
+	a.draftCI = nil
+}
+
+func (a *managedPRAgents) removeDraftCI(ci *prDraftCI) {
+	if ci != nil {
+		if err := os.RemoveAll(ci.dir); err != nil {
+			fmt.Fprintf(a.out, "Could not remove CI handoff directory %q: %v\n", ci.dir, err)
 		}
-		a.draftCI = nil
 	}
 }
 
