@@ -23,7 +23,7 @@ type genericPRTask struct {
 	blockerWarning string
 	staleClose     *genericCloseRecommendation
 	closeWarning   string
-	draftIdleSince time.Time
+	draftIdle      prPaneIdle
 	recordFinding  func(genericPRBlocker) error
 	readyAccepted  bool
 	// Repair handoff state; see pr_generic_repair.go.
@@ -106,24 +106,20 @@ func (t *genericPRTask) checkDraftProgress(ctx context.Context, ex tmux.Executor
 		return nil
 	}
 	if _, err := nativePRPaneState(ex, t.pane); err != nil {
-		t.draftIdleSince = time.Time{}
+		t.draftIdle = prPaneIdle{}
 		return nil
 	}
 	screen, err := ex.CaptureScreenClean(t.pane)
-	if err != nil || !managedPRStartupReady(screen) {
-		t.draftIdleSince = time.Time{}
+	if err != nil {
+		t.draftIdle = prPaneIdle{}
 		return nil
 	}
-	if t.draftIdleSince.IsZero() {
-		t.draftIdleSince = now
-		return nil
-	}
-	if now.Sub(t.draftIdleSince) < 10*time.Second {
+	if !t.draftIdle.settled(screen, now) {
 		return nil
 	}
 	current, _, err := queryGenericPRRevision(ctx, t.url, t.number)
 	if err != nil || current != prDraft {
-		t.draftIdleSince = time.Time{}
+		t.draftIdle = prPaneIdle{}
 		return nil
 	}
 	return fmt.Errorf("PR #%d Draft agent in pane %s returned to its input prompt without a handoff or blocker report; PR is still Draft", t.number, t.pane)

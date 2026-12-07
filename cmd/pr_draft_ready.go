@@ -463,7 +463,7 @@ func runDraftReadyReview(ctx context.Context, ex tmux.Executor, pane string, can
 	if err := sendAgentTask(ctx, ex, pane, dir, "Draft acceptance review", prompt, options, out); err != nil {
 		return result, err
 	}
-	var idleSince time.Time
+	var idle prPaneIdle
 	for ctx.Err() == nil {
 		data, err := readGenericPRReport(path)
 		if err != nil {
@@ -479,11 +479,9 @@ func runDraftReadyReview(ctx context.Context, ex tmux.Executor, pane string, can
 			return result, err
 		}
 		screen, err := ex.CaptureScreenClean(pane)
-		if err != nil || !managedPRStartupReady(screen) {
-			idleSince = time.Time{}
-		} else if idleSince.IsZero() {
-			idleSince = time.Now()
-		} else if time.Since(idleSince) >= 10*time.Second {
+		if err != nil {
+			idle = prPaneIdle{}
+		} else if idle.settled(screen, time.Now()) {
 			return result, fmt.Errorf("independent reviewer in pane %s returned without a verdict", pane)
 		}
 		if err := waitPRPoll(ctx, min(options.PollInterval, time.Second)); err != nil {

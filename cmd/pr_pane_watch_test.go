@@ -68,6 +68,30 @@ func TestInspectPRPaneScreenClaude(t *testing.T) {
 	}
 }
 
+func TestPRPaneIdleWaitsForAStablePrompt(t *testing.T) {
+	const composer = "\n────────────────────────────────────────────────────\n› Ask Codex to do anything\n────────────────────────────────────────────────────\n"
+	const working = "• Reviewing approval request (1m 05s • esc to interrupt) · 1 background termina…" + composer
+	var idle prPaneIdle
+	start := time.Now()
+	for _, tc := range []struct {
+		at     time.Duration
+		screen string
+		want   bool
+	}{
+		{0, working, false},
+		{12 * time.Second, working, false},
+		{13 * time.Second, "Running git diff…" + composer, false},
+		{24 * time.Second, "Verifying CI…" + composer, false},
+		{34 * time.Second, working, false},
+		{44 * time.Second, "Review complete" + composer, false},
+		{54 * time.Second, "Review complete" + composer, true},
+	} {
+		if got := idle.settled(tc.screen, start.Add(tc.at)); got != tc.want {
+			t.Fatalf("settled at %s = %t, want %t", tc.at, got, tc.want)
+		}
+	}
+}
+
 func TestInspectPRPaneScreenOpenCode(t *testing.T) {
 	const border = "╹" + "▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀"
 	home := "      ┃\n      ┃  Ask anything… \"Fix a TODO in the codebase\"\n      ┃\n" +

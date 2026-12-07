@@ -28,8 +28,7 @@ const (
 const prHorizontalSpace = `[\t\p{Zs}]`
 
 var (
-	prWorkingLine       = regexp.MustCompile(`(?i)(?:^|[ (·•])(?:esc|ctrl\+c) to interrupt\)?$`)
-	claudeWorkingFooter = regexp.MustCompile(`(?i)(?:^| · )esc to interrupt · ← [0-9]+(?: |…|$)`)
+	prWorkingLine       = regexp.MustCompile(`(?i)(?:^|[ (·•])(?:esc|ctrl\+c) to interrupt\)?(?: · .+)?$`)
 	prInputLine         = regexp.MustCompile(`(?i)^[│\s]*(?:waiting for (?:your )?(?:approval|input)[.!…]?|would you like to run (?:the following|this) command\?|do you want to proceed\?|press enter to confirm or esc to cancel\.?)[│\s]*$`)
 	prPromptLine        = regexp.MustCompile(`^(?:[›❯](?:` + prHorizontalSpace + `.*)?|>)$`)
 	prNumberedSelection = regexp.MustCompile(`^[›❯>]` + prHorizontalSpace + `*[0-9]+[.)](?:` + prHorizontalSpace + `|$)`)
@@ -163,8 +162,7 @@ func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
 		case row == len(lines)-1 && agyWorking:
 		case agyWorking && (agySpinner.MatchString(trimmed) || strings.HasPrefix(trimmed, "● Agent(")):
 			output = append(output, agyProgressAge.ReplaceAllString(agySpinner.ReplaceAllString(trimmed, ""), ""))
-		case row >= firstControlRow && prWorkingLine.MatchString(trimmed),
-			row >= firstPromptRow && claudeWorkingFooter.MatchString(trimmed):
+		case row >= firstControlRow && prWorkingLine.MatchString(trimmed):
 			working = true
 		case pi == prPaneUnknown && row >= firstPromptRow && prPromptLine.MatchString(trimmed):
 			prompt = true
@@ -182,6 +180,23 @@ func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
 		activity = prPanePrompt
 	}
 	return activity, strings.TrimSpace(strings.Join(output, "\n"))
+}
+
+type prPaneIdle struct {
+	screen string
+	since  time.Time
+}
+
+func (p *prPaneIdle) settled(screen string, now time.Time) bool {
+	if !managedPRStartupReady(screen) {
+		*p = prPaneIdle{}
+		return false
+	}
+	if p.since.IsZero() || p.screen != screen {
+		p.screen = screen
+		p.since = now
+	}
+	return now.Sub(p.since) >= 10*time.Second
 }
 
 type prPaneWatch struct {
