@@ -29,6 +29,7 @@ const prHorizontalSpace = `[\t\p{Zs}]`
 
 var (
 	prWorkingLine       = regexp.MustCompile(`(?i)(?:^|[ (·•])(?:esc|ctrl\+c) to interrupt\)?$`)
+	claudeWorkingFooter = regexp.MustCompile(`(?i)(?:^| · )esc to interrupt · ← [0-9]+(?: |…|$)`)
 	prInputLine         = regexp.MustCompile(`(?i)^[│\s]*(?:waiting for (?:your )?(?:approval|input)[.!…]?|would you like to run (?:the following|this) command\?|do you want to proceed\?|press enter to confirm or esc to cancel\.?)[│\s]*$`)
 	prPromptLine        = regexp.MustCompile(`^(?:[›❯](?:` + prHorizontalSpace + `.*)?|>)$`)
 	prNumberedSelection = regexp.MustCompile(`^[›❯>]` + prHorizontalSpace + `*[0-9]+[.)](?:` + prHorizontalSpace + `|$)`)
@@ -162,7 +163,8 @@ func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
 		case row == len(lines)-1 && agyWorking:
 		case agyWorking && (agySpinner.MatchString(trimmed) || strings.HasPrefix(trimmed, "● Agent(")):
 			output = append(output, agyProgressAge.ReplaceAllString(agySpinner.ReplaceAllString(trimmed, ""), ""))
-		case row >= firstControlRow && prWorkingLine.MatchString(trimmed):
+		case row >= firstControlRow && prWorkingLine.MatchString(trimmed),
+			row >= firstPromptRow && claudeWorkingFooter.MatchString(trimmed):
 			working = true
 		case pi == prPaneUnknown && row >= firstPromptRow && prPromptLine.MatchString(trimmed):
 			prompt = true

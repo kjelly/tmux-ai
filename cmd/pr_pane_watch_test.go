@@ -47,6 +47,27 @@ func TestInspectPRPaneScreenAgy(t *testing.T) {
 	}
 }
 
+func TestInspectPRPaneScreenClaude(t *testing.T) {
+	const composer = "────────────────────────────────────────────────────────────\n❯\u00a0\n────────────────────────────────────────────────────────────\n"
+	const footer = "ubuntu@my-main:~/tmux-ai (fix/draft-handoffs-and-pane…)\n"
+	for _, tc := range []struct {
+		name, screen string
+		want         prPaneActivity
+	}{
+		{"working with agents shortcut", "✻ Puttering… (32s · ↓ 2.3k tokens)\n\n" + composer + footer +
+			"⏵⏵ auto mode on (shift+tab to cycle) · PR #32 · esc to interrupt · ← 2 agen…", prPaneWorking},
+		{"idle with agents shortcut", composer + footer +
+			"⏵⏵ auto mode on (shift+tab to cycle) · PR #32 · ← 2 agents", prPanePrompt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			activity, _ := inspectPRPaneScreen(tc.screen)
+			if activity != tc.want || managedPRStartupReady(tc.screen) != (tc.want == prPanePrompt) {
+				t.Fatalf("activity = %v, want %v", activity, tc.want)
+			}
+		})
+	}
+}
+
 func TestInspectPRPaneScreenOpenCode(t *testing.T) {
 	const border = "╹" + "▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀"
 	home := "      ┃\n      ┃  Ask anything… \"Fix a TODO in the codebase\"\n      ┃\n" +
