@@ -161,6 +161,9 @@ func (g *draftReadyGate) readRevision(ctx context.Context) (genericPRRevision, e
 			return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d state response is missing a valid merged HEAD SHA", g.number)}
 		}
 	}
+	if (revision.phase == prReady || revision.phase == prQueued || revision.phase == prMerged) && !revision.queueHistoryKnown {
+		return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d state response is missing its queue history", g.number)}
+	}
 	return revision, nil
 }
 

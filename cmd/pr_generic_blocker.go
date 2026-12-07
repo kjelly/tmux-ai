@@ -163,6 +163,7 @@ type genericPRRevision struct {
 	nativeQueued          bool
 	nativeQueueCompleting bool
 	queueHistoryPartial   bool
+	queueHistoryKnown     bool
 	queueHistoryCursor    string
 	queueEvents           []prQueueEvent
 }
@@ -199,18 +200,21 @@ func readGenericPRRevision(ctx context.Context, prURL string, number int) (gener
 		}
 		cursor := revision.queueHistoryCursor
 		if cursor == "" {
-			return genericPRRevision{}, fmt.Errorf("GitHub did not return an earlier queue history cursor for PR #%d", number)
+			return genericPRRevision{}, &prQueryError{fmt.Errorf("GitHub did not return an earlier queue history cursor for PR #%d", number)}
 		}
 		page, err := readPage(append(args, "-f", "queueBefore="+cursor))
 		if err != nil {
 			return genericPRRevision{}, err
+		}
+		if !page.queueHistoryKnown {
+			return genericPRRevision{}, &prQueryError{fmt.Errorf("GitHub did not return the requested queue history for PR #%d", number)}
 		}
 		if page.phase != revision.phase || page.head != revision.head || page.draftEvent != revision.draftEvent ||
 			page.queueLabeled != revision.queueLabeled || page.nativeQueued != revision.nativeQueued || page.queueEntry != revision.queueEntry {
 			return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d changed while reading queue history", number)}
 		}
 		if page.queueHistoryPartial && page.queueHistoryCursor == cursor {
-			return genericPRRevision{}, fmt.Errorf("GitHub repeated a queue history cursor for PR #%d", number)
+			return genericPRRevision{}, &prQueryError{fmt.Errorf("GitHub repeated a queue history cursor for PR #%d", number)}
 		}
 		revision.queueEvents = append(page.queueEvents, revision.queueEvents...)
 		revision.queueHistoryPartial = page.queueHistoryPartial
@@ -236,10 +240,10 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 					Nodes []struct{ Name string }
 				}
 				DraftTransitions struct{ Nodes []struct{ ID string } }
-				TimelineItems    struct {
+				TimelineItems    *struct {
 					Nodes    []prQueueEvent
-					PageInfo struct {
-						HasPreviousPage bool
+					PageInfo *struct {
+						HasPreviousPage *bool
 						StartCursor     string
 					}
 				}
@@ -256,9 +260,13 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 	if pr.Number != number {
 		return genericPRRevision{}, fmt.Errorf("GitHub returned PR #%d, expected #%d", pr.Number, number)
 	}
-	revision := genericPRRevision{head: pr.HeadRefOid, base: pr.BaseRef.Target.Oid,
-		queueHistoryPartial: pr.TimelineItems.PageInfo.HasPreviousPage, queueHistoryCursor: pr.TimelineItems.PageInfo.StartCursor,
-		queueEvents: pr.TimelineItems.Nodes}
+	revision := genericPRRevision{head: pr.HeadRefOid, base: pr.BaseRef.Target.Oid}
+	if timeline := pr.TimelineItems; timeline != nil && timeline.Nodes != nil && timeline.PageInfo != nil && timeline.PageInfo.HasPreviousPage != nil {
+		revision.queueHistoryKnown = true
+		revision.queueHistoryPartial = *timeline.PageInfo.HasPreviousPage
+		revision.queueHistoryCursor = timeline.PageInfo.StartCursor
+		revision.queueEvents = timeline.Nodes
+	}
 	for _, event := range pr.DraftTransitions.Nodes {
 		revision.draftEvent = event.ID
 	}

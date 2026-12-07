@@ -76,6 +76,10 @@ case "$1 $2" in
           printf '%s' '{"data":{"resource":{"number":104,"state":"OPEN"}}}'
           exit 0
         fi
+        if [ "$TMUXAI_GATE_FAIL_FIRST_READY_READ" = cursor ]; then
+          printf '{"data":{"resource":{"number":104,"state":"OPEN","isDraft":false,"isInMergeQueue":false,"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"timelineItems":{"nodes":[],"pageInfo":{"hasPreviousPage":true}}}}}' "${TMUXAI_GATE_HEAD_AFTER_READY:-$head}" "$TMUXAI_GATE_BASE"
+          exit 0
+        fi
         exit 1
       fi
       if [ "$TMUXAI_GATE_DELAY_READY" = true ] && [ ! -e "$TMUXAI_GATE_MUTATIONS.delayed" ]; then
@@ -86,7 +90,11 @@ case "$1 $2" in
         head="${TMUXAI_GATE_HEAD_AFTER_READY:-$head}"
       fi
     fi
-    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"mergeQueueEntry":{"id":"%s"},"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"draftTransitions":{"nodes":[{"id":"%s"}]},"timelineItems":{"nodes":%s,"pageInfo":{"hasPreviousPage":%s,"startCursor":"previous-page"}}}}}' "$TMUXAI_GATE_STATE" "$draft" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_QUEUE_ENTRY" "$head" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_LABELS" "$draft_event" "$nodes" "$previous_page";;
+    timeline=null
+    if [ "$TMUXAI_GATE_MISSING_TIMELINE" != true ]; then
+      timeline=$(printf '{"nodes":%s,"pageInfo":{"hasPreviousPage":%s,"startCursor":"previous-page"}}' "$nodes" "$previous_page")
+    fi
+    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"mergeQueueEntry":{"id":"%s"},"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"draftTransitions":{"nodes":[{"id":"%s"}]},"timelineItems":%s}}}' "$TMUXAI_GATE_STATE" "$draft" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_QUEUE_ENTRY" "$head" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_LABELS" "$draft_event" "$timeline";;
   "pr checks")
     case "$*" in
       *--required*)
@@ -141,6 +149,7 @@ esac
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
 		t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "false")
+		t.Setenv("TMUXAI_GATE_MISSING_TIMELINE", "false")
 		t.Setenv("TMUXAI_GATE_PREVIOUS_EVENT", "")
 		t.Setenv("TMUXAI_GATE_PREVIOUS_TIMELINE_NODES", "")
 		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", "")
@@ -420,6 +429,35 @@ esac
 		}
 	})
 	const advanced = "cccccccccccccccccccccccccccccccccccccccc"
+	t.Run("a missing queue cursor after Ready does not abandon rollback", func(t *testing.T) {
+		gate, _, log := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_HEAD_AFTER_READY", advanced)
+		t.Setenv("TMUXAI_GATE_FAIL_FIRST_READY_READ", "cursor")
+		err := gate.markReady(ctx, draftReadyApproval{draftReadyCandidate: candidate, AwaitingReadyVerification: true})
+		if err == nil || !strings.Contains(err.Error(), "returned to Draft") {
+			t.Fatalf("incomplete Ready snapshot prevented rollback: %v", err)
+		}
+		if data, err := os.ReadFile(log + ".undo"); err != nil || string(data) != prURL+"\n" {
+			t.Fatalf("undo Ready mutation: %q, %v", data, err)
+		}
+	})
+	t.Run("a missing merge timeline is not an empty timeline", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_MISSING_TIMELINE", "true")
+		var queryErr *prQueryError
+		if phase, err := gate.poll(ctx, false); phase == prMerged || !errors.As(err, &queryErr) {
+			t.Fatalf("missing merge timeline: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_MISSING_TIMELINE", "false")
+		if phase, err := gate.poll(ctx, false); phase != prMerged || err != nil {
+			t.Fatalf("verified direct merge: %s, %v", phase, err)
+		}
+	})
 	t.Run("a lost Ready response with a stale Draft read still rolls back", func(t *testing.T) {
 		gate, _, log := seed(t)
 		if err := gate.beginDraft(); err != nil {
