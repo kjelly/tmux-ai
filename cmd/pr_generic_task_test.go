@@ -34,7 +34,7 @@ func TestPRLoopStopsWhenGenericPromptReceiptIsMissing(t *testing.T) {
 		},
 		func(ctx context.Context, _ prPhase, prompt string) error {
 			submits++
-			return task.send(ctx, ex, "%1", prompt, options, &out)
+			return task.send(ctx, ex, "%1", prompt, options, &out, nil)
 		},
 		nil, nil, nil, nil, waitPRPoll, time.Now, &out)
 	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "pane %1 did not confirm receipt") {

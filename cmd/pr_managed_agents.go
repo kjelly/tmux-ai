@@ -33,6 +33,7 @@ type managedPRAgents struct {
 
 var errPRAgentStartup = errors.New("agent startup failed; PR prompt was not sent")
 var errPRPromptPreparation = errors.New("prepare PR task; prompt was not sent")
+var errPRPromptDelivery = errors.New("deliver PR task")
 
 func managedPRStartupReady(screen string) bool {
 	activity, _ := inspectPRPaneScreen(screen)

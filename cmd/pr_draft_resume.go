@@ -24,24 +24,24 @@ func (t *genericPRTask) canResumeDraftAfter(ctx context.Context, err error) bool
 		return false
 	}
 	var queryErr *prQueryError
-	return ctx.Err() != nil || errors.As(err, &queryErr) || errors.Is(err, errDraftReadyUpdate)
+	return ctx.Err() != nil || errors.As(err, &queryErr) || errors.Is(err, errDraftReadyUpdate) || errors.Is(err, errPRPromptDelivery)
 }
 
 func draftPaneIdentity(ex tmux.Executor, pane string) (string, error) {
 	return ex.Exec("display-message", "-p", "-t", pane, "#{socket_path}\n#{session_id}\n#{pane_pid}")
 }
 
-func (g *draftReadyGate) rememberDraftTask(ctx context.Context, ex tmux.Executor, task *genericPRTask, managed *managedPRAgents) error {
+func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Executor, task *genericPRTask, managed *managedPRAgents) (func() error, error) {
 	identity, err := draftPaneIdentity(ex, task.pane)
 	if err != nil || strings.TrimSpace(identity) == "" {
-		return fmt.Errorf("could not identify Draft pane %s", task.pane)
+		return nil, fmt.Errorf("could not identify Draft pane %s", task.pane)
 	}
 	revision, err := readGenericPRRevision(ctx, g.url, g.number)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if revision.phase != prDraft {
-		return fmt.Errorf("PR #%d changed phase before the Draft task could be saved", g.number)
+		return nil, fmt.Errorf("PR #%d changed phase before the Draft task could be saved", g.number)
 	}
 	receipt := draftTaskReceipt{Dir: task.dir, Pane: task.pane, Identity: identity, DraftEvent: revision.draftEvent}
 	if managed != nil {
@@ -52,15 +52,17 @@ func (g *draftReadyGate) rememberDraftTask(ctx context.Context, ex tmux.Executor
 	}
 	data, err := json.Marshal(receipt)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	path := filepath.Join(g.dir, "active-draft.json")
-	if err := atomicReplaceFile(path, data); err != nil {
-		return err
-	}
-	task.resumeReceipt = path
-	task.resumeDraftEvent = receipt.DraftEvent
-	return nil
+	return func() error {
+		if err := atomicReplaceFile(path, data); err != nil {
+			return err
+		}
+		task.resumeReceipt = path
+		task.resumeDraftEvent = receipt.DraftEvent
+		return nil
+	}, nil
 }
 
 func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, pane string, managed *managedPRAgents, out io.Writer) (*genericPRTask, error) {

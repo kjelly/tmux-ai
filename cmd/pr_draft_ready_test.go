@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +15,12 @@ import (
 
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
+
+type failingDraftPaste struct{ tmux.Executor }
+
+func (failingDraftPaste) SendTextContext(context.Context, string, string) error {
+	return errors.New("tmux load-buffer failed")
+}
 
 func TestDraftReadyGate(t *testing.T) {
 	const (
@@ -184,7 +191,11 @@ esac
 			checkout: t.TempDir(), session: "$42", panes: map[prPhase]string{prDraft: task.pane},
 			draftCI: &prDraftCI{dir: ciDir, resume: true}}
 		t.Cleanup(agents.clearDraftCI)
-		if err := gate.rememberDraftTask(ctx, ex, task, agents); err != nil {
+		saveReceipt, err := gate.prepareDraftTaskReceipt(ctx, ex, task, agents)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := saveReceipt(); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, nil, io.Discard); err == nil {
@@ -193,30 +204,40 @@ esac
 		if err := os.Mkdir(filepath.Join(task.dir, "received"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "true")
 		next, err := newGenericPRTask(gate.number, prDraft, prURL)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { next.cleanup(io.Discard) })
-		var replacementCI string
-		err = agents.send(ctx, gate.number, prDraft, "CI finished", func(ctx context.Context, pane, _ string) error {
-			replacementCI = agents.draftCI.dir
-			next.pane = pane
-			if err := gate.rememberDraftTask(ctx, ex, next, agents); err != nil {
-				return fmt.Errorf("%w: %w", errPRPromptPreparation, err)
+		for _, queryFails := range []string{"true", "false"} {
+			t.Setenv("TMUXAI_GATE_QUERY_FAIL", queryFails)
+			var replacementCI string
+			err = agents.send(ctx, gate.number, prDraft, "CI finished", func(ctx context.Context, pane, prompt string) error {
+				replacementCI = agents.draftCI.dir
+				next.pane = pane
+				saveNext, err := gate.prepareDraftTaskReceipt(ctx, ex, next, agents)
+				if err == nil {
+					err = next.send(ctx, failingDraftPaste{ex}, pane, prompt, agents.options, io.Discard, saveNext)
+					if err != nil {
+						err = fmt.Errorf("%w: %w", errPRPromptDelivery, err)
+					}
+				}
+				if err != nil && next.resumeReceipt == "" {
+					return fmt.Errorf("%w: %w", errPRPromptPreparation, err)
+				}
+				return err
+			})
+			if err == nil || !task.canResumeDraftAfter(ctx, err) || agents.draftCI == nil || agents.draftCI.dir != ciDir {
+				t.Fatalf("failed CI continuation must preserve the preceding task: %v", err)
 			}
-			return nil
-		})
-		if err == nil || !task.canResumeDraftAfter(ctx, err) || agents.draftCI == nil || agents.draftCI.dir != ciDir {
-			t.Fatalf("failed CI continuation must preserve the preceding task: %v", err)
+			if _, err := os.Stat(ciFile); err != nil {
+				t.Fatalf("preceding CI handoff was lost: %v", err)
+			}
+			if _, err := os.Stat(replacementCI); !os.IsNotExist(err) {
+				t.Fatalf("unsent CI replacement directory was retained: %v", err)
+			}
 		}
-		if _, err := os.Stat(ciFile); err != nil {
-			t.Fatalf("preceding CI handoff was lost: %v", err)
-		}
-		if _, err := os.Stat(replacementCI); !os.IsNotExist(err) {
-			t.Fatalf("unsent CI replacement directory was retained: %v", err)
-		}
+		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "true")
 		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, nil, io.Discard); err == nil {
 			t.Fatal("observe did not report the transient GitHub query failure")
 		}

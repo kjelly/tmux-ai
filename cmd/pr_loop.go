@@ -383,14 +383,27 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 							prompt += fmt.Sprintf(" This dispatch is authorized only for the accepted HEAD %s and live base %s. If either revision differs, report a blocker and do not merge or enqueue.", approved.Head, approved.Base)
 						}
 					}
+					var saveReceipt func() error
 					if phase == prDraft && draftGate != nil {
 						next.pane = pane
-						if err := draftGate.rememberDraftTask(ctx, ex, next, managed); err != nil {
+						var err error
+						saveReceipt, err = draftGate.prepareDraftTaskReceipt(ctx, ex, next, managed)
+						if err != nil {
 							return fmt.Errorf("prepare Draft handoff for --observe before sending: %w", err)
 						}
 					}
-					genericTask = next
-					return next.send(ctx, ex, pane, prompt, runOptions, out)
+					if err := next.send(ctx, ex, pane, prompt, runOptions, out, func() error {
+						if saveReceipt != nil {
+							if err := saveReceipt(); err != nil {
+								return err
+							}
+						}
+						genericTask = next
+						return nil
+					}); err != nil {
+						return fmt.Errorf("%w: %w", errPRPromptDelivery, err)
+					}
+					return nil
 				}
 			}
 			if phase == prReady && reviews != nil {
@@ -1072,7 +1085,7 @@ func resetPRPane(ctx context.Context, ex tmux.Executor, pane string, o prLoopOpt
 		return waitForPRPaneScreen(ctx, ex, pane, poll, promptEchoTimeout, "show /new in its input prompt", io.Discard,
 			func(screen string) (bool, error) { return prNewInput.MatchString(screen), nil })
 	}
-	if err := submitNativePRCommand(ctx, ex, pane, prNewSessionCommand, o.SubmitDelay, confirmPaste); err != nil {
+	if err := submitNativePRCommand(ctx, ex, pane, prNewSessionCommand, o.SubmitDelay, confirmPaste, nil); err != nil {
 		return err
 	}
 	sawWorktreePicker, selected := false, false
@@ -1143,10 +1156,10 @@ func waitForPRPaneScreen(ctx context.Context, ex tmux.Executor, pane string, pol
 }
 
 func sendNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text string, delay time.Duration) error {
-	return submitNativePRCommand(ctx, ex, pane, text, delay, nil)
+	return submitNativePRCommand(ctx, ex, pane, text, delay, nil, nil)
 }
 
-func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text string, delay time.Duration, beforeEnter func() error) error {
+func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text string, delay time.Duration, confirmPaste, beforeEnter func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1160,8 +1173,8 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 	if err := waitPRPoll(ctx, delay); err != nil {
 		return err
 	}
-	if beforeEnter != nil {
-		if err := beforeEnter(); err != nil {
+	if confirmPaste != nil {
+		if err := confirmPaste(); err != nil {
 			return err
 		}
 	}
@@ -1176,6 +1189,11 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if beforeEnter != nil {
+		if err := beforeEnter(); err != nil {
+			return err
+		}
 	}
 	_, err = ex.Exec("send-keys", "-t", pane, "Enter")
 	return err
