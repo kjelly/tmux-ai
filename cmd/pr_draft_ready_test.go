@@ -59,6 +59,7 @@ esac
 		t.Setenv("TMUXAI_GATE_QUEUED", "false")
 		t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"test","Bucket":"pass"}]`)
 		t.Setenv("TMUXAI_GATE_CHECKS_ERROR", "")
+		t.Setenv("TMUXAI_GATE_RULES", `{"data":{"resource":{"baseRef":{"rules":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}`)
 		t.Setenv("TMUXAI_GATE_CHECKS", `[{"Name":"repo verification","Workflow":"CI","Bucket":"pass"}]`)
 		log := filepath.Join(t.TempDir(), "ready-mutations")
 		t.Setenv("TMUXAI_GATE_MUTATIONS", log)
@@ -139,20 +140,36 @@ esac
 			t.Fatalf("merged during queue poll: %s, %v", phase, err)
 		}
 	})
-	t.Run("empty check results require confirmed branch rules", func(t *testing.T) {
+	t.Run("queue poll forwards a return to Draft for handback", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		if phase, err := gate.verifiedQueue(ctx); err != nil || phase != prQueued {
+			t.Fatalf("first queue poll: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_DRAFT", "true")
+		t.Setenv("TMUXAI_GATE_HEAD", advanced)
+		if phase, err := gate.verifiedQueue(ctx); err != nil || phase != prDraft {
+			t.Fatalf("Draft during queue poll: %s, %v", phase, err)
+		}
+	})
+	t.Run("required checks must include all configured contexts", func(t *testing.T) {
 		seed(t)
 		const noRules = `{"data":{"resource":{"baseRef":{"rules":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}`
-		const requiredRule = `{"data":{"resource":{"baseRef":{"rules":{"nodes":[{"type":"REQUIRED_STATUS_CHECKS"}],"pageInfo":{"hasNextPage":false}}}}}}`
-		for _, tc := range []struct{ name, cliError, rules, wantError string }{
-			{"no check reports", "no checks reported on the 'topic' branch", noRules, ""},
-			{"no required reports", "no required checks reported on the 'topic' branch", noRules, ""},
-			{"a required check has not reported", "no checks reported on the 'topic' branch", requiredRule, "required checks have not reported"},
-			{"incomplete branch data", "no checks reported on the 'topic' branch", `{"data":{"resource":null}}`, "all base branch CI requirements"},
-			{"unrelated CLI failure", "not authorized", noRules, "GitHub did not return check results"},
+		const requiredRule = `{"data":{"resource":{"baseRef":{"rules":{"nodes":[{"type":"REQUIRED_STATUS_CHECKS","parameters":{"requiredStatusChecks":[{"context":"test"},{"context":"build"}]}}],"pageInfo":{"hasNextPage":false}}}}}}`
+		const testPass = `[{"Name":"test","Bucket":"pass"}]`
+		for _, tc := range []struct{ name, cliError, rules, reports, wantError string }{
+			{"no check reports", "no checks reported on the 'topic' branch", noRules, "", ""},
+			{"no required reports", "no required checks reported on the 'topic' branch", noRules, "", ""},
+			{"no configured check has reported", "no checks reported on the 'topic' branch", requiredRule, "", `required check "test" has not reported`},
+			{"only some checks reported", "", requiredRule, testPass, `required check "build" has not reported`},
+			{"both configured checks passed", "", requiredRule, `[{"Name":"test","Bucket":"pass"},{"Name":"build","Bucket":"skipping"}]`, ""},
+			{"incomplete branch data", "no checks reported on the 'topic' branch", `{"data":{"resource":null}}`, "", "all base branch CI requirements"},
+			{"unrelated CLI failure", "not authorized", noRules, "", "GitHub did not return check results"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Setenv("TMUXAI_GATE_CHECKS_ERROR", tc.cliError)
 				t.Setenv("TMUXAI_GATE_RULES", tc.rules)
+				t.Setenv("TMUXAI_GATE_REQUIRED", tc.reports)
 				err := verifyDraftReadyChecks(ctx, prURL, nil)
 				if tc.wantError == "" {
 					if err != nil {

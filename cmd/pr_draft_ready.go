@@ -181,16 +181,22 @@ func (g *draftReadyGate) verified(ctx context.Context, phase prPhase) (draftRead
 // verifiedQueue checks a merge queue poll. A candidate not yet confirmed must
 // match the live base; a confirmed one must keep its approved HEAD and findings.
 func (g *draftReadyGate) verifiedQueue(ctx context.Context) (prPhase, error) {
-	approval, err := g.approved(prQueued)
-	if err != nil || approval.Head == "" {
-		return prQueued, err
+	approval, approvalErr := g.approved(prQueued)
+	if approvalErr == nil && approval.Head == "" {
+		return prQueued, nil
 	}
 	revision, err := readGenericPRRevision(ctx, g.url, g.number)
 	if err != nil {
 		return "", err
 	}
+	if revision.phase == prDraft || revision.phase == prReady {
+		return revision.phase, nil
+	}
+	if approvalErr != nil {
+		return "", approvalErr
+	}
 	if revision.phase == prMerged && revision.head == approval.Head {
-		return prMerged, g.leaveQueue()
+		return prMerged, nil
 	}
 	var confirmed draftReadyCandidate
 	path := filepath.Join(g.dir, queueConfirmedFile)
@@ -299,7 +305,7 @@ func draftReadyChecks(ctx context.Context, prURL string, required bool) ([]draft
 		stderr := string(exit.Stderr)
 		if required && exit.ExitCode() == 1 && len(data) == 0 &&
 			(strings.HasPrefix(stderr, "no required checks reported on the ") || strings.HasPrefix(stderr, "no checks reported on the ")) {
-			return nil, verifyNoRequiredDraftChecks(ctx, prURL)
+			return nil, nil
 		}
 		if len(data) == 0 {
 			return nil, fmt.Errorf("GitHub did not return check results: %w", err)
@@ -314,8 +320,8 @@ func draftReadyChecks(ctx context.Context, prURL string, required bool) ([]draft
 	return checks, nil
 }
 
-// An empty check rollup can mean that required checks haven't reported yet.
-func verifyNoRequiredDraftChecks(ctx context.Context, prURL string) error {
+// GitHub's required check rollup only includes runs that have reported.
+func verifyRequiredDraftChecks(ctx context.Context, prURL string, reported []draftReadyCheck) error {
 	parsed, err := url.Parse(prURL)
 	if err != nil || parsed.Host == "" {
 		return fmt.Errorf("invalid PR URL for required check lookup")
@@ -324,9 +330,12 @@ func verifyNoRequiredDraftChecks(ctx context.Context, prURL string) error {
 		resource(url: $url) {
 			... on PullRequest {
 				baseRef {
-					branchProtectionRule { requiresStatusChecks }
+					branchProtectionRule { requiresStatusChecks requiredStatusCheckContexts }
 					refUpdateRule { requiredStatusCheckContexts }
-					rules(first: 100) { nodes { type } pageInfo { hasNextPage } }
+					rules(first: 100) {
+						nodes { type parameters { ... on RequiredStatusChecksParameters { requiredStatusChecks { context } } } }
+						pageInfo { hasNextPage }
+					}
 				}
 			}
 		}
@@ -339,10 +348,16 @@ func verifyNoRequiredDraftChecks(ctx context.Context, prURL string) error {
 		Data struct {
 			Resource struct {
 				BaseRef *struct {
-					BranchProtectionRule *struct{ RequiresStatusChecks bool }
-					RefUpdateRule        *struct{ RequiredStatusCheckContexts []string }
-					Rules                *struct {
-						Nodes    []struct{ Type string }
+					BranchProtectionRule *struct {
+						RequiresStatusChecks        bool
+						RequiredStatusCheckContexts []string
+					}
+					RefUpdateRule *struct{ RequiredStatusCheckContexts []string }
+					Rules         *struct {
+						Nodes []struct {
+							Type       string
+							Parameters struct{ RequiredStatusChecks []struct{ Context string } }
+						}
 						PageInfo struct{ HasNextPage bool }
 					}
 				}
@@ -356,14 +371,38 @@ func verifyNoRequiredDraftChecks(ctx context.Context, prURL string) error {
 	if base == nil || base.Rules == nil || base.Rules.PageInfo.HasNextPage {
 		return fmt.Errorf("GitHub did not return all base branch CI requirements")
 	}
-	if (base.BranchProtectionRule != nil && base.BranchProtectionRule.RequiresStatusChecks) ||
-		(base.RefUpdateRule != nil && len(base.RefUpdateRule.RequiredStatusCheckContexts) != 0) {
-		return fmt.Errorf("required checks have not reported")
+	var contexts []string
+	if rule := base.BranchProtectionRule; rule != nil && rule.RequiresStatusChecks {
+		contexts = append(contexts, rule.RequiredStatusCheckContexts...)
+	}
+	if rule := base.RefUpdateRule; rule != nil {
+		contexts = append(contexts, rule.RequiredStatusCheckContexts...)
 	}
 	for _, rule := range base.Rules.Nodes {
 		switch rule.Type {
-		case "REQUIRED_STATUS_CHECKS", "WORKFLOWS", "REQUIRED_WORKFLOW_STATUS_CHECKS", "CODE_SCANNING":
-			return fmt.Errorf("required checks have not reported")
+		case "REQUIRED_STATUS_CHECKS":
+			if len(rule.Parameters.RequiredStatusChecks) == 0 {
+				return fmt.Errorf("GitHub did not return the required status check contexts")
+			}
+			for _, check := range rule.Parameters.RequiredStatusChecks {
+				contexts = append(contexts, check.Context)
+			}
+		case "WORKFLOWS", "REQUIRED_WORKFLOW_STATUS_CHECKS", "CODE_SCANNING":
+			if len(reported) == 0 {
+				return fmt.Errorf("required checks have not reported")
+			}
+		}
+	}
+	passing := make(map[string]bool, len(reported))
+	for _, check := range reported {
+		passing[check.Name] = true
+		if check.Workflow != "" {
+			passing[check.Workflow+" / "+check.Name] = true
+		}
+	}
+	for _, name := range contexts {
+		if !passing[name] {
+			return fmt.Errorf("required check %q has not reported", name)
 		}
 	}
 	return nil
@@ -378,6 +417,9 @@ func verifyDraftReadyChecks(ctx context.Context, prURL string, names []string) e
 		if check.Bucket != "pass" && check.Bucket != "skipping" {
 			return fmt.Errorf("required check %q is %s", check.Name, check.Bucket)
 		}
+	}
+	if err := verifyRequiredDraftChecks(ctx, prURL, required); err != nil {
+		return err
 	}
 	if len(names) == 0 {
 		return nil

@@ -473,6 +473,12 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				}
 			}
 			readyDispatched := genericTask != nil && genericTask.number == pr && genericTask.phase == prReady
+			if phase == prQueued {
+				phase, err = draftGate.verifiedQueue(ctx)
+				if err != nil {
+					return "", err
+				}
+			}
 			if phase != prQueued {
 				if err := draftGate.leaveQueue(); err != nil {
 					return "", err
@@ -482,8 +488,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if _, err := draftGate.verified(ctx, phase); err != nil {
 					return "", err
 				}
-			} else if phase == prQueued {
-				return draftGate.verifiedQueue(ctx)
 			}
 			return phase, nil
 		}
