@@ -24,6 +24,7 @@ func TestDraftReadyGate(t *testing.T) {
 	const gh = `#!/bin/sh
 case "$1 $2" in
   "api --hostname")
+    [ "$TMUXAI_GATE_QUERY_FAIL" != true ] || exit 1
     [ "$7 $8" = '-f url=https://github.com/owner/repo/pull/104' ] || exit 43
     event="$TMUXAI_GATE_QUEUE_EVENT"
     nodes="$TMUXAI_GATE_TIMELINE_NODES"
@@ -75,6 +76,7 @@ esac
 		t.Helper()
 		t.Setenv("XDG_STATE_HOME", t.TempDir())
 		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
+		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "false")
 		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
@@ -135,9 +137,6 @@ esac
 		}
 		t.Cleanup(func() { task.cleanup(io.Discard) })
 		task.pane = "%33"
-		if err := os.Mkdir(filepath.Join(task.dir, "received"), 0o700); err != nil {
-			t.Fatal(err)
-		}
 		data, err := os.ReadFile(filepath.Join(source.dir, readyCandidateFile))
 		if err != nil {
 			t.Fatal(err)
@@ -155,6 +154,20 @@ esac
 		if err := gate.rememberDraftTask(ctx, ex, task, nil); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, nil, io.Discard); err == nil {
+			t.Fatal("observe accepted a task before its receipt")
+		}
+		if err := os.Mkdir(filepath.Join(task.dir, "received"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "true")
+		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, nil, io.Discard); err == nil {
+			t.Fatal("observe did not report the transient GitHub query failure")
+		}
+		if _, err := os.Stat(task.resumeReceipt); err != nil {
+			t.Fatalf("pre-dispatch recovery receipt was lost after a transient failure: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "false")
 		if _, err := gate.resumeDraftTask(ctx, ex, "%34", nil, io.Discard); err == nil {
 			t.Fatal("observe accepted a different pane")
 		}

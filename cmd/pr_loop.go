@@ -379,15 +379,13 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 							prompt += fmt.Sprintf(" This dispatch is authorized only for the accepted HEAD %s and live base %s. If either revision differs, report a blocker and do not merge or enqueue.", approved.Head, approved.Base)
 						}
 					}
-					if err := next.send(ctx, ex, pane, prompt, runOptions, out); err != nil {
-						return err
-					}
 					if phase == prDraft && draftGate != nil {
+						next.pane = pane
 						if err := draftGate.rememberDraftTask(ctx, ex, next, managed); err != nil {
-							fmt.Fprintf(out, "Could not save Draft task for --observe: %v\n", err)
+							return fmt.Errorf("prepare Draft handoff for --observe before sending: %w", err)
 						}
 					}
-					return nil
+					return next.send(ctx, ex, pane, prompt, runOptions, out)
 				}
 			}
 			if phase == prReady && reviews != nil {

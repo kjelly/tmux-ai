@@ -66,7 +66,7 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 		return nil, fmt.Errorf("PR #%d has no resumable Draft task; omit --observe to send a new task", g.number)
 	}
 	if received, err := os.Lstat(filepath.Join(receipt.Dir, "received")); err != nil || !received.IsDir() {
-		return nil, fmt.Errorf("PR #%d Draft task receipt is unavailable; omit --observe to send a new task", g.number)
+		return nil, fmt.Errorf("PR #%d saved Draft task has no receipt; inspect pane %s before retrying", g.number, receipt.Pane)
 	}
 	if _, err := nativePRPaneState(ex, receipt.Pane); err != nil {
 		return nil, err
