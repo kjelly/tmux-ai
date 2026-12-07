@@ -28,7 +28,7 @@ case "$1 $2" in
       *'baseRef { target { oid } }'*) ;;
       *) exit 45;;
     esac
-    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"timelineItems":{"nodes":[{"__typename":"%s","id":"%s","label":{"name":"merge-queue"}}]}}}}' "$TMUXAI_GATE_STATE" "$TMUXAI_GATE_DRAFT" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_HEAD" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_LABELS" "$TMUXAI_GATE_QUEUE_EVENT_KIND" "$TMUXAI_GATE_QUEUE_EVENT";;
+    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"draftTransitions":{"nodes":[{"id":"%s"}]},"timelineItems":{"nodes":[{"__typename":"%s","id":"%s","label":{"name":"merge-queue"}}]}}}}' "$TMUXAI_GATE_STATE" "$TMUXAI_GATE_DRAFT" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_HEAD" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_LABELS" "$TMUXAI_GATE_DRAFT_EVENT" "$TMUXAI_GATE_QUEUE_EVENT_KIND" "$TMUXAI_GATE_QUEUE_EVENT";;
   "pr checks")
     case "$*" in
       *--required*)
@@ -53,6 +53,7 @@ esac
 		t.Helper()
 		t.Setenv("XDG_STATE_HOME", t.TempDir())
 		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
+		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "AddedToMergeQueueEvent")
 		t.Setenv("TMUXAI_GATE_LABELS", "[]")
@@ -274,6 +275,35 @@ esac
 		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
 		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "without an accepted Draft candidate") {
 			t.Fatalf("merge after Draft reused an old approval: %v", err)
+		}
+	})
+	t.Run("a Draft handback before the first Ready poll revokes approval", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_DRAFT", "true")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prDraft {
+			t.Fatalf("same Draft still visible after marking Ready: %s, %v", phase, err)
+		}
+		if _, err := os.Stat(filepath.Join(gate.dir, "approved.json")); err != nil {
+			t.Fatalf("unchanged Draft event should preserve approval: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "new-draft-event")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prDraft {
+			t.Fatalf("new Draft event after marking Ready: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "without an accepted Draft candidate") {
+			t.Fatalf("merge after unobserved Ready transition reused approval: %v", err)
+		}
+	})
+	t.Run("a merged poll rejects approval from before an unobserved Draft conversion", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "new-draft-event")
+		if _, err := gate.poll(ctx, true); err == nil || !strings.Contains(err.Error(), "returned to Draft after its accepted candidate") {
+			t.Fatalf("Ready dispatch after unobserved Draft conversion reused approval: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "returned to Draft after its accepted candidate") {
+			t.Fatalf("merge after unobserved Draft conversion reused approval: %v", err)
 		}
 	})
 	t.Run("required checks must include all configured contexts", func(t *testing.T) {

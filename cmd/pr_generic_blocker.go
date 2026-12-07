@@ -19,6 +19,9 @@ const genericPRRevisionQuery = `query($url: URI!) {
       number state isDraft isInMergeQueue headRefOid
       baseRef { target { oid } }
       labels(first: 100) { nodes { name } }
+      draftTransitions: timelineItems(last: 1, itemTypes: [CONVERT_TO_DRAFT_EVENT]) {
+        nodes { ... on ConvertToDraftEvent { id } }
+      }
       timelineItems(last: 100, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, LABELED_EVENT, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
         nodes {
           __typename
@@ -128,6 +131,7 @@ func queryGenericPRRevision(ctx context.Context, prURL string, number int) (prPh
 type genericPRRevision struct {
 	phase               prPhase
 	head, base          string
+	draftEvent          string
 	queueEvent          string
 	queueEventFromLabel bool
 	queueLabeled        bool
@@ -160,7 +164,8 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 				Labels         struct {
 					Nodes []struct{ Name string }
 				}
-				TimelineItems struct {
+				DraftTransitions struct{ Nodes []struct{ ID string } }
+				TimelineItems    struct {
 					Nodes []struct {
 						Type  string `json:"__typename"`
 						ID    string
@@ -180,6 +185,9 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 	}
 	revision := genericPRRevision{head: pr.HeadRefOid, base: pr.BaseRef.Target.Oid,
 		queueHistoryPartial: pr.TimelineItems.PageInfo.HasPreviousPage}
+	for _, event := range pr.DraftTransitions.Nodes {
+		revision.draftEvent = event.ID
+	}
 	for _, event := range pr.TimelineItems.Nodes {
 		switch event.Type {
 		case "ReadyForReviewEvent", "ConvertToDraftEvent":

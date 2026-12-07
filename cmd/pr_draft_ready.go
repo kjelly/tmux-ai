@@ -42,13 +42,15 @@ type draftReadyReview struct {
 
 type draftReadyApproval struct {
 	draftReadyCandidate
-	Findings [32]byte `json:"findings_digest"`
+	Findings   [32]byte `json:"findings_digest"`
+	DraftEvent string   `json:"draft_event,omitempty"`
 }
 
 type draftReadyGate struct {
-	dir, url     string
-	number       int
-	lastObserved prPhase
+	dir, url       string
+	number         int
+	lastObserved   prPhase
+	lastDraftEvent string
 }
 
 func newDraftReadyGate(prURL string, number int) (*draftReadyGate, error) {
@@ -131,12 +133,12 @@ func (c draftReadyCandidate) valid(number int) bool {
 	return c.PR == number && genericPRSHA.MatchString(c.Head) && genericPRSHA.MatchString(c.Base)
 }
 
-func (g *draftReadyGate) revision(ctx context.Context, want prPhase, candidate draftReadyCandidate) error {
+func (g *draftReadyGate) checkedDraft(ctx context.Context, candidate draftReadyCandidate) (string, error) {
 	revision, err := readGenericPRRevision(ctx, g.url, g.number)
 	if err != nil {
-		return err
+		return "", err
 	}
-	return g.verifyRevision(revision, want, candidate)
+	return revision.draftEvent, g.verifyRevision(revision, prDraft, candidate)
 }
 
 func (g *draftReadyGate) verifyRevision(revision genericPRRevision, want prPhase, candidate draftReadyCandidate) error {
@@ -148,7 +150,7 @@ func (g *draftReadyGate) verifyRevision(revision genericPRRevision, want prPhase
 
 // approved returns the accepted candidate when its findings are still current.
 // It returns an empty candidate when no Draft assignment or finding exists.
-func (g *draftReadyGate) approved(phase prPhase) (draftReadyCandidate, error) {
+func (g *draftReadyGate) approved(phase prPhase, draftEvent string) (draftReadyCandidate, error) {
 	var approval draftReadyApproval
 	if _, err := os.Stat(g.dir); os.IsNotExist(err) {
 		return approval.draftReadyCandidate, nil // No Draft assignment or finding has been recorded.
@@ -162,6 +164,9 @@ func (g *draftReadyGate) approved(phase prPhase) (draftReadyCandidate, error) {
 	if data == nil || json.Unmarshal(data, &approval) != nil || !approval.draftReadyCandidate.valid(g.number) {
 		return draftReadyCandidate{}, fmt.Errorf("PR #%d became %s without an accepted Draft candidate; return it to Draft and rerun the workflow", g.number, phase)
 	}
+	if approval.DraftEvent != draftEvent {
+		return draftReadyCandidate{}, fmt.Errorf("PR #%d returned to Draft after its accepted candidate; fresh review required", g.number)
+	}
 	_, digest, err := g.findings()
 	if err != nil {
 		return draftReadyCandidate{}, err
@@ -173,11 +178,19 @@ func (g *draftReadyGate) approved(phase prPhase) (draftReadyCandidate, error) {
 }
 
 func (g *draftReadyGate) verified(ctx context.Context, phase prPhase) (draftReadyCandidate, error) {
-	approval, err := g.approved(phase)
+	tracked, err := g.tracked()
+	if err != nil || !tracked {
+		return draftReadyCandidate{}, err
+	}
+	revision, err := readGenericPRRevision(ctx, g.url, g.number)
+	if err != nil {
+		return draftReadyCandidate{}, err
+	}
+	approval, err := g.approved(phase, revision.draftEvent)
 	if err != nil || approval.Head == "" {
 		return approval, err
 	}
-	return approval, g.revision(ctx, phase, approval)
+	return approval, g.verifyRevision(revision, phase, approval)
 }
 
 // poll checks the phase and revision from one GitHub observation.
@@ -186,13 +199,13 @@ func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhas
 	if err != nil {
 		return "", err
 	}
-	previous := g.lastObserved
-	g.lastObserved = revision.phase
+	previous, previousDraft := g.lastObserved, g.lastDraftEvent
+	g.lastObserved, g.lastDraftEvent = revision.phase, revision.draftEvent
 	switch revision.phase {
 	case prQueued, prMerged:
 		return revision.phase, g.verifyQueue(revision)
 	case prDraft:
-		if previous != prDraft {
+		if previous != prDraft || previousDraft != revision.draftEvent {
 			if err := g.beginDraft(); err != nil {
 				return "", err
 			}
@@ -209,11 +222,11 @@ func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhas
 	default:
 		return "", fmt.Errorf("PR #%d is closed without being merged; stopping", g.number)
 	}
+	candidate, err := g.approved(prReady, revision.draftEvent)
+	if err != nil {
+		return "", err
+	}
 	if !readyDispatched {
-		candidate, err := g.approved(prReady)
-		if err != nil {
-			return "", err
-		}
 		return prReady, g.verifyRevision(revision, prReady, candidate)
 	}
 	return revision.phase, nil
@@ -221,7 +234,8 @@ func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhas
 
 type queueConfirmation struct {
 	draftReadyCandidate
-	Event string `json:"queue_event,omitempty"`
+	Event      string `json:"queue_event,omitempty"`
+	DraftEvent string `json:"draft_event,omitempty"`
 }
 
 // A label-based queue can clear its label shortly before GitHub reports the merge.
@@ -234,21 +248,21 @@ func (g *draftReadyGate) waitForLabeledQueueMerge(revision genericPRRevision) (b
 		return false, err
 	}
 	var confirmed queueConfirmation
-	if json.Unmarshal(data, &confirmed) != nil || confirmed.Event != revision.queueEvent || confirmed.Head != revision.head {
+	if json.Unmarshal(data, &confirmed) != nil || confirmed.Event != revision.queueEvent || confirmed.Head != revision.head || confirmed.DraftEvent != revision.draftEvent {
 		return false, nil
 	}
-	approval, err := g.approved(prReady)
+	approval, err := g.approved(prReady, revision.draftEvent)
 	return err == nil && confirmed.draftReadyCandidate == approval, err
 }
 
 // verifyQueue pins the live base when first seeing a queue entry. A new
 // GitHub queue event needs its own confirmation, even at an unchanged HEAD.
 func (g *draftReadyGate) verifyQueue(revision genericPRRevision) error {
-	approval, err := g.approved(revision.phase)
+	approval, err := g.approved(revision.phase, revision.draftEvent)
 	if err != nil || approval.Head == "" {
 		return err
 	}
-	expected := queueConfirmation{draftReadyCandidate: approval, Event: revision.queueEvent}
+	expected := queueConfirmation{draftReadyCandidate: approval, Event: revision.queueEvent, DraftEvent: revision.draftEvent}
 	path := filepath.Join(g.dir, queueConfirmedFile)
 	data, err := readGenericPRReport(path)
 	if err != nil {
@@ -322,7 +336,8 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	if json.Unmarshal(data, &candidate) != nil || !candidate.valid(g.number) {
 		return false, fmt.Errorf("PR #%d Draft pane %s submitted an invalid Ready candidate", g.number, task.pane)
 	}
-	if err := g.revision(ctx, prDraft, candidate); err != nil {
+	draftEvent, err := g.checkedDraft(ctx, candidate)
+	if err != nil {
 		return false, err
 	}
 	findings, digest, err := g.findings()
@@ -333,8 +348,12 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	if err != nil {
 		return false, err
 	}
-	if err := g.revision(ctx, prDraft, candidate); err != nil {
+	currentDraft, err := g.checkedDraft(ctx, candidate)
+	if err != nil {
 		return false, err
+	}
+	if currentDraft != draftEvent {
+		return false, fmt.Errorf("PR #%d returned to Draft during its independent review", g.number)
 	}
 	if result.draftReadyCandidate != candidate || result.Approved == nil || strings.TrimSpace(result.Reason) == "" ||
 		strings.IndexFunc(result.Reason, unicode.IsControl) >= 0 {
@@ -349,7 +368,7 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	if err := verifyDraftReadyChecks(ctx, g.url, result.Checks); err != nil {
 		return false, fmt.Errorf("PR #%d: verify Ready checks: %w", g.number, err)
 	}
-	approval, err := json.Marshal(draftReadyApproval{draftReadyCandidate: candidate, Findings: digest})
+	approval, err := json.Marshal(draftReadyApproval{draftReadyCandidate: candidate, Findings: digest, DraftEvent: draftEvent})
 	if err != nil {
 		return false, err
 	}
@@ -362,6 +381,7 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	if _, err := runPRCheckoutCommand(ctx, "", "gh", "pr", "ready", g.url); err != nil {
 		return false, err
 	}
+	g.lastObserved, g.lastDraftEvent = prDraft, draftEvent
 	fmt.Fprintf(out, "PR #%d: independent review and checks accepted HEAD %.12s; marked Ready.\n", g.number, candidate.Head)
 	return true, nil
 }
