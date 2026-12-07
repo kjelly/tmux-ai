@@ -61,7 +61,14 @@ case "$1 $2" in
         nodes='[]'
       fi
     fi
-    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"mergeQueueEntry":{"id":"%s"},"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"draftTransitions":{"nodes":[{"id":"%s"}]},"timelineItems":{"nodes":%s,"pageInfo":{"hasPreviousPage":%s,"startCursor":"previous-page"}}}}}' "$TMUXAI_GATE_STATE" "$TMUXAI_GATE_DRAFT" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_QUEUE_ENTRY" "$TMUXAI_GATE_HEAD" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_LABELS" "$TMUXAI_GATE_DRAFT_EVENT" "$nodes" "$previous_page";;
+    draft="$TMUXAI_GATE_DRAFT"
+    head="$TMUXAI_GATE_HEAD"
+    if [ -e "$TMUXAI_GATE_MUTATIONS.ready" ]; then
+      rm "$TMUXAI_GATE_MUTATIONS.ready"
+      draft=false
+      head="${TMUXAI_GATE_HEAD_AFTER_READY:-$head}"
+    fi
+    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"mergeQueueEntry":{"id":"%s"},"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"draftTransitions":{"nodes":[{"id":"%s"}]},"timelineItems":{"nodes":%s,"pageInfo":{"hasPreviousPage":%s,"startCursor":"previous-page"}}}}}' "$TMUXAI_GATE_STATE" "$draft" "${TMUXAI_GATE_QUEUED:-false}" "$TMUXAI_GATE_QUEUE_ENTRY" "$head" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_LABELS" "$TMUXAI_GATE_DRAFT_EVENT" "$nodes" "$previous_page";;
   "pr checks")
     case "$*" in
       *--required*)
@@ -80,7 +87,12 @@ case "$1 $2" in
     esac;;
   "pr ready")
     [ "$TMUXAI_GATE_READY_FAIL" != true ] || exit 1
-    printf '%s\n' "$3" >> "$TMUXAI_GATE_MUTATIONS";;
+    if [ "$4" = --undo ]; then
+      printf '%s\n' "$3" >> "$TMUXAI_GATE_MUTATIONS.undo"
+    else
+      printf '%s\n' "$3" >> "$TMUXAI_GATE_MUTATIONS"
+      touch "$TMUXAI_GATE_MUTATIONS.ready"
+    fi;;
   *) exit 42;;
 esac
 `
@@ -96,6 +108,7 @@ esac
 		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
 		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "false")
 		t.Setenv("TMUXAI_GATE_READY_FAIL", "false")
+		t.Setenv("TMUXAI_GATE_HEAD_AFTER_READY", "")
 		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
@@ -212,11 +225,15 @@ esac
 		}
 		t.Cleanup(func() { next.cleanup(io.Discard) })
 		rejected := exec.Command("sh", "-c", "exit 1").Run()
-		for _, failAt := range []string{"query", "paste", "enter", "lookup", "start", "unstarted"} {
+		for _, failAt := range []string{"query", "paste", "enter", "lookup", "start", "unstarted", "capture"} {
 			t.Setenv("TMUXAI_GATE_QUERY_FAIL", fmt.Sprint(failAt == "query"))
 			var sender tmux.Executor = ex
 			if failAt == "paste" {
 				sender = failingDraftPaste{ex}
+			}
+			if failAt == "capture" {
+				agents.activePane = task.pane
+				ex.CaptureError = errors.New("transient tmux capture-pane error")
 			}
 			ex.ExecHook = func(args []string) (string, bool, error) {
 				if args[0] == "send-keys" {
@@ -266,6 +283,7 @@ esac
 				t.Fatalf("unsent CI replacement directory was retained: %v", err)
 			}
 		}
+		ex.CaptureError = nil
 		ex.ExecHook = nil
 		if interrupted := exec.Command("sh", "-c", "kill -TERM $$").Run(); interrupted == nil || tmuxSubmitRejected(interrupted) {
 			t.Fatalf("interrupted tmux client must leave submission uncertain: %v", interrupted)
@@ -332,6 +350,24 @@ esac
 		}
 	})
 	const advanced = "cccccccccccccccccccccccccccccccccccccccc"
+	t.Run("a new head during the Ready mutation is returned to Draft", func(t *testing.T) {
+		gate, task, log := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_HEAD_AFTER_READY", advanced)
+		var out bytes.Buffer
+		ok, err := gate.accept(ctx, task, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			approved := true
+			return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: "approved"}, nil
+		}, &out)
+		if ok || err == nil || !strings.Contains(err.Error(), "returned to Draft") || out.Len() != 0 {
+			t.Fatalf("unreviewed revision accepted: %v, %v, %q", ok, err, &out)
+		}
+		if data, err := os.ReadFile(log + ".undo"); err != nil || string(data) != prURL+"\n" {
+			t.Fatalf("undo Ready mutation: %q, %v", data, err)
+		}
+	})
 	t.Run("completion checks reports published after the last Ready poll", func(t *testing.T) {
 		for _, tc := range []struct {
 			name, file string

@@ -44,7 +44,7 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 	if a.activePane != "" {
 		// The last agent can still be finishing its turn after changing PR state.
 		if err := a.waitForActiveAgent(ctx); err != nil {
-			return err
+			return fmt.Errorf("%w: wait for active pane: %w", errPRPromptDelivery, err)
 		}
 	}
 	// A CI continuation can ask this same agent to refresh a changed PR head.

@@ -446,13 +446,51 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	if _, err := g.verified(ctx, prDraft); err != nil {
 		return false, err
 	}
-	if _, err := runPRCheckoutCommand(ctx, "", "gh", "pr", "ready", g.url); err != nil {
-		return false, fmt.Errorf("%w: %w", errDraftReadyUpdate, err)
+	if err := g.markReady(ctx, candidate, draftEvent); err != nil {
+		return false, err
 	}
 	g.lastObserved, g.lastDraftEvent = prDraft, draftEvent
 	task.readyDraftEvent = draftEvent
 	fmt.Fprintf(out, "PR #%d: independent review and checks accepted HEAD %.12s; marked Ready.\n", g.number, candidate.Head)
 	return true, nil
+}
+
+func (g *draftReadyGate) markReady(ctx context.Context, candidate draftReadyCandidate, draftEvent string) error {
+	_, updateErr := runPRCheckoutCommand(ctx, "", "gh", "pr", "ready", g.url)
+	if updateErr != nil {
+		updateErr = fmt.Errorf("%w: %w", errDraftReadyUpdate, updateErr)
+	}
+	// GitHub's Ready mutation accepts a PR ID rather than an expected HEAD.
+	// Confirm which revision actually transitioned before reporting success.
+	verifyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for {
+		revision, err := readGenericPRRevision(verifyCtx, g.url, g.number)
+		if err != nil {
+			return errors.Join(updateErr, err)
+		}
+		if revision.phase == prDraft && revision.draftEvent == draftEvent {
+			if updateErr != nil {
+				return updateErr
+			}
+			if err := waitPRPoll(verifyCtx, 250*time.Millisecond); err != nil {
+				return fmt.Errorf("%w: could not confirm the Ready transition: %w", errDraftReadyUpdate, err)
+			}
+			continue
+		}
+		if revision.draftEvent == draftEvent && revision.head == candidate.Head &&
+			(revision.phase == prMerged || revision.base == candidate.Base && (revision.phase == prReady || revision.phase == prQueued)) {
+			return nil
+		}
+		mismatch := fmt.Errorf("PR #%d changed phase, HEAD or live base while being marked Ready at reviewed HEAD %.12s and base %.12s", g.number, candidate.Head, candidate.Base)
+		if revision.draftEvent == draftEvent && (revision.phase == prReady || revision.phase == prQueued) {
+			if _, undoErr := runPRCheckoutCommand(context.WithoutCancel(ctx), "", "gh", "pr", "ready", g.url, "--undo"); undoErr != nil {
+				return errors.Join(updateErr, mismatch, fmt.Errorf("could not return PR #%d to Draft: %w", g.number, undoErr))
+			}
+			mismatch = fmt.Errorf("%w; returned to Draft", mismatch)
+		}
+		return errors.Join(updateErr, mismatch)
+	}
 }
 
 type draftReadyCheck struct {
