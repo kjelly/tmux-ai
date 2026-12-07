@@ -454,6 +454,33 @@ esac
 		}
 	})
 	const advanced = "cccccccccccccccccccccccccccccccccccccccc"
+	t.Run("queue events without IDs cannot authorize merge or re-entry", func(t *testing.T) {
+		t.Run("native entry", func(t *testing.T) {
+			gate := accepted(t)
+			t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+			t.Setenv("TMUXAI_GATE_BASE", advanced)
+			t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"AddedToMergeQueueEvent"},{"__typename":"MergedEvent"}]`)
+			var queryErr *prQueryError
+			if phase, err := gate.poll(ctx, false); phase == prMerged || !errors.As(err, &queryErr) {
+				t.Fatalf("unidentified queue entry was treated as a direct merge: %s, %v", phase, err)
+			}
+		})
+		t.Run("native withdrawal", func(t *testing.T) {
+			gate := accepted(t)
+			t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
+			const labelEvent = `{"__typename":"LabeledEvent","id":"label-entry","label":{"name":"merge-queue"}}`
+			t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+labelEvent+`]`)
+			if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+				t.Fatalf("label queue was not confirmed: %s, %v", phase, err)
+			}
+			t.Setenv("TMUXAI_GATE_BASE", advanced)
+			t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+labelEvent+`,{"__typename":"AddedToMergeQueueEvent","id":"native"},{"__typename":"RemovedFromMergeQueueEvent"}]`)
+			var queryErr *prQueryError
+			if phase, err := gate.poll(ctx, false); phase == prQueued || !errors.As(err, &queryErr) {
+				t.Fatalf("unidentified withdrawal reused the label queue approval: %s, %v", phase, err)
+			}
+		})
+	})
 	t.Run("a Draft transition node without an ID cannot authorize a merge", func(t *testing.T) {
 		gate := accepted(t)
 		t.Setenv("TMUXAI_GATE_STATE", "MERGED")

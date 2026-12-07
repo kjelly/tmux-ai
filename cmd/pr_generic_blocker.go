@@ -263,7 +263,7 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 	}
 	revision := genericPRRevision{head: pr.HeadRefOid, base: pr.BaseRef.Target.Oid, draftHistoryKnown: pr.DraftTransitions.Nodes != nil}
 	if timeline := pr.TimelineItems; timeline != nil && timeline.Nodes != nil && timeline.PageInfo != nil && timeline.PageInfo.HasPreviousPage != nil {
-		revision.queueHistoryKnown = true
+		revision.queueHistoryKnown = validPRQueueHistory(timeline.Nodes)
 		revision.queueHistoryPartial = *timeline.PageInfo.HasPreviousPage
 		revision.queueHistoryCursor = timeline.PageInfo.StartCursor
 		revision.queueEvents = timeline.Nodes
@@ -311,6 +311,30 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 	default:
 		return genericPRRevision{}, fmt.Errorf("unknown GitHub PR state %q", pr.State)
 	}
+}
+
+func validPRQueueHistory(events []prQueueEvent) bool {
+	for _, event := range events {
+		switch event.Type {
+		case "AddedToMergeQueueEvent", "RemovedFromMergeQueueEvent":
+			if event.ID == "" {
+				return false
+			}
+		case "LabeledEvent":
+			if event.ID == "" || event.Label.Name == "" {
+				return false
+			}
+		case "UnlabeledEvent":
+			if event.Label.Name == "" {
+				return false
+			}
+		case "MergedEvent", "ReadyForReviewEvent", "ConvertToDraftEvent":
+			// Only the event's type is requested for these timeline items.
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (r *genericPRRevision) resolveQueueEvent() {
