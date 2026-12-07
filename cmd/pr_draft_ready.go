@@ -28,6 +28,8 @@ const (
 	queueConfirmedFile = "queue-confirmed.json"
 )
 
+var errDraftReadyUpdate = errors.New("mark Draft PR Ready")
+
 type draftReadyCandidate struct {
 	PR   int    `json:"pr"`
 	Head string `json:"head_sha"`
@@ -431,7 +433,7 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 		return false, err
 	}
 	if _, err := runPRCheckoutCommand(ctx, "", "gh", "pr", "ready", g.url); err != nil {
-		return false, err
+		return false, fmt.Errorf("%w: %w", errDraftReadyUpdate, err)
 	}
 	g.lastObserved, g.lastDraftEvent = prDraft, draftEvent
 	task.readyDraftEvent = draftEvent

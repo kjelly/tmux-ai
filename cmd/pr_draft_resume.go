@@ -24,7 +24,7 @@ func (t *genericPRTask) canResumeDraftAfter(ctx context.Context, err error) bool
 		return false
 	}
 	var queryErr *prQueryError
-	return ctx.Err() != nil || errors.As(err, &queryErr)
+	return ctx.Err() != nil || errors.As(err, &queryErr) || errors.Is(err, errDraftReadyUpdate)
 }
 
 func draftPaneIdentity(ex tmux.Executor, pane string) (string, error) {

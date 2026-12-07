@@ -513,7 +513,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				return "", err
 			}
 			if !tracked {
-				return queryPRPhase(ctx, repo, pr)
+				phase, err := queryPRPhase(ctx, repo, pr)
+				if err == nil && phase == prDraft {
+					err = draftGate.beginDraft()
+				}
+				return phase, err
 			}
 			readyDispatched := genericTask != nil && genericTask.number == pr && genericTask.phase == prReady
 			return draftGate.poll(ctx, readyDispatched)

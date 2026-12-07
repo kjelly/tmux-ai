@@ -212,7 +212,7 @@ func queryDraftCI(ctx context.Context, prURL string, number int, handoff *prDraf
 	data, err := runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", parsed.Host, "graphql", "--paginate",
 		"-f", "query="+prDraftCIQuery, "-f", "owner="+parts[0], "-f", "name="+parts[1], "-F", "number="+strconv.Itoa(number))
 	if err != nil {
-		return "", err
+		return "", &prQueryError{err}
 	}
 	return draftCIFollowup(data, number, handoff)
 }

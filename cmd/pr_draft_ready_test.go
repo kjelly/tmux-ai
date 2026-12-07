@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
@@ -62,7 +63,15 @@ case "$1 $2" in
         printf '%s' "$TMUXAI_GATE_REQUIRED";;
       *) printf '%s' "$TMUXAI_GATE_CHECKS";;
     esac;;
-  "pr ready") printf '%s\n' "$3" >> "$TMUXAI_GATE_MUTATIONS";;
+  "pr view")
+    case "$5" in
+      number,url,headRefName) printf '%s' '{"number":104,"url":"https://github.com/owner/repo/pull/104","headRefName":"fix"}';;
+      number,state,isDraft,labels) printf '%s' '{"number":104,"state":"OPEN","isDraft":true,"labels":[]}';;
+      *) exit 42;;
+    esac;;
+  "pr ready")
+    [ "$TMUXAI_GATE_READY_FAIL" != true ] || exit 1
+    printf '%s\n' "$3" >> "$TMUXAI_GATE_MUTATIONS";;
   *) exit 42;;
 esac
 `
@@ -77,6 +86,7 @@ esac
 		t.Setenv("XDG_STATE_HOME", t.TempDir())
 		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
 		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "false")
+		t.Setenv("TMUXAI_GATE_READY_FAIL", "false")
 		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
@@ -107,6 +117,17 @@ esac
 		}
 		return gate, task, log
 	}
+	t.Run("a Draft observation requires approval before dispatch", func(t *testing.T) {
+		seed(t)
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_DRAFT", "false")
+		options := prLoopOptions{GenericPrompts: true, StablePolls: 2, PollInterval: time.Millisecond}
+		var out bytes.Buffer
+		err := runPRBatch(ctx, options, []int{104}, nil, &out)
+		if err == nil || !strings.Contains(err.Error(), "without an accepted Draft candidate") || strings.Contains(out.String(), "merged; stopped") {
+			t.Fatalf("unreviewed merge was not rejected: %v\n%s", err, &out)
+		}
+	})
 	acceptTask := func(t *testing.T, gate *draftReadyGate, task *genericPRTask) {
 		t.Helper()
 		if err := gate.beginDraft(); err != nil {
@@ -199,10 +220,20 @@ esac
 		if err != nil {
 			t.Fatal(err)
 		}
-		ok, err := restarted.accept(ctx, resumed, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+		review := func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
 			approved := true
 			return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: "approved"}, nil
-		}, io.Discard)
+		}
+		t.Setenv("TMUXAI_GATE_READY_FAIL", "true")
+		if ok, err := restarted.accept(ctx, resumed, review, io.Discard); ok || err == nil || !resumed.canResumeDraftAfter(ctx, err) {
+			t.Fatalf("failed Ready mutation must preserve the Draft handoff: %v, %v", ok, err)
+		}
+		t.Setenv("TMUXAI_GATE_READY_FAIL", "false")
+		resumed, err = restarted.resumeDraftTask(ctx, ex, task.pane, nil, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok, err := restarted.accept(ctx, resumed, review, io.Discard)
 		if err != nil || !ok {
 			t.Fatalf("ready handoff from resumed task: %v, %v", ok, err)
 		}
