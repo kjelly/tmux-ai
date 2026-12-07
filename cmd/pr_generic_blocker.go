@@ -292,11 +292,13 @@ func (r *genericPRRevision) resolveQueueEvent() {
 				return
 			}
 		case "ReadyForReviewEvent", "ConvertToDraftEvent":
-			nativeEvent, labelEvent, nativeActive = "", "", false
-			labelActive = false
+			nativeEvent, nativeActive = "", false
 			r.nativeQueueCompleting = false
 			labelTransition, r.queueTransition = "", ""
-			r.queueEvent, r.queueEventFromLabel, r.queueHistoryPartial = "", false, false
+			r.queueEvent, r.queueEventFromLabel = "", false
+			if event.Type == "ReadyForReviewEvent" && labelActive {
+				r.queueEvent, r.queueEventFromLabel = labelEvent, true
+			}
 		case "AddedToMergeQueueEvent":
 			nativeEvent, nativeActive = event.ID, true
 			r.queueEvent, r.queueEventFromLabel = event.ID, false
@@ -340,9 +342,11 @@ func (r *genericPRRevision) resolveQueueEvent() {
 		if r.nativeQueued || r.nativeQueueCompleting {
 			r.queueEvent, r.queueEventFromLabel = nativeEvent, false
 			r.queueTransition = ""
-		} else {
+		} else if labelActive {
 			r.queueEvent, r.queueEventFromLabel = labelEvent, true
 			r.queueTransition = labelTransition
+		} else {
+			r.queueEvent, r.queueEventFromLabel, r.queueTransition = "", false, ""
 		}
 	}
 }

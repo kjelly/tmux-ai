@@ -23,12 +23,14 @@ case "$1 $2" in
   "api --hostname")
     [ "$7 $8" = '-f url=https://github.com/owner/repo/pull/104' ] || exit 43
     event="$TMUXAI_GATE_QUEUE_EVENT"
+    nodes="$TMUXAI_GATE_TIMELINE_NODES"
     previous_page="${TMUXAI_GATE_PREVIOUS_PAGE:-false}"
     case "$#" in
       8) ;;
       10)
         [ "$9 ${10}" = '-f queueBefore=previous-page' ] || exit 43
         event="$TMUXAI_GATE_PREVIOUS_EVENT"
+        nodes="$TMUXAI_GATE_PREVIOUS_TIMELINE_NODES"
         previous_page=false ;;
       *) exit 43 ;;
     esac
@@ -38,7 +40,6 @@ case "$1 $2" in
       *'baseRef { target { oid } }'*) ;;
       *) exit 45;;
     esac
-    nodes="$TMUXAI_GATE_TIMELINE_NODES"
     if [ -z "$nodes" ]; then
       if [ -n "$event" ]; then
         nodes=$(printf '[{"__typename":"%s","id":"%s","label":{"name":"merge-queue"}}]' "$TMUXAI_GATE_QUEUE_EVENT_KIND" "$event")
@@ -76,6 +77,7 @@ esac
 		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
 		t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "false")
 		t.Setenv("TMUXAI_GATE_PREVIOUS_EVENT", "")
+		t.Setenv("TMUXAI_GATE_PREVIOUS_TIMELINE_NODES", "")
 		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "AddedToMergeQueueEvent")
 		t.Setenv("TMUXAI_GATE_LABELS", "[]")
@@ -222,6 +224,32 @@ esac
 		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"AddedToMergeQueueEvent","id":"native-event"},{"__typename":"RemovedFromMergeQueueEvent","id":"native-withdrawal"},{"__typename":"LabeledEvent","id":"new-label-entry","label":{"name":"merge-queue"}},{"__typename":"MergedEvent"}]`)
 		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
 			t.Fatalf("unconfirmed label queue following a native withdrawal was accepted: %v", err)
+		}
+	})
+	t.Run("a queue label applied in Draft remains active after Ready", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
+		t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "true")
+		t.Setenv("TMUXAI_GATE_PREVIOUS_TIMELINE_NODES", `[{"__typename":"ConvertToDraftEvent"},{"__typename":"LabeledEvent","id":"draft-label","label":{"name":"merge-queue"}}]`)
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"ReadyForReviewEvent"}]`)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("queue confirmed after the Ready transition: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("confirmed queue after the base advanced: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_LABELS", "[]")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"ReadyForReviewEvent"},{"__typename":"UnlabeledEvent","label":{"name":"merge-queue"}},{"__typename":"MergedEvent"}]`)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prMerged {
+			t.Fatalf("merge from a confirmed Draft-era label: %s, %v", phase, err)
+		}
+		if err := os.Remove(filepath.Join(gate.dir, queueConfirmedFile)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("an unconfirmed merge from a Draft-era label was accepted: %v", err)
 		}
 	})
 	t.Run("native withdrawal activates a label that was already present", func(t *testing.T) {
