@@ -49,9 +49,6 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 			return fmt.Errorf("%w: wait for active pane: %w", errPRPromptDelivery, err)
 		}
 	}
-	// A CI continuation can ask this same agent to refresh a changed PR head.
-	// Keep its checkout intact so it can reconcile that change.
-	resumingDraft := phase == prDraft && a.draftCI != nil && a.draftCI.resume
 	readyHandoff := !a.options.IsolatedCheckout && phase == prReady && a.checkedOutPR == number &&
 		a.activePane != "" && a.activePane == a.panes[prDraft]
 	var target prCheckoutTarget
@@ -62,13 +59,13 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 		if err != nil {
 			return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
 		}
-	} else if !resumingDraft && a.options.IsolatedCheckout {
+	} else if a.options.IsolatedCheckout {
 		var err error
 		target, head, err = a.prepareIsolatedCheckout(ctx, number)
 		if err != nil {
 			return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
 		}
-	} else if !resumingDraft {
+	} else {
 		if err := a.prepareCheckout(ctx, number); err != nil {
 			return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
 		}
@@ -88,25 +85,13 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 			return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
 		}
 	}
-	if a.options.IsolatedCheckout && !resumingDraft {
+	if a.options.IsolatedCheckout {
 		if err := a.verifyIsolatedCheckout(ctx, target, head); err != nil {
 			return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
 		}
 	}
 	var nextCI *prDraftCI
-	waitDraftCI := phase == prDraft && a.options.WaitDraftCI
-	if waitDraftCI && a.options.GenericPrompts {
-		verifyCtx, cancel := context.WithTimeout(ctx, a.options.receiptTimeout())
-		err := verifyDirectPRPane(verifyCtx, a.executor, pane)
-		cancel()
-		if errors.Is(err, errPRCIIndirectAgent) && !resumingDraft {
-			fmt.Fprintf(a.out, "PR #%d: the Draft agent will monitor CI because its launch shell owns pane %s.\n", number, pane)
-			waitDraftCI = false
-		} else if err != nil {
-			return fmt.Errorf("verify pane %s for CI follow-ups: %w", pane, err)
-		}
-	}
-	if waitDraftCI {
+	if phase == prDraft && a.options.WaitDraftCI {
 		dir, err := os.MkdirTemp("", "tmux-ai-pr-ci-")
 		if err != nil {
 			return err

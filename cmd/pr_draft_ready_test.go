@@ -497,7 +497,7 @@ esac
 		}
 		agents := &managedPRAgents{executor: ex, options: prLoopOptions{WaitDraftCI: true}, out: io.Discard,
 			checkout: t.TempDir(), session: "$42", panes: map[prPhase]string{prDraft: task.pane},
-			draftCI: &prDraftCI{dir: ciDir, resume: true}}
+			draftCI: &prDraftCI{dir: ciDir}}
 		save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, agents)
 		if err != nil {
 			t.Fatal(err)
@@ -566,7 +566,7 @@ esac
 		}
 		agents := &managedPRAgents{executor: ex, options: prLoopOptions{WaitDraftCI: true}, out: io.Discard,
 			checkout: t.TempDir(), session: "$42", panes: map[prPhase]string{prDraft: task.pane}, checkoutSequence: 3,
-			draftCI: &prDraftCI{dir: ciDir, resume: true}}
+			draftCI: &prDraftCI{dir: ciDir}}
 		t.Cleanup(agents.clearDraftCI)
 		saveReceipt, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, agents)
 		if err != nil {

@@ -391,12 +391,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					return fmt.Errorf("prepare generic PR task: %w", err)
 				}
 				previous := genericTask
-				continuingDraftCI := phase == prDraft && draftGate != nil && managed != nil && managed.draftCI != nil &&
-					managed.draftCI.resume && previous != nil && previous.resumeReceipt != ""
-				var ciResult *prDraftCIHandoff
-				if continuingDraftCI {
-					ciResult = managed.draftCI.result
-				}
 				defer func() {
 					if genericTask == next {
 						previous.cleanup(out)
@@ -408,12 +402,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					next.recordFinding = draftGate.recordFinding
 				}
 				deliver = func(ctx context.Context, pane, prompt string) error {
-					if continuingDraftCI {
-						prompt += fmt.Sprintf("\nBefore acting on the CI result, verify the PR is still Draft and its latest ConvertToDraftEvent matches %q. An empty ID means no such event exists. Discard this CI result if the assignment changed.", previous.resumeDraftEvent)
-						if ciResult != nil {
-							prompt += fmt.Sprintf(" Only use these CI results while the live HEAD is %s and the live base is %s.", ciResult.Head, ciResult.Base)
-						}
-					}
 					if phase == prDraft {
 						finding, err := previous.repairPrompt(ctx, number, out)
 						if err != nil {
@@ -444,29 +432,14 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					if err != nil {
 						return err
 					}
-					var ciDelivery draftCIDelivery
-					if continuingDraftCI {
-						ciDelivery, err = draftGate.checkDraftCIPane(ctx, ex, previous, pane, runOptions.receiptTimeout())
-						if err != nil {
-							return err
-						}
-					}
 					if err := next.send(ctx, ex, pane, prompt, runOptions, out, func() (prPaneGuard, error) {
-						var paneGuard prPaneGuard
-						if continuingDraftCI {
-							guard, err := draftGate.verifyDraftCIDelivery(ctx, ex, previous, pane, runOptions.receiptTimeout(), ciResult, ciDelivery)
-							if err != nil {
-								return prPaneGuard{}, err
-							}
-							paneGuard = guard
-						}
 						if saveReceipt != nil {
 							if err := saveReceipt(); err != nil {
 								return prPaneGuard{}, err
 							}
 						}
 						genericTask = next
-						return paneGuard, nil
+						return prPaneGuard{}, nil
 					}); err != nil {
 						if errors.Is(err, errPRSubmitRejected) && rollbackReceipt != nil {
 							genericTask = previous
@@ -571,13 +544,17 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			if managed != nil && phase == prDraft && managed.draftCI != nil {
 				var draftEvent *string
-				if genericTask != nil && genericTask.resumeReceipt != "" {
+				var verifyResult func(context.Context, *prDraftCIHandoff) error
+				if draftGate != nil && genericTask != nil && genericTask.resumeReceipt != "" {
 					draftEvent = &genericTask.resumeDraftEvent
+					verifyResult = func(ctx context.Context, result *prDraftCIHandoff) error {
+						return draftGate.verifyDraftCIResult(ctx, genericTask, managed.draftCI.dir, result)
+					}
 				}
-				followup, waiting, err := managed.pollDraftCI(ctx, number, draftEvent)
+				waiting, err := managed.pollDraftCI(ctx, number, draftEvent, verifyResult)
 				if waiting || err != nil {
 					watch.resetSystemOne()
-					return followup, err
+					return "", err
 				}
 			}
 			if draftGate != nil && phase == prDraft && genericTask != nil && genericTask.phase == prDraft {

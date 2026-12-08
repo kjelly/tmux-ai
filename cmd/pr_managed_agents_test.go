@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -274,7 +273,7 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
-	for _, mode := range []string{"native", "generic", "blocked", "repair", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery", "superseded-ci-during-pane-check", "superseded-ci-head", "superseded-ci-base"} {
+	for _, mode := range []string{"native", "generic", "blocked", "repair", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery", "superseded-ci-head", "superseded-ci-base"} {
 		t.Run(mode, func(t *testing.T) { testLivePRLoopManagedAgents(t, mode) })
 	}
 }
@@ -301,25 +300,6 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	t.Setenv("TMUXAI_TEST_PR_STATE_NEXT", state+"-next")
 	t.Setenv("TMUXAI_TEST_PR_LOOP_MODE", mode)
 	lateReceipt := mode == "late-receipt" || strings.HasPrefix(mode, "superseded-ci")
-	if mode == "superseded-ci-during-pane-check" {
-		tmuxPath, err := exec.LookPath("tmux")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("TMUXAI_TEST_REAL_TMUX", tmuxPath)
-		const shim = `#!/bin/sh
-case "$1 $5" in
-  display-message*'#{pane_pid}'*)
-    if [ -f "$TMUXAI_TEST_PR_STATE.ci-task-prepared" ]; then
-      : > "$TMUXAI_TEST_PR_STATE.ci-pane-checked"
-    fi ;;
-esac
-exec "$TMUXAI_TEST_REAL_TMUX" "$@"
-`
-		if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(shim), 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
 	firstState := `{"number":333,"state":"OPEN","isDraft":false}`
 	if mode == "recommend-close" {
 		firstState = `{"number":333,"state":"OPEN","isDraft":true}`
@@ -452,21 +432,16 @@ view.update(isInMergeQueue=False, headRefOid=os.environ["TMUXAI_TEST_PR_HEAD"],
 ci_head = path.with_suffix(".ci-result-head")
 if ci_head.exists():
     view["headRefOid"] = ci_head.read_text()
-# The receipt is prepared against the original assignment. Only the next
-# request, after delivery has started, sees the replacement assignment.
+# The CI query still reports the old assignment or revision. The last
+# GitHub verification before writing the result sees the replacement.
 if path.with_suffix(".ci-followup").exists():
-    prepared = path.with_suffix(".ci-task-prepared")
-    pane_checked = path.with_suffix(".ci-pane-checked")
-    if prepared.exists() and (os.environ["TMUXAI_TEST_PR_LOOP_MODE"] != "superseded-ci-during-pane-check" or pane_checked.exists()):
-        case = os.environ["TMUXAI_TEST_PR_LOOP_MODE"]
-        if case == "superseded-ci-head":
-            view["headRefOid"] = "e" * 40
-        elif case == "superseded-ci-base":
-            view["baseRef"]["target"]["oid"] = "e" * 40
-        else:
-            view["draftTransitions"]["nodes"] = [{"id": "new-draft-assignment"}]
+    case = os.environ["TMUXAI_TEST_PR_LOOP_MODE"]
+    if case == "superseded-ci-head":
+        view["headRefOid"] = "e" * 40
+    elif case == "superseded-ci-base":
+        view["baseRef"]["target"]["oid"] = "e" * 40
     else:
-        prepared.touch()
+        view["draftTransitions"]["nodes"] = [{"id": "new-draft-assignment"}]
 print(json.dumps({"data": {"resource": view}}))
 # GitHub reports the Ready agent's Draft conversion on a later poll.
 repair = path.with_suffix(".repair")
@@ -578,26 +553,35 @@ while True:
         if mode == "repair":
             assert count == 1
             assert "for repair at HEAD " + published_head + " with this finding: invalid probabilities stop the collector." in prompt
-        if count == 2:
-            assert '"CI / ci-success" (FAILURE)' in prompt
-            pathlib.Path(first + ".ci-result-head").unlink(missing_ok=True)
-        if count == 3:
-            assert "CI handoff expired" in prompt
-        if count == 4:
-            assert "CI checks passed at HEAD " + "d" * 40 in prompt
-            assert "all repository Ready requirements" in prompt
-            pathlib.Path(first + ".ci-result-head").unlink(missing_ok=True)
         log_line(f"/repair {number} turn {count}")
-        if count < 4 and mode != "repair":
+        if mode != "repair":
             handoff = pathlib.Path(json.loads(prompt.split("atomically write ", 1)[1].split(" as ", 1)[0]))
-            tmp_handoff = handoff.with_suffix(".tmp")
-            tmp_handoff.write_text(json.dumps({
-                "head_sha": ("a", "c", "d")[count - 1] * 40,
-                "base_sha": "b" * 40,
-                "checks": ["CI / ci-success"],
-            }))
-            os.replace(tmp_handoff, handoff)
-            continue
+            for round_number, head in enumerate(("a", "c", "d"), 1):
+                request = f"{round_number:032x}"
+                tmp_handoff = handoff.with_suffix(".tmp")
+                tmp_handoff.write_text(json.dumps({
+                    "request": request,
+                    "head_sha": head * 40,
+                    "base_sha": "b" * 40,
+                    "checks": ["CI / ci-success"],
+                }))
+                os.replace(tmp_handoff, handoff)
+                result = handoff.with_name(f"result-{request}.txt")
+                deadline = time.monotonic() + 25
+                while handoff.parent.exists() and not result.exists():
+                    assert time.monotonic() < deadline
+                    time.sleep(0.02)
+                assert result.exists()
+                message = result.read_text()
+                if round_number == 1:
+                    assert '"CI / ci-success" (FAILURE)' in message
+                if round_number == 2:
+                    assert "CI handoff expired" in message
+                if round_number == 3:
+                    assert "CI checks passed at HEAD " + "d" * 40 in message
+                    assert "all repository Ready requirements" in message
+                pathlib.Path(first + ".ci-result-head").unlink(missing_ok=True)
+                log_line(f"/repair {number} turn {round_number + 1}")
         if mode != "native":
             report = task.with_name("ready.json")
             temp = report.with_suffix(".tmp")

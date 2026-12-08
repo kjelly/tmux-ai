@@ -44,40 +44,6 @@ func draftPaneIdentity(ctx context.Context, ex tmux.Executor, pane string) (stri
 	return ex.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{socket_path}\n#{session_id}\n#{pane_pid}")
 }
 
-type draftCIDelivery struct {
-	guard prPaneGuard
-	saved []byte
-}
-
-func (g *draftReadyGate) checkDraftCIPane(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane string, timeout time.Duration) (draftCIDelivery, error) {
-	data, err := readGenericPRReport(task.resumeReceipt)
-	if err != nil {
-		return draftCIDelivery{}, err
-	}
-	var receipt draftTaskReceipt
-	if json.Unmarshal(data, &receipt) != nil || receipt.Dir != task.dir || receipt.Pane != pane || receipt.DraftEvent != task.resumeDraftEvent {
-		return draftCIDelivery{}, fmt.Errorf("PR #%d saved Draft handoff changed before the CI follow-up; rerun with --observe to check the current task", g.number)
-	}
-	identity := strings.Split(strings.TrimRight(receipt.Identity, "\n"), "\n")
-	pid, err := strconv.Atoi(identity[len(identity)-1])
-	if len(identity) != 3 || err != nil || pid <= 0 {
-		return draftCIDelivery{}, fmt.Errorf("PR #%d saved Draft pane %s has an invalid process ID", g.number, pane)
-	}
-	paneCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	paneState, err := nativePRPaneStateContext(paneCtx, ex, pane)
-	if err != nil {
-		return draftCIDelivery{}, err
-	}
-	if err := g.verifyDraftPane(paneCtx, ex, receipt, timeout, false); err != nil {
-		return draftCIDelivery{}, err
-	}
-	if err := verifyDirectPaneAgent(paneCtx, pid, paneState.Command); err != nil {
-		return draftCIDelivery{}, err
-	}
-	return draftCIDelivery{guard: prPaneGuard{pid: pid, command: paneState.Command}, saved: data}, nil
-}
-
 func paneProcess(ctx context.Context, pid int) (group int, owner string, err error) {
 	command := exec.CommandContext(ctx, "ps", "-ww", "-o", "tpgid=", "-o", "args=", "-p", strconv.Itoa(pid))
 	command.WaitDelay = 100 * time.Millisecond
@@ -135,31 +101,24 @@ func verifyDirectPRPane(ctx context.Context, ex tmux.Executor, pane string) erro
 	return verifyDirectPaneAgent(ctx, pid, state.Command)
 }
 
-func (g *draftReadyGate) verifyDraftCIDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane string, timeout time.Duration, ciResult *prDraftCIHandoff, expected draftCIDelivery) (prPaneGuard, error) {
-	currentPane, err := g.checkDraftCIPane(ctx, ex, task, pane, timeout)
-	if err != nil {
-		return prPaneGuard{}, err
-	}
-	if currentPane.guard != expected.guard || !bytes.Equal(currentPane.saved, expected.saved) {
-		return prPaneGuard{}, fmt.Errorf("PR #%d pane %s or its Draft handoff changed during delivery; Enter was not sent", g.number, pane)
-	}
-	// Keep the GitHub check last. The agent owns the pane process, which tmux
-	// can verify in the same command that sends Enter.
+func (g *draftReadyGate) verifyDraftCIResult(ctx context.Context, task *genericPRTask, ciDir string, result *prDraftCIHandoff) error {
 	revision, err := g.readDraftTaskAssignment(ctx, task.resumeDraftEvent)
 	if err != nil {
-		return prPaneGuard{}, err
+		return err
 	}
-	if ciResult != nil && (revision.head != ciResult.Head || revision.base != ciResult.Base) {
-		return prPaneGuard{}, fmt.Errorf("PR #%d %w; rerun with --observe to refresh CI", g.number, errDraftCIRevisionChanged)
+	if result != nil && (revision.head != result.Head || revision.base != result.Base) {
+		return fmt.Errorf("%w: PR #%d %w; rerun with --observe to refresh CI", errPRPromptDelivery, g.number, errDraftCIRevisionChanged)
 	}
-	current, err := readGenericPRReport(task.resumeReceipt)
+	data, err := readGenericPRReport(task.resumeReceipt)
 	if err != nil {
-		return prPaneGuard{}, err
+		return err
 	}
-	if !bytes.Equal(current, expected.saved) {
-		return prPaneGuard{}, fmt.Errorf("PR #%d saved Draft handoff changed before the CI follow-up; rerun with --observe to check the current task", g.number)
+	var receipt draftTaskReceipt
+	if json.Unmarshal(data, &receipt) != nil || receipt.Dir != task.dir || receipt.Pane != task.pane ||
+		receipt.DraftEvent != task.resumeDraftEvent || receipt.CIDir != ciDir {
+		return fmt.Errorf("PR #%d saved Draft handoff changed before publishing the CI result", g.number)
 	}
-	return expected.guard, nil
+	return nil
 }
 
 // The returned rollback undoes an unsent save. It reports whether a saved
@@ -394,7 +353,7 @@ func (g *draftReadyGate) readDraftTaskAssignment(ctx context.Context, draftEvent
 }
 
 var errDraftAssignmentChanged = errors.New("has a new Draft assignment")
-var errDraftCIRevisionChanged = errors.New("HEAD or base changed before sending CI results")
+var errDraftCIRevisionChanged = errors.New("HEAD or base changed before publishing CI results")
 
 func validDraftTempDir(dir, prefix string) bool {
 	root, err := filepath.Abs(os.TempDir())

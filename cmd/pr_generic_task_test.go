@@ -240,24 +240,15 @@ printf '0|0||claude\n'
 			ex := tmux.NewExecutor()
 			task := &genericPRTask{number: 33, phase: prDraft, pane: "%1", resumeReceipt: "saved"}
 			watch := &prPaneWatch{executor: ex, number: 33, out: io.Discard}
-			ciDir := t.TempDir()
-			handoff := `{"head_sha":"` + strings.Repeat("a", 40) + `","base_sha":"` + strings.Repeat("b", 40) + `","checks":["ci / test"]}`
-			if err := os.WriteFile(filepath.Join(ciDir, "handoff.json"), []byte(handoff), 0o600); err != nil {
-				t.Fatal(err)
-			}
 			options := testPRLoopOptions()
 			options.Number = 33
-			managed := &managedPRAgents{executor: ex, options: options, out: io.Discard, activePane: task.pane, panes: map[prPhase]string{prDraft: task.pane}, draftCI: &prDraftCI{dir: ciDir}}
+			managed := &managedPRAgents{executor: ex, options: options, out: io.Discard, activePane: task.pane, panes: map[prPhase]string{prDraft: task.pane}}
 			for _, probe := range []func(context.Context, time.Time) error{
 				func(ctx context.Context, now time.Time) error {
 					return task.checkDraftProgress(ctx, ex, prDraft, now)
 				},
 				func(ctx context.Context, now time.Time) error {
 					return watch.poll(ctx, prDraft, task.pane, now)
-				},
-				func(ctx context.Context, now time.Time) error {
-					_, _, err := managed.pollDraftCI(ctx, 33, nil)
-					return err
 				},
 				func(ctx context.Context, now time.Time) error {
 					_, err := waitForPRPaneIdle(ctx, ex, task.pane, options, io.Discard)

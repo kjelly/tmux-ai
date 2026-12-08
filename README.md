@@ -1191,23 +1191,21 @@ stash 時才會移除 clone。
 
 加上 `--wait-draft-ci` 可讓 runner 接手等待 Draft PR 的 CI。派送 draft 指令時，runner
 會附上交接檔路徑和格式。draft agent 完成送審前的修正、push、審查和本機驗證後，
-會將已驗證的 head SHA、base SHA 和需要等的 checks 寫進交接檔，然後回到輸入提示。
-check 名稱使用 GitHub 顯示的 `workflow / check`、單獨的 check 名稱或 status context。
-runner 會把同一 head 上重複出現的 check 名稱視為尚未完成。交接時只列預期在該 head
-上回報一次的 checks。會因編輯 PR 說明或轉 Ready 而重跑的 checks，
-依 repo 規則由 agent 在適用的階段確認最新一輪。
+會將本輪交接 ID、已驗證的 head SHA、base SHA 和需要等的 checks 寫進交接檔，
+並在同一任務等待 runner 發布結果檔。check 名稱使用 GitHub 顯示的 `workflow / check`、
+單獨的 check 名稱或 status context。runner 會把同一 head 上重複出現的 check 名稱
+視為尚未完成。交接時只列預期在該 head 上回報一次的 checks。會因編輯 PR 說明或
+轉 Ready 而重跑的 checks，依 repo 規則由 agent 在適用的階段確認最新一輪。
 若沒有可交接的 checks，agent 自行等待並核對必要的 CI，跳過交接檔。
-已完成的 `SUCCESS`、`SKIPPED` 與 `NEUTRAL` check 都會喚回 agent 重核 Ready 條件。
+已完成的 `SUCCESS`、`SKIPPED` 與 `NEUTRAL` check 都視為通過。
 
-CI 通過後，runner 會喚回 draft agent 重核專案的送審條件並提交候選版本。
-CI 失敗或 head/base 變動時，runner 會把原因交回 draft agent。缺少或尚未完成的
-checks 會繼續等待，受 `--phase-timeout` 限制。每次喚回都計入 `--max-actions`。
-等待已交接的 CI 時，若 `gh pr view` 執行失敗，runner 會保留交接並在階段時限內
-重試。GitHub 再次確認 PR 仍為 Draft 後，才會繼續查 CI 和派工。
+CI 通過後，draft agent 讀取結果檔並重核專案的送審條件。CI 失敗或 head/base 變動時，
+agent 可讀取原因並決定後續處理。缺少或尚未完成的 checks 會繼續等待，受
+`--phase-timeout` 限制。等待已交接的 CI 時，若 `gh pr view` 執行失敗，runner 會
+保留交接並在階段時限內重試。GitHub 再次確認 PR 仍為 Draft 後，才會繼續查 CI。
 需要轉 Ready 才會開始的 checks 須依專案規則處理。`--wait-draft-ci` 適用於
-`--draft-agent` / `--ready-agent` 啟動模式。runner 只在 agent 本身就是 pane 程序時
-代為喚回，以便 tmux 在送出 Enter 的同一步驟核對 agent。單一可執行檔的啟動指令會以
-`exec` 啟動；由啟動 shell 持有 pane 的複合指令，改由 draft agent 自行等待 CI。
+`--draft-agent` / `--ready-agent` 啟動模式。若 `--observe` 遇到舊版 CI 交接檔，
+請重新派送 Draft 任務以使用結果檔。
 
 若要沿用已啟動的 agent，改用 `--draft-pane` 和 `--ready-pane`：
 
