@@ -16,12 +16,14 @@ import (
 // prDraftCause describes why an open PR is currently a Draft. Only the latest
 // Draft or Ready transition matters: an older conversion was already undone.
 type prDraftCause struct {
-	Converted     bool
-	Actor         string
-	Bot           bool
-	At            string
-	Head          string
-	FailingChecks []string
+	Converted        bool
+	Actor            string
+	Bot              bool
+	At               string
+	Head             string
+	FailingChecks    []string
+	apiHost, apiRepo string
+	failedRollup     []prCheckRollup
 }
 
 const prDraftCauseQuery = `query($owner: String!, $name: String!, $number: Int!) {
@@ -90,9 +92,11 @@ func parsePRDraftView(data []byte, number int) (host, owner, name string, cause 
 		return "", "", "", cause, fmt.Errorf("invalid URL %q for PR #%d", view.URL, number)
 	}
 	cause.Head = view.Head
+	cause.apiHost, cause.apiRepo = parsed.Host, parts[0]+"/"+parts[1]
 	for _, check := range view.Checks {
 		if check.failed() {
 			cause.FailingChecks = append(cause.FailingChecks, check.label())
+			cause.failedRollup = append(cause.failedRollup, check)
 		}
 	}
 	return parsed.Host, parts[0], parts[1], cause, nil
@@ -179,6 +183,9 @@ type prDraftHandBack struct {
 
 	lastEvent string
 	count     int
+	advisor   *loopSystemOne
+	ciAdvice  loopCIAdvice
+	ciHistory []loopCIFailure
 }
 
 // beforeDraft returns true if the runner should poll again before dispatching.
@@ -206,11 +213,20 @@ func (h *prDraftHandBack) beforeDraft(ctx context.Context) (bool, error) {
 		fmt.Fprintf(h.out, "PR #%d: could not determine who converted it to Draft; handing it back without waiting: %v\n", h.number, err)
 		return false, nil
 	}
+	if !cause.Converted || !cause.Bot || h.ciAdvice.head != cause.Head {
+		h.clearCIAdvice()
+	}
 	if !cause.Converted || !cause.Bot {
 		return false, nil
 	}
-	if event := cause.At + " " + cause.Actor; event != h.lastEvent {
+	event := cause.At + " " + cause.Actor
+	if event != h.lastEvent {
+		h.clearCIAdvice()
 		h.lastEvent = event
+		if h.advisor != nil && len(cause.FailingChecks) > 0 && prHeadSHA.MatchString(cause.Head) {
+			h.ciAdvice = h.advisor.startCI(ctx, cause, h.ciHistory)
+			h.ciHistory = recordLoopCIFailure(h.ciHistory, cause)
+		}
 		h.count++
 		fmt.Fprintf(h.out, "PR #%d: %s converted it to Draft at %s (automatic Draft %d/%d). %s\n",
 			h.number, cause.Actor, cause.At, h.count, h.limit, describePRFailingChecks(cause))
@@ -218,10 +234,27 @@ func (h *prDraftHandBack) beforeDraft(ctx context.Context) (bool, error) {
 			return false, fmt.Errorf("PR #%d was converted to Draft by %s %d times, over --max-auto-drafts=%d; inspect CI before restarting", h.number, cause.Actor, h.count, h.limit)
 		}
 	}
+	h.pollCIAdvice()
 	if h.waitIdle == nil {
 		return false, nil
 	}
 	return h.waitIdle(ctx)
+}
+
+func (h *prDraftHandBack) pollCIAdvice() {
+	select {
+	case advice := <-h.ciAdvice.result:
+		h.advisor.print(fmt.Sprintf("PR #%d CI at HEAD %s:", h.number, h.ciAdvice.head), advice)
+		h.clearCIAdvice()
+	default:
+	}
+}
+
+func (h *prDraftHandBack) clearCIAdvice() {
+	if h.ciAdvice.cancel != nil {
+		h.ciAdvice.cancel()
+		h.ciAdvice = loopCIAdvice{}
+	}
 }
 
 func describePRFailingChecks(cause prDraftCause) string {
