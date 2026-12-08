@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -250,7 +251,7 @@ printf '0|0||claude\n'
 			managed := &managedPRAgents{executor: ex, options: options, out: io.Discard, activePane: task.pane, panes: map[prPhase]string{prDraft: task.pane}, draftCI: &prDraftCI{dir: ciDir}}
 			for _, probe := range []func(context.Context, time.Time) error{
 				func(ctx context.Context, now time.Time) error {
-					return task.checkDraftProgress(ctx, ex, prDraft, now)
+					return task.checkDraftProgress(ctx, ex, prDraft, now, nil, options, io.Discard)
 				},
 				func(ctx context.Context, now time.Time) error {
 					return watch.poll(ctx, prDraft, task.pane, now)
@@ -348,10 +349,23 @@ func TestPRTaskReceiptTimeoutKeepsPaneStatusFromInterruptedProbe(t *testing.T) {
 	}
 }
 
+type draftReminderTestExecutor struct {
+	*tmux.FakeExecutor
+	afterPaste func()
+}
+
+func (e draftReminderTestExecutor) SendTextContext(ctx context.Context, pane, text string) error {
+	if err := e.FakeExecutor.SendTextContext(ctx, pane, text); err != nil {
+		return err
+	}
+	e.afterPaste()
+	return nil
+}
+
 func TestPRLoopChecksDraftAgentThatReturnsToItsPrompt(t *testing.T) {
 	dir := t.TempDir()
 	const gh = `#!/bin/sh
-printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMergeQueue":false,"headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}' "$TMUXAI_TEST_DRAFT_IDLE_STATE"
+printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMergeQueue":false,"headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"draftTransitions":{"nodes":[{"id":"%s"}]}}}}' "$TMUXAI_TEST_DRAFT_IDLE_STATE" "$TMUXAI_TEST_DRAFT_IDLE_EVENT"
 `
 	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(gh), 0o700); err != nil {
 		t.Fatal(err)
@@ -363,28 +377,75 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 	const working = "── ⠋ Working ────────\n\n" + border + footer
 
 	for _, tc := range []struct {
-		name, liveDraft string
-		screens         []string
-		wantError       bool
+		name, liveDraft  string
+		screens          []string
+		wantError        string
+		wantNudges       int
+		changeAfterPaste string
 	}{
-		{"abandoned Draft", "true", []string{working, idle, idle}, true},
-		{"working resets the idle timer", "true", []string{idle, working, idle}, false},
-		{"agy composer stays visible while working", "true", []string{agyRunningFixture, agyWaitingForSubagentFixture, agyWaitingForTimerFixture}, false},
-		{"Ready appears before the stop", "false", []string{idle, idle}, false},
+		{"abandoned Draft after reminders", "true", []string{working, idle, idle, idle, idle, idle, idle}, "after 2 reminders", 2, ""},
+		{"reminded agent resumes", "true", []string{working, idle, idle, working}, "", 1, ""},
+		{"working resets the idle timer", "true", []string{idle, working, idle}, "", 0, ""},
+		{"agy composer stays visible while working", "true", []string{agyRunningFixture, agyWaitingForSubagentFixture, agyWaitingForTimerFixture}, "", 0, ""},
+		{"Ready appears before the reminder", "false", []string{idle, idle}, "", 0, ""},
+		{"assignment changes after paste", "true", []string{idle, idle}, "new Draft assignment", 0, "assignment"},
+		{"pane changes after paste", "true", []string{idle, idle}, "Draft pane %7 changed", 0, "pane"},
+		{"pane changes after GitHub verification", "true", []string{idle, idle}, "changed after verification", 0, "submit"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("TMUXAI_TEST_DRAFT_IDLE_STATE", tc.liveDraft)
+			t.Setenv("TMUXAI_TEST_DRAFT_IDLE_EVENT", "original")
 			options := testPRLoopOptions()
 			options.GenericPrompts = true
 			options.StablePolls = 1
 			options.PollInterval = 10 * time.Second
+			options.SubmitDelay = 0
 			now := time.Unix(0, 0)
-			task := &genericPRTask{number: options.Number, phase: prDraft, pane: "%7", url: "https://github.com/owner/repo/pull/333"}
-			ex := tmux.NewFakeExecutor()
+			task := &genericPRTask{dir: t.TempDir(), number: options.Number, phase: prDraft, pane: "%7", url: "https://github.com/owner/repo/pull/333"}
+			gate := &draftReadyGate{dir: t.TempDir(), number: task.number, url: task.url}
+			const identity = "/tmp/test-tmux\n$1\n12345"
+			task.resumeDraftEvent = "original"
+			task.resumeReceipt = filepath.Join(gate.dir, "active-draft.json")
+			receipt, err := json.Marshal(draftTaskReceipt{Dir: task.dir, Pane: task.pane, Identity: identity, DraftEvent: task.resumeDraftEvent})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(task.resumeReceipt, receipt, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ex := draftReminderTestExecutor{FakeExecutor: tmux.NewFakeExecutor()}
+			const identityQuery = "display-message -p -t %7 #{socket_path}\n#{session_id}\n#{pane_pid}"
+			ex.ExecResult[identityQuery] = identity
 			ex.ExecResult["display-message -p -t %7 "+paneStateFormat] = "0|0||pi"
+			ex.afterPaste = func() {
+				switch tc.changeAfterPaste {
+				case "assignment":
+					t.Setenv("TMUXAI_TEST_DRAFT_IDLE_EVENT", "changed")
+				case "pane":
+					ex.ExecResult[identityQuery] = "/tmp/test-tmux\n$1\n12346"
+				}
+			}
+			guarded, enters := 0, 0
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				if args[0] == "send-keys" {
+					t.Error("reminder sent Enter without the tmux pane guard")
+				}
+				if args[0] != "if-shell" {
+					return "", false, nil
+				}
+				guarded++
+				if !strings.Contains(args[4], "#{pane_pid},12345") || args[5] != "send-keys -t %7 Enter" {
+					t.Errorf("unexpected guarded submission: %v", args)
+				}
+				if tc.changeAfterPaste == "submit" {
+					return "tmux-ai: pane changed before submit", true, nil
+				}
+				enters++
+				return "", true, nil
+			}
 			polls, sends := 0, 0
 			var out bytes.Buffer
-			err := runPRLoop(context.Background(), options,
+			err = runPRLoop(context.Background(), options,
 				func(context.Context, string, int) (prPhase, error) {
 					if polls == len(tc.screens) {
 						return prMerged, nil
@@ -395,19 +456,54 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 				func(ctx context.Context, phase prPhase) (string, error) {
 					ex.Captures["%7"] = tc.screens[polls]
 					polls++
-					return "", task.checkDraftProgress(ctx, ex, phase, now)
+					return "", task.checkDraftProgress(ctx, ex, phase, now, gate, options, &out)
 				}, nil, nil,
 				func(_ context.Context, delay time.Duration) error { now = now.Add(delay); return nil },
 				func() time.Time { return now }, &out)
-			if tc.wantError {
-				if err == nil || !strings.Contains(err.Error(), "pane %7 returned to its input prompt without a handoff or blocker report") {
-					t.Fatalf("expected a Draft completion error, got %v", err)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("expected %q, got %v", tc.wantError, err)
 				}
 			} else if err != nil || !strings.Contains(out.String(), "merged; stopped") {
 				t.Fatalf("expected continued polling, got %v, output = %q", err, out.String())
 			}
-			if sends != 1 || polls != len(tc.screens) {
-				t.Fatalf("sends = %d, pane polls = %d", sends, polls)
+			if sends != 1 || polls != len(tc.screens) || enters != tc.wantNudges || task.draftNudges != tc.wantNudges {
+				t.Fatalf("sends = %d, polls = %d, Enter keys = %d, reminders = %d", sends, polls, enters, task.draftNudges)
+			}
+			wantGuarded := tc.wantNudges
+			if tc.changeAfterPaste == "submit" {
+				wantGuarded++
+			}
+			if guarded != wantGuarded {
+				t.Fatalf("guarded submissions = %d, want %d", guarded, wantGuarded)
+			}
+		})
+	}
+}
+
+func TestGenericPRTaskKeepsDirectoryForLiveAgentAfterError(t *testing.T) {
+	for _, tc := range []struct {
+		name, state string
+		runErr      error
+		want        bool
+	}{
+		{"live agent", "0|0||agy", errors.New("boom"), true},
+		{"live agent in copy mode", "1|0|copy-mode|agy", errors.New("boom"), true},
+		{"unknown pane state", "", errors.New("boom"), true},
+		{"dead pane", "0|1||agy", errors.New("boom"), false},
+		{"agent exited to a shell", "0|0||zsh", errors.New("boom"), false},
+		{"successful run", "0|0||agy", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &genericPRTask{dir: t.TempDir(), number: 91, pane: "%7"}
+			ex := tmux.NewFakeExecutor()
+			ex.ExecResult["display-message -p -t %7 "+paneStateFormat] = tc.state
+			var out bytes.Buffer
+			if got := task.keepForLiveAgent(context.Background(), ex, tc.runErr, &out); got != tc.want {
+				t.Fatalf("keep task directory = %v, want %v; output = %q", got, tc.want, out.String())
+			}
+			if tc.want != strings.Contains(out.String(), "kept task directory") {
+				t.Fatalf("unexpected retention notice: %q", out.String())
 			}
 		})
 	}

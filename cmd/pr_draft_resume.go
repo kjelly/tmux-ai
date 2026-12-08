@@ -43,14 +43,14 @@ func draftPaneIdentity(ctx context.Context, ex tmux.Executor, pane string) (stri
 	return ex.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{socket_path}\n#{session_id}\n#{pane_pid}")
 }
 
-func (g *draftReadyGate) verifyDraftCIDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane string, timeout time.Duration) (int, error) {
+func (g *draftReadyGate) verifyDraftTaskDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane, action string, timeout time.Duration) (int, error) {
 	data, err := readGenericPRReport(task.resumeReceipt)
 	if err != nil {
 		return 0, err
 	}
 	var receipt draftTaskReceipt
 	if json.Unmarshal(data, &receipt) != nil || receipt.Dir != task.dir || receipt.Pane != pane || receipt.DraftEvent != task.resumeDraftEvent {
-		return 0, fmt.Errorf("PR #%d saved Draft handoff changed before the CI follow-up; rerun with --observe to check the current task", g.number)
+		return 0, fmt.Errorf("PR #%d saved Draft handoff changed before the %s; rerun with --observe to check the current task", g.number, action)
 	}
 	identity := strings.Split(strings.TrimRight(receipt.Identity, "\n"), "\n")
 	pid, err := strconv.Atoi(identity[len(identity)-1])
@@ -75,7 +75,7 @@ func (g *draftReadyGate) verifyDraftCIDelivery(ctx context.Context, ex tmux.Exec
 		return 0, err
 	}
 	if !bytes.Equal(current, data) {
-		return 0, fmt.Errorf("PR #%d saved Draft handoff changed before the CI follow-up; rerun with --observe to check the current task", g.number)
+		return 0, fmt.Errorf("PR #%d saved Draft handoff changed before the %s; rerun with --observe to check the current task", g.number, action)
 	}
 	return pid, nil
 }

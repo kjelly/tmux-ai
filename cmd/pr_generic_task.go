@@ -29,6 +29,7 @@ type genericPRTask struct {
 	staleClose       *genericCloseRecommendation
 	closeWarning     string
 	draftIdle        prPaneIdle
+	draftNudges      int
 	recordFinding    func(genericPRBlocker) error
 	readyAccepted    bool
 	readyDraftEvent  string
@@ -112,9 +113,13 @@ func (t *genericPRTask) draftApprovalSuperseded(draftEvent string) bool {
 	return t != nil && t.phase == prDraft && t.readyAccepted && t.readyDraftEvent != draftEvent
 }
 
+const maxDraftIdleNudges = 2
+
 // Call after checking reports and CI handoffs, and only after task delivery.
 // Allow time for the terminal to settle and for a final GitHub update to appear.
-func (t *genericPRTask) checkDraftProgress(ctx context.Context, ex tmux.Executor, phase prPhase, now time.Time) error {
+func (t *genericPRTask) checkDraftProgress(ctx context.Context, ex tmux.Executor, phase prPhase, now time.Time,
+	gate *draftReadyGate, options prLoopOptions, out io.Writer,
+) error {
 	if t == nil || phase != prDraft || t.phase != prDraft || t.pane == "" {
 		return nil
 	}
@@ -136,7 +141,47 @@ func (t *genericPRTask) checkDraftProgress(ctx context.Context, ex tmux.Executor
 		t.draftIdle = prPaneIdle{}
 		return nil
 	}
-	return fmt.Errorf("PR #%d Draft agent in pane %s returned to its input prompt without a handoff or blocker report; PR is still Draft", t.number, t.pane)
+	if t.draftNudges >= maxDraftIdleNudges {
+		return fmt.Errorf("PR #%d Draft agent in pane %s returned to its input prompt without a handoff or blocker report after %d reminders; PR is still Draft", t.number, t.pane, maxDraftIdleNudges)
+	}
+	if gate == nil || t.resumeReceipt == "" {
+		return fmt.Errorf("PR #%d Draft agent in pane %s returned to its input prompt without a saved task or a report", t.number, t.pane)
+	}
+	verify := func() (int, error) {
+		return gate.verifyDraftTaskDelivery(ctx, ex, t, t.pane, "idle reminder", options.receiptTimeout())
+	}
+	if _, err := verify(); err != nil {
+		return err
+	}
+	// The agent may have resumed work while GitHub was being queried.
+	latest, err := ex.CaptureScreenCleanContext(ctx, t.pane)
+	if err != nil || latest != screen {
+		t.draftIdle = prPaneIdle{}
+		return ctx.Err()
+	}
+	prompt := fmt.Sprintf("tmux-ai: continue the PR #%d task in %s. Wait in the foreground for any tests or commands you started instead of ending your turn to wait for background work. Return to the input prompt after writing one of the reports required by the task.", t.number, strconv.Quote(filepath.Join(t.dir, "prompt.txt")))
+	if err := submitNativePRCommand(ctx, ex, t.pane, prompt, options.SubmitDelay, nil, verify); err != nil {
+		return fmt.Errorf("%w: remind PR #%d Draft agent in pane %s: %w", errPRPromptDelivery, t.number, t.pane, err)
+	}
+	t.draftNudges++
+	t.draftIdle = prPaneIdle{}
+	fmt.Fprintf(out, "PR #%d: Draft agent in pane %s returned to its input prompt without a report; reminded it to continue (%d/%d).\n", t.number, t.pane, t.draftNudges, maxDraftIdleNudges)
+	return nil
+}
+
+// Preserve task files until tmux can confirm the pane no longer has an agent.
+func (t *genericPRTask) keepForLiveAgent(ctx context.Context, ex tmux.Executor, runErr error, out io.Writer) bool {
+	if t == nil || runErr == nil || t.pane == "" {
+		return false
+	}
+	probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskReceiptProbeInterval)
+	defer cancel()
+	state := readPaneStateContext(probe, ex, t.pane)
+	if state.Known && (state.Dead || isShellCommand(state.Command)) {
+		return false
+	}
+	fmt.Fprintf(out, "PR #%d: kept task directory %q because pane %s may still be using it; remove it after the agent stops.\n", t.number, t.dir, t.pane)
+	return true
 }
 
 const (
