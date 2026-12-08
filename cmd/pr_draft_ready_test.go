@@ -721,6 +721,43 @@ esac
 			}
 			t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "")
 		}
+		t.Run("assignment changed after the final pane check is refused at Ready", func(t *testing.T) {
+			// The last pane check passes after GitHub confirmed the assignment, so
+			// both held together. A later change is caught before Ready.
+			receiptPath := filepath.Join(task.dir, "received")
+			t.Cleanup(func() {
+				if err := os.Remove(receiptPath); err != nil {
+					t.Error(err)
+				}
+			})
+			paneChecks := 0
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				switch strings.Join(args, " ") {
+				case "display-message -p -t %33 " + paneStateFormat:
+					if err := os.Mkdir(receiptPath, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				case identityCommand:
+					if paneChecks++; paneChecks == 3 {
+						t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "different-draft-assignment")
+					}
+				}
+				return "", false, nil
+			}
+			defer func() { ex.ExecHook = nil }()
+			observed := &managedPRAgents{options: agents.options}
+			resumed, err := gate.resumeDraftTask(ctx, ex, task.pane, observed, pendingOptions, io.Discard)
+			if err != nil || paneChecks != 3 {
+				t.Fatalf("resume did not finish its final pane check: checks=%d, err=%v", paneChecks, err)
+			}
+			review := func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+				t.Fatal("a report from an earlier assignment reached independent review")
+				return draftReadyReview{}, nil
+			}
+			if accepted, err := gate.accept(ctx, resumed, review, io.Discard); accepted || err == nil || !strings.Contains(err.Error(), "earlier assignment") {
+				t.Fatalf("Ready accepted a report from an earlier assignment: accepted=%v, err=%v", accepted, err)
+			}
+		})
 		polls := 0
 		ex.ExecHook = func(args []string) (string, bool, error) {
 			if strings.Join(args, " ") == "display-message -p -t %33 "+paneStateFormat {

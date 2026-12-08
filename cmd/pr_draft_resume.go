@@ -187,7 +187,10 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 		}
 	}
 	// GitHub verification can outlast the original pane. Check its identity
-	// again before adopting the saved task and CI state.
+	// again before adopting the saved task and CI state. A pane identity cannot
+	// return once changed, so passing here means the pane and the Draft
+	// assignment matched together when GitHub answered. An assignment that
+	// changes after that is refused by accept through resumeDraftEvent.
 	if err := g.verifyDraftPane(ctx, ex, receipt, options.receiptTimeout(), false); err != nil {
 		return nil, err
 	}
