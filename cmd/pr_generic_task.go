@@ -163,11 +163,15 @@ func (t *genericPRTask) checkDraftProgress(ctx context.Context, ex tmux.Executor
 	if _, err := verify(); err != nil {
 		return err
 	}
-	// The agent may have resumed work while GitHub was being queried.
-	latest, err := ex.CaptureScreenCleanContext(ctx, t.pane)
-	if err != nil || latest != screen {
+	// The agent may have resumed work while GitHub was being queried. Styles
+	// show whether the composer holds a placeholder or text someone typed.
+	styled, err := ex.ExecContext(ctx, "capture-pane", "-p", "-e", "-J", "-t", t.pane)
+	if err != nil || plainPRCapture(styled) != plainPRCapture(screen) {
 		t.draftIdle = prPaneIdle{}
 		return ctx.Err()
+	}
+	if !prStyledComposerEmpty(styled) {
+		return fmt.Errorf("PR #%d Draft agent in pane %s returned to its input prompt with unsent text in its composer; no reminder was sent; PR is still Draft", t.number, t.pane)
 	}
 	prompt := fmt.Sprintf("tmux-ai: continue the PR #%d task in %s. Wait in the foreground for any tests or commands you started instead of ending your turn to wait for background work. Return to the input prompt after writing one of the reports required by the task.", t.number, strconv.Quote(filepath.Join(t.dir, "prompt.txt")))
 	if err := submitNativePRCommand(ctx, ex, t.pane, prompt, options.SubmitDelay, nil, verify); err != nil {

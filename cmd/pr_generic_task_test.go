@@ -378,6 +378,16 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 	const footer = "\n~/repo (draft)\n0.0%/272k (auto)"
 	const idle = border + "\n\n" + border + footer
 	const working = "── ⠋ Working ────────\n\n" + border + footer
+	// Styled captures from Claude and Codex: placeholders are faint, typed text is not.
+	const claudeRule = "\x1b[38;5;244m────────────────────────────────"
+	const claudeFooter = "\x1b[0m" + claudeRule + "\n\x1b[39m  Opus | effort:high\n  ⏵⏵ auto mode on"
+	const claudePlaceholder = claudeRule + "\n\x1b[39m❯ \x1b[2mTry \"create a util logging.py that…\"\n" + claudeFooter
+	const claudeCursorPlaceholder = claudeRule + "\n\x1b[39m❯\u00a0\x1b[7mT\x1b[27;2mry \"fix typecheck errors\"\n" + claudeFooter
+	const claudeTyped = claudeRule + "\n\x1b[39m❯ fix the bug\n" + claudeFooter
+	const codexRule = "\x1b[38;2;128;128;128m────────────────────────────────"
+	const codexFooter = "\n" + codexRule + "\n\x1b[39m  \x1b[38;5;3mGPT medium\x1b[39m · Context 0% used\n  \x1b[1m?\x1b[0m for shortcuts"
+	const codexPlaceholder = codexRule + "\n\x1b[1m\x1b[39m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m      " + codexFooter
+	const codexTyped = codexRule + "\n\x1b[1m\x1b[39m›\x1b[0m fix the bug      " + codexFooter
 
 	for _, tc := range []struct {
 		name, liveDraft  string
@@ -394,6 +404,11 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 		{"assignment changes after paste", "true", []string{idle, idle}, "new Draft assignment", 0, "assignment"},
 		{"pane changes after paste", "true", []string{idle, idle}, "Draft pane %7 changed", 0, "pane"},
 		{"pane changes after GitHub verification", "true", []string{idle, idle}, "changed after verification", 0, "submit"},
+		{"Claude placeholder", "true", []string{claudePlaceholder, claudePlaceholder}, "", 1, ""},
+		{"Claude cursor on placeholder", "true", []string{claudeCursorPlaceholder, claudeCursorPlaceholder}, "", 1, ""},
+		{"Codex placeholder", "true", []string{codexPlaceholder, codexPlaceholder}, "", 1, ""},
+		{"Claude composer holds typed text", "true", []string{claudeTyped, claudeTyped}, "unsent text in its composer", 0, ""},
+		{"Codex composer holds typed text", "true", []string{codexTyped, codexTyped}, "unsent text in its composer", 0, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("TMUXAI_TEST_DRAFT_IDLE_STATE", tc.liveDraft)
@@ -420,7 +435,9 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 			const identityQuery = "display-message -p -t %7 #{socket_path}\n#{session_id}\n#{pane_pid}"
 			ex.ExecResult[identityQuery] = identity
 			ex.ExecResult["display-message -p -t %7 "+paneStateFormat] = "0|0||pi"
+			pastes := 0
 			ex.afterPaste = func() {
+				pastes++
 				switch tc.changeAfterPaste {
 				case "assignment":
 					t.Setenv("TMUXAI_TEST_DRAFT_IDLE_EVENT", "changed")
@@ -429,7 +446,11 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 				}
 			}
 			guarded, enters := 0, 0
+			styled := ""
 			ex.ExecHook = func(args []string) (string, bool, error) {
+				if strings.Join(args, " ") == "capture-pane -p -e -J -t %7" {
+					return styled, true, nil
+				}
 				if args[0] == "send-keys" {
 					t.Error("reminder sent Enter without the tmux pane guard")
 				}
@@ -458,7 +479,8 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 				},
 				func(context.Context, prPhase, string) error { sends++; return nil }, nil,
 				func(ctx context.Context, phase prPhase) (string, error) {
-					ex.Captures["%7"] = tc.screens[polls]
+					styled = tc.screens[polls]
+					ex.Captures["%7"] = plainPRCapture(styled)
 					polls++
 					return "", task.checkDraftProgress(ctx, ex, phase, now, gate, options, &out)
 				}, nil, nil,
@@ -474,12 +496,15 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 			if sends != 1 || polls != len(tc.screens) || enters != tc.wantNudges || task.draftNudges != tc.wantNudges {
 				t.Fatalf("sends = %d, polls = %d, Enter keys = %d, reminders = %d", sends, polls, enters, task.draftNudges)
 			}
-			wantGuarded := tc.wantNudges
+			wantGuarded, wantPastes := tc.wantNudges, tc.wantNudges
 			if tc.changeAfterPaste == "submit" {
 				wantGuarded++
 			}
-			if guarded != wantGuarded {
-				t.Fatalf("guarded submissions = %d, want %d", guarded, wantGuarded)
+			if tc.changeAfterPaste != "" {
+				wantPastes++
+			}
+			if guarded != wantGuarded || pastes != wantPastes {
+				t.Fatalf("guarded submissions = %d, want %d; pastes = %d, want %d", guarded, wantGuarded, pastes, wantPastes)
 			}
 		})
 	}

@@ -1153,8 +1153,9 @@ Draft agent 會繼續修正可在該 PR 內處理的問題。Draft 或 Ready age
 阻礙時會回報原因。runner 向 GitHub 核對 PR 階段及 head 後會顯示原因，停止整批並保留
 pane。若 Draft agent 回到輸入提示後持續閒置，且 PR 仍是 Draft、沒有交接或有效的阻礙
 回報，runner 會先核對 Draft 指派及 agent 是否直接擁有原 pane，再送出提醒，請 agent 繼續任務並在前景等待
-自己啟動的背景工作。同一次 runner 執行中，同一個 Draft 任務最多提醒兩次，之後仍閒置才
-停止。若 runner 出錯且無法確認 agent 已停止，會保留任務及 CI 交接目錄並印出路徑。
+自己啟動的背景工作。只有輸入區沒有尚未送出的文字時才會提醒；Claude 與 Codex 以淡色顯示的
+placeholder 或建議不算，若輸入區已有文字，runner 不貼上也不按 Enter，直接停止並指出 pane。
+同一次 runner 執行中，同一個 Draft 任務最多提醒兩次，之後仍閒置才停止。若 runner 出錯且無法確認 agent 已停止，會保留任務及 CI 交接目錄並印出路徑。
 
 若問題可由 Draft 階段修正，Ready agent 會改寫 repair 交接檔，記錄審查的 head SHA 和原因，
 再把 PR 轉回 Draft。GitHub 可能稍後才顯示 Draft，runner 會在最多五分鐘內持續確認同一支 PR
