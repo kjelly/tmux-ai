@@ -167,6 +167,9 @@ func (g *draftReadyGate) readRevision(ctx context.Context) (genericPRRevision, e
 	if (revision.phase == prReady || revision.phase == prQueued || revision.phase == prMerged) && !revision.queueHistoryKnown {
 		return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d state response is missing its queue history", g.number)}
 	}
+	if revision.nativeQueued && revision.queueEntry == "" {
+		return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d state response is missing its live native queue entry ID", g.number)}
+	}
 	return revision, nil
 }
 
@@ -348,10 +351,11 @@ func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhas
 
 type queueConfirmation struct {
 	draftReadyCandidate
-	Event      string `json:"queue_event,omitempty"`
-	Entry      string `json:"queue_entry,omitempty"`
-	Transition string `json:"queue_transition,omitempty"`
-	DraftEvent string `json:"draft_event,omitempty"`
+	Event           string `json:"queue_event,omitempty"`
+	Entry           string `json:"queue_entry,omitempty"`
+	Transition      string `json:"queue_transition,omitempty"`
+	DraftEvent      string `json:"draft_event,omitempty"`
+	PriorEntryEvent string `json:"prior_entry_event,omitempty"`
 }
 
 func (c queueConfirmation) matchesUncertainNativeRemoval(revision genericPRRevision) bool {
@@ -400,6 +404,15 @@ func (g *draftReadyGate) verifyAcceptedQueueRevision(revision genericPRRevision,
 	}
 	var confirmed queueConfirmation
 	confirmationMatches := data != nil && json.Unmarshal(data, &confirmed) == nil && confirmed.draftReadyCandidate == approval
+	if confirmationMatches && revision.nativeQueued && confirmed.Entry != "" {
+		expected.PriorEntryEvent = confirmed.PriorEntryEvent
+		if confirmed.Entry != expected.Entry && confirmed.Event != "" && confirmed.Event == expected.Event {
+			expected.PriorEntryEvent = confirmed.Event
+		}
+		if expected.Event == expected.PriorEntryEvent {
+			expected.Event = ""
+		}
+	}
 	verified := confirmationMatches && expected.Event != "" && confirmed.Event == expected.Event &&
 		confirmed.DraftEvent == expected.DraftEvent && confirmed.Transition == expected.Transition &&
 		(revision.phase == prMerged || revision.nativeQueueCompleting || confirmed.Entry == expected.Entry)

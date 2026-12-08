@@ -161,7 +161,7 @@ esac
 		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "")
 		t.Setenv("TMUXAI_GATE_DRAFT_EVENT_AFTER_READY", "")
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
-		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "default-native-entry")
 		t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "false")
 		t.Setenv("TMUXAI_GATE_MISSING_TIMELINE", "false")
 		t.Setenv("TMUXAI_GATE_MISSING_DRAFT_HISTORY", "false")
@@ -1086,20 +1086,51 @@ esac
 	})
 	t.Run("an anonymous queue observation cannot authorize a later entry", func(t *testing.T) {
 		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-entry")
 		t.Setenv("TMUXAI_GATE_QUEUED", "true")
 		if _, err := gate.poll(ctx, true); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("TMUXAI_GATE_BASE", advanced)
-		if _, err := gate.poll(ctx, true); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
+		var queryErr *prQueryError
+		if phase, err := gate.poll(ctx, true); phase == prQueued || !errors.As(err, &queryErr) {
 			t.Fatalf("unidentified re-entry at an advanced base: %v", err)
 		}
 		t.Setenv("TMUXAI_GATE_QUEUED", "false")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
 		if phase, err := gate.poll(ctx, true); err != nil || phase != prReady {
 			t.Fatalf("poll outside the queue: %s, %v", phase, err)
 		}
-		if _, err := os.Stat(filepath.Join(gate.dir, queueConfirmedFile)); !os.IsNotExist(err) {
-			t.Fatalf("anonymous queue confirmation kept outside the queue: %v", err)
+	})
+	t.Run("a re-entry can be witnessed before its new event replaces stale history", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "old-entry")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "old-event")
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("first entry: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "new-entry")
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("new entry at the reviewed base: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("same new entry while old event remains visible: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("new entry reused the old terminal event: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "new-event")
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("same live entry with its own event after base advance: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if phase, err := gate.poll(ctx, false); phase != prMerged || err != nil {
+			t.Fatalf("new entry with its own terminal event: %s, %v", phase, err)
 		}
 	})
 	t.Run("a direct merge of the approved head does not require a queue confirmation", func(t *testing.T) {
