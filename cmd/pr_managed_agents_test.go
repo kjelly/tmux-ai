@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -647,16 +648,37 @@ while True:
 		if mode, err := ex.Exec("display-message", "-p", "-t", pane, "#{pane_in_mode}"); err != nil || strings.TrimSpace(mode) != "1" {
 			t.Fatalf("waiting for the receipt changed copy mode: %q, %v", mode, err)
 		}
-		if _, err := ex.Exec("send-keys", "-t", pane, "-X", "cancel"); err != nil {
+		if err := os.WriteFile(state+".arm-release", nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(state+".arm-release", nil, 0o600); err != nil {
+		gate, err := newDraftReadyGate("https://github.com/owner/repo/pull/333", 333)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := readGenericPRReport(filepath.Join(gate.dir, "active-draft.json"))
+		var saved draftTaskReceipt
+		if err != nil || json.Unmarshal(data, &saved) != nil {
+			t.Fatalf("read saved Draft handoff: %v", err)
+		}
+		if _, err := gate.readRevision(ctx); err != nil {
+			t.Fatal(err)
+		}
+		receiptOptions := testPRLoopOptions()
+		receiptOptions.TaskReceiptTimeout = 5 * time.Second
+		if err := waitForTaskReceipt(ctx, ex, pane, saved.Dir, "generic PR", receiptOptions, saved.Submitted, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		observed := &managedPRAgents{options: prLoopOptions{IsolatedCheckout: true}}
+		if task, err := gate.resumeDraftTask(ctx, ex, pane, observed, receiptOptions, io.Discard); err != nil || task.dir != saved.Dir || observed.draftCI == nil {
+			t.Fatalf("could not adopt the received Draft task and CI in copy mode: %v", err)
+		}
+		if _, err := ex.Exec("send-keys", "-t", pane, "-X", "cancel"); err != nil {
 			t.Fatal(err)
 		}
 		if err := run(append(args, "--observe")); err != nil {
 			t.Fatalf("--observe did not resume the original Draft task: %v\n%s", err, &out)
 		}
-		data, err := os.ReadFile(logPath)
+		data, err = os.ReadFile(logPath)
 		want := []string{"draft:start:pr-333", "draft:/repair 333 turn 1", "draft:/repair 333 turn 2",
 			"draft:/repair 333 turn 3", "draft:/repair 333 turn 4", "ready:start:pr-333", "ready:$review 333"}
 		if got := strings.Split(strings.TrimSpace(string(data)), "\n"); err != nil || !reflect.DeepEqual(got, want) {

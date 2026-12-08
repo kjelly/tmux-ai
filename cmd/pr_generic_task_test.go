@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -116,6 +117,30 @@ func TestPRTaskReceiptWrittenDuringAgentExitProbe(t *testing.T) {
 	}
 	if err := waitForTaskReceipt(context.Background(), ex, "%1", dir, "generic PR", testPRLoopOptions(), time.Now(), &bytes.Buffer{}); err != nil {
 		t.Fatalf("receipt was written before the exit probe returned: %v", err)
+	}
+}
+
+func TestPRPaneScreenWaitsUntilCopyModeEnds(t *testing.T) {
+	ex := tmux.NewFakeExecutor()
+	probes := 0
+	ex.ExecHook = func(args []string) (string, bool, error) {
+		if args[0] != "display-message" {
+			return "", false, nil
+		}
+		probes++
+		if probes == 1 {
+			return "1|0|copy-mode|claude", true, nil
+		}
+		return "0|0||claude", true, nil
+	}
+	err := waitForPRPaneScreen(context.Background(), ex, "%1", time.Millisecond, time.Second, "return to its input prompt", io.Discard, func(string) (bool, error) {
+		if probes != 2 {
+			t.Fatal("read scrollback as the live agent prompt")
+		}
+		return true, nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
