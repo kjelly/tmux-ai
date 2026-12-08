@@ -176,6 +176,24 @@ func TestPRTaskReceiptTimeoutInterruptsTmuxProbe(t *testing.T) {
 	}
 }
 
+func TestPRTaskReceiptTimeoutKeepsPaneStatusFromInterruptedProbe(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMUXAI_TEST_PROBED", filepath.Join(dir, "probed"))
+	// Answer the first probe with a live agent, then stall until the deadline.
+	shim := "#!/bin/sh\nif [ -e \"$TMUXAI_TEST_PROBED\" ]; then exec sleep 3; fi\n: > \"$TMUXAI_TEST_PROBED\"\nprintf '0|0||claude\\n'\n"
+	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	options := testPRLoopOptions()
+	options.PollInterval = time.Millisecond
+	options.TaskReceiptTimeout = 200 * time.Millisecond
+	err := waitForTaskReceipt(context.Background(), tmux.NewExecutor(), "%1", dir, "generic PR", options, time.Now(), io.Discard)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "receipt still pending") {
+		t.Fatalf("an interrupted probe changed the pane status: %v", err)
+	}
+}
+
 func TestPRLoopChecksDraftAgentThatReturnsToItsPrompt(t *testing.T) {
 	dir := t.TempDir()
 	const gh = `#!/bin/sh
