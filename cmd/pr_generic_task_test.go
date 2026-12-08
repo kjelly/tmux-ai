@@ -370,7 +370,7 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(gh), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\nprintf '12345\n'\n"), 0o700); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\nprintf '12345 pi\n'\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -437,8 +437,8 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 					return "", false, nil
 				}
 				guarded++
-				if !strings.Contains(args[3], "tpgid=") || !strings.Contains(args[4], "#{pane_pid},12345") ||
-					!strings.Contains(args[4], "send-keys -t %7 Enter") {
+				if !strings.Contains(args[4], "#{pane_pid},12345") || !strings.Contains(args[4], "#{pane_current_command},pi") ||
+					args[5] != "send-keys -t %7 Enter" {
 					t.Errorf("unexpected guarded submission: %v", args)
 				}
 				if tc.changeAfterPaste == "submit" {

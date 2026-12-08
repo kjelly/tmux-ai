@@ -1345,15 +1345,7 @@ func submitPRPaneEnter(ctx context.Context, ex tmux.Executor, pane string, guard
 	condition := fmt.Sprintf("#{&&:#{==:#{pane_pid},%d},#{&&:#{==:#{pane_current_command},%s},#{&&:#{==:#{pane_in_mode},0},#{==:#{pane_dead},0}}}}", guard.pid, command)
 	submit := fmt.Sprintf("send-keys -t %%%d Enter", id)
 	reject := "display-message -p " + strconv.Quote(rejected)
-	args := []string{"if-shell", "-F", "-t", pane, condition, submit, reject}
-	if guard.foregroundGroup > 0 {
-		// tmux exposes the pane's starting PID rather than its current
-		// foreground process group. Check the latter before the format guard.
-		check := "/bin/sh -c " + shellQuote(fmt.Sprintf(`set -- $(ps -o tpgid= -p %d); [ "$#" -eq 1 ] && [ "$1" = %d ]`, guard.pid, guard.foregroundGroup))
-		then := fmt.Sprintf("if-shell -F -t %%%d %s %s %s", id, strconv.Quote(condition), strconv.Quote(submit), strconv.Quote(reject))
-		args = []string{"if-shell", "-t", pane, check, then, reject}
-	}
-	out, err := ex.ExecContext(ctx, args...)
+	out, err := ex.ExecContext(ctx, "if-shell", "-F", "-t", pane, condition, submit, reject)
 	if err == nil && strings.TrimSpace(out) == rejected {
 		return fmt.Errorf("%w: pane %s changed after verification", errPRSubmitRejected, pane)
 	}

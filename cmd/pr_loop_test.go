@@ -821,7 +821,7 @@ IFS= read -r line; printf '%s' "$line" > "$1"`
 	if err != nil || pid <= 0 {
 		t.Fatalf("could not read tmux pane PID %q: %v", oldPID, err)
 	}
-	oldGroup, err := paneForegroundGroup(ctx, pid)
+	oldGroup, _, err := paneProcess(ctx, pid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -839,7 +839,7 @@ IFS= read -r line; printf '%s' "$line" > "$1"`
 		}
 		if restart {
 			for {
-				newGroup, err := paneForegroundGroup(ctx, pid)
+				newGroup, _, err := paneProcess(ctx, pid)
 				if err == nil && newGroup != oldGroup && readPaneStateContext(ctx, ex, pane).Command == "tail" {
 					break
 				}
@@ -854,9 +854,16 @@ IFS= read -r line; printf '%s' "$line" > "$1"`
 		if err != nil || newPID != oldPID {
 			return prPaneGuard{}, fmt.Errorf("shell should keep pane PID %q, got %q: %w", oldPID, newPID, err)
 		}
-		return prPaneGuard{pid: pid, command: verified, foregroundGroup: oldGroup}, nil
+		if restart {
+			return prPaneGuard{}, verifyDirectPaneAgent(ctx, pid, verified)
+		}
+		return prPaneGuard{pid: pid, command: verified}, nil
 	})
-	if !errors.Is(err, errPRSubmitRejected) {
+	wantErr := errPRSubmitRejected
+	if restart {
+		wantErr = errPRCIIndirectAgent
+	}
+	if !errors.Is(err, wantErr) {
 		t.Fatalf("tmux should reject Enter after the foreground process changed: %v", err)
 	}
 	if _, err := os.Stat(shellInput); !errors.Is(err, os.ErrNotExist) {
