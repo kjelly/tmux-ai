@@ -1,0 +1,1849 @@
+package cmd
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/llmore/tmux-ai/internal/tmux"
+)
+
+type failingDraftPaste struct{ tmux.Executor }
+
+func (failingDraftPaste) SendTextContext(context.Context, string, string) error {
+	return errors.New("tmux load-buffer failed")
+}
+
+func TestDraftReadyGate(t *testing.T) {
+	const (
+		prURL = "https://github.com/owner/repo/pull/104"
+		head  = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+		base  = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+	bin := t.TempDir()
+	const gh = `#!/bin/sh
+case "$1 $2" in
+  "api --hostname")
+    [ "$TMUXAI_GATE_QUERY_FAIL" != true ] || exit 1
+    [ "$7 $8" = '-f url=https://github.com/owner/repo/pull/104' ] || exit 43
+    event="$TMUXAI_GATE_QUEUE_EVENT"
+    nodes="$TMUXAI_GATE_TIMELINE_NODES"
+    queued="$TMUXAI_GATE_QUEUED"
+    entry="$TMUXAI_GATE_QUEUE_ENTRY"
+    labels="$TMUXAI_GATE_LABELS"
+    previous_page="${TMUXAI_GATE_PREVIOUS_PAGE:-false}"
+    case "$#" in
+      8) ;;
+      10)
+        [ "$9 ${10}" = '-f queueBefore=previous-page' ] || exit 43
+        event="$TMUXAI_GATE_PREVIOUS_EVENT"
+        nodes="$TMUXAI_GATE_PREVIOUS_TIMELINE_NODES"
+        queued="${TMUXAI_GATE_PREVIOUS_QUEUED:-$queued}"
+        entry="${TMUXAI_GATE_PREVIOUS_ENTRY:-$entry}"
+        labels="${TMUXAI_GATE_PREVIOUS_LABELS:-$labels}"
+        previous_page=false ;;
+      *) exit 43 ;;
+    esac
+    case "$6" in
+      *'$label'*|*'applyLabel'*) exit 44;;
+      *refUpdateRule*) printf '%s' "$TMUXAI_GATE_RULES"; exit;;
+      *'baseRef { target { oid } }'*) ;;
+      *) exit 45;;
+    esac
+    if [ "$TMUXAI_GATE_QUERY_PARTIAL" = true ]; then
+      printf '%s' '{"data":{"resource":{"number":104,"state":"OPEN"}}}'
+      exit 0
+    fi
+    if [ -z "$nodes" ]; then
+      if [ -n "$event" ]; then
+        nodes=$(printf '[{"__typename":"%s","id":"%s","label":{"name":"merge-queue"}}]' "$TMUXAI_GATE_QUEUE_EVENT_KIND" "$event")
+      else
+        nodes='[]'
+      fi
+    fi
+    draft="$TMUXAI_GATE_DRAFT"
+    head="$TMUXAI_GATE_HEAD"
+    draft_event="$TMUXAI_GATE_DRAFT_EVENT"
+    if [ -e "$TMUXAI_GATE_MUTATIONS.ready" ]; then
+      draft_event="${TMUXAI_GATE_DRAFT_EVENT_AFTER_READY:-$draft_event}"
+      if [ "$TMUXAI_GATE_FAIL_FIRST_READY_READ" != false ] && [ ! -e "$TMUXAI_GATE_MUTATIONS.lost" ]; then
+        touch "$TMUXAI_GATE_MUTATIONS.lost"
+        if [ "$TMUXAI_GATE_FAIL_FIRST_READY_READ" = partial ]; then
+          printf '%s' '{"data":{"resource":{"number":104,"state":"OPEN"}}}'
+          exit 0
+        fi
+        if [ "$TMUXAI_GATE_FAIL_FIRST_READY_READ" = malformed ]; then
+          printf '%s' '{"data":'
+          exit 0
+        fi
+        if [ "$TMUXAI_GATE_FAIL_FIRST_READY_READ" = cursor ]; then
+          printf '{"data":{"resource":{"number":104,"state":"OPEN","isDraft":false,"isInMergeQueue":false,"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"timelineItems":{"nodes":[],"pageInfo":{"hasPreviousPage":true}}}}}' "${TMUXAI_GATE_HEAD_AFTER_READY:-$head}" "$TMUXAI_GATE_BASE"
+          exit 0
+        fi
+        exit 1
+      fi
+      if [ "$TMUXAI_GATE_DELAY_READY" = true ] && [ ! -e "$TMUXAI_GATE_MUTATIONS.delayed" ]; then
+        touch "$TMUXAI_GATE_MUTATIONS.delayed"
+      else
+        rm "$TMUXAI_GATE_MUTATIONS.ready"
+        draft=false
+        head="${TMUXAI_GATE_HEAD_AFTER_READY:-$head}"
+      fi
+    fi
+    timeline=null
+    if [ "$TMUXAI_GATE_MISSING_TIMELINE" != true ]; then
+      timeline=$(printf '{"nodes":%s,"pageInfo":{"hasPreviousPage":%s,"startCursor":"previous-page"}}' "$nodes" "$previous_page")
+    fi
+    draft_transitions=null
+    if [ "$TMUXAI_GATE_MISSING_DRAFT_HISTORY" != true ]; then
+      if [ "$TMUXAI_GATE_MISSING_DRAFT_ID" = true ]; then
+        draft_transitions='{"nodes":[{}]}'
+      elif [ -z "$draft_event" ]; then
+        draft_transitions='{"nodes":[]}'
+      else
+        draft_transitions=$(printf '{"nodes":[{"id":"%s"}]}' "$draft_event")
+      fi
+    fi
+    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"mergeQueueEntry":{"id":"%s"},"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"draftTransitions":%s,"timelineItems":%s}}}' "$TMUXAI_GATE_STATE" "$draft" "${queued:-false}" "$entry" "$head" "$TMUXAI_GATE_BASE" "$labels" "$draft_transitions" "$timeline";;
+  "pr checks")
+    case "$*" in
+      *--required*)
+        if [ -n "$TMUXAI_GATE_CHECKS_ERROR" ]; then
+          printf '%s\n' "$TMUXAI_GATE_CHECKS_ERROR" >&2
+          exit 1
+        fi
+        printf '%s' "$TMUXAI_GATE_REQUIRED";;
+      *) printf '%s' "$TMUXAI_GATE_CHECKS";;
+    esac;;
+  "pr view")
+    case "$5" in
+      number,url,headRefName) printf '%s' '{"number":104,"url":"https://github.com/owner/repo/pull/104","headRefName":"fix"}';;
+      number,state,isDraft,labels) printf '%s' '{"number":104,"state":"OPEN","isDraft":true,"labels":[]}';;
+      *) exit 42;;
+    esac;;
+  "pr ready")
+    if [ "$4" = --undo ]; then
+      printf '%s\n' "$3" >> "$TMUXAI_GATE_MUTATIONS.undo"
+    else
+      [ "$TMUXAI_GATE_READY_FAIL" != true ] || exit 1
+      printf '%s\n' "$3" >> "$TMUXAI_GATE_MUTATIONS"
+      touch "$TMUXAI_GATE_MUTATIONS.ready"
+      if [ "$TMUXAI_GATE_CANCEL_READY" = true ]; then
+        exec sleep 15
+      fi
+      [ "$TMUXAI_GATE_LOST_READY_RESPONSE" != true ] || exit 1
+    fi;;
+  *) exit 42;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(gh), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx := context.Background()
+	candidate := draftReadyCandidate{PR: 104, Head: head, Base: base}
+	seed := func(t *testing.T) (*draftReadyGate, *genericPRTask, string) {
+		t.Helper()
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
+		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "false")
+		t.Setenv("TMUXAI_GATE_QUERY_PARTIAL", "false")
+		t.Setenv("TMUXAI_GATE_READY_FAIL", "false")
+		t.Setenv("TMUXAI_GATE_HEAD_AFTER_READY", "")
+		t.Setenv("TMUXAI_GATE_FAIL_FIRST_READY_READ", "false")
+		t.Setenv("TMUXAI_GATE_CANCEL_READY", "false")
+		t.Setenv("TMUXAI_GATE_DELAY_READY", "false")
+		t.Setenv("TMUXAI_GATE_LOST_READY_RESPONSE", "false")
+		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "")
+		t.Setenv("TMUXAI_GATE_DRAFT_EVENT_AFTER_READY", "")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "default-native-entry")
+		t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "false")
+		t.Setenv("TMUXAI_GATE_PREVIOUS_QUEUED", "")
+		t.Setenv("TMUXAI_GATE_PREVIOUS_ENTRY", "")
+		t.Setenv("TMUXAI_GATE_PREVIOUS_LABELS", "")
+		t.Setenv("TMUXAI_GATE_MISSING_TIMELINE", "false")
+		t.Setenv("TMUXAI_GATE_MISSING_DRAFT_HISTORY", "false")
+		t.Setenv("TMUXAI_GATE_MISSING_DRAFT_ID", "false")
+		t.Setenv("TMUXAI_GATE_PREVIOUS_EVENT", "")
+		t.Setenv("TMUXAI_GATE_PREVIOUS_TIMELINE_NODES", "")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", "")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "AddedToMergeQueueEvent")
+		t.Setenv("TMUXAI_GATE_LABELS", "[]")
+		t.Setenv("TMUXAI_GATE_DRAFT", "true")
+		t.Setenv("TMUXAI_GATE_HEAD", head)
+		t.Setenv("TMUXAI_GATE_BASE", base)
+		t.Setenv("TMUXAI_GATE_QUEUED", "false")
+		t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"test","Bucket":"pass"}]`)
+		t.Setenv("TMUXAI_GATE_CHECKS_ERROR", "")
+		t.Setenv("TMUXAI_GATE_RULES", `{"data":{"resource":{"baseRef":{"rules":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}`)
+		t.Setenv("TMUXAI_GATE_CHECKS", `[{"Name":"repo verification","Workflow":"CI","Bucket":"pass"}]`)
+		log := filepath.Join(t.TempDir(), "ready-mutations")
+		t.Setenv("TMUXAI_GATE_MUTATIONS", log)
+		gate, err := newDraftReadyGate(prURL, 104)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task := &genericPRTask{dir: t.TempDir(), phase: prDraft, number: 104, pane: "%33"}
+		if err := os.WriteFile(filepath.Join(task.dir, readyCandidateFile),
+			[]byte(fmt.Sprintf(`{"pr":104,"head_sha":%q,"base_sha":%q}`, head, base)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return gate, task, log
+	}
+	t.Run("a Draft observation requires approval before dispatch", func(t *testing.T) {
+		seed(t)
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_DRAFT", "false")
+		options := prLoopOptions{GenericPrompts: true, StablePolls: 2, PollInterval: time.Millisecond}
+		var out bytes.Buffer
+		err := runPRBatch(ctx, options, []int{104}, nil, &out)
+		if err == nil || !strings.Contains(err.Error(), "without an accepted Draft candidate") || strings.Contains(out.String(), "merged; stopped") {
+			t.Fatalf("unreviewed merge was not rejected: %v\n%s", err, &out)
+		}
+	})
+	acceptTask := func(t *testing.T, gate *draftReadyGate, task *genericPRTask) {
+		t.Helper()
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		ok, err := gate.accept(ctx, task, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			approved := true
+			return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: "approved"}, nil
+		}, &bytes.Buffer{})
+		if !ok || err != nil {
+			t.Fatalf("accept = %v, err = %v", ok, err)
+		}
+		task.readyAccepted = true
+		t.Setenv("TMUXAI_GATE_DRAFT", "false")
+	}
+	accepted := func(t *testing.T) *draftReadyGate {
+		t.Helper()
+		gate, task, _ := seed(t)
+		acceptTask(t, gate, task)
+		return gate
+	}
+	t.Run("observe resumes the delivered Draft handoff from its saved pane", func(t *testing.T) {
+		gate, source, _ := seed(t)
+		t.Setenv("TMPDIR", t.TempDir())
+		task, err := newGenericPRTask(gate.number, prDraft, prURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { task.cleanup(io.Discard) })
+		task.pane = "%33"
+		data, err := os.ReadFile(filepath.Join(source.dir, readyCandidateFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(task.dir, readyCandidateFile), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		ex := tmux.NewFakeExecutor()
+		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
+		const identityCommand = "display-message -p -t %33 #{socket_path}\n#{session_id}\n#{pane_pid}"
+		ex.ExecResult[identityCommand] = "/tmp/tmux/socket\n$42\n401"
+		ciDir, err := os.MkdirTemp("", "tmux-ai-pr-ci-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ciFile := filepath.Join(ciDir, "handoff.json")
+		if err := os.WriteFile(ciFile, []byte("saved CI handoff"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		agents := &managedPRAgents{executor: ex, options: prLoopOptions{WaitDraftCI: true}, out: io.Discard,
+			checkout: t.TempDir(), session: "$42", panes: map[prPhase]string{prDraft: task.pane},
+			draftCI: &prDraftCI{dir: ciDir, resume: true}}
+		t.Cleanup(agents.clearDraftCI)
+		saveReceipt, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, agents)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := saveReceipt(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, nil, io.Discard); err == nil {
+			t.Fatal("observe accepted a task before its receipt")
+		}
+		if err := os.Mkdir(filepath.Join(task.dir, "received"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		next, err := newGenericPRTask(gate.number, prDraft, prURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { next.cleanup(io.Discard) })
+		rejected := exec.Command("sh", "-c", "exit 1").Run()
+		for _, failAt := range []string{"query", "paste", "enter", "lookup", "start", "unstarted", "capture"} {
+			t.Setenv("TMUXAI_GATE_QUERY_FAIL", fmt.Sprint(failAt == "query"))
+			var sender tmux.Executor = ex
+			if failAt == "paste" {
+				sender = failingDraftPaste{ex}
+			}
+			if failAt == "capture" {
+				agents.activePane = task.pane
+				ex.CaptureError = errors.New("transient tmux capture-pane error")
+			}
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				if args[0] == "send-keys" {
+					switch failAt {
+					case "lookup":
+						return "", true, &exec.Error{Name: "tmux", Err: exec.ErrNotFound}
+					case "start":
+						return "", true, &os.PathError{Op: "fork/exec", Path: "/usr/bin/tmux", Err: os.ErrPermission}
+					case "unstarted":
+						return "", true, fmt.Errorf("tmux send-keys: %w: %w", tmux.ErrClientNotStarted, syscall.EMFILE)
+					}
+					return "", true, rejected
+				}
+				return "", false, nil
+			}
+			var replacementCI string
+			err = agents.send(ctx, gate.number, prDraft, "CI finished", func(ctx context.Context, pane, prompt string) error {
+				replacementCI = agents.draftCI.dir
+				next.pane = pane
+				saveNext, restore, err := gate.prepareDraftTaskReceipt(ctx, ex, next, agents)
+				if err == nil {
+					err = next.send(ctx, sender, pane, prompt, agents.options, io.Discard, saveNext)
+					if errors.Is(err, errPRSubmitRejected) {
+						if restore == nil {
+							t.Fatal("no rollback for a recorded CI continuation")
+						}
+						if restoreErr := restore(); restoreErr != nil {
+							t.Fatal(restoreErr)
+						}
+					}
+					if err != nil {
+						err = fmt.Errorf("%w: %w", errPRPromptDelivery, err)
+					}
+				}
+				if err != nil && next.resumeReceipt == "" {
+					return fmt.Errorf("%w: %w", errPRPromptPreparation, err)
+				}
+				return err
+			})
+			if err == nil || !task.canResumeDraftAfter(ctx, err) || agents.draftCI == nil || agents.draftCI.dir != ciDir {
+				t.Fatalf("failed CI continuation at %s must preserve the preceding task: %v", failAt, err)
+			}
+			if _, err := os.Stat(ciFile); err != nil {
+				t.Fatalf("preceding CI handoff was lost: %v", err)
+			}
+			if _, err := os.Stat(replacementCI); !os.IsNotExist(err) {
+				t.Fatalf("unsent CI replacement directory was retained: %v", err)
+			}
+		}
+		ex.CaptureError = nil
+		ex.ExecHook = nil
+		// A fresh runner may have launched a different pane before it tries to
+		// replace the saved task. The old receipt is still the rollback target.
+		next.pane = "%34"
+		ex.ExecResult["display-message -p -t %34 #{socket_path}\n#{session_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$43\n403"
+		ex.ExecHook = func(args []string) (string, bool, error) {
+			if strings.Join(args, " ") == identityCommand {
+				return "", true, errors.New("old Draft pane is temporarily unreachable")
+			}
+			return "", false, nil
+		}
+		saveReplacement, restorePrevious, err := gate.prepareDraftTaskReceipt(ctx, ex, next, nil)
+		if err != nil || restorePrevious == nil {
+			t.Fatalf("prepare replacement after restart: %v", err)
+		}
+		if err := saveReplacement(); err != nil {
+			t.Fatal(err)
+		}
+		if err := restorePrevious(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gate.resumeDraftTask(ctx, ex, "%33", nil, io.Discard); err == nil {
+			t.Fatal("observe resumed a pane whose identity could not be verified")
+		}
+		ex.ExecHook = nil
+		if restored, err := gate.resumeDraftTask(ctx, ex, "%33", nil, io.Discard); err != nil || restored.dir != task.dir {
+			t.Fatalf("previous Draft handoff was lost after restart: %v", err)
+		}
+		if interrupted := exec.Command("sh", "-c", "kill -TERM $$").Run(); interrupted == nil || tmuxSubmitRejected(interrupted) {
+			t.Fatalf("interrupted tmux client must leave submission uncertain: %v", interrupted)
+		}
+		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "true")
+		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, nil, io.Discard); err == nil {
+			t.Fatal("observe did not report the transient GitHub query failure")
+		}
+		_, err = gate.accept(ctx, task, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			t.Fatal("review started without verifying the candidate revision")
+			return draftReadyReview{}, nil
+		}, io.Discard)
+		if err == nil || !task.canResumeDraftAfter(ctx, fmt.Errorf("Draft acceptance: %w", err)) {
+			t.Fatalf("transient acceptance failure must preserve the Draft handoff: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "false")
+		t.Setenv("TMUXAI_GATE_QUERY_PARTIAL", "true")
+		_, err = gate.accept(ctx, task, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			t.Fatal("review started from an incomplete GitHub revision")
+			return draftReadyReview{}, nil
+		}, io.Discard)
+		if err == nil || !task.canResumeDraftAfter(ctx, err) {
+			t.Fatalf("an incomplete GitHub snapshot must preserve the handoff: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_QUERY_PARTIAL", "false")
+		t.Setenv("TMUXAI_GATE_MISSING_DRAFT_HISTORY", "true")
+		_, err = gate.accept(ctx, task, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			t.Fatal("review started without Draft transition history")
+			return draftReadyReview{}, nil
+		}, io.Discard)
+		if err == nil || !task.canResumeDraftAfter(ctx, err) {
+			t.Fatalf("missing Draft history must preserve the approved handoff: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_MISSING_DRAFT_HISTORY", "false")
+		if task.canResumeDraftAfter(ctx, fmt.Errorf("independent review rejected the candidate")) || task.canResumeDraftAfter(ctx, nil) {
+			t.Fatal("a terminal result must clean the Draft handoff")
+		}
+		if _, err := os.Stat(task.resumeReceipt); err != nil {
+			t.Fatalf("pre-dispatch recovery receipt was lost after a transient failure: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "false")
+		if _, err := gate.resumeDraftTask(ctx, ex, "%34", nil, io.Discard); err == nil {
+			t.Fatal("observe accepted a different pane")
+		}
+		ex.ExecResult[identityCommand] = "/tmp/tmux/socket\n$42\n402"
+		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, nil, io.Discard); err == nil {
+			t.Fatal("observe accepted a replacement process")
+		}
+		ex.ExecResult[identityCommand] = "/tmp/tmux/socket\n$42\n401"
+		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "different-draft-assignment")
+		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, nil, io.Discard); err == nil {
+			t.Fatal("observe accepted an earlier Draft assignment")
+		}
+		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "")
+		restarted, err := newDraftReadyGate(prURL, gate.number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		restoredAgents := &managedPRAgents{}
+		resumed, err := restarted.resumeDraftTask(ctx, ex, task.pane, restoredAgents, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if restoredAgents.draftCI == nil || restoredAgents.draftCI.dir != ciDir {
+			t.Fatal("observe did not restore the preceding CI handoff")
+		}
+		review := func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			approved := true
+			return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: "approved"}, nil
+		}
+		t.Setenv("TMUXAI_GATE_READY_FAIL", "true")
+		if ok, err := restarted.accept(ctx, resumed, review, io.Discard); ok || err == nil || !resumed.canResumeDraftAfter(ctx, err) {
+			t.Fatalf("failed Ready mutation must preserve the Draft handoff: %v, %v", ok, err)
+		}
+		t.Setenv("TMUXAI_GATE_DRAFT", "false")
+		if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "without a confirmed Ready request") || !strings.Contains(err.Error(), "returned to Draft") {
+			t.Fatalf("external Ready transition reused failed mutation approval: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_DRAFT", "true")
+		t.Setenv("TMUXAI_GATE_READY_FAIL", "false")
+		resumed, err = restarted.resumeDraftTask(ctx, ex, task.pane, nil, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok, err := restarted.accept(ctx, resumed, review, io.Discard)
+		if err != nil || !ok {
+			t.Fatalf("ready handoff from resumed task: %v, %v", ok, err)
+		}
+	})
+	const advanced = "cccccccccccccccccccccccccccccccccccccccc"
+	t.Run("a native removal with no reason requires the observed queue entry", func(t *testing.T) {
+		for _, confirmed := range []bool{false, true} {
+			t.Run(fmt.Sprint(confirmed), func(t *testing.T) {
+				gate := accepted(t)
+				if confirmed {
+					t.Setenv("TMUXAI_GATE_QUEUED", "true")
+					t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-event")
+					t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "native-entry")
+					if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+						t.Fatalf("could not confirm native queue: %s, %v", phase, err)
+					}
+				}
+				t.Setenv("TMUXAI_GATE_BASE", advanced)
+				t.Setenv("TMUXAI_GATE_QUEUED", "false")
+				const entry = `{"__typename":"AddedToMergeQueueEvent","id":"native-event"}`
+				const removal = `{"__typename":"RemovedFromMergeQueueEvent","id":"removed","reason":null}`
+				const label = `{"__typename":"LabeledEvent","id":"queue-label","label":{"name":"merge-queue"}}`
+				if confirmed {
+					t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+entry+`,`+removal+`]`)
+					if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+						t.Fatalf("Ready snapshot lost confirmed native queue: %s, %v", phase, err)
+					}
+				}
+				t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+				t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+entry+`,`+label+`,`+removal+`,{"__typename":"MergedEvent"}]`)
+				phase, err := gate.poll(ctx, false)
+				if confirmed && (phase != prMerged || err != nil) || !confirmed && (err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified")) {
+					t.Fatalf("merge with uncertain queue removal: %s, %v", phase, err)
+				}
+				if confirmed {
+					t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+entry+`,`+removal+`,`+label+`,{"__typename":"MergedEvent"}]`)
+					if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+						t.Fatalf("label applied after removal reused the previous native confirmation: %v", err)
+					}
+				}
+			})
+		}
+	})
+	t.Run("a rejected first queue entry is remembered across restart", func(t *testing.T) {
+		for _, kind := range []string{"base changed", "HEAD changed", "native completion"} {
+			t.Run(kind, func(t *testing.T) {
+				gate := accepted(t)
+				switch kind {
+				case "base changed":
+					t.Setenv("TMUXAI_GATE_BASE", advanced)
+				case "HEAD changed":
+					t.Setenv("TMUXAI_GATE_HEAD", advanced)
+				}
+				if kind == "native completion" {
+					t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"RemovedFromMergeQueueEvent","id":"removal","reason":"merged"}]`)
+				} else {
+					t.Setenv("TMUXAI_GATE_QUEUED", "true")
+					t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "first-entry")
+				}
+				if phase, err := gate.poll(ctx, false); phase != prQueued || err == nil {
+					t.Fatalf("unreviewed queue attempt: %s, %v", phase, err)
+				}
+				restarted, err := newDraftReadyGate(prURL, gate.number)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("TMUXAI_GATE_QUEUED", "false")
+				t.Setenv("TMUXAI_GATE_HEAD", head)
+				t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+				t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"MergedEvent"}]`)
+				if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+					t.Fatalf("unreviewed queue attempt accepted as a direct merge: %v", err)
+				}
+			})
+		}
+	})
+	t.Run("an uncertain replacement seen while Ready invalidates the prior entry across restart", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "first-entry")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "first-event")
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("confirm original native entry: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_QUEUED", "false")
+		const first = `{"__typename":"AddedToMergeQueueEvent","id":"first-event"}`
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+first+`,{"__typename":"RemovedFromMergeQueueEvent","id":"removed","reason":"dequeued"},{"__typename":"AddedToMergeQueueEvent","id":"replacement-event"},{"__typename":"RemovedFromMergeQueueEvent","id":"done","reason":null}]`)
+		if phase, err := gate.poll(ctx, true); phase != prReady || err != nil {
+			t.Fatalf("Ready snapshot with an uncertain replacement: %s, %v", phase, err)
+		}
+		restarted, err := newDraftReadyGate(prURL, gate.number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+first+`,{"__typename":"MergedEvent"}]`)
+		if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("later terminal poll reused the superseded confirmation: %v", err)
+		}
+	})
+	t.Run("a replacement first seen merged invalidates a prior entry across restart", func(t *testing.T) {
+		for _, removalReason := range []string{`"merged"`, `null`} {
+			t.Run(removalReason, func(t *testing.T) {
+				gate := accepted(t)
+				t.Setenv("TMUXAI_GATE_QUEUED", "true")
+				t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "first-entry")
+				t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "first-event")
+				if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+					t.Fatalf("first native entry: %s, %v", phase, err)
+				}
+				t.Setenv("TMUXAI_GATE_BASE", advanced)
+				t.Setenv("TMUXAI_GATE_QUEUED", "false")
+				t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+				const first = `{"__typename":"AddedToMergeQueueEvent","id":"first-event"}`
+				t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+first+`,{"__typename":"RemovedFromMergeQueueEvent","id":"removed","reason":"dequeued"},{"__typename":"AddedToMergeQueueEvent","id":"replacement-event"},{"__typename":"RemovedFromMergeQueueEvent","id":"done","reason":`+removalReason+`},{"__typename":"MergedEvent"}]`)
+				if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+					t.Fatalf("replacement merge accepted: %v", err)
+				}
+				restarted, err := newDraftReadyGate(prURL, gate.number)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+first+`,{"__typename":"MergedEvent"}]`)
+				if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+					t.Fatalf("stale terminal poll reused superseded confirmation: %v", err)
+				}
+			})
+		}
+	})
+	t.Run("a rejected replacement invalidates a prior entry across restart", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "first-entry")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "first-event")
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("first native entry: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "replacement-entry")
+		const history = `[{"__typename":"AddedToMergeQueueEvent","id":"first-event"},{"__typename":"RemovedFromMergeQueueEvent","id":"removed","reason":null}`
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", history+`]`)
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+			t.Fatalf("replacement entry inherited previous native confirmation: %v", err)
+		}
+		restarted, err := newDraftReadyGate(prURL, gate.number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_QUEUED", "false")
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", history+`,{"__typename":"MergedEvent"}]`)
+		if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("terminal poll reused a superseded native confirmation: %v", err)
+		}
+	})
+	t.Run("an incomplete first queue observation is remembered across restart", func(t *testing.T) {
+		for _, missing := range []string{"entry ID", "live base", "queue history"} {
+			t.Run(missing, func(t *testing.T) {
+				gate := accepted(t)
+				t.Setenv("TMUXAI_GATE_QUEUED", "true")
+				t.Setenv("TMUXAI_GATE_BASE", advanced)
+				switch missing {
+				case "entry ID":
+					t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
+				case "live base":
+					t.Setenv("TMUXAI_GATE_BASE", "")
+				case "queue history":
+					t.Setenv("TMUXAI_GATE_MISSING_TIMELINE", "true")
+				}
+				var queryErr *prQueryError
+				if _, err := gate.poll(ctx, false); !errors.As(err, &queryErr) {
+					t.Fatalf("incomplete queue response: %v", err)
+				}
+				restarted, err := newDraftReadyGate(prURL, gate.number)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("TMUXAI_GATE_QUEUED", "false")
+				t.Setenv("TMUXAI_GATE_MISSING_TIMELINE", "false")
+				t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+				t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"MergedEvent"}]`)
+				if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+					t.Fatalf("incomplete queue observation accepted as a direct merge: %v", err)
+				}
+			})
+		}
+	})
+	t.Run("a witnessed native entry can wait for its timeline event", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "live-entry")
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("live entry without timeline event: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("same live entry after base advance: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "delayed-event")
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("same live entry with eventual timeline event: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if phase, err := gate.poll(ctx, false); phase != prMerged || err != nil {
+			t.Fatalf("confirmed live entry with eventual merge: %s, %v", phase, err)
+		}
+	})
+	t.Run("queue events without IDs cannot authorize merge or re-entry", func(t *testing.T) {
+		t.Run("native entry", func(t *testing.T) {
+			gate := accepted(t)
+			t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+			t.Setenv("TMUXAI_GATE_BASE", advanced)
+			t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"AddedToMergeQueueEvent"},{"__typename":"MergedEvent"}]`)
+			var queryErr *prQueryError
+			if phase, err := gate.poll(ctx, false); phase == prMerged || !errors.As(err, &queryErr) {
+				t.Fatalf("unidentified queue entry was treated as a direct merge: %s, %v", phase, err)
+			}
+		})
+		t.Run("native withdrawal", func(t *testing.T) {
+			gate := accepted(t)
+			t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
+			const labelEvent = `{"__typename":"LabeledEvent","id":"label-entry","label":{"name":"merge-queue"}}`
+			t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+labelEvent+`]`)
+			if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+				t.Fatalf("label queue was not confirmed: %s, %v", phase, err)
+			}
+			t.Setenv("TMUXAI_GATE_BASE", advanced)
+			t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+labelEvent+`,{"__typename":"AddedToMergeQueueEvent","id":"native"},{"__typename":"RemovedFromMergeQueueEvent"}]`)
+			var queryErr *prQueryError
+			if phase, err := gate.poll(ctx, false); phase == prQueued || !errors.As(err, &queryErr) {
+				t.Fatalf("unidentified withdrawal reused the label queue approval: %s, %v", phase, err)
+			}
+		})
+	})
+	t.Run("a Draft transition node without an ID cannot authorize a merge", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_MISSING_DRAFT_ID", "true")
+		var queryErr *prQueryError
+		if phase, err := gate.poll(ctx, false); phase == prMerged || !errors.As(err, &queryErr) {
+			t.Fatalf("unidentified Draft transition: %s, %v", phase, err)
+		}
+	})
+	t.Run("queue entry observed during Ready verification survives a base advance", func(t *testing.T) {
+		gate, task, _ := seed(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-event")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "native-entry")
+		acceptTask(t, gate, task)
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("entry confirmed during Ready was lost: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if phase, err := gate.poll(ctx, false); phase != prMerged || err != nil {
+			t.Fatalf("entry confirmed during Ready could not complete: %s, %v", phase, err)
+		}
+	})
+	t.Run("an unusable snapshot after Ready does not abandon rollback", func(t *testing.T) {
+		for _, mode := range []string{"cursor", "malformed"} {
+			t.Run(mode, func(t *testing.T) {
+				gate, _, log := seed(t)
+				if err := gate.beginDraft(); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("TMUXAI_GATE_HEAD_AFTER_READY", advanced)
+				t.Setenv("TMUXAI_GATE_FAIL_FIRST_READY_READ", mode)
+				err := gate.markReady(ctx, draftReadyApproval{draftReadyCandidate: candidate, AwaitingReadyVerification: true})
+				if err == nil || !strings.Contains(err.Error(), "returned to Draft") {
+					t.Fatalf("unusable Ready snapshot prevented rollback: %v", err)
+				}
+				if data, err := os.ReadFile(log + ".undo"); err != nil || string(data) != prURL+"\n" {
+					t.Fatalf("undo Ready mutation: %q, %v", data, err)
+				}
+			})
+		}
+	})
+	t.Run("a missing merge timeline is not an empty timeline", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_MISSING_TIMELINE", "true")
+		var queryErr *prQueryError
+		if phase, err := gate.poll(ctx, false); phase == prMerged || !errors.As(err, &queryErr) {
+			t.Fatalf("missing merge timeline: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_MISSING_TIMELINE", "false")
+		if phase, err := gate.poll(ctx, false); phase != prMerged || err != nil {
+			t.Fatalf("verified direct merge: %s, %v", phase, err)
+		}
+	})
+	t.Run("a lost Ready response with a stale Draft read still rolls back", func(t *testing.T) {
+		gate, _, log := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_HEAD_AFTER_READY", advanced)
+		t.Setenv("TMUXAI_GATE_LOST_READY_RESPONSE", "true")
+		t.Setenv("TMUXAI_GATE_DELAY_READY", "true")
+		t.Setenv("TMUXAI_GATE_DRAFT_EVENT_AFTER_READY", "new-draft-event")
+		err := gate.markReady(ctx, draftReadyApproval{draftReadyCandidate: candidate, AwaitingReadyVerification: true})
+		if err == nil || !strings.Contains(err.Error(), "returned to Draft") {
+			t.Fatalf("unconfirmed Ready request was not undone: %v", err)
+		}
+		if data, err := os.ReadFile(log + ".undo"); err != nil || string(data) != prURL+"\n" {
+			t.Fatalf("undo Ready mutation: %q, %v", data, err)
+		}
+	})
+	t.Run("a canceled Ready mutation still reconciles a changed head", func(t *testing.T) {
+		gate, _, log := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_HEAD_AFTER_READY", advanced)
+		t.Setenv("TMUXAI_GATE_CANCEL_READY", "true")
+		t.Setenv("TMUXAI_GATE_DELAY_READY", "true")
+		runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for runCtx.Err() == nil {
+				if _, err := os.Stat(log + ".ready"); err == nil {
+					cancel()
+					return
+				}
+				_ = waitPRPoll(runCtx, 10*time.Millisecond)
+			}
+		}()
+		err := gate.markReady(runCtx, draftReadyApproval{draftReadyCandidate: candidate, AwaitingReadyVerification: true})
+		cancel()
+		<-done
+		if err == nil || !strings.Contains(err.Error(), "returned to Draft") {
+			t.Fatalf("canceled mutation was not reconciled: %v", err)
+		}
+		if data, err := os.ReadFile(log + ".undo"); err != nil || string(data) != prURL+"\n" {
+			t.Fatalf("undo Ready mutation: %q, %v", data, err)
+		}
+	})
+	t.Run("a new head during the Ready mutation is returned to Draft", func(t *testing.T) {
+		gate, task, log := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_HEAD_AFTER_READY", advanced)
+		t.Setenv("TMUXAI_GATE_FAIL_FIRST_READY_READ", "partial")
+		var out bytes.Buffer
+		ok, err := gate.accept(ctx, task, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			approved := true
+			return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: "approved"}, nil
+		}, &out)
+		if ok || err == nil || !strings.Contains(err.Error(), "returned to Draft") || out.Len() != 0 {
+			t.Fatalf("unreviewed revision accepted: %v, %v, %q", ok, err, &out)
+		}
+		if data, err := os.ReadFile(log + ".undo"); err != nil || string(data) != prURL+"\n" {
+			t.Fatalf("undo Ready mutation: %q, %v", data, err)
+		}
+	})
+	t.Run("Draft immediately after confirmed Ready revokes approval before its event appears", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_DRAFT", "true")
+		if phase, err := gate.poll(ctx, false); phase != prDraft || err != nil {
+			t.Fatalf("return to Draft: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_DRAFT", "false")
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "without an accepted Draft candidate") {
+			t.Fatalf("merge reused approval after returning to Draft: %v", err)
+		}
+	})
+	t.Run("a restarted poll confirms or undoes a pending Ready transition", func(t *testing.T) {
+		for _, observed := range []string{head, advanced} {
+			t.Run(observed[:1], func(t *testing.T) {
+				gate, _, log := seed(t)
+				if err := gate.beginDraft(); err != nil {
+					t.Fatal(err)
+				}
+				_, digest, err := gate.findings()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := gate.saveApproval(draftReadyApproval{draftReadyCandidate: candidate, Findings: digest, AwaitingReadyVerification: true, ReadyRequestConfirmed: true}); err != nil {
+					t.Fatal(err)
+				}
+				restarted, err := newDraftReadyGate(prURL, gate.number)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if phase, err := restarted.poll(ctx, false); err != nil || phase != prDraft {
+					t.Fatalf("pending transition while still Draft: %s, %v", phase, err)
+				}
+				if observed != head {
+					t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "new-draft-assignment")
+					if phase, err := restarted.poll(ctx, false); err != nil || phase != prDraft {
+						t.Fatalf("pending transition in a new Draft assignment: %s, %v", phase, err)
+					}
+				}
+				t.Setenv("TMUXAI_GATE_DRAFT", "false")
+				t.Setenv("TMUXAI_GATE_HEAD", observed)
+				phase, err := restarted.poll(ctx, false)
+				if observed != head {
+					if err == nil || !strings.Contains(err.Error(), "returned to Draft") {
+						t.Fatalf("pending transition for unreviewed HEAD: %s, %v", phase, err)
+					}
+					if data, err := os.ReadFile(log + ".undo"); err != nil || string(data) != prURL+"\n" {
+						t.Fatalf("undo Ready mutation: %q, %v", data, err)
+					}
+					return
+				}
+				if err != nil || phase != prReady {
+					t.Fatalf("pending transition for reviewed HEAD: %s, %v", phase, err)
+				}
+				approval, err := restarted.readApproval()
+				if err != nil || approval == nil || approval.AwaitingReadyVerification {
+					t.Fatalf("approval was not confirmed: %v, %v", approval, err)
+				}
+			})
+		}
+	})
+	t.Run("pending Ready keeps the rejection when first seen merged through a queue", func(t *testing.T) {
+		gate := accepted(t)
+		approval, err := gate.readApproval()
+		if err != nil || approval == nil {
+			t.Fatalf("read accepted candidate: %v", err)
+		}
+		approval.AwaitingReadyVerification, approval.ReadyRequestConfirmed = true, true
+		if err := gate.saveApproval(*approval); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"AddedToMergeQueueEvent","id":"unverified-event"},{"__typename":"MergedEvent"}]`)
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("unverified queue merge while confirming Ready: %v", err)
+		}
+		approval, err = gate.readApproval()
+		if err != nil || approval == nil || !approval.AwaitingReadyVerification {
+			t.Fatalf("Ready transition was confirmed after an unverified merge: %+v, %v", approval, err)
+		}
+		restarted, err := newDraftReadyGate(prURL, gate.number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"MergedEvent"}]`)
+		if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("pending Ready forgot the rejected merge after restart: %v", err)
+		}
+	})
+	t.Run("Ready verification records native queue completion before GitHub reports MERGED", func(t *testing.T) {
+		gate := accepted(t)
+		approval, err := gate.readApproval()
+		if err != nil || approval == nil {
+			t.Fatalf("read accepted candidate: %v", err)
+		}
+		approval.AwaitingReadyVerification, approval.ReadyRequestConfirmed = true, true
+		if err := gate.saveApproval(*approval); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"AddedToMergeQueueEvent","id":"unverified-event"},{"__typename":"RemovedFromMergeQueueEvent","id":"done","reason":"merged"}]`)
+		revision, err := gate.readRevision(ctx)
+		if err != nil || revision.phase != prReady {
+			t.Fatalf("read pending Ready snapshot: %s, %v", revision.phase, err)
+		}
+		if err := gate.confirmReadyTransition(ctx, revision, *approval); err == nil || !strings.Contains(err.Error(), "left the queue to merge") {
+			t.Fatalf("confirmed Ready with an unverified completed queue: %v", err)
+		}
+		restarted, err := newDraftReadyGate(prURL, gate.number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"MergedEvent"}]`)
+		if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("unverified completed queue accepted as a direct merge: %v", err)
+		}
+	})
+	t.Run("completion checks reports published after the last Ready poll", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, file string
+			phase      prPhase
+		}{
+			{"merge with repair handoff", "repair.json", prMerged},
+			{"queue entry with blocker", "blocker.json", prQueued},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				gate := accepted(t)
+				task := &genericPRTask{dir: t.TempDir(), number: gate.number, phase: prReady, recordFinding: gate.recordFinding}
+				gate.verifyReadyReports = func(phase prPhase, head string) error {
+					return task.verifyReadyOutcome(gate.number, string(phase), head)
+				}
+				if phase, err := gate.poll(ctx, true); phase != prReady || err != nil {
+					t.Fatalf("before the Ready report: phase %s, error %v", phase, err)
+				}
+				if tc.phase == prMerged {
+					t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+				} else {
+					t.Setenv("TMUXAI_GATE_QUEUED", "true")
+					t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-entry")
+				}
+				const reason = "fix required before completion"
+				writeReport := func(reportHead string) {
+					t.Helper()
+					data := fmt.Appendf(nil, `{"pr":104,"head_sha":%q,"reason":%q}`, reportHead, reason)
+					if err := os.WriteFile(filepath.Join(task.dir, tc.file), data, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				writeReport(advanced)
+				if phase, err := gate.poll(ctx, true); phase != tc.phase || err != nil {
+					t.Fatalf("report from an older HEAD prevented completion: %s, %v", phase, err)
+				}
+				writeReport(head)
+				if _, err := gate.poll(ctx, true); err == nil || !strings.Contains(err.Error(), reason) {
+					t.Fatalf("unresolved report did not stop completion: %v", err)
+				}
+				gate.verifyReadyReports = nil
+				if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "findings newer") {
+					t.Fatalf("finding was not retained after the task ended: %v", err)
+				}
+			})
+		}
+	})
+	t.Run("confirmed queue entry survives base advances", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-entry")
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		if _, err := gate.poll(ctx, false); err != nil {
+			t.Fatalf("first queue poll: %v", err)
+		}
+		// An earlier queue entry merges and advances the base branch.
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		for poll := 0; poll < 2; poll++ {
+			if _, err := gate.poll(ctx, false); err != nil {
+				t.Fatalf("queue poll %d after base advance: %v", poll, err)
+			}
+		}
+		restarted, err := newDraftReadyGate(prURL, 104)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := restarted.poll(ctx, false); err != nil {
+			t.Fatalf("queue poll after restart: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_HEAD", advanced)
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "changed phase or HEAD") {
+			t.Fatalf("queued HEAD change: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_HEAD", head)
+		if err := gate.recordFinding(genericPRBlocker{PR: 104, Head: head, Reason: "queue finding"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "findings newer") {
+			t.Fatalf("queued finding: %v", err)
+		}
+	})
+	t.Run("a confirmed native entry may fall off the first history page", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-entry")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("first queue observation: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
+		t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "true")
+		t.Setenv("TMUXAI_GATE_PREVIOUS_EVENT", "native-entry")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("queue observation after history advanced: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prMerged {
+			t.Fatalf("merge with older queue history: %s, %v", phase, err)
+		}
+	})
+	t.Run("a queue attempt observed while paging survives a restart", func(t *testing.T) {
+		for _, firstPageQueued := range []bool{false, true} {
+			t.Run(fmt.Sprint(firstPageQueued), func(t *testing.T) {
+				gate := accepted(t)
+				t.Setenv("TMUXAI_GATE_BASE", advanced)
+				t.Setenv("TMUXAI_GATE_QUEUED", fmt.Sprint(firstPageQueued))
+				t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "true")
+				t.Setenv("TMUXAI_GATE_PREVIOUS_QUEUED", fmt.Sprint(!firstPageQueued))
+				t.Setenv("TMUXAI_GATE_PREVIOUS_ENTRY", "entry-on-later-read")
+				var queryErr *prQueryError
+				if _, err := gate.poll(ctx, false); !errors.As(err, &queryErr) || !strings.Contains(err.Error(), "changed while reading queue history") {
+					t.Fatalf("inconsistent history pages: %v", err)
+				}
+				restarted, err := newDraftReadyGate(prURL, gate.number)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("TMUXAI_GATE_QUEUED", "false")
+				t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "false")
+				t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+				t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"MergedEvent"}]`)
+				if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+					t.Fatalf("queue observation during pagination accepted as a direct merge: %v", err)
+				}
+			})
+		}
+	})
+	t.Run("a confirmed entry survives its enqueue and removal on inconsistent history pages", func(t *testing.T) {
+		for _, reason := range []string{`"merged"`, `null`} {
+			t.Run(reason, func(t *testing.T) {
+				gate := accepted(t)
+				t.Setenv("TMUXAI_GATE_QUEUED", "true")
+				t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-event")
+				if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+					t.Fatalf("confirm native queue entry: %s, %v", phase, err)
+				}
+				t.Setenv("TMUXAI_GATE_BASE", advanced)
+				t.Setenv("TMUXAI_GATE_QUEUED", "false")
+				t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "true")
+				t.Setenv("TMUXAI_GATE_PREVIOUS_QUEUED", "true")
+				t.Setenv("TMUXAI_GATE_PREVIOUS_EVENT", "native-event")
+				removal := `{"__typename":"RemovedFromMergeQueueEvent","id":"removal","reason":` + reason + `}`
+				t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+removal+`]`)
+				var queryErr *prQueryError
+				if _, err := gate.poll(ctx, false); !errors.As(err, &queryErr) || !strings.Contains(err.Error(), "changed while reading queue history") {
+					t.Fatalf("different queue membership between history pages: %v", err)
+				}
+				restarted, err := newDraftReadyGate(prURL, gate.number)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+				t.Setenv("TMUXAI_GATE_PREVIOUS_QUEUED", "false")
+				t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+removal+`,{"__typename":"MergedEvent"}]`)
+				if phase, err := restarted.poll(ctx, false); phase != prMerged || err != nil {
+					t.Fatalf("confirmed merge after split queue history and restart: %s, %v", phase, err)
+				}
+			})
+		}
+	})
+	t.Run("an explicit native withdrawal revokes the same entry across restart", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-event")
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("confirm native queue entry: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_QUEUED", "false")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		const enqueue = `{"__typename":"AddedToMergeQueueEvent","id":"native-event"}`
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+enqueue+`,{"__typename":"RemovedFromMergeQueueEvent","id":"removed","reason":"removed"}]`)
+		if phase, err := gate.poll(ctx, true); phase != prReady || err != nil {
+			t.Fatalf("observe withdrawal: %s, %v", phase, err)
+		}
+		restarted, err := newDraftReadyGate(prURL, gate.number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+enqueue+`,{"__typename":"MergedEvent"}]`)
+		if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("stale terminal read reused withdrawn confirmation: %v", err)
+		}
+	})
+	t.Run("a replacement on either history page invalidates the earlier entry", func(t *testing.T) {
+		for _, replacementFirst := range []bool{false, true} {
+			t.Run(fmt.Sprint(replacementFirst), func(t *testing.T) {
+				gate := accepted(t)
+				const original, replacement = "original-entry", "replacement-entry"
+				t.Setenv("TMUXAI_GATE_QUEUED", "true")
+				t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "original-event")
+				t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", original)
+				if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+					t.Fatalf("confirm original native entry: %s, %v", phase, err)
+				}
+				first, second := original, replacement
+				if replacementFirst {
+					first, second = second, first
+				}
+				t.Setenv("TMUXAI_GATE_BASE", advanced)
+				t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
+				t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", first)
+				t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "true")
+				t.Setenv("TMUXAI_GATE_PREVIOUS_ENTRY", second)
+				t.Setenv("TMUXAI_GATE_PREVIOUS_EVENT", "original-event")
+				var queryErr *prQueryError
+				if _, err := gate.poll(ctx, false); !errors.As(err, &queryErr) || !strings.Contains(err.Error(), "changed while reading queue history") {
+					t.Fatalf("different entries between history pages: %v", err)
+				}
+				restarted, err := newDraftReadyGate(prURL, gate.number)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("TMUXAI_GATE_QUEUED", "false")
+				t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "false")
+				t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+				t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"AddedToMergeQueueEvent","id":"original-event"},{"__typename":"MergedEvent"}]`)
+				if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+					t.Fatalf("replacement reused the original queue confirmation: %v", err)
+				}
+			})
+		}
+	})
+	t.Run("a label changing during pagination preserves a confirmed native entry", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-event")
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("confirm native queue entry: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
+		t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "true")
+		t.Setenv("TMUXAI_GATE_PREVIOUS_EVENT", "native-event")
+		const label = `[{"name":"merge-queue"}]`
+		t.Setenv("TMUXAI_GATE_PREVIOUS_LABELS", label)
+		var queryErr *prQueryError
+		if _, err := gate.poll(ctx, false); !errors.As(err, &queryErr) || !strings.Contains(err.Error(), "changed while reading queue history") {
+			t.Fatalf("inconsistent label between history pages: %v", err)
+		}
+		restarted, err := newDraftReadyGate(prURL, gate.number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_LABELS", label)
+		if phase, err := restarted.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("confirmed entry after restart with advanced base: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if phase, err := restarted.poll(ctx, false); phase != prMerged || err != nil {
+			t.Fatalf("confirmed entry after merge: %s, %v", phase, err)
+		}
+	})
+	t.Run("a native entry cannot reuse a removed label confirmation", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "old-label-event")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "LabeledEvent")
+		t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("initial labeled entry: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_LABELS", "[]")
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "native-entry")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+			t.Fatalf("native entry at an unreviewed base reused a label: %v", err)
+		}
+	})
+	t.Run("a changed native entry cannot reuse an earlier event", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "native-entry")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-event")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("first native entry: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "second-native-entry")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+			t.Fatalf("second native entry at an unreviewed base reused a queue event: %v", err)
+		}
+	})
+	t.Run("a later label does not replace a confirmed native merge", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-event")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "native-entry")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("native queue confirmation: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_QUEUED", "false")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"AddedToMergeQueueEvent","id":"native-event"},{"__typename":"LabeledEvent","id":"later-label","label":{"name":"merge-queue"}},{"__typename":"MergedEvent"}]`)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prMerged {
+			t.Fatalf("confirmed native merge with a later label: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"AddedToMergeQueueEvent","id":"native-event"},{"__typename":"RemovedFromMergeQueueEvent","id":"native-withdrawal","reason":"removed"},{"__typename":"LabeledEvent","id":"new-label-entry","label":{"name":"merge-queue"}},{"__typename":"MergedEvent"}]`)
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("unconfirmed label queue following a native withdrawal was accepted: %v", err)
+		}
+	})
+	t.Run("a queue label applied in Draft remains active after Ready", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
+		t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "true")
+		t.Setenv("TMUXAI_GATE_PREVIOUS_TIMELINE_NODES", `[{"__typename":"ConvertToDraftEvent"},{"__typename":"LabeledEvent","id":"draft-label","label":{"name":"merge-queue"}}]`)
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"ReadyForReviewEvent"}]`)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("queue confirmed after the Ready transition: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("confirmed queue after the base advanced: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_LABELS", "[]")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"ReadyForReviewEvent"},{"__typename":"UnlabeledEvent","label":{"name":"merge-queue"}},{"__typename":"MergedEvent"}]`)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prMerged {
+			t.Fatalf("merge from a confirmed Draft-era label: %s, %v", phase, err)
+		}
+		if err := os.Remove(filepath.Join(gate.dir, queueConfirmedFile)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("an unconfirmed merge from a Draft-era label was accepted: %v", err)
+		}
+	})
+	t.Run("native withdrawal activates a label that was already present", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-event")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "native-entry")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("native queue confirmation: %s, %v", phase, err)
+		}
+		const history = `[{"__typename":"AddedToMergeQueueEvent","id":"native-event"},{"__typename":"LabeledEvent","id":"fallback-label","label":{"name":"merge-queue"}},{"__typename":"RemovedFromMergeQueueEvent","id":"native-withdrawal","reason":"removed"}`
+		t.Setenv("TMUXAI_GATE_QUEUED", "false")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", history+`,{"__typename":"MergedEvent"}]`)
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("unconfirmed fallback label merge was accepted: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
+		t.Setenv("TMUXAI_GATE_BASE", base)
+		t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", history+`]`)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("fallback label confirmation: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_LABELS", "[]")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", history+`,{"__typename":"UnlabeledEvent","label":{"name":"merge-queue"}},{"__typename":"MergedEvent"}]`)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prMerged {
+			t.Fatalf("confirmed fallback label merge was rejected: %s, %v", phase, err)
+		}
+	})
+	t.Run("a post-native label merge supersedes pre-native confirmation across restart", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "LabeledEvent")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "label-entry")
+		t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("initial label queue confirmation: %s, %v", phase, err)
+		}
+		const label = `{"__typename":"LabeledEvent","id":"label-entry","label":{"name":"merge-queue"}}`
+		const merge = `{"__typename":"MergedEvent"}`
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+label+`,{"__typename":"AddedToMergeQueueEvent","id":"native-event"},{"__typename":"RemovedFromMergeQueueEvent","id":"native-withdrawal","reason":"removed"},`+merge+`]`)
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("unverified post-native label merge: %v", err)
+		}
+		restarted, err := newDraftReadyGate(prURL, gate.number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+label+`,`+merge+`]`)
+		if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("stale terminal poll reused pre-native label confirmation: %v", err)
+		}
+	})
+	t.Run("a pre-native label confirmation cannot authorize a post-native queue", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "LabeledEvent")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "label-entry")
+		t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("initial label queue confirmation: %s, %v", phase, err)
+		}
+		const history = `[{"__typename":"LabeledEvent","id":"label-entry","label":{"name":"merge-queue"}},{"__typename":"AddedToMergeQueueEvent","id":"native-event"},{"__typename":"RemovedFromMergeQueueEvent","id":"native-withdrawal","reason":"removed"}`
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", history+`]`)
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+			t.Fatalf("post-native label queue reused the previous confirmation: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", history+`,{"__typename":"MergedEvent"}]`)
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("post-native merge reused the previous label confirmation: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
+		t.Setenv("TMUXAI_GATE_BASE", base)
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", history+`]`)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("post-native label queue could not be revalidated: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", history+`,{"__typename":"MergedEvent"}]`)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prMerged {
+			t.Fatalf("merge of revalidated post-native label queue: %s, %v", phase, err)
+		}
+	})
+	t.Run("native queue completion can remove the entry before the merge is reported", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-event")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "native-entry")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("native queue confirmation: %s, %v", phase, err)
+		}
+		const history = `[{"__typename":"AddedToMergeQueueEvent","id":"native-event"},{"__typename":"LabeledEvent","id":"alias-label","label":{"name":"merge-queue"}},{"__typename":"RemovedFromMergeQueueEvent","id":"successful-removal","reason":"merged"}`
+		t.Setenv("TMUXAI_GATE_QUEUED", "false")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", history+`]`)
+		for _, labels := range []string{"[]", `[{"name":"merge-queue"}]`} {
+			t.Setenv("TMUXAI_GATE_LABELS", labels)
+			if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+				t.Fatalf("successful native exit before MERGED with labels %s: %s, %v", labels, phase, err)
+			}
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", history+`,{"__typename":"MergedEvent"}]`)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prMerged {
+			t.Fatalf("confirmed native merge after successful removal: %s, %v", phase, err)
+		}
+	})
+	t.Run("successful native removal without a confirmed entry is not a direct merge", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"RemovedFromMergeQueueEvent","id":"successful-removal","reason":"merged"},{"__typename":"MergedEvent"}]`)
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("unconfirmed native completion was accepted: %v", err)
+		}
+	})
+	t.Run("merge between queue polls returns merged for the approved head", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-entry")
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("merge before first queue confirmation: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("first queue poll: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_HEAD", advanced)
+		if _, err := gate.poll(ctx, false); err == nil {
+			t.Fatal("merge of another HEAD passed the queue verification")
+		}
+		t.Setenv("TMUXAI_GATE_HEAD", head)
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prMerged {
+			t.Fatalf("merged during queue poll: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "different-entry")
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("merge of a different queue entry: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-entry")
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("a later read without the different entry reused the superseded confirmation: %v", err)
+		}
+	})
+	t.Run("merged after the queue label was removed", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "queue-label-event")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "LabeledEvent")
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("merge after removing unconfirmed label: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
+		t.Setenv("TMUXAI_GATE_BASE", base)
+		t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("first labeled queue poll: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_LABELS", "[]")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prMerged {
+			t.Fatalf("merge after removing confirmed label: %s, %v", phase, err)
+		}
+	})
+	t.Run("confirmed label entry survives a Ready poll before the bot merges", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "queue-label-event")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "LabeledEvent")
+		t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
+		if phase, err := gate.poll(ctx, true); err != nil || phase != prQueued {
+			t.Fatalf("first labeled queue poll: %s, %v", phase, err)
+		}
+		// The queue bot removes the label, and a poll sees Ready before it merges.
+		t.Setenv("TMUXAI_GATE_LABELS", "[]")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if phase, err := gate.poll(ctx, true); err != nil || phase != prQueued {
+			t.Fatalf("poll after label removal: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if phase, err := gate.poll(ctx, true); err != nil || phase != prMerged {
+			t.Fatalf("bot merge of the confirmed entry: %s, %v", phase, err)
+		}
+		// A new label event is a new queue entry and must match the accepted base.
+		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
+		t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "second-label-event")
+		if _, err := gate.poll(ctx, true); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+			t.Fatalf("re-entry at an unreviewed base: %v", err)
+		}
+	})
+	t.Run("a confirmed labeled entry keeps waiting across repeated Ready polls", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "queue-label-event")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "LabeledEvent")
+		t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
+		if phase, err := gate.poll(ctx, true); err != nil || phase != prQueued {
+			t.Fatalf("first labeled queue poll: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_LABELS", "[]")
+		for poll := 0; poll < 5; poll++ {
+			if phase, err := gate.poll(ctx, true); err != nil || phase != prQueued {
+				t.Fatalf("poll %d after label removal: %s, %v", poll, phase, err)
+			}
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if phase, err := gate.poll(ctx, true); err != nil || phase != prMerged {
+			t.Fatalf("merge after several polls: %s, %v", phase, err)
+		}
+	})
+	t.Run("an anonymous queue observation cannot authorize a later entry", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-entry")
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		if _, err := gate.poll(ctx, true); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
+		var queryErr *prQueryError
+		if phase, err := gate.poll(ctx, true); phase == prQueued || !errors.As(err, &queryErr) {
+			t.Fatalf("unidentified re-entry at an advanced base: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_QUEUED", "false")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
+		if phase, err := gate.poll(ctx, true); err != nil || phase != prReady {
+			t.Fatalf("poll outside the queue: %s, %v", phase, err)
+		}
+		restarted, err := newDraftReadyGate(prURL, gate.number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"AddedToMergeQueueEvent","id":"native-entry"},{"__typename":"MergedEvent"}]`)
+		if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("an anonymous replacement reused the earlier confirmation: %v", err)
+		}
+	})
+	t.Run("a re-entry can be witnessed before its new event replaces stale history", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "old-entry")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "old-event")
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("first entry: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "new-entry")
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("new entry at the reviewed base: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("same new entry while old event remains visible: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("new entry reused the old terminal event: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "OPEN")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "new-event")
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("same live entry with its own event after base advance: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if phase, err := gate.poll(ctx, false); phase != prMerged || err != nil {
+			t.Fatalf("new entry with its own terminal event: %s, %v", phase, err)
+		}
+	})
+	t.Run("a direct merge of the approved head does not require a queue confirmation", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prMerged {
+			t.Fatalf("direct merge: %s, %v", phase, err)
+		}
+	})
+	t.Run("queue poll forwards a return to Draft for handback", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("first queue poll: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_DRAFT", "true")
+		t.Setenv("TMUXAI_GATE_HEAD", advanced)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prDraft {
+			t.Fatalf("Draft during queue poll: %s, %v", phase, err)
+		}
+	})
+	t.Run("observing a return to Draft revokes approval before another dispatch", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-entry")
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("queued before Draft: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_DRAFT", "true")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prDraft {
+			t.Fatalf("Draft after queue: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "without an accepted Draft candidate") {
+			t.Fatalf("merge after Draft reused an old approval: %v", err)
+		}
+	})
+	t.Run("a Draft handback before the first Ready poll revokes approval and needs a fresh task", func(t *testing.T) {
+		gate, task, _ := seed(t)
+		acceptTask(t, gate, task)
+		t.Setenv("TMUXAI_GATE_DRAFT", "true")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prDraft {
+			t.Fatalf("same Draft still visible after marking Ready: %s, %v", phase, err)
+		}
+		if _, err := os.Stat(filepath.Join(gate.dir, "approved.json")); !os.IsNotExist(err) {
+			t.Fatalf("confirmed Ready followed by Draft must revoke approval even before the Draft event appears: %v", err)
+		}
+		if task.draftApprovalSuperseded(gate.lastDraftEvent) {
+			t.Fatal("an unchanged Draft event requested a fresh task")
+		}
+		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "new-draft-event")
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prDraft {
+			t.Fatalf("new Draft event after marking Ready: %s, %v", phase, err)
+		}
+		if !task.draftApprovalSuperseded(gate.lastDraftEvent) {
+			t.Fatal("the new Draft event did not request a fresh task")
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "without an accepted Draft candidate") {
+			t.Fatalf("merge after unobserved Ready transition reused approval: %v", err)
+		}
+	})
+	t.Run("a merged poll rejects approval from before an unobserved Draft conversion", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "new-draft-event")
+		if _, err := gate.poll(ctx, true); err == nil || !strings.Contains(err.Error(), "returned to Draft after its accepted candidate") {
+			t.Fatalf("Ready dispatch after unobserved Draft conversion reused approval: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "returned to Draft after its accepted candidate") {
+			t.Fatalf("merge after unobserved Draft conversion reused approval: %v", err)
+		}
+	})
+	for _, startedDraft := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a pending repair can wait for Draft (initially Draft=%t)", startedDraft), func(t *testing.T) {
+			gate, task, _ := seed(t)
+			if startedDraft {
+				acceptTask(t, gate, task)
+			} else {
+				t.Setenv("TMUXAI_GATE_DRAFT", "false")
+			}
+			if err := gate.recordFinding(genericPRBlocker{PR: 104, Head: head, Reason: "repair in progress"}); err != nil {
+				t.Fatal(err)
+			}
+			if phase, err := gate.poll(ctx, true); err != nil || phase != prReady {
+				t.Fatalf("Ready agent should be allowed to finish its handback: %s, %v", phase, err)
+			}
+			t.Setenv("TMUXAI_GATE_DRAFT", "true")
+			t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "repair-draft")
+			if phase, err := gate.poll(ctx, true); err != nil || phase != prDraft {
+				t.Fatalf("handback after pending repair: %s, %v", phase, err)
+			}
+			t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+			if _, err := gate.poll(ctx, true); err == nil {
+				t.Fatal("merge without resolving the repair finding was accepted")
+			}
+		})
+	}
+	t.Run("required checks must include all configured contexts", func(t *testing.T) {
+		seed(t)
+		const noRules = `{"data":{"resource":{"baseRef":{"rules":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}`
+		const requiredRule = `{"data":{"resource":{"baseRef":{"rules":{"nodes":[{"type":"REQUIRED_STATUS_CHECKS","parameters":{"requiredStatusChecks":[{"context":"test"},{"context":"build"}]}}],"pageInfo":{"hasNextPage":false}}}}}}`
+		const testPass = `[{"Name":"test","Bucket":"pass"}]`
+		const advancedRules = `{"data":{"resource":{"mergeStateStatus":%q,"baseRef":{"rules":{"nodes":[{"type":"%s"}],"pageInfo":{"hasNextPage":false}}}}}}`
+		for _, tc := range []struct{ name, cliError, rules, reports, wantError string }{
+			{"no check reports", "no checks reported on the 'topic' branch", noRules, "", ""},
+			{"no required reports", "no required checks reported on the 'topic' branch", noRules, "", ""},
+			{"no configured check has reported", "no checks reported on the 'topic' branch", requiredRule, "", `required check "test" has not reported`},
+			{"only some checks reported", "", requiredRule, testPass, `required check "build" has not reported`},
+			{"both configured checks passed", "", requiredRule, `[{"Name":"test","Bucket":"pass"},{"Name":"build","Bucket":"skipping"}]`, ""},
+			{"passing status does not satisfy a pending workflow", "", fmt.Sprintf(advancedRules, "BLOCKED", "WORKFLOWS"), testPass, "has not confirmed required WORKFLOWS results"},
+			{"passing status does not satisfy pending code scanning", "", fmt.Sprintf(advancedRules, "UNSTABLE", "CODE_SCANNING"), testPass, "has not confirmed required CODE_SCANNING results"},
+			{"coverage pending", "", fmt.Sprintf(advancedRules, "BLOCKED", "CODE_COVERAGE"), testPass, "has not confirmed required CODE_COVERAGE results"},
+			{"quality pending", "", fmt.Sprintf(advancedRules, "BLOCKED", "CODE_QUALITY"), testPass, "has not confirmed required CODE_QUALITY results"},
+			{"GitHub confirms full merge state for advanced rules", "", fmt.Sprintf(advancedRules, "CLEAN", "WORKFLOWS"), testPass, ""},
+			{"incomplete branch data", "no checks reported on the 'topic' branch", `{"data":{"resource":null}}`, "", "all base branch CI requirements"},
+			{"unrelated CLI failure", "not authorized", noRules, "", "GitHub did not return check results"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("TMUXAI_GATE_CHECKS_ERROR", tc.cliError)
+				t.Setenv("TMUXAI_GATE_RULES", tc.rules)
+				t.Setenv("TMUXAI_GATE_REQUIRED", tc.reports)
+				err := verifyDraftReadyChecks(ctx, prURL, nil, nil)
+				if tc.wantError == "" {
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("check error = %v, want %q", err, tc.wantError)
+				}
+			})
+		}
+	})
+	t.Run("CLEAN does not establish that required coverage was uploaded", func(t *testing.T) {
+		seed(t)
+		t.Setenv("TMUXAI_GATE_RULES", `{"data":{"resource":{"mergeStateStatus":"CLEAN","baseRef":{"rules":{"nodes":[{"type":"CODE_COVERAGE"},{"type":"REQUIRED_STATUS_CHECKS","parameters":{"requiredStatusChecks":[{"context":"coverage upload"}]}}],"pageInfo":{"hasNextPage":false}}}}}}`)
+		t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"coverage upload","Bucket":"pass"}]`)
+		if err := verifyDraftReadyChecks(ctx, prURL, nil, nil); err == nil || !strings.Contains(err.Error(), "not identified") {
+			t.Fatalf("coverage without an independent report: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"coverage upload","Bucket":"skipping"}]`)
+		names := []string{"coverage upload"}
+		if err := verifyDraftReadyChecks(ctx, prURL, nil, names); err == nil || !strings.Contains(err.Error(), "must be configured as required and have a passing result") {
+			t.Fatalf("skipped upload accepted: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"coverage upload","Bucket":"pass"}]`)
+		if err := verifyDraftReadyChecks(ctx, prURL, nil, names); err != nil {
+			t.Fatalf("verified coverage upload: %v", err)
+		}
+	})
+	t.Run("Ready verification cannot confirm entry at an advanced base", func(t *testing.T) {
+		gate := accepted(t)
+		if result, err := gate.verified(ctx, prReady); err != nil || result != candidate {
+			t.Fatalf("Ready dispatch: result = %+v, err = %v", result, err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if _, err := gate.verified(ctx, prReady); err == nil {
+			t.Fatal("Ready dispatch accepted a stale base")
+		}
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+			t.Fatalf("unconfirmed queue entry: %v", err)
+		}
+		data, err := os.ReadFile(filepath.Join(gate.dir, queueConfirmedFile))
+		var attempt queueConfirmation
+		if err != nil || json.Unmarshal(data, &attempt) != nil || !attempt.Unverified {
+			t.Fatalf("failed check did not record the rejected attempt: %s, %v", data, err)
+		}
+	})
+	t.Run("leaving the queue requires a new entry to match the accepted base", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		if _, err := gate.poll(ctx, false); err != nil {
+			t.Fatal(err)
+		}
+		// The PR leaves the queue, then re-enters after the base advanced.
+		if err := gate.leaveQueue(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gate.leaveQueue(); err != nil {
+			t.Fatalf("second leaveQueue: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+			t.Fatalf("re-entered queue at an unreviewed base: %v", err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", base)
+		if _, err := gate.poll(ctx, false); err != nil {
+			t.Fatalf("re-entered queue at the accepted base: %v", err)
+		}
+	})
+	t.Run("new Draft assignment clears queue confirmation", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		if _, err := gate.poll(ctx, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(gate.dir, queueConfirmedFile)); !os.IsNotExist(err) {
+			t.Fatalf("queue confirmation kept across Draft: %v", err)
+		}
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "without an accepted Draft candidate") {
+			t.Fatalf("queue after new Draft: %v", err)
+		}
+	})
+	t.Run("untracked Ready uses normal path", func(t *testing.T) {
+		gate, _, _ := seed(t)
+		if result, err := gate.verified(ctx, prReady); err != nil || result != (draftReadyCandidate{}) {
+			t.Fatalf("initial Ready: result = %+v, err = %v", result, err)
+		}
+	})
+	t.Run("green CI cannot bypass a tracked Draft, including after restart", func(t *testing.T) {
+		gate, _, log := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gate.recordFinding(genericPRBlocker{PR: 104, Head: head, Reason: "recovery drops persisted evidence"}); err != nil {
+			t.Fatal(err)
+		}
+		restarted, err := newDraftReadyGate(prURL, 104)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_DRAFT", "false")
+		if _, err := restarted.verified(ctx, prReady); err == nil || !strings.Contains(err.Error(), "without an accepted Draft candidate") {
+			t.Fatalf("premature Ready: %v", err)
+		}
+		if _, err := os.Stat(log); !os.IsNotExist(err) {
+			t.Fatalf("unexpected Ready mutation: %v", err)
+		}
+	})
+	for _, tc := range []struct {
+		name, wantError string
+		reject, stale   bool
+		checks          []string
+	}{
+		{name: "approved", checks: []string{"CI / repo verification"}},
+		{name: "unresolved finding", reject: true, wantError: "independent review rejected"},
+		{name: "base moved during review", stale: true, wantError: "changed phase, HEAD or live base"},
+		{name: "repository check missing", checks: []string{"missing check"}, wantError: "has no passing result"},
+		{name: "required CI did not pass", wantError: "required check"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate, task, log := seed(t)
+			if err := gate.beginDraft(); err != nil {
+				t.Fatal(err)
+			}
+			if err := gate.recordFinding(genericPRBlocker{PR: 104, Head: head, Reason: "prior finding"}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "required CI did not pass" {
+				t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"test","Bucket":"pending"}]`)
+			}
+			var out bytes.Buffer
+			ok, err := gate.accept(ctx, task, func(_ context.Context, seen draftReadyCandidate, findings string) (draftReadyReview, error) {
+				if seen != candidate || !strings.Contains(findings, "prior finding") {
+					t.Fatalf("review input = %+v, %q", seen, findings)
+				}
+				if tc.stale {
+					t.Setenv("TMUXAI_GATE_BASE", head)
+				}
+				approved := !tc.reject
+				return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: "review outcome", Checks: tc.checks}, nil
+			}, &out)
+			if tc.wantError != "" {
+				if ok || err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("accepted = %v, err = %v", ok, err)
+				}
+				if _, err := os.Stat(log); !os.IsNotExist(err) {
+					t.Fatalf("unexpected Ready mutation: %v", err)
+				}
+				if tc.reject {
+					findings, _, err := gate.findings()
+					if err != nil || !strings.Contains(findings, "review outcome") {
+						t.Fatalf("rejected finding not saved: %q, %v", findings, err)
+					}
+				}
+				return
+			}
+			if !ok || err != nil {
+				t.Fatalf("accept = %v, err = %v", ok, err)
+			}
+			data, err := os.ReadFile(log)
+			if err != nil || string(data) != prURL+"\n" {
+				t.Fatalf("Ready mutation: %q, %v", data, err)
+			}
+			t.Setenv("TMUXAI_GATE_DRAFT", "false")
+			if result, err := gate.verified(ctx, prReady); err != nil || result != candidate {
+				t.Fatalf("Ready verification: result = %+v, err = %v", result, err)
+			}
+			if err := gate.recordFinding(genericPRBlocker{PR: 104, Head: head, Reason: "new finding"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := gate.verified(ctx, prReady); err == nil || !strings.Contains(err.Error(), "findings newer") {
+				t.Fatalf("new finding did not invalidate approval: %v", err)
+			}
+		})
+	}
+}
+
+func TestDraftReadyVerdictJSON(t *testing.T) {
+	var verdict draftReadyReview
+	if err := json.Unmarshal([]byte(`{"pr":104,"head_sha":"head","base_sha":"base","approved":true,"reason":"line","checks":[]}`), &verdict); err != nil ||
+		verdict.PR != 104 || verdict.Head != "head" || verdict.Base != "base" || verdict.Approved == nil || !*verdict.Approved || verdict.Checks == nil {
+		t.Fatalf("verdict = %+v, err = %v", verdict, err)
+	}
+}

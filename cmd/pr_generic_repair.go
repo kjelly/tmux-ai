@@ -37,8 +37,8 @@ func (t *genericPRTask) repairInstructions() string {
 		"Do not write blocker.json for this outcome. Report the handoff and return to your input prompt.\n"
 }
 
-func readGenericRepairHandoff(path string, number int) (*genericReadyBlocker, error) {
-	result, err := readGenericReadyBlocker(path, number)
+func readGenericRepairHandoff(path string, number int) (*genericPRBlocker, error) {
+	result, err := readGenericPRBlocker(path, number)
 	if err != nil {
 		return nil, fmt.Errorf("invalid or mismatched generic repair handoff")
 	}
@@ -100,6 +100,11 @@ func (t *genericPRTask) inspectRepair(ctx context.Context, draftObserved bool, o
 		t.warnRepair(out, fmt.Sprintf("ignoring repair handoff from pane %s for HEAD %.12s; GitHub reports HEAD %.12s", t.pane, result.Head, head))
 		return prRepairAbsent, nil
 	case current == prDraft:
+		if t.recordFinding != nil {
+			if err := t.recordFinding(*result); err != nil {
+				return prRepairPending, err
+			}
+		}
 		if late {
 			return prRepairPending, fmt.Errorf("PR #%d Ready agent in pane %s handed HEAD %.12s back for repair, but GitHub reported Draft at that HEAD only after the %s deadline: %s",
 				t.number, t.pane, result.Head, limit, result.Reason)
@@ -111,6 +116,11 @@ func (t *genericPRTask) inspectRepair(ctx context.Context, draftObserved bool, o
 		}
 		return prRepairConfirmed, nil
 	default:
+		if current == prReady && head == result.Head && t.recordFinding != nil {
+			if err := t.recordFinding(*result); err != nil {
+				return prRepairPending, err
+			}
+		}
 		if !late {
 			t.warnRepair(out, fmt.Sprintf("Ready agent in pane %s handed HEAD %.12s back for repair; waiting for GitHub to report Draft: %s", t.pane, result.Head, result.Reason))
 		}
@@ -128,7 +138,7 @@ func (t *genericPRTask) repairLimit() time.Duration {
 	return genericRepairDraftTimeout
 }
 
-func (t *genericPRTask) repairTimeoutError(result *genericReadyBlocker, limit time.Duration) error {
+func (t *genericPRTask) repairTimeoutError(result *genericPRBlocker, limit time.Duration) error {
 	return fmt.Errorf("PR #%d Ready agent in pane %s handed HEAD %.12s back for repair, but GitHub did not report Draft at that HEAD within %s: %s",
 		t.number, t.pane, result.Head, limit, result.Reason)
 }

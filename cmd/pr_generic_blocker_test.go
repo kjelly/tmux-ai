@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-func TestPRLoopGenericReadyBlocker(t *testing.T) {
+func TestPRLoopGenericBlocker(t *testing.T) {
 	const (
 		head   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 		old    = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -35,6 +35,7 @@ fi
 		name, resultHead, state, labels string
 		resultPR                        int
 		draft, queued, wantError        bool
+		taskDraft                       bool
 		replacement                     bool
 	}{
 		{name: "current blocker", resultPR: 333, resultHead: head, state: "OPEN", wantError: true},
@@ -46,11 +47,19 @@ fi
 		{name: "queued during recheck", resultPR: 333, resultHead: head, state: "OPEN", queued: true},
 		{name: "queue label during recheck", resultPR: 333, resultHead: head, state: "OPEN", labels: `{"name":"merge-queue"}`},
 		{name: "draft during recheck", resultPR: 333, resultHead: head, state: "OPEN", draft: true},
+		{name: "current Draft blocker", taskDraft: true, resultPR: 333, resultHead: head, state: "OPEN", draft: true, wantError: true},
+		{name: "stale Draft head", taskDraft: true, resultPR: 333, resultHead: old, state: "OPEN", draft: true},
+		{name: "Draft blocker for a different PR", taskDraft: true, resultPR: 334, resultHead: head, state: "OPEN", draft: true},
+		{name: "Draft becomes Ready during recheck", taskDraft: true, resultPR: 333, resultHead: head, state: "OPEN"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("TMUXAI_TEST_GENERIC_BLOCKER_VIEW", fmt.Sprintf(`{"data":{"resource":{"number":333,"state":%q,"isDraft":%t,"isInMergeQueue":%t,"headRefOid":%q,"labels":{"nodes":[%s]}}}}`,
 				tc.state, tc.draft, tc.queued, head, tc.labels))
-			task := &genericPRTask{dir: t.TempDir(), number: 333, phase: prReady, pane: "%7", url: "https://github.com/owner/repo/pull/333"}
+			phase, label := prReady, "Ready"
+			if tc.taskDraft {
+				phase, label = prDraft, "Draft"
+			}
+			task := &genericPRTask{dir: t.TempDir(), number: 333, phase: phase, pane: "%7", url: "https://github.com/owner/repo/pull/333"}
 			writeBlocker := func(sha string) {
 				data := fmt.Appendf(nil, `{"pr":%d,"head_sha":%q,"reason":%q}`, tc.resultPR, sha, reason)
 				if err := atomicReplaceFile(filepath.Join(task.dir, "blocker.json"), data); err != nil {
@@ -69,7 +78,7 @@ fi
 				func(context.Context, string, int) (prPhase, error) {
 					queries++
 					if queries == 1 || tc.replacement && queries == 2 {
-						return prReady, nil
+						return phase, nil
 					}
 					return prMerged, nil
 				},
@@ -82,7 +91,7 @@ fi
 					if tc.replacement && queries == 2 {
 						writeBlocker(head)
 					}
-					return "", task.checkReadyBlocker(ctx, options.Number, phase, &out)
+					return "", task.checkBlocker(ctx, options.Number, phase, &out)
 				},
 				nil, nil, func(context.Context, time.Duration) error { return nil }, time.Now, &out)
 			if tc.wantError {
@@ -90,7 +99,7 @@ fi
 				if tc.replacement {
 					wantQueries = 2
 				}
-				if err == nil || !strings.Contains(err.Error(), "pane %7") || !strings.Contains(err.Error(), reason) ||
+				if err == nil || !strings.Contains(err.Error(), label+" agent in pane %7") || !strings.Contains(err.Error(), reason) ||
 					queries != wantQueries || sends != 1 {
 					t.Fatalf("err = %v, queries = %d, sends = %d, output = %q", err, queries, sends, out.String())
 				}
@@ -271,7 +280,7 @@ fi
 				},
 				nil,
 				func(ctx context.Context, phase prPhase) (string, error) {
-					return "", task.checkReadyBlocker(ctx, 333, phase, &out)
+					return "", task.checkBlocker(ctx, 333, phase, &out)
 				},
 				guard.beforeDraft, nil, func(context.Context, time.Duration) error { return nil }, time.Now, &out)
 			if tc.wantError != "" {
@@ -393,7 +402,7 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":true,"isInMer
 
 	t.Run("outer phase poll stops at the deadline", func(t *testing.T) {
 		task := newTask(100*time.Millisecond, nil)
-		task.pendingRepair = &genericReadyBlocker{PR: 333, Head: head, Reason: reason}
+		task.pendingRepair = &genericPRBlocker{PR: 333, Head: head, Reason: reason}
 		task.repairSince = time.Now()
 		slow := func(ctx context.Context, _ string, _ int) (prPhase, error) {
 			select {
@@ -443,7 +452,7 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":true,"isInMer
 		}
 		clock := time.Unix(0, 0)
 		task = newTask(time.Minute, func() time.Time { return clock })
-		task.pendingRepair = &genericReadyBlocker{PR: 333, Head: head, Reason: reason}
+		task.pendingRepair = &genericPRBlocker{PR: 333, Head: head, Reason: reason}
 		task.repairSince = clock
 		clock = clock.Add(50 * time.Second)
 		if delay := task.repairPollDelay(time.Minute); delay != 10*time.Second {
@@ -468,5 +477,11 @@ func TestGenericReadyTaskSeparatesRepairFromBlocker(t *testing.T) {
 	task.phase = prDraft
 	if task.repairInstructions() != "" {
 		t.Fatal("Draft task should not offer a repair handoff")
+	}
+	text = genericDraftPRPrompt + task.blockerInstructions()
+	for _, want := range []string{`"/tmp/task/blocker.json"`, "continue as the implementer", "A fixable review finding is work to complete", "a blocker that you cannot resolve within this task"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("Draft instructions missing %q:\n%s", want, text)
+		}
 	}
 }

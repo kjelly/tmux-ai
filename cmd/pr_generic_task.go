@@ -16,15 +16,21 @@ import (
 type prPaneSender func(context.Context, string, string) error
 
 type genericPRTask struct {
-	dir, url, pane string
-	number         int
-	phase          prPhase
-	staleBlocker   *genericReadyBlocker
-	blockerWarning string
-	staleClose     *genericCloseRecommendation
-	closeWarning   string
+	dir, url, pane   string
+	number           int
+	phase            prPhase
+	staleBlocker     *genericPRBlocker
+	blockerWarning   string
+	staleClose       *genericCloseRecommendation
+	closeWarning     string
+	draftIdle        prPaneIdle
+	recordFinding    func(genericPRBlocker) error
+	readyAccepted    bool
+	readyDraftEvent  string
+	resumeReceipt    string
+	resumeDraftEvent string
 	// Repair handoff state; see pr_generic_repair.go.
-	repair, pendingRepair, staleRepair *genericReadyBlocker
+	repair, pendingRepair, staleRepair *genericPRBlocker
 	repairSince                        time.Time
 	repairTimeout                      time.Duration
 	repairInTime                       bool
@@ -78,22 +84,56 @@ func newAgentTaskDir(prefix string) (string, error) {
 
 func (t *genericPRTask) cleanup(out io.Writer) {
 	if t != nil {
+		t.forgetDraftTask(out)
 		if err := os.RemoveAll(t.dir); err != nil {
 			fmt.Fprintf(out, "Could not remove generic PR task directory %q: %v\n", t.dir, err)
 		}
 	}
 }
 
-func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt string, options prLoopOptions, out io.Writer) error {
+func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt string, options prLoopOptions, out io.Writer, beforeEnter func() error) error {
 	t.pane = pane
 	prompt += t.closeRecommendationInstructions() + t.blockerInstructions() + t.repairInstructions()
+	if t.phase == prDraft {
+		prompt += t.readyCandidateInstructions()
+	}
 	if t.phase == prReady && options.ReadyToMergeLabel != "" {
 		prompt += t.readyToMergeInstructions()
 	}
-	return sendAgentTask(ctx, ex, pane, t.dir, "generic PR", prompt, options, out)
+	return sendAgentTask(ctx, ex, pane, t.dir, "generic PR", prompt, options, out, beforeEnter)
 }
 
-func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, prompt string, options prLoopOptions, out io.Writer) error {
+func (t *genericPRTask) draftApprovalSuperseded(draftEvent string) bool {
+	return t != nil && t.phase == prDraft && t.readyAccepted && t.readyDraftEvent != draftEvent
+}
+
+// Call after checking reports and CI handoffs, and only after task delivery.
+// Allow time for the terminal to settle and for a final GitHub update to appear.
+func (t *genericPRTask) checkDraftProgress(ctx context.Context, ex tmux.Executor, phase prPhase, now time.Time) error {
+	if t == nil || phase != prDraft || t.phase != prDraft || t.pane == "" {
+		return nil
+	}
+	if _, err := nativePRPaneState(ex, t.pane); err != nil {
+		t.draftIdle = prPaneIdle{}
+		return nil
+	}
+	screen, err := ex.CaptureScreenClean(t.pane)
+	if err != nil {
+		t.draftIdle = prPaneIdle{}
+		return nil
+	}
+	if !t.draftIdle.settled(screen, now) {
+		return nil
+	}
+	current, _, err := queryGenericPRRevision(ctx, t.url, t.number)
+	if err != nil || current != prDraft {
+		t.draftIdle = prPaneIdle{}
+		return nil
+	}
+	return fmt.Errorf("PR #%d Draft agent in pane %s returned to its input prompt without a handoff or blocker report; PR is still Draft", t.number, t.pane)
+}
+
+func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, prompt string, options prLoopOptions, out io.Writer, beforeEnter func() error) error {
 	path := filepath.Join(dir, "prompt.txt")
 	receipt := filepath.Join(dir, "received")
 	instructions := "\n\nAfter reading this entire task and before carrying it out, create the empty directory " +
@@ -103,7 +143,7 @@ func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, promp
 	}
 	// Keep the pasted text short so the agent can read the full task from disk.
 	promptKind := strings.TrimPrefix(kind, "generic ")
-	if err := sendNativePRCommand(ctx, ex, pane, "Read the entire tmux-ai "+promptKind+" task at "+strconv.Quote(path)+" and follow its instructions.", options.SubmitDelay); err != nil {
+	if err := submitNativePRCommand(ctx, ex, pane, "Read the entire tmux-ai "+promptKind+" task at "+strconv.Quote(path)+" and follow its instructions.", options.SubmitDelay, nil, beforeEnter); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "Waiting for pane %s to confirm receipt of the %s task.\n", pane, kind)

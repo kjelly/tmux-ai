@@ -43,11 +43,15 @@ func (c *prDraftCI) prompt() string {
 }
 
 func (a *managedPRAgents) clearDraftCI() {
-	if a.draftCI != nil {
-		if err := os.RemoveAll(a.draftCI.dir); err != nil {
-			fmt.Fprintf(a.out, "Could not remove CI handoff directory %q: %v\n", a.draftCI.dir, err)
+	a.removeDraftCI(a.draftCI)
+	a.draftCI = nil
+}
+
+func (a *managedPRAgents) removeDraftCI(ci *prDraftCI) {
+	if ci != nil {
+		if err := os.RemoveAll(ci.dir); err != nil {
+			fmt.Fprintf(a.out, "Could not remove CI handoff directory %q: %v\n", ci.dir, err)
 		}
-		a.draftCI = nil
 	}
 }
 
@@ -212,7 +216,7 @@ func queryDraftCI(ctx context.Context, prURL string, number int, handoff *prDraf
 	data, err := runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", parsed.Host, "graphql", "--paginate",
 		"-f", "query="+prDraftCIQuery, "-f", "owner="+parts[0], "-f", "name="+parts[1], "-F", "number="+strconv.Itoa(number))
 	if err != nil {
-		return "", err
+		return "", &prQueryError{err}
 	}
 	return draftCIFollowup(data, number, handoff)
 }
@@ -275,7 +279,7 @@ func draftCIFollowup(data []byte, number int, handoff *prDraftCIHandoff) (string
 	}
 	if allPassed {
 		return "The handed-off CI checks passed at HEAD " + handoff.Head + " and base " + handoff.Base +
-			". Recheck the current PR revision and all repository Ready requirements, then mark it Ready if eligible." +
+			". Recheck the current PR revision and all repository Ready requirements, then follow your Draft task's Ready instructions if eligible." +
 			" Do not hand off the same completed checks again.", nil
 	}
 	return "", nil
