@@ -20,6 +20,7 @@ import (
 type prDraftCI struct {
 	dir         string
 	prURL       string
+	draftEvent  *string
 	handoff     *prDraftCIHandoff
 	queryErrors int
 }
@@ -132,6 +133,9 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 		ci.queryErrors = 0
 		fmt.Fprintf(a.out, "PR #%d: waiting for %d CI checks at HEAD %.12s.\n", number, len(handoff.Checks), handoff.Head)
 	}
+	if draftEvent == nil {
+		draftEvent = ci.draftEvent
+	}
 	response, err := queryDraftCI(ctx, ci.prURL, number, handoff, draftEvent)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -156,6 +160,18 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 			return true, err
 		}
 	}
+	if ci.draftEvent != nil {
+		revision, err := readGenericPRRevision(ctx, ci.prURL, number)
+		if err != nil {
+			return true, err
+		}
+		if err := validateCIDraftAssignment(revision, number, ci.draftEvent); err != nil {
+			return true, err
+		}
+		if result := response.result; result != nil && (revision.head != result.Head || revision.base != result.Base) {
+			return true, fmt.Errorf("PR #%d %w; send a new Draft task to refresh CI", number, errDraftCIRevisionChanged)
+		}
+	}
 	current, err := readPRDraftCIHandoff(handoffPath)
 	if err != nil || !sameDraftCIRequest(handoff, current) {
 		return true, err
@@ -169,6 +185,16 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 	ci.handoff = nil
 	fmt.Fprintf(a.out, "PR #%d: recorded Draft CI result. %s\n", number, response.prompt)
 	return true, nil
+}
+
+func validateCIDraftAssignment(revision genericPRRevision, number int, expected *string) error {
+	if revision.phase != prDraft || expected != nil && revision.draftEvent != *expected {
+		return fmt.Errorf("PR #%d %w; send a new Draft task", number, errDraftAssignmentChanged)
+	}
+	if !revision.draftHistoryKnown {
+		return fmt.Errorf("PR #%d CI handoff is missing current Draft assignment", number)
+	}
+	return nil
 }
 
 func sameDraftCIRequest(a, b *prDraftCIHandoff) bool {

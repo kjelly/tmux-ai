@@ -91,11 +91,30 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 	}
 	var nextCI *prDraftCI
 	if phase == prDraft && a.options.WaitDraftCI {
+		nextCI = &prDraftCI{}
+		if !a.options.GenericPrompts {
+			// Custom prompts have no generic task receipt to pin the assignment.
+			if target.URL == "" {
+				var err error
+				target, err = queryPRCheckoutTarget(ctx, a.options.Repo, number)
+				if err != nil {
+					return fmt.Errorf("%w: prepare CI handoff: %w", errPRPromptPreparation, err)
+				}
+			}
+			revision, err := readGenericPRRevision(ctx, target.URL, number)
+			if err != nil {
+				return fmt.Errorf("%w: prepare CI handoff: %w", errPRPromptPreparation, err)
+			}
+			if err := validateCIDraftAssignment(revision, number, nil); err != nil {
+				return fmt.Errorf("%w: %w", errPRPromptPreparation, err)
+			}
+			nextCI.prURL, nextCI.draftEvent = target.URL, &revision.draftEvent
+		}
 		dir, err := os.MkdirTemp("", "tmux-ai-pr-ci-")
 		if err != nil {
 			return err
 		}
-		nextCI = &prDraftCI{dir: dir}
+		nextCI.dir = dir
 		prompt += nextCI.prompt()
 	}
 	previousCI := a.draftCI

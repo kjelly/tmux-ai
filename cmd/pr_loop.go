@@ -551,6 +551,18 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 						return draftGate.verifyDraftCIResult(ctx, genericTask, managed.draftCI.dir, result)
 					}
 				}
+				if beforeAccept != nil {
+					verifyDraft := verifyResult
+					verifyResult = func(ctx context.Context, result *prDraftCIHandoff) error {
+						if err := beforeAccept(ctx); err != nil {
+							return fmt.Errorf("%w: %w", errIssuePRHandoff, err)
+						}
+						if verifyDraft != nil {
+							return verifyDraft(ctx, result)
+						}
+						return nil
+					}
+				}
 				waiting, err := managed.pollDraftCI(ctx, number, draftEvent, verifyResult)
 				if waiting || err != nil {
 					watch.resetSystemOne()

@@ -286,7 +286,7 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
-	for _, mode := range []string{"native", "generic", "blocked", "repair", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery", "superseded-ci-head", "superseded-ci-base"} {
+	for _, mode := range []string{"native", "native-superseded-ci", "generic", "blocked", "repair", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery", "superseded-ci-head", "superseded-ci-base"} {
 		t.Run(mode, func(t *testing.T) { testLivePRLoopManagedAgents(t, mode) })
 	}
 }
@@ -484,6 +484,7 @@ fi
 	agentPath := filepath.Join(dir, "fake agent.py")
 	const agent = `import json, os, pathlib, re, subprocess, sys, time
 flag, role, first, log, repo, mode = sys.argv[1:]
+native = mode.startswith("native")
 assert flag == "--dangerously-skip-permissions"
 if role == "draft":
     assert os.environ["TMUXAI_TEST_AGENT_MODE"] == "draft mode"
@@ -501,7 +502,7 @@ started = False
 count = 0
 while True:
     prompt = input("❯\u00a0Try \"fix typecheck errors\" " if role == "draft" else "> ")
-    if mode != "native":
+    if not native:
         assert len(prompt) < 500
         task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0]))
         prompt = task.read_text()
@@ -523,7 +524,7 @@ while True:
     if not started:
         log_line(f"start:{branch}")
         started = True
-    if mode != "native":
+    if not native:
         if mode == "manual-merge":
             assert role == "ready"
             assert prompt.startswith(f"Review Ready PR #{number}")
@@ -558,7 +559,7 @@ while True:
     count += 1
     url = f"https://github.com/owner/repo/pull/{number}"
     if role == "draft":
-        if mode != "native":
+        if not native:
             assert prompt.startswith(f"Handle Draft PR #{number} at {url} ")
             assert "Only the runner may mark it Ready" in prompt
         else:
@@ -595,14 +596,14 @@ while True:
                     assert "all repository Ready requirements" in message
                 pathlib.Path(first + ".ci-result-head").unlink(missing_ok=True)
                 log_line(f"/repair {number} turn {round_number + 1}")
-        if mode != "native":
+        if not native:
             report = task.with_name("ready.json")
             temp = report.with_suffix(".tmp")
             temp.write_text(json.dumps({"pr": number, "head_sha": published_head, "base_sha": "b" * 40}))
             temp.replace(report)
             continue
     else:
-        if mode != "native":
+        if not native:
             assert prompt.startswith(f"Review Ready PR #{number} at {url} ")
             assert "--match-head-commit" in prompt
             if mode == "blocked":
@@ -649,7 +650,7 @@ while True:
 	}
 	agentCommand := "python3 " + shellQuote(agentPath) + " --dangerously-skip-permissions "
 	promptArgs := []string{"--draft-command", "/repair {pr}", "--ready-command", "$review {pr}"}
-	if mode != "native" {
+	if !strings.HasPrefix(mode, "native") {
 		promptArgs = []string{"--generic-prompts"}
 	}
 	if mode == "recommend-close" {
@@ -769,6 +770,18 @@ while True:
 			if !strings.Contains(out.String(), want) {
 				t.Fatalf("late receipt output is missing %q:\n%s", want, &out)
 			}
+		}
+		return
+	}
+	if mode == "native-superseded-ci" {
+		t.Setenv("TMUXAI_TEST_CI_DRAFT_CHANGED", "true")
+		err := run(args)
+		if !errors.Is(err, errDraftAssignmentChanged) || strings.Contains(out.String(), "recorded Draft CI result") {
+			t.Fatalf("custom Draft task received a result after its assignment changed: %v\n%s", err, &out)
+		}
+		data, err := os.ReadFile(logPath)
+		if want := "ready:start:pr-333\nready:$review 333\ndraft:start:pr-333\ndraft:/repair 333 turn 1\n"; err != nil || string(data) != want {
+			t.Fatalf("custom Draft lifecycle = %q, want %q, err = %v", data, want, err)
 		}
 		return
 	}
