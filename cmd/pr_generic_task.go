@@ -155,6 +155,13 @@ func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, promp
 	// Keep the pasted text short so the agent can read the full task from disk.
 	promptKind := strings.TrimPrefix(kind, "generic ")
 	if err := submitNativePRCommand(ctx, ex, pane, "Read the entire tmux-ai "+promptKind+" task at "+strconv.Quote(path)+" and follow its instructions.", options.SubmitDelay, nil, beforeEnter); err != nil {
+		if errors.Is(err, errTaskAgentExited) {
+			// A short-lived agent can acknowledge immediately and exit.
+			// A shell returning to the foreground alone is not a receipt.
+			if info, statErr := os.Lstat(receipt); statErr == nil && info.IsDir() {
+				return nil
+			}
+		}
 		status := "submission failed"
 		if errors.Is(err, errPRSubmitRejected) {
 			status = "submission was rejected by tmux"

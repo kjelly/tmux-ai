@@ -1340,18 +1340,17 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 	}
 	if err != nil {
 		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
-			// The pane process exited after Enter. The receipt wait sees the
-			// dead pane and does not keep an unreceived task.
-			return nil
+			return fmt.Errorf("%w: %w", errPRSubmitForegroundChanged, errTaskAgentExited)
 		}
 		return fmt.Errorf("%w: %w", errPRSubmitForegroundChanged, err)
 	}
-	if afterForeground != foreground && afterForeground != pid {
-		return fmt.Errorf("%w: pane %s foreground process changed during Enter", errPRSubmitForegroundChanged, pane)
+	if afterForeground == foreground {
+		return nil
 	}
-	// A foreground pane process means the agent exited after Enter. The
-	// receipt wait reports that exit and does not keep an unreceived task.
-	return nil
+	if afterForeground == pid {
+		return fmt.Errorf("%w: %w", errPRSubmitForegroundChanged, errTaskAgentExited)
+	}
+	return fmt.Errorf("%w: pane %s foreground process changed during Enter", errPRSubmitForegroundChanged, pane)
 }
 
 func paneForegroundGroup(ctx context.Context, panePID int) (int, error) {

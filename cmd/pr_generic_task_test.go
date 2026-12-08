@@ -306,7 +306,9 @@ if [ "$1" = display-message ] && [ "$5" = "$(printf '#{socket_path}\n#{session_i
 fi
 case "$1" in
   display-message) printf '0|0||codex\n' ;;
-  if-shell) : > "$TMUXAI_TEST_SHIM_DIR/submitted" ;;
+  if-shell)
+    : > "$TMUXAI_TEST_SHIM_DIR/submitted"
+    if [ "$TMUXAI_TEST_CREATE_RECEIPT" = true ]; then mkdir "$TMUXAI_TEST_SHIM_DIR/received"; fi ;;
 esac
 `
 	for name, script := range map[string]string{"ps": ps, "tmux": shim} {
@@ -314,28 +316,38 @@ esac
 			t.Fatal(err)
 		}
 	}
-	submit := func(afterEnter string) error {
+	submit := func(afterEnter string, sendTask bool, acknowledge bool) error {
 		t.Helper()
 		t.Setenv("TMUXAI_TEST_AFTER_ENTER_GROUP", afterEnter)
-		for _, name := range []string{"ps-count", "submitted"} {
+		t.Setenv("TMUXAI_TEST_CREATE_RECEIPT", fmt.Sprint(acknowledge))
+		for _, name := range []string{"ps-count", "submitted", "received"} {
 			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
 				t.Fatal(err)
 			}
 		}
-		err := submitNativePRCommand(context.Background(), tmux.NewExecutor(), "%1", "review PR 33", 0, nil, func() error { return nil })
+		ctx, ex := context.Background(), tmux.NewExecutor()
+		record := func() error { return nil }
+		var err error
+		if sendTask {
+			err = sendAgentTask(ctx, ex, "%1", dir, "generic PR", "review PR 33", testPRLoopOptions(), io.Discard, record)
+		} else {
+			err = submitNativePRCommand(ctx, ex, "%1", "review PR 33", 0, nil, record)
+		}
 		if _, statErr := os.Stat(filepath.Join(dir, "submitted")); statErr != nil {
 			t.Fatalf("test did not reach Enter: %v", statErr)
 		}
 		return err
 	}
-	// The pane process (PID 123) owning the terminal again means the agent
-	// exited after Enter; the receipt wait handles that exit.
-	for _, group := range []string{"200", "123"} {
-		if err := submit(group); err != nil {
-			t.Fatalf("foreground group %s after Enter rejected a delivered task: %v", group, err)
-		}
+	if err := submit("200", false, false); err != nil {
+		t.Fatalf("original foreground group rejected a delivered task: %v", err)
 	}
-	err := submit("300")
+	if err := submit("123", true, false); !errors.Is(err, errTaskAgentExited) || !errors.Is(err, errPRSubmitForegroundChanged) {
+		t.Fatalf("return to the pane shell without a receipt confirmed delivery: %v", err)
+	}
+	if err := submit("123", true, true); err != nil {
+		t.Fatalf("a short-lived agent's written receipt was ignored: %v", err)
+	}
+	err := submit("300", false, false)
 	if !errors.Is(err, errPRSubmitForegroundChanged) || errors.Is(err, errPRSubmitRejected) {
 		t.Fatalf("foreground change during Enter was not reported: %v", err)
 	}
