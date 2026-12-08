@@ -1208,6 +1208,31 @@ esac
 			t.Fatalf("confirmed fallback label merge was rejected: %s, %v", phase, err)
 		}
 	})
+	t.Run("a post-native label merge supersedes pre-native confirmation across restart", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "LabeledEvent")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "label-entry")
+		t.Setenv("TMUXAI_GATE_LABELS", `[{"name":"merge-queue"}]`)
+		if phase, err := gate.poll(ctx, false); err != nil || phase != prQueued {
+			t.Fatalf("initial label queue confirmation: %s, %v", phase, err)
+		}
+		const label = `{"__typename":"LabeledEvent","id":"label-entry","label":{"name":"merge-queue"}}`
+		const merge = `{"__typename":"MergedEvent"}`
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+label+`,{"__typename":"AddedToMergeQueueEvent","id":"native-event"},{"__typename":"RemovedFromMergeQueueEvent","id":"native-withdrawal","reason":"removed"},`+merge+`]`)
+		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("unverified post-native label merge: %v", err)
+		}
+		restarted, err := newDraftReadyGate(prURL, gate.number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+label+`,`+merge+`]`)
+		if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("stale terminal poll reused pre-native label confirmation: %v", err)
+		}
+	})
 	t.Run("a pre-native label confirmation cannot authorize a post-native queue", func(t *testing.T) {
 		gate := accepted(t)
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT_KIND", "LabeledEvent")

@@ -504,11 +504,10 @@ func (g *draftReadyGate) verifyAcceptedQueueRevision(revision genericPRRevision,
 	if revision.phase == prMerged {
 		if !verified && (data != nil || revision.queueEvent != "" || revision.queueLabeled || revision.nativeQueueCompleting || revision.uncertainNativeRemoval) {
 			err := fmt.Errorf("PR #%d merged before its queue entry could be verified at the accepted HEAD and base", g.number)
-			// GitHub can omit recent timeline events but not invent them. An
-			// unseen queue event at merge supersedes the confirmed entry, even
-			// if a later stale read shows only the earlier one.
-			superseded := revision.queueEvent != "" && revision.queueEvent != confirmed.Event &&
-				revision.queueEvent != confirmed.PriorEntryEvent
+			// A newly observed enqueue or transition supersedes the confirmed
+			// entry even if a later read omits the new event.
+			superseded := expected.Event != "" && expected.Event != confirmed.Event && expected.Event != confirmed.PriorEntryEvent ||
+				expected.Transition != "" && expected.Transition != confirmed.Transition
 			if !confirmationMatches || superseded {
 				return recordUnverified(err)
 			}
