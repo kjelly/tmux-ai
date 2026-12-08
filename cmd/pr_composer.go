@@ -117,9 +117,10 @@ func prStyledComposerEmpty(styled string) bool {
 		plain[i] = b.String()
 	}
 	lines := strings.Split(strings.TrimRight(strings.Join(plain, "\n"), " \t\r\n"), "\n")
-	// These inspectors only report a prompt for an empty input row.
-	if _, _, activity := inspectOpenCodeComposer(lines); activity == prPanePrompt {
-		return true
+	// The OpenCode watcher accepts a placeholder prefix. A pasted draft
+	// can have that same prefix, so it cannot authorize automatic input.
+	if _, _, activity := inspectOpenCodeComposer(lines); activity != prPaneUnknown {
+		return false
 	}
 	_, _, pi := inspectPiEditor(lines)
 	if pi == prPanePrompt {
@@ -167,6 +168,39 @@ func prStyledPromptRowEmpty(row []prStyledRune) bool {
 	}
 	// A lone character under the cursor is typed text, not a placeholder.
 	return !cursor || faint
+}
+
+// Accept only the reminder in the current framed composer. Some agents
+// render long pasted lines as multiple rows even when tmux joins soft wraps.
+func prReminderEchoMatches(screen, reminder string) bool {
+	lines := strings.Split(strings.TrimRight(screen, " \t\r\n"), "\n")
+	for bottom := len(lines) - 2; bottom >= max(2, len(lines)-6); bottom-- {
+		if !prHorizontalRule.MatchString(strings.TrimSpace(lines[bottom])) {
+			continue
+		}
+		top := bottom - 2
+		for top >= 0 && !prHorizontalRule.MatchString(strings.TrimSpace(lines[top])) {
+			top--
+		}
+		if top < 0 {
+			return false
+		}
+		for i, line := range lines[top+1 : bottom] {
+			input := strings.TrimSpace(line)
+			if i == 0 {
+				if marker, n := utf8.DecodeRuneInString(input); strings.ContainsRune("›❯>", marker) {
+					input = strings.TrimSpace(input[n:])
+				}
+			}
+			rest, ok := strings.CutPrefix(reminder, input)
+			if input == "" || !ok {
+				return false
+			}
+			reminder = strings.TrimPrefix(rest, " ")
+		}
+		return reminder == ""
+	}
+	return false
 }
 
 func isPRBlank(r rune) bool {

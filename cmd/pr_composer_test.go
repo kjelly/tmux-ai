@@ -49,3 +49,24 @@ func TestPlainPRCaptureStripsColonSubparameters(t *testing.T) {
 		t.Fatalf("plainPRCapture() = %q, want %q", got, want)
 	}
 }
+
+func TestPRReminderEchoMatches(t *testing.T) {
+	const rule = "────────────────────────────────"
+	const prompt = "Continue the task at /workspace/prompt.txt"
+	for _, tc := range []struct {
+		rows string
+		want bool
+	}{
+		{"❯ " + prompt, true},
+		{"❯ Continue the task\n  at /workspace/prompt.txt", true},
+		{"› Continue the task at /work\n  space/prompt.txt", true},
+		{"❯ " + prompt + "\n  typed user text", false},
+		{"❯ typed user text " + prompt, false},
+		{"❯ " + prompt + "\n", false},
+	} {
+		screen := rule + "\n" + tc.rows + "\n" + rule + "\n  Opus | effort:high"
+		if got := prReminderEchoMatches(screen, prompt); got != tc.want {
+			t.Errorf("match for %q = %v, want %v", tc.rows, got, tc.want)
+		}
+	}
+}

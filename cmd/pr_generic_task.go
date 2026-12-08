@@ -18,8 +18,9 @@ type prPaneSender func(context.Context, string, string) error
 
 // prPaneGuard identifies the agent that should receive Enter.
 type prPaneGuard struct {
-	pid     int
-	command string
+	pid      int
+	command  string
+	detached bool
 }
 
 // prBeforeEnter can require tmux to check the agent as it submits the prompt.
@@ -173,8 +174,33 @@ func (t *genericPRTask) checkDraftProgress(ctx context.Context, ex tmux.Executor
 	if !prStyledComposerEmpty(styled) {
 		return fmt.Errorf("PR #%d Draft agent in pane %s returned to its input prompt with unsent text in its composer; no reminder was sent; PR is still Draft", t.number, t.pane)
 	}
+	// The final tmux guard also checks attachment. A user attaching after
+	// this observation must be able to keep editing without an injected Enter.
+	const inputFormat = "#{session_attached}|#{window_linked}|#{pane_input_off}"
+	inputState, err := ex.ExecContext(ctx, "display-message", "-p", "-t", t.pane, inputFormat)
+	if err != nil {
+		return fmt.Errorf("check whether pane %s is unattended: %w", t.pane, err)
+	}
+	if strings.TrimSpace(inputState) != "0|0|0" {
+		return fmt.Errorf("PR #%d Draft pane %s is attached, linked, or not accepting input; no reminder was sent", t.number, t.pane)
+	}
 	prompt := fmt.Sprintf("tmux-ai: continue the PR #%d task in %s. Wait in the foreground for any tests or commands you started instead of ending your turn to wait for background work. Return to the input prompt after writing one of the reports required by the task.", t.number, strconv.Quote(filepath.Join(t.dir, "prompt.txt")))
-	if err := submitNativePRCommand(ctx, ex, t.pane, prompt, options.SubmitDelay, nil, verify); err != nil {
+	beforeEnter := func() (prPaneGuard, error) {
+		guard, err := verify()
+		if err != nil {
+			return prPaneGuard{}, err
+		}
+		current, err := ex.CaptureScreenCleanContext(ctx, t.pane)
+		if err != nil {
+			return prPaneGuard{}, fmt.Errorf("verify the reminder in pane %s: %w", t.pane, err)
+		}
+		if !prReminderEchoMatches(current, prompt) {
+			return prPaneGuard{}, fmt.Errorf("pane %s composer does not contain just the reminder; Enter was not sent", t.pane)
+		}
+		guard.detached = true
+		return guard, nil
+	}
+	if err := submitNativePRCommand(ctx, ex, t.pane, prompt, options.SubmitDelay, nil, beforeEnter); err != nil {
 		return fmt.Errorf("%w: remind PR #%d Draft agent in pane %s: %w", errPRPromptDelivery, t.number, t.pane, err)
 	}
 	t.draftNudges++

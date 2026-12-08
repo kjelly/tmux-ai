@@ -351,14 +351,14 @@ func TestPRTaskReceiptTimeoutKeepsPaneStatusFromInterruptedProbe(t *testing.T) {
 
 type draftReminderTestExecutor struct {
 	*tmux.FakeExecutor
-	afterPaste func()
+	afterPaste func(string)
 }
 
 func (e draftReminderTestExecutor) SendTextContext(ctx context.Context, pane, text string) error {
 	if err := e.FakeExecutor.SendTextContext(ctx, pane, text); err != nil {
 		return err
 	}
-	e.afterPaste()
+	e.afterPaste(text)
 	return nil
 }
 
@@ -388,6 +388,8 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 	const codexRule = "\x1b[38;2;128;128;128m────────────────────────────────"
 	const codexFooter = "\n" + codexRule + "\n\x1b[39m  \x1b[38;5;3mGPT medium\x1b[39m · Context 0% used\n  \x1b[1m?\x1b[0m for shortcuts"
 	const codexPlaceholder = codexRule + "\n\x1b[1m\x1b[39m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m      " + codexFooter
+	const openCodeDraft = "      ┃\n      ┃  Ask anything… and send this change\n      ┃\n" +
+		"      ┃  Build · Model\n      ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n      tab agents  ctrl+p commands"
 	const codexTyped = codexRule + "\n\x1b[1m\x1b[39m›\x1b[0m fix the bug      " + codexFooter
 
 	for _, tc := range []struct {
@@ -402,7 +404,10 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 		{"working resets the idle timer", "true", []string{idle, working, idle}, "", 0, ""},
 		{"agy composer stays visible while working", "true", []string{agyRunningFixture, agyWaitingForSubagentFixture, agyWaitingForTimerFixture}, "", 0, ""},
 		{"Ready appears before the reminder", "false", []string{idle, idle}, "", 0, ""},
+		{"client is attached", "true", []string{idle, idle}, "is attached, linked, or not accepting input", 0, "attached"},
 		{"assignment changes after paste", "true", []string{idle, idle}, "new Draft assignment", 0, "assignment"},
+		{"user text appears before the reminder echo", "true", []string{idle, idle}, "does not contain just the reminder", 0, "text"},
+		{"OpenCode input starts with a placeholder prefix", "true", []string{openCodeDraft, openCodeDraft}, "unsent text in its composer", 0, ""},
 		{"pane changes after paste", "true", []string{idle, idle}, "Draft pane %7 changed", 0, "pane"},
 		{"pane changes after GitHub verification", "true", []string{idle, idle}, "changed after verification", 0, "submit"},
 		{"Claude placeholder", "true", []string{claudePlaceholder, claudePlaceholder}, "", 1, ""},
@@ -437,9 +442,18 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 			const identityQuery = "display-message -p -t %7 #{socket_path}\n#{session_id}\n#{pane_pid}"
 			ex.ExecResult[identityQuery] = identity
 			ex.ExecResult["display-message -p -t %7 "+paneStateFormat] = "0|0||pi"
+			const inputQuery = "display-message -p -t %7 #{session_attached}|#{window_linked}|#{pane_input_off}"
+			ex.ExecResult[inputQuery] = "0|0|0"
+			if tc.changeAfterPaste == "attached" {
+				ex.ExecResult[inputQuery] = "1|0|0"
+			}
 			pastes := 0
-			ex.afterPaste = func() {
+			ex.afterPaste = func(text string) {
 				pastes++
+				if tc.changeAfterPaste == "text" {
+					text = "unsent user draft " + text
+				}
+				ex.Captures["%7"] = border + "\n" + text + "\n" + border + footer
 				switch tc.changeAfterPaste {
 				case "assignment":
 					t.Setenv("TMUXAI_TEST_DRAFT_IDLE_EVENT", "changed")
@@ -461,7 +475,8 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 				}
 				guarded++
 				if !strings.Contains(args[4], "#{pane_pid},12345") || !strings.Contains(args[4], "#{pane_current_command},pi") ||
-					args[5] != "send-keys -t %7 Enter" {
+					!strings.Contains(args[4], "#{session_attached},0") ||
+					!strings.Contains(args[4], "#{window_linked},0") || args[5] != "send-keys -t %7 Enter" {
 					t.Errorf("unexpected guarded submission: %v", args)
 				}
 				if tc.changeAfterPaste == "submit" {
@@ -502,7 +517,7 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 			if tc.changeAfterPaste == "submit" {
 				wantGuarded++
 			}
-			if tc.changeAfterPaste != "" {
+			if tc.changeAfterPaste != "" && tc.changeAfterPaste != "attached" {
 				wantPastes++
 			}
 			if guarded != wantGuarded || pastes != wantPastes {
