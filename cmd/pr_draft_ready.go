@@ -151,10 +151,35 @@ func (g *draftReadyGate) readRevision(ctx context.Context) (genericPRRevision, e
 	if err == nil {
 		err = g.validateRevision(revision)
 	}
-	if err != nil && (revision.showsQueue() || revision.conflictingQueuePage != nil) {
-		err = errors.Join(err, g.recordIncompleteQueueRevision(revision))
+	if revokeErr := g.revokeWithdrawnQueue(revision); revokeErr != nil {
+		err = errors.Join(err, revokeErr)
+	}
+	if revision.phase == prReady && revision.uncertainNativeRemoval || err != nil && (revision.showsQueue() || revision.conflictingQueuePage != nil) {
+		if saveErr := g.recordIncompleteQueueRevision(revision); saveErr != nil {
+			err = errors.Join(err, saveErr)
+		}
 	}
 	return revision, err
+}
+
+func (g *draftReadyGate) revokeWithdrawnQueue(revision genericPRRevision) error {
+	other := revision.conflictingQueuePage
+	if len(revision.nativeWithdrawnEvents) == 0 && (other == nil || len(other.nativeWithdrawnEvents) == 0) {
+		return nil
+	}
+	data, err := readGenericPRReport(filepath.Join(g.dir, queueConfirmedFile))
+	if err != nil || data == nil {
+		return err
+	}
+	var confirmed queueConfirmation
+	if json.Unmarshal(data, &confirmed) != nil || confirmed.Unverified || confirmed.Entry == "" || confirmed.Event == "" {
+		return nil
+	}
+	if slices.Contains(revision.nativeWithdrawnEvents, confirmed.Event) || other != nil && slices.Contains(other.nativeWithdrawnEvents, confirmed.Event) {
+		confirmed.Unverified = true
+		return g.saveQueueConfirmation(confirmed)
+	}
+	return nil
 }
 
 func (g *draftReadyGate) validateRevision(revision genericPRRevision) error {
@@ -330,8 +355,6 @@ func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhas
 		var confirmation queueConfirmation
 		if data != nil && json.Unmarshal(data, &confirmation) == nil && confirmation.matchesUncertainNativeRemoval(revision) {
 			revision.phase = prQueued
-		} else if err := g.recordIncompleteQueueRevision(revision); err != nil {
-			return "", err
 		}
 	}
 	approval, err := g.readApproval()
@@ -692,6 +715,9 @@ func (g *draftReadyGate) markReady(ctx context.Context, approval draftReadyAppro
 }
 
 func (g *draftReadyGate) confirmReadyTransition(ctx context.Context, revision genericPRRevision, approval draftReadyApproval) error {
+	if revision.phase == prReady && revision.nativeQueueCompleting {
+		revision.phase = prQueued
+	}
 	ready := revision.phase == prReady || revision.phase == prQueued
 	sameDraft := revision.draftEvent == approval.DraftEvent
 	if approval.ReadyRequestConfirmed && sameDraft && revision.head == approval.Head &&
@@ -708,6 +734,11 @@ func (g *draftReadyGate) confirmReadyTransition(ctx context.Context, revision ge
 	mismatch := fmt.Errorf("PR #%d changed phase, HEAD or live base while being marked Ready at reviewed HEAD %.12s and base %.12s", g.number, approval.Head, approval.Base)
 	if !approval.ReadyRequestConfirmed {
 		mismatch = fmt.Errorf("PR #%d became %s without a confirmed Ready request", g.number, revision.phase)
+	}
+	if revision.showsQueue() {
+		if saveErr := g.recordIncompleteQueueRevision(revision); saveErr != nil {
+			mismatch = errors.Join(mismatch, saveErr)
+		}
 	}
 	if ready {
 		if _, err := runPRCheckoutCommand(context.WithoutCancel(ctx), "", "gh", "pr", "ready", g.url, "--undo"); err != nil {

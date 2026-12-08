@@ -168,6 +168,7 @@ type genericPRRevision struct {
 	nativeQueueCompleting  bool
 	uncertainNativeRemoval bool
 	uncertainNativeEvent   string
+	nativeWithdrawnEvents  []string
 	queueHistoryPartial    bool
 	queueHistoryKnown      bool
 	queueHistoryCursor     string
@@ -218,7 +219,7 @@ func readGenericPRRevision(ctx context.Context, prURL string, number int) (gener
 		}
 		page, err := readPage(append(args, "-f", "queueBefore="+cursor))
 		if err != nil {
-			if page.showsQueue() {
+			if page.showsQueue() || len(page.nativeWithdrawnEvents) > 0 {
 				revision.conflictingQueuePage = &page
 			}
 			return revision, err
@@ -226,10 +227,10 @@ func readGenericPRRevision(ctx context.Context, prURL string, number int) (gener
 		sameRevision := page.head == revision.head && page.draftEvent == revision.draftEvent && page.draftHistoryKnown == revision.draftHistoryKnown
 		if page.phase != revision.phase || !sameRevision ||
 			page.queueLabeled != revision.queueLabeled || page.nativeQueued != revision.nativeQueued || page.queueEntry != revision.queueEntry {
-			if page.showsQueue() {
+			if page.showsQueue() || len(page.nativeWithdrawnEvents) > 0 {
 				revision.conflictingQueuePage = &page
 			}
-			if sameRevision && revision.nativeQueueCompleting && revision.queueEvent == "" && revision.queueHistoryKnown && page.queueHistoryKnown {
+			if sameRevision && revision.queueHistoryKnown && page.queueHistoryKnown {
 				// The enqueue and removal can be on different pages even
 				// when the live queue field disagrees between the reads.
 				revision.queueEvents = append(page.queueEvents, revision.queueEvents...)
@@ -369,6 +370,7 @@ func (r *genericPRRevision) resolveQueueEvent() {
 	r.queueEvent, r.queueEventFromLabel = "", false
 	r.nativeQueueCompleting = false
 	r.uncertainNativeRemoval, r.uncertainNativeEvent = false, ""
+	r.nativeWithdrawnEvents = r.nativeWithdrawnEvents[:0]
 	r.queueTransition = ""
 	for _, event := range r.queueEvents {
 		switch event.Type {
@@ -380,6 +382,7 @@ func (r *genericPRRevision) resolveQueueEvent() {
 			nativeEvent, nativeActive = "", false
 			r.nativeQueueCompleting = false
 			r.uncertainNativeRemoval, r.uncertainNativeEvent = false, ""
+			r.nativeWithdrawnEvents = r.nativeWithdrawnEvents[:0]
 			labelTransition, r.queueTransition = "", ""
 			r.queueEvent, r.queueEventFromLabel = "", false
 			if event.Type == "ReadyForReviewEvent" && labelActive {
@@ -402,6 +405,9 @@ func (r *genericPRRevision) resolveQueueEvent() {
 				nativeActive = true
 				r.queueEvent, r.queueEventFromLabel, r.queueTransition = nativeEvent, false, ""
 				continue
+			}
+			if event.Reason != "" && nativeEvent != "" {
+				r.nativeWithdrawnEvents = append(r.nativeWithdrawnEvents, nativeEvent)
 			}
 			nativeEvent, nativeActive = "", false
 			r.nativeQueueCompleting = false
