@@ -256,7 +256,7 @@ printf '0|0||claude\n'
 					return watch.poll(ctx, prDraft, task.pane, now)
 				},
 				func(ctx context.Context, now time.Time) error {
-					_, _, err := managed.pollDraftCI(ctx, 33)
+					_, _, err := managed.pollDraftCI(ctx, 33, nil)
 					return err
 				},
 				func(ctx context.Context, now time.Time) error {

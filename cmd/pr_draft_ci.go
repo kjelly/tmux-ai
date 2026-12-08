@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -92,7 +93,7 @@ func readPRDraftCIHandoff(path string) (*prDraftCIHandoff, error) {
 	return &handoff, nil
 }
 
-func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int) (followup string, waiting bool, err error) {
+func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEvent *string) (followup string, waiting bool, err error) {
 	ci := a.draftCI
 	pane := a.panes[prDraft]
 	state := readPaneStateContext(ctx, a.executor, pane)
@@ -123,10 +124,13 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int) (followup
 		fmt.Fprintf(a.out, "PR #%d: waiting for %d CI checks at HEAD %.12s.\n", number, len(handoff.Checks), handoff.Head)
 	}
 
-	followup, err = queryDraftCI(ctx, ci.prURL, number, ci.handoff)
+	followup, err = queryDraftCI(ctx, ci.prURL, number, ci.handoff, draftEvent)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", true, ctx.Err()
+		}
+		if errors.Is(err, errDraftAssignmentChanged) {
+			return "", true, err
 		}
 		ci.queryErrors++
 		if ci.queryErrors >= 3 {
@@ -155,6 +159,9 @@ const prDraftCIQuery = `query($owner: String!, $name: String!, $number: Int!, $e
     pullRequest(number: $number) {
       number state isDraft headRefOid
       baseRef { target { oid } }
+      draftTransitions: timelineItems(last: 1, itemTypes: [CONVERT_TO_DRAFT_EVENT]) {
+        nodes { ... on ConvertToDraftEvent { id } }
+      }
       commits(last: 1) {
         nodes { commit { oid statusCheckRollup {
           contexts(first: 100, after: $endCursor) {
@@ -195,6 +202,9 @@ type draftCIPage struct {
 				BaseRef    struct {
 					Target struct{ OID string }
 				}
+				DraftTransitions struct {
+					Nodes []struct{ ID string }
+				}
 				Commits struct {
 					Nodes []struct {
 						Commit struct {
@@ -213,7 +223,7 @@ type draftCIPage struct {
 	}
 }
 
-func queryDraftCI(ctx context.Context, prURL string, number int, handoff *prDraftCIHandoff) (string, error) {
+func queryDraftCI(ctx context.Context, prURL string, number int, handoff *prDraftCIHandoff, draftEvent *string) (string, error) {
 	parsed, err := url.Parse(prURL)
 	if err != nil {
 		return "", err
@@ -227,10 +237,10 @@ func queryDraftCI(ctx context.Context, prURL string, number int, handoff *prDraf
 	if err != nil {
 		return "", &prQueryError{err}
 	}
-	return draftCIFollowup(data, number, handoff)
+	return draftCIFollowup(data, number, handoff, draftEvent)
 }
 
-func draftCIFollowup(data []byte, number int, handoff *prDraftCIHandoff) (string, error) {
+func draftCIFollowup(data []byte, number int, handoff *prDraftCIHandoff, draftEvent *string) (string, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	var checks []draftCICheck
 	more := true
@@ -246,6 +256,19 @@ func draftCIFollowup(data []byte, number int, handoff *prDraftCIHandoff) (string
 		}
 		if pr.State != "OPEN" || !*pr.IsDraft {
 			return "", nil
+		}
+		if draftEvent != nil {
+			events := pr.DraftTransitions.Nodes
+			if events == nil || len(events) > 1 || len(events) == 1 && events[0].ID == "" {
+				return "", fmt.Errorf("PR #%d CI response is missing current Draft assignment", number)
+			}
+			current := ""
+			if len(events) == 1 {
+				current = events[0].ID
+			}
+			if current != *draftEvent {
+				return "", fmt.Errorf("PR #%d %w; omit --observe to send a new task", number, errDraftAssignmentChanged)
+			}
 		}
 		liveBase := pr.BaseRef.Target.OID
 		if !prCISHA.MatchString(pr.HeadRefOid) || !prCISHA.MatchString(liveBase) || len(pr.Commits.Nodes) != 1 {

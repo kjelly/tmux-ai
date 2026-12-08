@@ -263,10 +263,12 @@ func (g *draftReadyGate) verifyDraftTaskAssignment(ctx context.Context, draftEve
 		return err
 	}
 	if revision.phase != prDraft || revision.draftEvent != draftEvent {
-		return fmt.Errorf("PR #%d has a new Draft assignment; omit --observe to send a new task", g.number)
+		return fmt.Errorf("PR #%d %w; omit --observe to send a new task", g.number, errDraftAssignmentChanged)
 	}
 	return nil
 }
+
+var errDraftAssignmentChanged = errors.New("has a new Draft assignment")
 
 func validDraftTempDir(dir, prefix string) bool {
 	root, err := filepath.Abs(os.TempDir())

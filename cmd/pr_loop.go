@@ -543,7 +543,16 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				return "", err
 			}
 			if managed != nil && phase == prDraft && managed.draftCI != nil {
-				followup, waiting, err := managed.pollDraftCI(ctx, number)
+				var draftEvent *string
+				if genericTask != nil && genericTask.resumeReceipt != "" {
+					draftEvent = &genericTask.resumeDraftEvent
+				}
+				followup, waiting, err := managed.pollDraftCI(ctx, number, draftEvent)
+				if err == nil && followup != "" && draftEvent != nil {
+					if err := draftGate.verifyDraftTaskAssignment(ctx, *draftEvent); err != nil {
+						return "", err
+					}
+				}
 				if waiting || err != nil {
 					watch.resetSystemOne()
 					return followup, err

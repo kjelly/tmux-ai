@@ -39,7 +39,7 @@ func TestDraftCIFollowup(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := draftCIPageJSON(tc.head, tc.base, tc.rollup, tc.draft, false)
-			got, err := draftCIFollowup(data, 333, handoff)
+			got, err := draftCIFollowup(data, 333, handoff, nil)
 			if err != nil || tc.want == "" && got != "" || tc.want != "" && !strings.Contains(got, tc.want) {
 				t.Fatalf("followup = %q, err = %v, want %q", got, err, tc.want)
 			}
@@ -70,14 +70,53 @@ func TestDraftCIFollowupReadsAllPages(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := append(append([]byte(nil), first...), draftCIPageJSON(tc.head, base, external, tc.draft, false)...)
-			got, err := draftCIFollowup(data, 333, handoff)
+			got, err := draftCIFollowup(data, 333, handoff, nil)
 			if err != nil || tc.want == "" && got != "" || tc.want != "" && !strings.Contains(got, tc.want) {
 				t.Fatalf("followup = %q, err = %v, want %q", got, err, tc.want)
 			}
 		})
 	}
-	if _, err := draftCIFollowup(first, 333, handoff); err == nil {
+	if _, err := draftCIFollowup(first, 333, handoff, nil); err == nil {
 		t.Fatal("accepted a truncated paginated response")
+	}
+}
+
+func TestDraftCIFollowupChecksDraftAssignment(t *testing.T) {
+	head, base := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	handoff := &prDraftCIHandoff{Head: head, Base: base, Checks: []string{"external"}}
+	const failed = `{"__typename":"StatusContext","context":"external","state":"FAILURE"}`
+	response := draftCIPageJSON(head, base, failed, true, false)
+	for _, tc := range []struct {
+		name, saved, nodes string
+		wantChanged        bool
+	}{
+		{name: "original assignment", nodes: `[]`},
+		{name: "matching return to Draft", saved: "event-1", nodes: `[{"id":"event-1"}]`},
+		{name: "new return to Draft on same revisions", saved: "event-1", nodes: `[{"id":"event-2"}]`, wantChanged: true},
+		{name: "returned to Draft for first time", nodes: `[{"id":"event-2"}]`, wantChanged: true},
+		{name: "missing event history"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := response
+			if tc.nodes != "" {
+				data = bytes.Replace(response, []byte(`"commits":`), []byte(`"draftTransitions":{"nodes":`+tc.nodes+`},"commits":`), 1)
+			}
+			followup, err := draftCIFollowup(data, 333, handoff, &tc.saved)
+			switch {
+			case tc.wantChanged:
+				if followup != "" || !errors.Is(err, errDraftAssignmentChanged) {
+					t.Fatalf("stale assignment produced followup %q, err = %v", followup, err)
+				}
+			case tc.nodes == "":
+				if followup != "" || err == nil {
+					t.Fatalf("missing assignment produced followup %q, err = %v", followup, err)
+				}
+			default:
+				if err != nil || !strings.Contains(followup, `"external" (FAILURE)`) {
+					t.Fatalf("matching assignment produced followup %q, err = %v", followup, err)
+				}
+			}
+		})
 	}
 }
 

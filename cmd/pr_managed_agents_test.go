@@ -273,7 +273,7 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
-	for _, mode := range []string{"native", "generic", "blocked", "repair", "recommend-close", "manual-merge", "late-receipt"} {
+	for _, mode := range []string{"native", "generic", "blocked", "repair", "recommend-close", "manual-merge", "late-receipt", "superseded-ci"} {
 		t.Run(mode, func(t *testing.T) { testLivePRLoopManagedAgents(t, mode) })
 	}
 }
@@ -299,11 +299,12 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	t.Setenv("TMUXAI_TEST_PR_STATE", state)
 	t.Setenv("TMUXAI_TEST_PR_STATE_NEXT", state+"-next")
 	t.Setenv("TMUXAI_TEST_PR_LOOP_MODE", mode)
+	lateReceipt := mode == "late-receipt" || mode == "superseded-ci"
 	firstState := `{"number":333,"state":"OPEN","isDraft":false}`
 	if mode == "recommend-close" {
 		firstState = `{"number":333,"state":"OPEN","isDraft":true}`
 	}
-	if mode == "late-receipt" {
+	if lateReceipt {
 		firstState = `{"number":333,"state":"OPEN","isDraft":true,"enteredDraft":true}`
 	}
 	for path, json := range map[string]string{
@@ -397,7 +398,15 @@ if [ "$1 $2 $3 $4 $5" = 'api --hostname github.com graphql --paginate' ]; then
   esac
   status=COMPLETED
   if [ -z "$conclusion" ]; then status=IN_PROGRESS; fi
-  printf '{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":"%s","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"commits":{"nodes":[{"commit":{"oid":"%s","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","checkSuite":{"workflowRun":{"workflow":{"name":"CI"}}},"name":"ci-success","status":"%s","conclusion":"%s"}]}}}}]}}}}}' "$head" "$head" "$status" "$conclusion"
+  draft_events='[]'
+  if [ "$TMUXAI_TEST_CI_DRAFT_CHANGED" = true ]; then
+    draft_events='[{"id":"new-draft-assignment"}]'
+    conclusion=FAILURE
+    status=COMPLETED
+  elif grep -Eq '"enteredDraft"[[:space:]]*:[[:space:]]*true' "$TMUXAI_TEST_PR_STATE"; then
+    draft_events='[{"id":"draft-assignment"}]'
+  fi
+  printf '{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":"%s","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"draftTransitions":{"nodes":%s},"commits":{"nodes":[{"commit":{"oid":"%s","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","checkSuite":{"workflowRun":{"workflow":{"name":"CI"}}},"name":"ci-success","status":"%s","conclusion":"%s"}]}}}}]}}}}}' "$head" "$draft_events" "$head" "$status" "$conclusion"
   exit 0
 fi
 if [ "$1 $2 $3 $4 $5 $7 $8" = 'api --hostname github.com graphql -f -f url=https://github.com/owner/repo/pull/333' ]; then
@@ -463,7 +472,7 @@ while True:
         task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0]))
         prompt = task.read_text()
         receipt = pathlib.Path(json.loads(prompt.split("create the empty directory ", 1)[1].split(" to confirm receipt", 1)[0]))
-        if mode == "late-receipt" and role == "draft" and count == 0:
+        if mode in ("late-receipt", "superseded-ci") and role == "draft" and count == 0:
             # Model an agent that reaches the queued task after the runner stopped.
             while not pathlib.Path(first + ".release-receipt").exists():
                 time.sleep(0.02)
@@ -625,7 +634,7 @@ while True:
 		command.SetOut(&out)
 		return command.Execute()
 	}
-	if mode == "late-receipt" {
+	if lateReceipt {
 		args = append(args[:1], args[2:]...)
 		err := run(append(args, "--task-receipt-timeout", "300ms"))
 		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "receipt still pending") ||
@@ -674,6 +683,21 @@ while True:
 		}
 		if _, err := ex.Exec("send-keys", "-t", pane, "-X", "cancel"); err != nil {
 			t.Fatal(err)
+		}
+		if mode == "superseded-ci" {
+			// The GitHub CI response is the first observation of the new Draft
+			// assignment. HEAD, base and the saved handoff all stay the same.
+			t.Setenv("TMUXAI_TEST_CI_DRAFT_CHANGED", "true")
+			err := run(append(args, "--observe"))
+			if !errors.Is(err, errDraftAssignmentChanged) || strings.Contains(out.String(), "resuming draft agent") {
+				t.Fatalf("--observe did not reject the stale CI result: %v\n%s", err, &out)
+			}
+			log, err := os.ReadFile(logPath)
+			want := []string{"draft:start:pr-333", "draft:/repair 333 turn 1"}
+			if got := strings.Split(strings.TrimSpace(string(log)), "\n"); err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("stale CI lifecycle = %v, want %v, err %v\n%s", got, want, err, &out)
+			}
+			return
 		}
 		if err := run(append(args, "--observe")); err != nil {
 			t.Fatalf("--observe did not resume the original Draft task: %v\n%s", err, &out)
