@@ -355,7 +355,7 @@ exec "$TMUXAI_TEST_REAL_TMUX" "$@"
       label=ready-to-merge
       if [ "$TMUXAI_TEST_PR_LOOP_MODE" = recommend-close ]; then label=recommended-close; fi
       [ "${10} ${12}" = "label=$label applyLabel=true" ] || exit 2
-      printf '{"data":{"resource":{"id":"pr-%s","number":%s,"state":"OPEN","isDraft":%s,"isInMergeQueue":false,"headRefOid":"%s","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"repository":{"label":{"id":"existing-label"}}}}}' "$number" "$number" "$draft" "$TMUXAI_TEST_PR_HEAD"
+      printf '{"data":{"resource":{"id":"pr-%s","number":%s,"state":"OPEN","isDraft":%s,"isInMergeQueue":false,"headRefOid":"%s","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"draftTransitions":{"nodes":[]},"repository":{"label":{"id":"existing-label"}}}}}' "$number" "$number" "$draft" "$TMUXAI_TEST_PR_HEAD"
       exit 0 ;;
     *addLabelsToLabelable*)
       case "$6" in

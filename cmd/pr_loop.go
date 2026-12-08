@@ -450,10 +450,17 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					if err != nil {
 						return err
 					}
+					var ciDelivery draftCIDelivery
+					if continuingDraftCI {
+						ciDelivery, err = draftGate.checkDraftCIPane(ctx, ex, previous, pane, runOptions.receiptTimeout())
+						if err != nil {
+							return err
+						}
+					}
 					if err := next.send(ctx, ex, pane, prompt, runOptions, out, func() (prPaneGuard, error) {
 						var paneGuard prPaneGuard
 						if continuingDraftCI {
-							guard, err := draftGate.verifyDraftCIDelivery(ctx, ex, previous, pane, runOptions.receiptTimeout(), ciResult)
+							guard, err := draftGate.verifyDraftCIDelivery(ctx, ex, previous, pane, runOptions.receiptTimeout(), ciResult, ciDelivery)
 							if err != nil {
 								return prPaneGuard{}, err
 							}
@@ -1310,6 +1317,11 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 		if err != nil {
 			return err
 		}
+		// The guard must name the agent that received the paste. A command
+		// read after it exited would let tmux press Enter in the shell.
+		if guard.pid != 0 && guard.command != state.Command {
+			return fmt.Errorf("%w: pane %s foreground command changed from %q to %q before submit", errPRSubmitRejected, pane, state.Command, guard.command)
+		}
 	}
 	err = submitPRPaneEnter(ctx, ex, pane, guard)
 	if beforeEnter != nil && tmuxSubmitRejected(err) {
@@ -1330,7 +1342,17 @@ func submitPRPaneEnter(ctx context.Context, ex tmux.Executor, pane string, guard
 	}
 	const rejected = "tmux-ai: pane changed before submit"
 	submit := fmt.Sprintf("send-keys -t %%%d Enter", id)
-	out, err := ex.ExecContext(ctx, "if-shell", "-F", "-t", pane, guard.condition(), submit, "display-message -p "+strconv.Quote(rejected))
+	condition := guard.condition()
+	reject := "display-message -p " + strconv.Quote(rejected)
+	args := []string{"if-shell", "-F", "-t", pane, condition, submit, reject}
+	if guard.foregroundGroup > 0 {
+		// tmux exposes the pane's starting PID rather than its current
+		// foreground process group. Check the latter before the format guard.
+		check := "/bin/sh -c " + shellQuote(fmt.Sprintf(`set -- $(ps -o tpgid= -p %d); [ "$#" -eq 1 ] && [ "$1" = %d ]`, guard.pid, guard.foregroundGroup))
+		then := fmt.Sprintf("if-shell -F -t %%%d %s %s %s", id, strconv.Quote(condition), strconv.Quote(submit), strconv.Quote(reject))
+		args = []string{"if-shell", "-t", pane, check, then, reject}
+	}
+	out, err := ex.ExecContext(ctx, args...)
 	if err == nil && strings.TrimSpace(out) == rejected {
 		return fmt.Errorf("%w: pane %s changed after CI verification", errPRSubmitRejected, pane)
 	}
