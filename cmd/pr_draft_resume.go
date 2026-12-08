@@ -43,7 +43,7 @@ func draftPaneIdentity(ctx context.Context, ex tmux.Executor, pane string) (stri
 	return ex.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{socket_path}\n#{session_id}\n#{pane_pid}")
 }
 
-func (g *draftReadyGate) verifyDraftCIDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane string, timeout time.Duration) (int, error) {
+func (g *draftReadyGate) verifyDraftCIDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane string, timeout time.Duration, ciResult *prDraftCIHandoff) (int, error) {
 	data, err := readGenericPRReport(task.resumeReceipt)
 	if err != nil {
 		return 0, err
@@ -67,8 +67,12 @@ func (g *draftReadyGate) verifyDraftCIDelivery(ctx context.Context, ex tmux.Exec
 	}
 	// Keep the GitHub check last. The tmux server will check the pane PID
 	// again as part of sending Enter.
-	if err := g.verifyDraftTaskAssignment(ctx, task.resumeDraftEvent); err != nil {
+	revision, err := g.readDraftTaskAssignment(ctx, task.resumeDraftEvent)
+	if err != nil {
 		return 0, err
+	}
+	if ciResult != nil && (revision.head != ciResult.Head || revision.base != ciResult.Base) {
+		return 0, fmt.Errorf("PR #%d %w; rerun with --observe to refresh CI", g.number, errDraftCIRevisionChanged)
 	}
 	current, err := readGenericPRReport(task.resumeReceipt)
 	if err != nil {
@@ -296,17 +300,23 @@ func (g *draftReadyGate) retireDraftTask(path string, saved []byte, receipt draf
 }
 
 func (g *draftReadyGate) verifyDraftTaskAssignment(ctx context.Context, draftEvent string) error {
+	_, err := g.readDraftTaskAssignment(ctx, draftEvent)
+	return err
+}
+
+func (g *draftReadyGate) readDraftTaskAssignment(ctx context.Context, draftEvent string) (genericPRRevision, error) {
 	revision, err := g.readRevision(ctx)
 	if err != nil {
-		return err
+		return genericPRRevision{}, err
 	}
 	if revision.phase != prDraft || revision.draftEvent != draftEvent {
-		return fmt.Errorf("PR #%d %w; omit --observe to send a new task", g.number, errDraftAssignmentChanged)
+		return genericPRRevision{}, fmt.Errorf("PR #%d %w; omit --observe to send a new task", g.number, errDraftAssignmentChanged)
 	}
-	return nil
+	return revision, nil
 }
 
 var errDraftAssignmentChanged = errors.New("has a new Draft assignment")
+var errDraftCIRevisionChanged = errors.New("HEAD or base changed before sending CI results")
 
 func validDraftTempDir(dir, prefix string) bool {
 	root, err := filepath.Abs(os.TempDir())

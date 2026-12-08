@@ -39,9 +39,14 @@ func TestDraftCIFollowup(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := draftCIPageJSON(tc.head, tc.base, tc.rollup, tc.draft, false)
-			got, err := draftCIFollowup(data, 333, handoff, nil)
+			result, err := draftCIFollowup(data, 333, handoff, nil)
+			got := result.prompt
 			if err != nil || tc.want == "" && got != "" || tc.want != "" && !strings.Contains(got, tc.want) {
 				t.Fatalf("followup = %q, err = %v, want %q", got, err, tc.want)
+			}
+			wantResult := tc.want != "" && tc.head == head && tc.base == base
+			if (result.result == handoff) != wantResult {
+				t.Fatalf("CI revision binding = %+v, want bound result %t", result.result, wantResult)
 			}
 		})
 	}
@@ -70,7 +75,8 @@ func TestDraftCIFollowupReadsAllPages(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := append(append([]byte(nil), first...), draftCIPageJSON(tc.head, base, external, tc.draft, false)...)
-			got, err := draftCIFollowup(data, 333, handoff, nil)
+			result, err := draftCIFollowup(data, 333, handoff, nil)
+			got := result.prompt
 			if err != nil || tc.want == "" && got != "" || tc.want != "" && !strings.Contains(got, tc.want) {
 				t.Fatalf("followup = %q, err = %v, want %q", got, err, tc.want)
 			}
@@ -101,7 +107,8 @@ func TestDraftCIFollowupChecksDraftAssignment(t *testing.T) {
 			if tc.nodes != "" {
 				data = bytes.Replace(response, []byte(`"commits":`), []byte(`"draftTransitions":{"nodes":`+tc.nodes+`},"commits":`), 1)
 			}
-			followup, err := draftCIFollowup(data, 333, handoff, &tc.saved)
+			result, err := draftCIFollowup(data, 333, handoff, &tc.saved)
+			followup := result.prompt
 			switch {
 			case tc.wantChanged:
 				if followup != "" || !errors.Is(err, errDraftAssignmentChanged) {

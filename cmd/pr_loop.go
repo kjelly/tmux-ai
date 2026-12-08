@@ -393,6 +393,10 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				previous := genericTask
 				continuingDraftCI := phase == prDraft && draftGate != nil && managed != nil && managed.draftCI != nil &&
 					managed.draftCI.resume && previous != nil && previous.resumeReceipt != ""
+				var ciResult *prDraftCIHandoff
+				if continuingDraftCI {
+					ciResult = managed.draftCI.result
+				}
 				defer func() {
 					if genericTask == next {
 						previous.cleanup(out)
@@ -406,6 +410,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				deliver = func(ctx context.Context, pane, prompt string) error {
 					if continuingDraftCI {
 						prompt += fmt.Sprintf("\nBefore acting on the CI result, verify the PR is still Draft and its latest ConvertToDraftEvent matches %q. An empty ID means no such event exists. Discard this CI result if the assignment changed.", previous.resumeDraftEvent)
+						if ciResult != nil {
+							prompt += fmt.Sprintf(" Only use these CI results while the live HEAD is %s and the live base is %s.", ciResult.Head, ciResult.Base)
+						}
 					}
 					if phase == prDraft {
 						finding, err := previous.repairPrompt(ctx, number, out)
@@ -440,7 +447,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					if err := next.send(ctx, ex, pane, prompt, runOptions, out, func() (int, error) {
 						var panePID int
 						if continuingDraftCI {
-							pid, err := draftGate.verifyDraftCIDelivery(ctx, ex, previous, pane, runOptions.receiptTimeout())
+							pid, err := draftGate.verifyDraftCIDelivery(ctx, ex, previous, pane, runOptions.receiptTimeout(), ciResult)
 							if err != nil {
 								return 0, err
 							}
