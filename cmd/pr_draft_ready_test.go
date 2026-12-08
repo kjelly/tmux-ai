@@ -60,6 +60,9 @@ case "$1 $2" in
       *'baseRef { target { oid } }'*) ;;
       *) exit 45;;
     esac
+    if [ -n "$TMUXAI_GATE_REVISION_DELAY" ]; then
+      sleep "$TMUXAI_GATE_REVISION_DELAY"
+    fi
     if [ "$TMUXAI_GATE_QUERY_PARTIAL" = true ]; then
       printf '%s' '{"data":{"resource":{"number":104,"state":"OPEN"}}}'
       exit 0
@@ -569,6 +572,27 @@ esac
 		if err := saveReceipt(); err != nil {
 			t.Fatal(err)
 		}
+		t.Run("acknowledgment survives a slower GitHub revision check", func(t *testing.T) {
+			receiptPath := filepath.Join(task.dir, "received")
+			if err := os.Mkdir(receiptPath, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Remove(receiptPath); err != nil {
+					t.Error(err)
+				}
+			})
+			t.Setenv("TMUXAI_GATE_REVISION_DELAY", "0.5")
+			opts := testPRLoopOptions()
+			opts.TaskReceiptTimeout = 200 * time.Millisecond
+			checkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			observed := &managedPRAgents{options: agents.options}
+			resumed, err := gate.resumeDraftTask(checkCtx, ex, task.pane, observed, opts, io.Discard)
+			if err != nil || resumed.dir != task.dir || observed.draftCI == nil || observed.draftCI.dir != ciDir {
+				t.Fatalf("could not resume acknowledged Draft after GitHub verification: %v", err)
+			}
+		})
 		t.Run("acknowledged handoff replaced during verification", func(t *testing.T) {
 			receiptPath := filepath.Join(task.dir, "received")
 			if err := os.Mkdir(receiptPath, 0o700); err != nil {

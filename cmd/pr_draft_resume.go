@@ -138,14 +138,7 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 	if !pending && (err != nil || !received.IsDir()) {
 		return nil, fmt.Errorf("PR #%d saved Draft task has an invalid receipt; inspect pane %s before retrying", g.number, receipt.Pane)
 	}
-	ctx, cancel := context.WithTimeout(ctx, options.receiptTimeout())
-	defer cancel()
-	if !pending {
-		if _, err := prForegroundAgentPane(ctx, ex, receipt.Pane); err != nil {
-			return nil, err
-		}
-	}
-	if err := g.verifyDraftPane(ctx, ex, receipt); err != nil {
+	if err := g.verifyDraftPane(ctx, ex, receipt, options.receiptTimeout(), !pending); err != nil {
 		return nil, err
 	}
 	if err := g.verifyDraftTaskAssignment(ctx, receipt.DraftEvent); err != nil {
@@ -186,7 +179,7 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 			}
 			return nil, fmt.Errorf("PR #%d saved Draft task is still unconfirmed; inspect pane %s, then rerun with --observe to keep waiting: %w", g.number, receipt.Pane, err)
 		}
-		if err := g.verifyDraftPane(ctx, ex, receipt); err != nil {
+		if err := g.verifyDraftPane(ctx, ex, receipt, options.receiptTimeout(), false); err != nil {
 			return nil, err
 		}
 		if err := g.verifyDraftTaskAssignment(ctx, receipt.DraftEvent); err != nil {
@@ -214,7 +207,14 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 		resumeReceipt: path, resumeDraftEvent: receipt.DraftEvent, recordFinding: g.recordFinding}, nil
 }
 
-func (g *draftReadyGate) verifyDraftPane(ctx context.Context, ex tmux.Executor, receipt draftTaskReceipt) error {
+func (g *draftReadyGate) verifyDraftPane(ctx context.Context, ex tmux.Executor, receipt draftTaskReceipt, timeout time.Duration, requireForeground bool) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if requireForeground {
+		if _, err := prForegroundAgentPane(ctx, ex, receipt.Pane); err != nil {
+			return err
+		}
+	}
 	identity, err := draftPaneIdentity(ctx, ex, receipt.Pane)
 	if err != nil {
 		return fmt.Errorf("PR #%d could not verify Draft pane %s; retry --observe after checking tmux: %w", g.number, receipt.Pane, err)

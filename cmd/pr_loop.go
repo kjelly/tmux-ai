@@ -499,17 +499,17 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			prActive = true
 			if phase == prDraft && runOptions.Observe && draftGate != nil && genericTask == nil {
-				resumeCtx, cancel := context.WithTimeout(ctx, runOptions.receiptTimeout())
-				defer cancel()
 				var pane string
 				var err error
 				if managed == nil {
-					pane, err = paneForPhase(resumeCtx, prDraft)
+					lookupCtx, cancel := context.WithTimeout(ctx, runOptions.receiptTimeout())
+					pane, err = paneForPhase(lookupCtx, prDraft)
+					cancel()
 					if err != nil {
 						return "", err
 					}
 				}
-				genericTask, err = draftGate.resumeDraftTask(resumeCtx, ex, pane, managed, runOptions, out)
+				genericTask, err = draftGate.resumeDraftTask(ctx, ex, pane, managed, runOptions, out)
 				if err != nil {
 					return "", err
 				}
