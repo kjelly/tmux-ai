@@ -765,18 +765,20 @@ func TestLivePRSubmissionRejectsForegroundReplacement(t *testing.T) {
 	for _, tc := range []struct {
 		name, verified string
 		restart        bool
+		checkOwner     bool
 	}{
 		{name: "verified before exit", verified: "tail"},
 		{name: "verified after exit", verified: "bash"},
 		{name: "same command in a new foreground group", verified: "tail", restart: true},
+		{name: "owner returns to foreground during lookup", verified: "tail", checkOwner: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testLivePRSubmissionRejectsForegroundReplacement(t, tc.verified, tc.restart)
+			testLivePRSubmissionRejectsForegroundReplacement(t, tc.verified, tc.restart, tc.checkOwner)
 		})
 	}
 }
 
-func testLivePRSubmissionRejectsForegroundReplacement(t *testing.T, verified string, restart bool) {
+func testLivePRSubmissionRejectsForegroundReplacement(t *testing.T, verified string, restart, checkOwner bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	ex := tmux.NewExecutor()
@@ -822,7 +824,7 @@ IFS= read -r line; printf '%s' "$line" > "$1"`
 	if err != nil || pid <= 0 {
 		t.Fatalf("could not read tmux pane PID %q: %v", oldPID, err)
 	}
-	oldGroup, err := paneForegroundGroup(ctx, pid)
+	oldGroup, _, err := paneProcess(ctx, pid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -840,7 +842,7 @@ IFS= read -r line; printf '%s' "$line" > "$1"`
 		}
 		if restart {
 			for {
-				newGroup, err := paneForegroundGroup(ctx, pid)
+				newGroup, _, err := paneProcess(ctx, pid)
 				if err == nil && newGroup != oldGroup && readPaneStateContext(ctx, ex, pane).Command == "tail" {
 					break
 				}
@@ -855,13 +857,13 @@ IFS= read -r line; printf '%s' "$line" > "$1"`
 		if err != nil || newPID != oldPID {
 			return prPaneGuard{}, fmt.Errorf("shell should keep pane PID %q, got %q: %w", oldPID, newPID, err)
 		}
-		if restart {
-			return prPaneGuard{}, verifyDirectPaneAgent(ctx, pid)
+		if restart || checkOwner {
+			return prPaneGuard{}, verifyDirectPaneAgent(ctx, pid, "tail")
 		}
 		return prPaneGuard{pid: pid, command: verified}, nil
 	})
 	wantErr := errPRSubmitRejected
-	if restart {
+	if restart || checkOwner {
 		wantErr = errPRCIIndirectAgent
 	}
 	if !errors.Is(err, wantErr) {
