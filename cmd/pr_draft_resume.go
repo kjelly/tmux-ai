@@ -186,6 +186,11 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 			return nil, err
 		}
 	}
+	// GitHub verification can outlast the original pane. Check its identity
+	// again before adopting the saved task and CI state.
+	if err := g.verifyDraftPane(ctx, ex, receipt, options.receiptTimeout(), false); err != nil {
+		return nil, err
+	}
 	current, err := readGenericPRReport(path)
 	if err != nil {
 		return nil, err

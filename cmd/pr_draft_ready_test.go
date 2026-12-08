@@ -63,6 +63,9 @@ case "$1 $2" in
     if [ -n "$TMUXAI_GATE_REVISION_DELAY" ]; then
       sleep "$TMUXAI_GATE_REVISION_DELAY"
     fi
+    if [ -n "$TMUXAI_GATE_REVISION_MARKER" ]; then
+      : > "$TMUXAI_GATE_REVISION_MARKER"
+    fi
     if [ "$TMUXAI_GATE_QUERY_PARTIAL" = true ]; then
       printf '%s' '{"data":{"resource":{"number":104,"state":"OPEN"}}}'
       exit 0
@@ -653,6 +656,42 @@ esac
 			t.Fatalf("an unconfirmed resume dropped the CI handoff: %v", err)
 		}
 		pendingOptions.TaskReceiptTimeout = 5 * time.Second
+		t.Run("pane respawned during final GitHub verification", func(t *testing.T) {
+			receiptPath := filepath.Join(task.dir, "received")
+			t.Cleanup(func() {
+				if err := os.Remove(receiptPath); err != nil {
+					t.Error(err)
+				}
+			})
+			marker := filepath.Join(t.TempDir(), "github-read")
+			paneChecks := 0
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				switch strings.Join(args, " ") {
+				case "display-message -p -t %33 " + paneStateFormat:
+					if err := os.Mkdir(receiptPath, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				case identityCommand:
+					paneChecks++
+					if paneChecks == 2 {
+						t.Setenv("TMUXAI_GATE_REVISION_MARKER", marker)
+					}
+					if _, err := os.Stat(marker); err == nil {
+						return "/tmp/tmux/socket\n$42\n402", true, nil
+					}
+				}
+				return "", false, nil
+			}
+			defer func() { ex.ExecHook = nil }()
+			observed := &managedPRAgents{options: agents.options}
+			if _, err := gate.resumeDraftTask(ctx, ex, task.pane, observed, pendingOptions, io.Discard); err == nil ||
+				!strings.Contains(err.Error(), "Draft pane %33 changed") {
+				t.Fatalf("observe adopted a handoff after the pane respawned: %v", err)
+			}
+			if observed.draftCI != nil || observed.activePane != "" {
+				t.Fatal("observe adopted CI state from the original pane")
+			}
+		})
 		for _, changeDuring := range []string{"receipt", "identity"} {
 			paneChecks := 0
 			ex.ExecHook = func(args []string) (string, bool, error) {
