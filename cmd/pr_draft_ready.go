@@ -406,7 +406,7 @@ func (c queueConfirmation) matchesIncompleteObservation(r genericPRRevision, dra
 	if r.nativeQueued {
 		return c.Entry != "" && c.Entry == r.queueEntry
 	}
-	if !r.queueHistoryKnown || r.queueHistoryPartial {
+	if !r.queueHistoryKnown {
 		return false
 	}
 	if c.matchesUncertainNativeRemoval(r) {
@@ -503,7 +503,11 @@ func (g *draftReadyGate) verifyAcceptedQueueRevision(revision genericPRRevision,
 	}
 	if revision.phase == prMerged {
 		if !verified && (data != nil || revision.queueEvent != "" || revision.queueLabeled || revision.nativeQueueCompleting || revision.uncertainNativeRemoval) {
-			return fmt.Errorf("PR #%d merged before its queue entry could be verified at the accepted HEAD and base", g.number)
+			err := fmt.Errorf("PR #%d merged before its queue entry could be verified at the accepted HEAD and base", g.number)
+			if !confirmationMatches {
+				return recordUnverified(err)
+			}
+			return err
 		}
 		if !verified && revision.queueHistoryPartial {
 			return fmt.Errorf("PR #%d merged with incomplete queue history; cannot verify if it used the queue", g.number)
@@ -677,7 +681,7 @@ func (g *draftReadyGate) confirmReadyTransition(ctx context.Context, revision ge
 	sameDraft := revision.draftEvent == approval.DraftEvent
 	if approval.ReadyRequestConfirmed && sameDraft && revision.head == approval.Head &&
 		(revision.phase == prMerged || ready && revision.base == approval.Base) {
-		if revision.phase == prQueued {
+		if revision.phase == prQueued || revision.phase == prMerged {
 			if err := g.verifyAcceptedQueueRevision(revision, approval.draftReadyCandidate); err != nil {
 				return err
 			}

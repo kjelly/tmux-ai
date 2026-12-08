@@ -223,10 +223,17 @@ func readGenericPRRevision(ctx context.Context, prURL string, number int) (gener
 			}
 			return revision, err
 		}
-		if page.phase != revision.phase || page.head != revision.head || page.draftEvent != revision.draftEvent || page.draftHistoryKnown != revision.draftHistoryKnown ||
+		sameRevision := page.head == revision.head && page.draftEvent == revision.draftEvent && page.draftHistoryKnown == revision.draftHistoryKnown
+		if page.phase != revision.phase || !sameRevision ||
 			page.queueLabeled != revision.queueLabeled || page.nativeQueued != revision.nativeQueued || page.queueEntry != revision.queueEntry {
 			if page.showsQueue() {
 				revision.conflictingQueuePage = &page
+			}
+			if sameRevision && revision.nativeQueueCompleting && revision.queueEvent == "" && revision.queueHistoryKnown && page.queueHistoryKnown {
+				// The enqueue and removal can be on different pages even
+				// when the live queue field disagrees between the reads.
+				revision.queueEvents = append(page.queueEvents, revision.queueEvents...)
+				revision.resolveQueueEvent()
 			}
 			return revision, &prQueryError{fmt.Errorf("PR #%d changed while reading queue history", number)}
 		}
