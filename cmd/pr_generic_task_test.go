@@ -176,6 +176,54 @@ func TestPRTaskReceiptTimeoutInterruptsTmuxProbe(t *testing.T) {
 	}
 }
 
+func TestPRTaskReceiptRechecksFileWhileTmuxStalls(t *testing.T) {
+	for _, taskReceived := range []bool{true, false} {
+		name := "pending warning"
+		if taskReceived {
+			name = "receipt arrives during probe"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("TMUXAI_TEST_DIR", dir)
+			t.Setenv("TMUXAI_TEST_RECEIVE", fmt.Sprint(taskReceived))
+			const shim = `#!/bin/sh
+if [ "$TMUXAI_TEST_RECEIVE" = true ]; then
+  mkdir -p "$TMUXAI_TEST_DIR/received"
+fi
+: > "$TMUXAI_TEST_DIR/probe-started"
+exec sleep 3
+`
+			if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(shim), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			options := testPRLoopOptions()
+			options.PollInterval = time.Second
+			options.TaskReceiptTimeout = 1200 * time.Millisecond
+			started := time.Now()
+			submitted := started
+			if !taskReceived {
+				submitted = started.Add(-taskReceiptWarning + 50*time.Millisecond)
+				options.TaskReceiptTimeout = 950 * time.Millisecond
+			}
+			var out bytes.Buffer
+			err := waitForTaskReceipt(context.Background(), tmux.NewExecutor(), "%1", dir, "generic PR", options, submitted, &out)
+			if _, err := os.Stat(filepath.Join(dir, "probe-started")); err != nil {
+				t.Fatalf("test missed the stalled tmux probe: %v", err)
+			}
+			if taskReceived {
+				if err != nil || time.Since(started) > 900*time.Millisecond {
+					t.Fatalf("stalled tmux delayed receipt detection for %s: %v", time.Since(started), err)
+				}
+				return
+			}
+			if !errors.Is(err, context.DeadlineExceeded) || strings.Count(out.String(), "Monitoring the original pane.") != 1 {
+				t.Fatalf("expected one pending warning before the receipt deadline; err = %v, output = %q", err, out.String())
+			}
+		})
+	}
+}
+
 func TestPRDraftMonitoringRespectsCallerDeadline(t *testing.T) {
 	for _, command := range []string{"display-message", "capture-pane"} {
 		t.Run(command, func(t *testing.T) {

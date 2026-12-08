@@ -138,6 +138,7 @@ func (t *genericPRTask) checkDraftProgress(ctx context.Context, ex tmux.Executor
 const (
 	defaultTaskReceiptTimeout = 5 * time.Minute
 	taskReceiptWarning        = time.Minute
+	taskReceiptProbeInterval  = 250 * time.Millisecond
 )
 
 var errTaskAgentExited = errors.New("agent exited before confirming task receipt")
@@ -173,6 +174,7 @@ func waitForTaskReceipt(ctx context.Context, ex tmux.Executor, pane, dir, kind s
 	fmt.Fprintf(out, "Waiting up to %s for pane %s to confirm receipt of the %s task.\n", timeout, pane, kind)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	poll := min(options.PollInterval, taskReceiptProbeInterval)
 	warned, known := false, true
 	var agentExited bool
 	for {
@@ -191,25 +193,26 @@ func waitForTaskReceipt(ctx context.Context, ex tmux.Executor, pane, dir, kind s
 		if ctx.Err() != nil {
 			break
 		}
-		// Copy mode or a transient tmux query failure does not end the wait;
-		// only a dead pane or a shell that replaced the agent does.
-		state := readPaneStateContext(ctx, ex, pane)
-		if ctx.Err() != nil {
-			// The deadline interrupted this probe, so it says nothing about
-			// the pane. Recheck the receipt and keep the last pane status.
-			continue
-		}
-		known = state.Known
-		if state.Dead || state.Known && (state.Command == "" || isShellCommand(state.Command)) {
-			// The agent may have written the receipt before the exit probe returned.
-			agentExited = true
-			continue
-		}
 		if !warned && time.Since(submitted) >= taskReceiptWarning {
 			fmt.Fprintf(out, "Pane %s: %s task submitted %s ago; receipt still pending. Monitoring the original pane.\n", pane, kind, receiptElapsed(submitted))
 			warned = true
 		}
-		_ = waitPRPoll(ctx, min(options.PollInterval, 250*time.Millisecond))
+		// A stalled tmux probe should not block checking the receipt file or
+		// reporting progress for the duration of the whole receipt timeout.
+		probeStart := time.Now()
+		probe, stop := context.WithTimeout(ctx, taskReceiptProbeInterval)
+		state := readPaneStateContext(probe, ex, pane)
+		probeErr := probe.Err()
+		stop()
+		if probeErr == nil {
+			known = state.Known
+			if state.Dead || state.Known && (state.Command == "" || isShellCommand(state.Command)) {
+				// Recheck the receipt in case the agent wrote it before exiting.
+				agentExited = true
+				continue
+			}
+		}
+		_ = waitPRPoll(ctx, poll-time.Since(probeStart))
 	}
 	status := "receipt still pending"
 	if !known {
