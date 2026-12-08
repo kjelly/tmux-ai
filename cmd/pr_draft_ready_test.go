@@ -466,12 +466,28 @@ esac
 						t.Fatalf("could not confirm native queue: %s, %v", phase, err)
 					}
 				}
-				t.Setenv("TMUXAI_GATE_STATE", "MERGED")
 				t.Setenv("TMUXAI_GATE_BASE", advanced)
-				t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"AddedToMergeQueueEvent","id":"native-event"},{"__typename":"RemovedFromMergeQueueEvent","id":"removed","reason":null},{"__typename":"MergedEvent"}]`)
+				t.Setenv("TMUXAI_GATE_QUEUED", "false")
+				const entry = `{"__typename":"AddedToMergeQueueEvent","id":"native-event"}`
+				const removal = `{"__typename":"RemovedFromMergeQueueEvent","id":"removed","reason":null}`
+				const label = `{"__typename":"LabeledEvent","id":"queue-label","label":{"name":"merge-queue"}}`
+				if confirmed {
+					t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+entry+`,`+removal+`]`)
+					if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+						t.Fatalf("Ready snapshot lost confirmed native queue: %s, %v", phase, err)
+					}
+				}
+				t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+				t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+entry+`,`+label+`,`+removal+`,{"__typename":"MergedEvent"}]`)
 				phase, err := gate.poll(ctx, false)
 				if confirmed && (phase != prMerged || err != nil) || !confirmed && (err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified")) {
 					t.Fatalf("merge with uncertain queue removal: %s, %v", phase, err)
+				}
+				if confirmed {
+					t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+entry+`,`+removal+`,`+label+`,{"__typename":"MergedEvent"}]`)
+					if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+						t.Fatalf("label applied after removal reused the previous native confirmation: %v", err)
+					}
 				}
 			})
 		}

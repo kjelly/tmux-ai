@@ -152,21 +152,23 @@ func queryGenericPRRevision(ctx context.Context, prURL string, number int) (prPh
 }
 
 type genericPRRevision struct {
-	phase                 prPhase
-	head, base            string
-	draftEvent            string
-	draftHistoryKnown     bool
-	queueEvent            string
-	queueEntry            string
-	queueTransition       string
-	queueEventFromLabel   bool
-	queueLabeled          bool
-	nativeQueued          bool
-	nativeQueueCompleting bool
-	queueHistoryPartial   bool
-	queueHistoryKnown     bool
-	queueHistoryCursor    string
-	queueEvents           []prQueueEvent
+	phase                  prPhase
+	head, base             string
+	draftEvent             string
+	draftHistoryKnown      bool
+	queueEvent             string
+	queueEntry             string
+	queueTransition        string
+	queueEventFromLabel    bool
+	queueLabeled           bool
+	nativeQueued           bool
+	nativeQueueCompleting  bool
+	uncertainNativeRemoval bool
+	uncertainNativeEvent   string
+	queueHistoryPartial    bool
+	queueHistoryKnown      bool
+	queueHistoryCursor     string
+	queueEvents            []prQueueEvent
 }
 
 type prQueueEvent struct {
@@ -196,7 +198,8 @@ func readGenericPRRevision(ctx context.Context, prURL string, number int) (gener
 		return genericPRRevision{}, err
 	}
 	for revision.phase != "" && revision.phase != prDraft && revision.queueHistoryPartial {
-		if revision.phase == prQueued && revision.queueEvent != "" {
+		if revision.phase == prQueued && revision.queueEvent != "" &&
+			(!revision.uncertainNativeRemoval || revision.uncertainNativeEvent != "") {
 			break
 		}
 		cursor := revision.queueHistoryCursor
@@ -340,9 +343,9 @@ func validPRQueueHistory(events []prQueueEvent) bool {
 func (r *genericPRRevision) resolveQueueEvent() {
 	var nativeEvent, labelEvent, labelTransition string
 	nativeActive, labelActive := false, false
-	uncertainNativeCompletion := false
 	r.queueEvent, r.queueEventFromLabel = "", false
 	r.nativeQueueCompleting = false
+	r.uncertainNativeRemoval, r.uncertainNativeEvent = false, ""
 	r.queueTransition = ""
 	for _, event := range r.queueEvents {
 		switch event.Type {
@@ -353,7 +356,7 @@ func (r *genericPRRevision) resolveQueueEvent() {
 		case "ReadyForReviewEvent", "ConvertToDraftEvent":
 			nativeEvent, nativeActive = "", false
 			r.nativeQueueCompleting = false
-			uncertainNativeCompletion = false
+			r.uncertainNativeRemoval, r.uncertainNativeEvent = false, ""
 			labelTransition, r.queueTransition = "", ""
 			r.queueEvent, r.queueEventFromLabel = "", false
 			if event.Type == "ReadyForReviewEvent" && labelActive {
@@ -364,12 +367,14 @@ func (r *genericPRRevision) resolveQueueEvent() {
 			r.queueEvent, r.queueEventFromLabel = event.ID, false
 			r.queueTransition = ""
 			r.nativeQueueCompleting = false
-			uncertainNativeCompletion = false
+			r.uncertainNativeRemoval, r.uncertainNativeEvent = false, ""
 		case "RemovedFromMergeQueueEvent":
-			uncertainNativeCompletion = event.Reason == "" && r.phase == prMerged && !labelActive
-			if event.Reason == "merged" || uncertainNativeCompletion {
-				// Without a removal reason, a subsequent merge still needs
-				// evidence of the native entry unless a known label took over.
+			r.uncertainNativeRemoval, r.uncertainNativeEvent = false, ""
+			if event.Reason == "" {
+				r.uncertainNativeRemoval, r.uncertainNativeEvent = true, nativeEvent
+			}
+			if event.Reason == "merged" {
+				// GitHub records successful removal before the merged event.
 				r.nativeQueueCompleting = true
 				nativeActive = true
 				r.queueEvent, r.queueEventFromLabel, r.queueTransition = nativeEvent, false, ""
@@ -389,11 +394,7 @@ func (r *genericPRRevision) resolveQueueEvent() {
 			if strings.EqualFold(event.Label.Name, "merge-queue") {
 				labelEvent, labelActive = event.ID, true
 				labelTransition = ""
-				if uncertainNativeCompletion {
-					nativeActive = false
-					r.nativeQueueCompleting = false
-					uncertainNativeCompletion = false
-				}
+				r.uncertainNativeRemoval, r.uncertainNativeEvent = false, ""
 				// A label added during a native entry does not replace that entry.
 				if !nativeActive {
 					r.queueEvent, r.queueEventFromLabel = event.ID, true

@@ -278,6 +278,16 @@ func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhas
 	if revision.nativeQueueCompleting && revision.phase == prReady {
 		revision.phase = prQueued
 	}
+	if revision.phase == prReady && revision.uncertainNativeEvent != "" {
+		data, err := readGenericPRReport(filepath.Join(g.dir, queueConfirmedFile))
+		if err != nil {
+			return "", err
+		}
+		var confirmation queueConfirmation
+		if data != nil && json.Unmarshal(data, &confirmation) == nil && confirmation.matchesUncertainNativeRemoval(revision) {
+			revision.phase = prQueued
+		}
+	}
 	approval, err := g.readApproval()
 	if err != nil {
 		return "", err
@@ -344,6 +354,11 @@ type queueConfirmation struct {
 	DraftEvent string `json:"draft_event,omitempty"`
 }
 
+func (c queueConfirmation) matchesUncertainNativeRemoval(revision genericPRRevision) bool {
+	return revision.uncertainNativeEvent != "" && c.Event == revision.uncertainNativeEvent && c.Transition == "" &&
+		c.Head == revision.head && c.DraftEvent == revision.draftEvent
+}
+
 // A label-based queue can clear its label shortly before GitHub reports the merge.
 func (g *draftReadyGate) waitForLabeledQueueMerge(revision genericPRRevision) (bool, error) {
 	if !revision.queueEventFromLabel || revision.queueEvent == "" {
@@ -381,15 +396,16 @@ func (g *draftReadyGate) verifyAcceptedQueueRevision(revision genericPRRevision,
 		return err
 	}
 	var confirmed queueConfirmation
-	verified := expected.Event != "" && data != nil && json.Unmarshal(data, &confirmed) == nil &&
-		confirmed.draftReadyCandidate == expected.draftReadyCandidate && confirmed.Event == expected.Event &&
+	confirmationMatches := data != nil && json.Unmarshal(data, &confirmed) == nil && confirmed.draftReadyCandidate == approval
+	verified := confirmationMatches && expected.Event != "" && confirmed.Event == expected.Event &&
 		confirmed.DraftEvent == expected.DraftEvent && confirmed.Transition == expected.Transition &&
 		(revision.phase == prMerged || revision.nativeQueueCompleting || confirmed.Entry == expected.Entry)
+	verified = verified || confirmationMatches && confirmed.matchesUncertainNativeRemoval(revision)
 	if revision.head != approval.Head {
 		return fmt.Errorf("PR #%d changed phase or HEAD; expected %s at HEAD %.12s", g.number, revision.phase, approval.Head)
 	}
 	if revision.phase == prMerged {
-		if !verified && (data != nil || revision.queueEvent != "" || revision.queueLabeled || revision.nativeQueueCompleting) {
+		if !verified && (data != nil || revision.queueEvent != "" || revision.queueLabeled || revision.nativeQueueCompleting || revision.uncertainNativeRemoval) {
 			return fmt.Errorf("PR #%d merged before its queue entry could be verified at the accepted HEAD and base", g.number)
 		}
 		if !verified && revision.queueHistoryPartial {
