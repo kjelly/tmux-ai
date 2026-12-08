@@ -417,7 +417,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string) 
 	blocker := filepath.Join(dir, "blocked.txt")
 	prompt := fmt.Sprintf(`Implement GitHub issue %s in this checkout. Read the issue and repository instructions. Make and validate only the changes needed for issue #%d. Use the current branch %q, which may contain work from an interrupted run. Commit and push to origin without force, then open one Draft PR in %s targeting %q with "Closes #%d" in its body. If that PR already exists, reuse it. Leave it in Draft for the runner. Do not close the issue, mark the PR ready, merge it, or start other issues. Report the PR URL when you finish. If you cannot complete the task, atomically write the concrete reason as plain text under 4096 bytes to %q and return to the input prompt.`,
 		issueURL, number, issueLoopBranch(number), l.repo.selector(), l.repo.Default.Name, number, blocker)
-	if err := sendAgentTask(ctx, ex, pane, dir, "issue", prompt, l.options, l.out); err != nil {
+	if err := sendAgentTask(ctx, ex, pane, dir, "issue", prompt, l.options, l.out, nil); err != nil {
 		return issueLoopPR{}, err
 	}
 	pr, err = l.waitForDraftPR(ctx, number, ex, pane, blocker)

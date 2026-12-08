@@ -39,6 +39,8 @@ type prLoopOptions struct {
 	ReadyToMergeLabel                string
 	PollInterval, PhaseTimeout       time.Duration
 	SubmitDelay, AgentStartTimeout   time.Duration
+	TaskReceiptTimeout               time.Duration
+	resumingDraft                    bool
 	DiagnoseIdleAfter                time.Duration
 	DiagnoseSystemOneModel           string
 	StablePolls, MaxActions          int
@@ -83,7 +85,7 @@ If a bot, such as a CI-failure workflow, returns a ready PR to Draft, the ready 
 finishes before the draft command is sent; more than --max-auto-drafts such
 conversions stop the runner.
 When using --draft-pane and --ready-pane, start both agents before invoking pr-loop.
-Use --observe to wait for the next state change on the first listed PR when resuming.
+Use --observe to resume a saved Draft task, or wait for the first PR to change state.
 Use --watch-pane to report visible agent activity and alert on prompts that may need attention.
 Use --diagnose-idle-after to optionally ask Ollama for a diagnostic when a pane stops progressing.
 Use --diagnose-systemone-model for asynchronous System One classification (default idle interval 1m).
@@ -177,11 +179,11 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	} else {
 		flags.StringVar(&options.DraftPane, "draft-pane", "", "Prestarted agent for draft PRs: window number, alias, %ID, or session:window.pane")
 		flags.StringVar(&options.ReadyPane, "ready-pane", "", "Prestarted agent for ready PRs: window number, alias, %ID, or session:window.pane")
-		flags.BoolVar(&options.Observe, "observe", false, "Skip the first listed PR's initial command and wait for a state change")
 		flags.StringVar(&options.ReadyToMergeLabel, "ready-to-merge-label", "", "Use built-in prompts and apply this existing GitHub label after review for manual merge")
 		flags.StringArrayVar(&options.ReviewCommands, "review-command", nil, "Run a shell command that posts its review to the PR before the Ready prompt (repeatable)")
 		flags.StringArrayVar(&options.ReviewAgents, "review-agent", nil, "Launch an interactive coding agent that posts its review to the PR before the Ready prompt (repeatable)")
 	}
+	flags.BoolVar(&options.Observe, "observe", false, "Resume the first PR's saved Draft task, or observe its state without sending")
 	flags.StringVar(&options.Repo, "repo", "", "GitHub repository: [HOST/]OWNER/REPO (default: gh's current repository)")
 	flags.StringVar(&options.DraftAgent, "draft-agent", "", "Shell command to launch for draft PRs, e.g. claude")
 	flags.StringVar(&options.ReadyAgent, "ready-agent", "", "Shell command to launch for ready PRs, e.g. codex")
@@ -193,7 +195,8 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	flags.BoolVar(&options.IsolatedCheckout, "isolated-checkout", false, checkoutHelp)
 	flags.BoolVar(&options.GenericPrompts, "generic-prompts", false, "Explicitly select the built-in prompts, also used without custom commands")
 	flags.StringVar(&options.CloseRecommendationLabel, "recommend-close-label", "", "Apply this existing GitHub label to a verified generic close recommendation")
-	flags.DurationVar(&options.AgentStartTimeout, "agent-start-timeout", time.Minute, "Maximum wait for agent startup or a generic prompt receipt")
+	flags.DurationVar(&options.AgentStartTimeout, "agent-start-timeout", time.Minute, "Maximum wait for a launched agent to accept input")
+	flags.DurationVar(&options.TaskReceiptTimeout, "task-receipt-timeout", defaultTaskReceiptTimeout, "Maximum wait for a task receipt after submission")
 	flags.StringVar(&options.DraftCommand, "draft-command", "", "Custom Draft agent command; requires --ready-command; {pr} is replaced by the PR number")
 	flags.StringVar(&options.ReadyCommand, "ready-command", "", "Custom Ready agent command; requires --draft-command; {pr} is replaced by the PR number")
 	flags.DurationVar(&options.PollInterval, "poll-interval", 10*time.Second, "Interval between GitHub state queries")
@@ -213,7 +216,7 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	return command
 }
 
-func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issues *issueLoop, out io.Writer) error {
+func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issues *issueLoop, out io.Writer) (runErr error) {
 	runOptions := options
 	ex := tmux.NewExecutor()
 	var diagnose func(context.Context, string) (prPaneDiagnosis, error)
@@ -234,12 +237,36 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	var managed *managedPRAgents
 	if runOptions.launchAgents() {
 		managed = &managedPRAgents{executor: ex, options: runOptions, out: out}
-		defer managed.clearDraftCI()
 	}
 	aliases := newResolver().Aliases
 	var draftPane, readyPane string
 	var genericTask *genericPRTask
-	defer func() { genericTask.cleanup(out) }()
+	var recovery *draftTaskRecovery
+	defer func() {
+		if recovery != nil {
+			defer recovery.lock.Close()
+			if record := recovery.record; record != nil && errors.Is(runErr, errTaskAgentExited) {
+				if err := recovery.save(nil); err != nil {
+					runErr = errors.Join(runErr, fmt.Errorf("retire the exited Draft task: %w", err))
+				} else {
+					fmt.Fprintf(out, "PR #%d: pane %s has exited. Inspect it, then rerun without --observe to start a new task.\n", runOptions.Number, record.Pane)
+				}
+			}
+			if record := recovery.record; record != nil {
+				fmt.Fprintf(out, "PR #%d: saved Draft task in pane %s; if its agent is still running, rerun the same command with --observe to resume without resending.\n", runOptions.Number, record.Pane)
+				if genericTask != nil && genericTask.dir == record.TaskDir {
+					genericTask = nil
+				}
+				if managed != nil && managed.draftCI != nil && managed.draftCI.dir == record.CIDir {
+					managed.draftCI = nil
+				}
+			}
+		}
+		genericTask.cleanup(out)
+		if managed != nil {
+			managed.clearDraftCI()
+		}
+	}()
 	paneForPhase := func(phase prPhase) (string, error) {
 		if draftPane == "" {
 			draft, ready, err := resolvePRLoopTargets(ex, aliases.Resolve, runOptions.DraftPane, runOptions.ReadyPane, os.Getenv("TMUX_PANE"))
@@ -268,6 +295,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		}
 		runOptions.Number = number
 		runOptions.Observe = options.Observe && index == 0
+		runOptions.resumingDraft = false
 		if issues == nil && len(numbers) > 1 {
 			fmt.Fprintf(out, "[%d/%d] PR #%d\n", index+1, len(numbers), number)
 		}
@@ -278,6 +306,52 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			reviewReady = reviews.run
 		}
 		var promptURL string
+		openRecovery := func(ctx context.Context) error {
+			if recovery != nil {
+				return nil
+			}
+			if promptURL == "" {
+				target, err := queryPRCheckoutTarget(ctx, runOptions.Repo, number)
+				if err != nil {
+					return err
+				}
+				promptURL = target.URL
+			}
+			var err error
+			recovery, err = openDraftTaskRecovery(promptURL)
+			return err
+		}
+		if runOptions.Observe && runOptions.GenericPrompts && !runOptions.DryRun {
+			if err := openRecovery(ctx); err != nil {
+				return fmt.Errorf("open PR #%d Draft recovery: %w", number, err)
+			}
+			if record := recovery.record; record != nil {
+				phase, err := queryPRPhase(ctx, runOptions.Repo, number)
+				if err != nil {
+					return err
+				}
+				if phase != prMerged {
+					var pane string
+					if managed == nil {
+						pane, err = paneForPhase(prDraft)
+						if err != nil {
+							return err
+						}
+					}
+					genericTask, err = record.restore(ex, pane, managed, number)
+					if err != nil {
+						return err
+					}
+					fmt.Fprintf(out, "PR #%d: resuming the saved Draft task in pane %s.\n", number, record.Pane)
+					if phase == prDraft {
+						if err := waitForTaskReceipt(ctx, ex, record.Pane, record.TaskDir, "generic PR", runOptions, record.Submitted, taskReceiptWarning, out); err != nil {
+							return err
+						}
+					}
+					runOptions.resumingDraft = true
+				}
+			}
+		}
 		send := func(ctx context.Context, phase prPhase, text string) error {
 			deliver := func(ctx context.Context, pane, prompt string) error {
 				return sendNativePRCommand(ctx, ex, pane, prompt, runOptions.SubmitDelay)
@@ -297,22 +371,79 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if issues != nil && phase == prReady {
 					text += fmt.Sprintf(" Before merging or enqueuing, recheck that GitHub still lists %s/issues/%d in the PR's closing issue references. Report a blocker if that link is missing.", issues.repo.URL, item)
 				}
+				if err := openRecovery(ctx); err != nil {
+					return fmt.Errorf("%w: open PR #%d Draft recovery: %w", errTaskDelivery, number, err)
+				}
+				if record := recovery.record; record != nil {
+					if genericTask == nil || genericTask.dir != record.TaskDir {
+						return fmt.Errorf("%w: PR #%d already has a saved Draft task in pane %s; rerun with --observe", errTaskDelivery, number, record.Pane)
+					}
+					if phase != prDraft {
+						if err := recovery.save(nil); err != nil {
+							return fmt.Errorf("retire Draft recovery before Ready dispatch: %w", err)
+						}
+					}
+				}
 				next, err := newGenericPRTask(number, phase, promptURL)
 				if err != nil {
 					return fmt.Errorf("prepare generic PR task: %w", err)
 				}
 				previous := genericTask
-				defer previous.cleanup(out)
-				genericTask = next
+				defer func() {
+					if genericTask == next {
+						previous.cleanup(out)
+					} else if recovery == nil || recovery.record == nil || recovery.record.TaskDir != next.dir {
+						next.cleanup(out)
+					}
+				}()
 				deliver = func(ctx context.Context, pane, prompt string) error {
-					if phase == prDraft {
-						finding, err := previous.repairPrompt(ctx, number, out)
+					if phase != prDraft {
+						genericTask = next
+						return next.send(ctx, ex, pane, prompt, runOptions, out, nil)
+					}
+					finding, err := previous.repairPrompt(ctx, number, out)
+					if err != nil {
+						return err
+					}
+					prior := recovery.record
+					saveTask := func() error {
+						identity, err := captureDraftPaneIdentity(ex, pane)
 						if err != nil {
 							return err
 						}
-						prompt += finding
+						hash, err := draftPromptHash(next.dir)
+						if err != nil {
+							return err
+						}
+						record := &draftTaskRecord{
+							URL: promptURL, Pane: pane, Identity: identity, TaskDir: next.dir, Submitted: time.Now(), PromptHash: hash,
+						}
+						if managed != nil {
+							record.Checkout, record.Session, record.OwnedCheckout = managed.checkout, managed.session, managed.ownedCheckout
+							record.CheckoutSequence = managed.checkoutSequence
+							if pane := managed.panes[prReady]; pane != "" {
+								if identity, err := captureDraftPaneIdentity(ex, pane); err == nil {
+									record.ReadyPane, record.ReadyIdentity = pane, identity
+								}
+							}
+							if managed.draftCI != nil {
+								record.CIDir = managed.draftCI.dir
+							}
+						}
+						if err := recovery.save(record); err != nil {
+							return fmt.Errorf("save Draft task before Enter: %w", err)
+						}
+						genericTask = next
+						return nil
 					}
-					return next.send(ctx, ex, pane, prompt, runOptions, out)
+					err = next.send(ctx, ex, pane, prompt+finding, runOptions, out, saveTask)
+					if errors.Is(err, errPRNotSubmitted) && genericTask == next {
+						if rollbackErr := recovery.save(prior); rollbackErr != nil {
+							return errors.Join(err, fmt.Errorf("restore previous Draft task: %w", rollbackErr))
+						}
+						genericTask = previous
+					}
+					return err
 				}
 			}
 			if phase == prReady && reviews != nil {
@@ -436,6 +567,19 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			return fmt.Errorf("PR #%d [%d/%d]: %w", number, index+1, len(numbers), err)
 		}
+		if recovery != nil {
+			if record := recovery.record; record != nil {
+				if err := recovery.save(nil); err != nil {
+					return fmt.Errorf("remove completed Draft recovery: %w", err)
+				}
+				if genericTask == nil {
+					(&genericPRTask{dir: record.TaskDir}).cleanup(out)
+					(&managedPRAgents{draftCI: draftCIFromRecord(record), out: out}).clearDraftCI()
+				}
+			}
+			recovery.lock.Close()
+			recovery = nil
+		}
 		if managed != nil {
 			if err := managed.finishPR(ctx); err != nil {
 				if issues != nil {
@@ -451,6 +595,8 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				return fmt.Errorf("after PR #%d: %w", number, err)
 			}
 		}
+		genericTask.cleanup(out)
+		genericTask = nil
 	}
 	if managed != nil {
 		managed.cleanupCheckout(ctx)
@@ -548,6 +694,9 @@ func (o prLoopOptions) validate() error {
 	}
 	if (o.launchAgents() || o.GenericPrompts) && o.AgentStartTimeout <= 0 {
 		return fmt.Errorf("--agent-start-timeout must be positive")
+	}
+	if o.TaskReceiptTimeout <= 0 {
+		return fmt.Errorf("--task-receipt-timeout must be positive")
 	}
 	if o.launchAgents() {
 		if strings.TrimSpace(o.DraftAgent) == "" || strings.TrimSpace(o.ReadyAgent) == "" {
@@ -747,7 +896,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 					stable++
 				}
 				if stable >= o.StablePolls && phase != dispatched {
-					if o.Observe && dispatched == "" {
+					if o.Observe && dispatched == "" && (!o.resumingDraft || phase == prDraft) {
 						fmt.Fprintf(out, "PR %s#%d: observing %s; initial command skipped.\n", o.Repo, o.Number, phase)
 						o.Observe = false
 					} else {
@@ -809,7 +958,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 							return nil
 						}
 						if err := send(ctx, phase, text); err != nil {
-							if errors.Is(err, errPRBranchPreparation) || errors.Is(err, errPRAgentStartup) || errors.Is(err, errIssuePRHandoff) || errors.Is(err, errPRReadyReviews) || errors.Is(err, errPRRepairDelivery) {
+							if errors.Is(err, errPRBranchPreparation) || errors.Is(err, errPRAgentStartup) || errors.Is(err, errIssuePRHandoff) || errors.Is(err, errPRReadyReviews) || errors.Is(err, errPRRepairDelivery) || errors.Is(err, errTaskDelivery) {
 								return err
 							}
 							return fmt.Errorf("PR prompt delivery failed; delivery may be partial, inspect pane before restarting: %w", err)
@@ -990,7 +1139,15 @@ func sendNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text strin
 	return submitNativePRCommand(ctx, ex, pane, text, delay, nil)
 }
 
-func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text string, delay time.Duration, beforeEnter func() error) error {
+var errPRNotSubmitted = errors.New("Enter was not sent")
+
+func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text string, delay time.Duration, beforeEnter func() error) (err error) {
+	entered := false
+	defer func() {
+		if err != nil && !entered {
+			err = fmt.Errorf("%w: %w", errPRNotSubmitted, err)
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1004,6 +1161,15 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 	if err := waitPRPoll(ctx, delay); err != nil {
 		return err
 	}
+	// The agent may have exited during the paste/submit delay. Never press
+	// Enter into a shell that replaced it, and never retry an ambiguous send.
+	after := readPaneState(ex, pane)
+	if !after.Known || after.Dead || after.InMode || after.Command != state.Command {
+		return fmt.Errorf("pane %s changed during delivery", pane)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if beforeEnter != nil {
 		if err := beforeEnter(); err != nil {
 			return err
@@ -1012,15 +1178,7 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// The agent may have exited during the paste/submit delay. Never press
-	// Enter into a shell that replaced it, and never retry an ambiguous send.
-	after := readPaneState(ex, pane)
-	if !after.Known || after.Dead || after.InMode || after.Command != state.Command {
-		return fmt.Errorf("pane %s changed during delivery; Enter was not sent", pane)
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+	entered = true
 	_, err = ex.Exec("send-keys", "-t", pane, "Enter")
 	return err
 }

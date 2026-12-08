@@ -19,7 +19,7 @@ func testPRLoopOptions() prLoopOptions {
 	return prLoopOptions{
 		Number: 333, Repo: "owner/repo", DraftPane: "project:1", ReadyPane: "project:2",
 		DraftCommand: "/pr-ready {pr}", ReadyCommand: "$pr-review-merge {pr}",
-		PollInterval: time.Second, StablePolls: 2, MaxActions: 20,
+		PollInterval: time.Second, TaskReceiptTimeout: defaultTaskReceiptTimeout, StablePolls: 2, MaxActions: 20,
 	}
 }
 

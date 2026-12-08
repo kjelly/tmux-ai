@@ -272,7 +272,7 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
-	for _, mode := range []string{"native", "generic", "blocked", "repair", "recommend-close", "manual-merge"} {
+	for _, mode := range []string{"native", "generic", "blocked", "repair", "recommend-close", "manual-merge", "late-receipt"} {
 		t.Run(mode, func(t *testing.T) { testLivePRLoopManagedAgents(t, mode) })
 	}
 }
@@ -298,7 +298,7 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	t.Setenv("TMUXAI_TEST_PR_STATE_NEXT", state+"-next")
 	t.Setenv("TMUXAI_TEST_PR_LOOP_MODE", mode)
 	firstState := `{"number":333,"state":"OPEN","isDraft":false}`
-	if mode == "recommend-close" {
+	if mode == "recommend-close" || mode == "late-receipt" {
 		firstState = `{"number":333,"state":"OPEN","isDraft":true}`
 	}
 	for path, json := range map[string]string{
@@ -397,7 +397,7 @@ fi
 		t.Fatal(err)
 	}
 	agentPath := filepath.Join(dir, "fake agent.py")
-	const agent = `import json, os, pathlib, subprocess, sys
+	const agent = `import json, os, pathlib, subprocess, sys, time
 flag, role, first, log, repo, mode = sys.argv[1:]
 assert flag == "--dangerously-skip-permissions"
 if role == "draft":
@@ -420,6 +420,9 @@ while True:
         task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0]))
         prompt = task.read_text()
         receipt = pathlib.Path(json.loads(prompt.split("create the empty directory ", 1)[1].split(" to confirm receipt", 1)[0]))
+        if mode == "late-receipt" and role == "draft" and count == 0:
+            while not pathlib.Path(first + ".release-receipt").exists():
+                time.sleep(0.02)
         receipt.mkdir()
         if mode == "manual-merge":
             assert role == "ready"
@@ -514,7 +517,7 @@ while True:
             assert prompt == f"$review {number}"
         log_line(f"$review {number}")
     queued = role == "ready" and number == 334
-    merged = role == "ready" and not queued and count == 2
+    merged = role == "ready" and not queued and (count == 2 or mode == "late-receipt")
     with open(path + ".tmp", "w") as out:
         json.dump({"number": number, "state": "MERGED" if merged else "OPEN",
                    "isDraft": role == "ready" and not (queued or merged),
@@ -547,14 +550,44 @@ while True:
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
-	command := newPRLoopCommand()
-	command.SetContext(ctx)
-	command.SetArgs(append([]string{"333", "334", "--repo", "owner/repo", "--draft-agent", draftAgent,
-		"--ready-agent", readyAgent, "--wait-draft-ci", "--stable-polls", "1", "--poll-interval", "40ms", "--submit-delay", "30ms"},
-		promptArgs...))
+	args := append([]string{"333", "334", "--repo", "owner/repo", "--draft-agent", draftAgent,
+		"--ready-agent", readyAgent, "--wait-draft-ci", "--isolated-checkout", "--stable-polls", "1", "--poll-interval", "40ms", "--submit-delay", "30ms"},
+		promptArgs...)
 	var out bytes.Buffer
-	command.SetOut(&out)
-	err = command.Execute()
+	run := func(args []string) error {
+		command := newPRLoopCommand()
+		command.SetContext(ctx)
+		command.SetArgs(args)
+		command.SetOut(&out)
+		return command.Execute()
+	}
+	if mode == "late-receipt" {
+		args = append(args[:1], args[2:]...)
+		if err := run(append(args, "--task-receipt-timeout", "200ms")); err == nil ||
+			!strings.Contains(err.Error(), "receipt still pending") || !strings.Contains(out.String(), "with --observe") {
+			t.Fatalf("initial receipt timeout did not preserve the Draft task: %v\n%s", err, &out)
+		}
+		if err := run(args); err == nil || !strings.Contains(err.Error(), "already has a saved Draft task") {
+			t.Fatalf("a normal restart should not re-send the Draft task: %v\n%s", err, &out)
+		}
+		if err := os.WriteFile(state+".release-receipt", nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := run(append(args, "--observe")); err != nil {
+			t.Fatalf("observe did not resume the original Draft task: %v\n%s", err, &out)
+		}
+		want := []string{"draft:start:pr-333", "draft:/repair 333 turn 1", "draft:/repair 333 turn 2",
+			"draft:/repair 333 turn 3", "draft:/repair 333 turn 4", "ready:start:pr-333", "ready:$review 333"}
+		log, err := os.ReadFile(logPath)
+		if got := strings.Split(strings.TrimSpace(string(log)), "\n"); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("agent lifecycle = %v, want %v, err %v\n%s", got, want, err, &out)
+		}
+		if !strings.Contains(out.String(), "resuming the saved Draft task") || !strings.Contains(out.String(), "merged; stopped") {
+			t.Fatalf("missing recovery or merge status:\n%s", &out)
+		}
+		return
+	}
+	err = run(args)
 	if mode == "blocked" {
 		if err == nil || !strings.Contains(err.Error(), "PR has a merge conflict") {
 			t.Fatalf("expected verified blocker, got %v\n%s", err, &out)

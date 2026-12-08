@@ -182,3 +182,10 @@ func joinArgs(args []string) string {
 	}
 	return result
 }
+
+func (f *FakeExecutor) ExecContext(ctx context.Context, args ...string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return f.Exec(args...)
+}

@@ -77,15 +77,6 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 			return fmt.Errorf("%w: %w", errPRAgentStartup, err)
 		}
 	}
-	a.clearDraftCI()
-	if phase == prDraft && a.options.WaitDraftCI {
-		dir, err := os.MkdirTemp("", "tmux-ai-pr-ci-")
-		if err != nil {
-			return err
-		}
-		a.draftCI = &prDraftCI{dir: dir}
-		prompt += a.draftCI.prompt()
-	}
 	if readyHandoff {
 		// Agent startup can take time. Verify the pinned head again before
 		// sending the prompt, even when the checkout was already current.
@@ -98,7 +89,25 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 			return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
 		}
 	}
-	if err := deliver(ctx, pane, prompt); err != nil {
+	previousCI := a.draftCI
+	a.draftCI = nil
+	if phase == prDraft && (a.options.WaitDraftCI || resumingDraft) {
+		dir, err := newAgentTaskDir("tmux-ai-pr-ci-")
+		if err != nil {
+			a.draftCI = previousCI
+			return err
+		}
+		a.draftCI = &prDraftCI{dir: dir}
+		prompt += a.draftCI.prompt()
+	}
+	err := deliver(ctx, pane, prompt)
+	if err != nil && (!errors.Is(err, errTaskDelivery) || errors.Is(err, errPRNotSubmitted)) {
+		a.clearDraftCI()
+		a.draftCI = previousCI
+		return err
+	}
+	a.removeDraftCI(previousCI)
+	if err != nil {
 		return err
 	}
 	a.activePane = pane

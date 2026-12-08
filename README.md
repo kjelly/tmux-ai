@@ -1257,7 +1257,15 @@ Skill 名稱與完整指令都可透過上述兩個 command flags 修改；`{pr}
 同一支 PR 的階段交接依 GitHub PR 狀態判定。Skill 應在完成該階段工作後才改變
 PR 狀態；狀態連續確認後，runner 即可啟動下一階段，即使前一個 agent 還在收尾。
 同一階段等待期間只送出一次指令，狀態不變、畫面靜止或 head commit 更新都不會
-自動重送。看到 `merge-queue` 標籤後，runner 會開始計算該次排隊的逾時，
+自動重送。
+
+通用任務送出後，runner 會獨立等待收件回執。等滿一分鐘仍無回執時會提示
+目前仍在等待，直到收到回執、agent 退出或超過 `--task-receipt-timeout`。
+如果內建 Draft 任務已送出但 runner 中止，保留原 pane，將原命令加上
+`--observe` 重新執行。runner 會核對原 pane、接續同一份回執和 CI 交接，
+並拒絕讓第二個 runner 同時接管。批次執行時，請將要恢復的 PR 放在第一個。
+
+看到 `merge-queue` 標籤後，runner 會開始計算該次排隊的逾時，
 並持續查詢 GitHub。若排隊期間退回 Draft，runner 會交給 fixer。若標籤移除後仍是 Ready，
 runner 會停止並請你確認 GitHub 上的原因。
 
@@ -1281,7 +1289,8 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--generic-prompts` | 未指定自訂指令時啟用 | 明確選擇內建 Draft／Ready 提示詞 |
 | `--ready-to-merge-label` | 空 | 審查通過後貼上既有的 GitHub 標籤，供手動合併。啟用內建提示詞，與自訂階段指令擇一 |
 | `--recommend-close-label` | 空 | 對已核實的關閉建議加上既有的 GitHub 標籤，適用於內建提示詞 |
-| `--agent-start-timeout` | `1m` | 等待 agent 啟動或確認通用提示詞的上限 |
+| `--agent-start-timeout` | `1m` | 等待新啟動的 agent 可接收輸入的上限 |
+| `--task-receipt-timeout` | `5m` | 送出通用任務後，等待原 pane 寫出收件確認的上限 |
 | `--draft-pane` / `--ready-pane` | 空 | 已啟動 agent 的 window 編號或完整 pane target，與 agent 參數擇一組 |
 | `--draft-command` | 內建提示詞 | 自訂 Draft 階段指令，需同時指定 `--ready-command` |
 | `--ready-command` | 內建提示詞 | 自訂 Ready 階段指令，需同時指定 `--draft-command` |
@@ -1291,7 +1300,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--submit-delay` | `1s` | 貼上後等待多久再送 Enter |
 | `--max-actions` | `20` | 每支 PR 派送提示詞的次數上限，超過時以錯誤結束 |
 | `--max-auto-drafts` | `3` | 每支 PR 交還給 draft agent 的 bot 轉 Draft 次數上限（例如 CI 失敗後），超過時以錯誤結束；`0` 表示第一次就停止 |
-| `--observe` | `false` | 跳過清單中第一支 PR 起始階段的指令，等待下一次狀態變更 |
+| `--observe` | `false` | 接回清單中第一支 PR 已儲存的 Draft 任務；沒有儲存的任務時只觀察狀態 |
 | `--watch-pane` | `false` | 監看目前階段的 agent 畫面並提醒 |
 | `--diagnose-idle-after` | `0`（System One 為 `1m`） | 畫面持續多久未有可辨識進展後，請 Ollama 診斷；明確指定 `0` 時停用 |
 | `--diagnose-systemone-model` | 空 | 使用指定的 Ollama decision 模型做 pane 狀態分類，例如 `tev1:4b` |
