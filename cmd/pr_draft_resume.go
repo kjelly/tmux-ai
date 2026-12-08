@@ -129,8 +129,10 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 	if !pending && (err != nil || !received.IsDir()) {
 		return nil, fmt.Errorf("PR #%d saved Draft task has an invalid receipt; inspect pane %s before retrying", g.number, receipt.Pane)
 	}
-	if _, err := nativePRPaneState(ex, receipt.Pane); err != nil {
-		return nil, err
+	if !pending {
+		if _, err := nativePRPaneState(ex, receipt.Pane); err != nil {
+			return nil, err
+		}
 	}
 	identity, err := draftPaneIdentity(ex, receipt.Pane)
 	if err != nil || identity != receipt.Identity {

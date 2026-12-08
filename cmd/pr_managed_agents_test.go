@@ -631,6 +631,25 @@ while True:
 			!strings.Contains(out.String(), "rerun with --observe") {
 			t.Fatalf("receipt timeout did not keep the Draft task for --observe: %v\n%s", err, &out)
 		}
+		name := fmt.Sprintf("tmux-ai-pr-333-%d", os.Getpid())
+		pane, err := ex.Exec("list-panes", "-s", "-t", "="+name, "-F", "#{pane_id}")
+		if err != nil || len(strings.Fields(pane)) != 1 {
+			t.Fatalf("expected one Draft pane after receipt timeout: %q, %v", pane, err)
+		}
+		pane = strings.TrimSpace(pane)
+		if _, err := ex.Exec("copy-mode", "-t", pane); err != nil {
+			t.Fatal(err)
+		}
+		err = run(append(args, "--observe", "--task-receipt-timeout", "300ms"))
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "receipt still pending") {
+			t.Fatalf("--observe did not wait in copy mode: %v\n%s", err, &out)
+		}
+		if mode, err := ex.Exec("display-message", "-p", "-t", pane, "#{pane_in_mode}"); err != nil || strings.TrimSpace(mode) != "1" {
+			t.Fatalf("waiting for the receipt changed copy mode: %q, %v", mode, err)
+		}
+		if _, err := ex.Exec("send-keys", "-t", pane, "-X", "cancel"); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(state+".arm-release", nil, 0o600); err != nil {
 			t.Fatal(err)
 		}

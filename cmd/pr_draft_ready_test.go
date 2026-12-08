@@ -371,9 +371,10 @@ esac
 		pendingOptions.PollInterval = time.Millisecond
 		pendingOptions.TaskReceiptTimeout = 20 * time.Millisecond
 		pendingAgents := &managedPRAgents{options: agents.options}
+		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "1|0|copy-mode|claude"
 		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, pendingAgents, pendingOptions, io.Discard); err == nil ||
 			!errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "rerun with --observe to keep waiting") {
-			t.Fatalf("observe accepted a task before its receipt: %v", err)
+			t.Fatalf("observe did not wait for a pending receipt in copy mode: %v", err)
 		}
 		if pendingAgents.draftCI != nil || pendingAgents.activePane != "" {
 			t.Fatal("an unconfirmed resume adopted the saved managed state")
@@ -388,7 +389,7 @@ esac
 		paneChecks := 0
 		ex.ExecHook = func(args []string) (string, bool, error) {
 			if strings.Join(args, " ") == "display-message -p -t %33 "+paneStateFormat {
-				if paneChecks++; paneChecks == 2 {
+				if paneChecks++; paneChecks == 1 {
 					t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "different-draft-assignment")
 					if err := os.Mkdir(filepath.Join(task.dir, "received"), 0o700); err != nil {
 						t.Fatal(err)
@@ -422,6 +423,7 @@ esac
 		lateAgents := &managedPRAgents{options: agents.options}
 		late, err := gate.resumeDraftTask(ctx, ex, task.pane, lateAgents, pendingOptions, &resumeOut)
 		ex.ExecHook = nil
+		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
 		if err != nil || late.dir != task.dir || lateAgents.draftCI == nil || lateAgents.draftCI.dir != ciDir || lateAgents.checkoutSequence != 3 ||
 			!strings.Contains(resumeOut.String(), "has no receipt yet") || len(ex.SendLinesCalls) != 0 {
 			t.Fatalf("observe did not accept the late receipt: %v\n%s", err, &resumeOut)
