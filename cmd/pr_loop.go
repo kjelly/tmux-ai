@@ -1304,6 +1304,11 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 		if err != nil {
 			return err
 		}
+		// The guard must name the agent that received the paste. A command
+		// read after it exited would let tmux press Enter in the shell.
+		if guard.pid != 0 && guard.command != state.Command {
+			return fmt.Errorf("%w: pane %s foreground command changed from %q to %q before submit", errPRSubmitRejected, pane, state.Command, guard.command)
+		}
 	}
 	err = submitPRPaneEnter(ctx, ex, pane, guard)
 	if beforeEnter != nil && tmuxSubmitRejected(err) {

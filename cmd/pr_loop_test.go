@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -758,14 +759,32 @@ func TestLivePRSubmissionRejectsReturningShell(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
+	// The CI verification may read the foreground command before or after the
+	// agent exits. Either way tmux must refuse Enter for the returning shell.
+	for _, tc := range []struct{ name, verified string }{
+		{name: "verified before exit", verified: "tail"},
+		{name: "verified after exit", verified: "bash"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testLivePRSubmissionRejectsReturningShell(t, tc.verified)
+		})
+	}
+}
+
+func testLivePRSubmissionRejectsReturningShell(t *testing.T, verified string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	ex := tmux.NewExecutor()
-	session := fmt.Sprintf("tmux-ai-submit-shell-%d", os.Getpid())
-	shellInput := filepath.Join(t.TempDir(), "shell-input")
-	const script = `tail -f /dev/null; IFS= read -r line; printf '%s' "$line" > "$1"`
+	session := fmt.Sprintf("tmux-ai-submit-shell-%d-%s", os.Getpid(), verified)
+	dir := t.TempDir()
+	shellInput := filepath.Join(dir, "shell-input")
+	agentPIDFile := filepath.Join(dir, "agent-pid")
+	// The foreground stand-in records its PID so the test can end it without
+	// SIGINT: Bash may exit on an interrupted foreground job, but it continues
+	// after a child ends from SIGTERM and keeps the same pane PID.
+	const script = `sh -c 'echo $$ > "$1"; exec tail -f /dev/null' sh "$2"; IFS= read -r line; printf '%s' "$line" > "$1"`
 	output, err := ex.ExecContext(ctx, "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", session,
-		"--", "bash", "--norc", "-ic", script, "bash", shellInput)
+		"--", "bash", "--norc", "-ic", script, "bash", shellInput, agentPIDFile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -797,7 +816,15 @@ func TestLivePRSubmissionRejectsReturningShell(t *testing.T) {
 		t.Fatalf("could not read tmux pane PID %q: %v", oldPID, err)
 	}
 	err = submitNativePRCommand(ctx, ex, pane, "managed CI follow-up", 0, nil, func() (prPaneGuard, error) {
-		if _, err := ex.ExecContext(ctx, "send-keys", "-t", pane, "C-c"); err != nil {
+		data, err := os.ReadFile(agentPIDFile)
+		if err != nil {
+			return prPaneGuard{}, err
+		}
+		agentPID, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil || agentPID <= 0 {
+			return prPaneGuard{}, fmt.Errorf("invalid foreground PID %q: %w", data, err)
+		}
+		if err := syscall.Kill(agentPID, syscall.SIGTERM); err != nil {
 			return prPaneGuard{}, err
 		}
 		if err := waitForCommand("bash"); err != nil {
@@ -807,7 +834,7 @@ func TestLivePRSubmissionRejectsReturningShell(t *testing.T) {
 		if err != nil || newPID != oldPID {
 			return prPaneGuard{}, fmt.Errorf("shell should keep pane PID %q, got %q: %w", oldPID, newPID, err)
 		}
-		return prPaneGuard{pid: pid, command: "tail"}, nil
+		return prPaneGuard{pid: pid, command: verified}, nil
 	})
 	if !errors.Is(err, errPRSubmitRejected) {
 		t.Fatalf("tmux should reject Enter after the pane returned to Bash: %v", err)
