@@ -338,6 +338,23 @@ func (s loopReviewSnapshot) current(ctx context.Context, o prLoopOptions) bool {
 	return ok && live.State == "OPEN" && !live.IsDraft && live.Head == s.Head && live.Base == s.Base
 }
 
+// Build and verify the underlying prompt before the final live revision read.
+func preparePRReviewPrompt(ctx context.Context, o prLoopOptions, out io.Writer, prepare func(context.Context, string) (string, error), snapshot loopReviewSnapshot, guidance, prompt string) (string, error) {
+	prompt, err := prepare(ctx, prompt)
+	if err != nil {
+		return "", err
+	}
+	if guidance == "" || !snapshot.current(ctx, o) {
+		return prompt, nil
+	}
+	fmt.Fprintf(out, "PR #%d System One review triage for HEAD %s:%s\n", o.Number, snapshot.Head, guidance)
+	if o.GenericPrompts {
+		prompt += "\n\nOptional review priorities for HEAD " + snapshot.Head +
+			". Verify them against the full feedback and perform the required review:" + guidance
+	}
+	return prompt, nil
+}
+
 func (a *loopSystemOne) issue(ctx context.Context, repo string, status issueLoopStatus) string {
 	ctx, cancel := context.WithTimeout(ctx, loopAdviceTimeout)
 	defer cancel()

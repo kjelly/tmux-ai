@@ -138,6 +138,28 @@ esac`, cachedBase))
 	}
 }
 
+func TestReviewPromptRechecksBaseAfterSupplementalVerification(t *testing.T) {
+	const advancedBase = "3333333333333333333333333333333333333333"
+	t.Setenv("TMUXAI_TEST_LIVE_BASE", loopTestBase)
+	mockLoopGH(t, fmt.Sprintf(`
+case "$*" in
+  'api --hostname github.com graphql'*)
+    printf '{"data":{"resource":{"number":7,"state":"OPEN","isDraft":false,"headRefOid":"%s","baseRef":{"target":{"oid":"%%s"}}}}}' "$TMUXAI_TEST_LIVE_BASE" ;;
+  *) exit 2 ;;
+esac`, loopTestHead))
+	options := prLoopOptions{Number: 7, GenericPrompts: true}
+	snapshot := loopReviewSnapshot{"https://github.com/owner/repo/pull/7", loopTestHead, loopTestBase}
+	var out bytes.Buffer
+	verify := func(_ context.Context, prompt string) (string, error) {
+		t.Setenv("TMUXAI_TEST_LIVE_BASE", advancedBase)
+		return prompt, nil
+	}
+	prompt, err := preparePRReviewPrompt(context.Background(), options, &out, verify, snapshot, "unverified guidance", "Ready")
+	if err != nil || prompt != "Ready" || out.Len() > 0 {
+		t.Fatalf("stale advice delivered: prompt = %q, log = %q, err = %v", prompt, out.String(), err)
+	}
+}
+
 func TestSystemOneIssueAndRecoveryAreAdvisory(t *testing.T) {
 	mockLoopGH(t, `
 case "$1" in

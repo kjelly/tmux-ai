@@ -346,7 +346,30 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				}
 				snapshot, guidance = advisor.review(ctx, runOptions, saved)
 			}
+			preparePrompt := func(ctx context.Context, prompt string) (string, error) {
+				return preparePRReviewPrompt(ctx, runOptions, out, func(ctx context.Context, prompt string) (string, error) {
+					if phase == prReady && reviews != nil {
+						if err := reviews.verify(ctx); err != nil {
+							return "", fmt.Errorf("%w: %w", errPRReadyReviews, err)
+						}
+					}
+					if draftGate != nil && phase == prReady && runOptions.GenericPrompts {
+						approved, err := draftGate.verified(ctx, prReady)
+						if err != nil {
+							return "", err
+						}
+						if approved.Head != "" {
+							prompt += fmt.Sprintf(" This dispatch is authorized only for the accepted HEAD %s and live base %s. If either revision differs, report a blocker and do not merge or enqueue.", approved.Head, approved.Base)
+						}
+					}
+					return prompt, nil
+				}, snapshot, guidance, prompt)
+			}
 			deliver := func(ctx context.Context, pane, prompt string) error {
+				prompt, err := preparePrompt(ctx, prompt)
+				if err != nil {
+					return err
+				}
 				return sendNativePRCommand(ctx, ex, pane, prompt, runOptions.SubmitDelay)
 			}
 			if runOptions.GenericPrompts {
@@ -397,15 +420,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 							}
 						}
 					}
-					if draftGate != nil && phase == prReady {
-						approved, err := draftGate.verified(ctx, prReady)
-						if err != nil {
-							return err
-						}
-						if approved.Head != "" {
-							prompt += fmt.Sprintf(" This dispatch is authorized only for the accepted HEAD %s and live base %s. If either revision differs, report a blocker and do not merge or enqueue.", approved.Head, approved.Base)
-						}
-					}
 					var saveReceipt, restoreReceipt func() error
 					if phase == prDraft && draftGate != nil {
 						next.pane = pane
@@ -414,6 +428,10 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 						if err != nil {
 							return fmt.Errorf("prepare Draft handoff for --observe before sending: %w", err)
 						}
+					}
+					prompt, err := preparePrompt(ctx, prompt)
+					if err != nil {
+						return err
 					}
 					if err := next.send(ctx, ex, pane, prompt, runOptions, out, func() error {
 						if saveReceipt != nil {
@@ -437,28 +455,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 						return fmt.Errorf("%w: %w", errPRPromptDelivery, err)
 					}
 					return nil
-				}
-			}
-			if phase == prReady && reviews != nil {
-				sendPrompt := deliver
-				deliver = func(ctx context.Context, pane, prompt string) error {
-					if err := reviews.verify(ctx); err != nil {
-						return fmt.Errorf("%w: %w", errPRReadyReviews, err)
-					}
-					return sendPrompt(ctx, pane, prompt)
-				}
-			}
-			if guidance != "" {
-				sendPrompt := deliver
-				deliver = func(ctx context.Context, pane, prompt string) error {
-					if snapshot.current(ctx, runOptions) {
-						fmt.Fprintf(out, "PR #%d System One review triage for HEAD %s:%s\n", number, snapshot.Head, guidance)
-						if runOptions.GenericPrompts {
-							prompt += "\n\nOptional review priorities for HEAD " + snapshot.Head +
-								". Verify them against the full feedback and perform the required review:" + guidance
-						}
-					}
-					return sendPrompt(ctx, pane, prompt)
 				}
 			}
 			if issues != nil {
