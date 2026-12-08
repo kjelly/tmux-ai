@@ -137,8 +137,13 @@ func waitForTaskReceipt(ctx context.Context, ex tmux.Executor, pane, dir, kind s
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	warned := false
-	for {
-		state := readPaneStateContext(ctx, ex, pane)
+	var state paneState
+	for ctx.Err() == nil {
+		next := readPaneStateContext(ctx, ex, pane)
+		if ctx.Err() != nil {
+			break
+		}
+		state = next
 		if state.Dead || state.Known && (state.Command == "" || isShellCommand(state.Command)) {
 			return fmt.Errorf("%w: pane %s agent exited while waiting for the %s receipt after %s; inspect the original pane: %w", errTaskDelivery, pane, kind, receiptElapsed(submitted), errTaskAgentExited)
 		}
@@ -156,13 +161,14 @@ func waitForTaskReceipt(ctx context.Context, ex tmux.Executor, pane, dir, kind s
 			warned = true
 		}
 		if err := waitPRPoll(ctx, min(options.PollInterval, 250*time.Millisecond)); err != nil {
-			status := "receipt still pending"
-			if !state.Known {
-				status = "pane unavailable and receipt unconfirmed"
-			}
-			return fmt.Errorf("%w: %s task submitted in pane %s; %s after %s: %w", errTaskDelivery, kind, pane, status, receiptElapsed(submitted), err)
+			break
 		}
 	}
+	status := "receipt still pending"
+	if !state.Known {
+		status = "pane unavailable and receipt unconfirmed"
+	}
+	return fmt.Errorf("%w: %s task submitted in pane %s; %s after %s: %w", errTaskDelivery, kind, pane, status, receiptElapsed(submitted), ctx.Err())
 }
 
 func receiptElapsed(started time.Time) time.Duration {

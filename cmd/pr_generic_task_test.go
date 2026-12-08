@@ -87,3 +87,25 @@ func TestPRTaskReceiptReportsAgentExit(t *testing.T) {
 		t.Fatalf("unexpected exit message: %v", err)
 	}
 }
+
+func TestPRTaskReceiptCanceledPaneQueryKeepsLastState(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dir := t.TempDir()
+	options := testPRLoopOptions()
+	options.PollInterval = time.Millisecond
+	ex := tmux.NewFakeExecutor()
+	var checks int
+	ex.ExecHook = func([]string) (string, bool, error) {
+		checks++
+		if checks == 2 {
+			cancel()
+			return "", true, context.Canceled
+		}
+		return "0|0||agy", true, nil
+	}
+	err := waitForTaskReceipt(ctx, ex, "%1", dir, "generic PR", options, time.Now(), time.Minute, &bytes.Buffer{})
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "pane %1; receipt still pending") {
+		t.Fatalf("unexpected cancellation message: %v", err)
+	}
+}
