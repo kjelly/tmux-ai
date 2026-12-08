@@ -134,7 +134,13 @@ func prStyledComposerEmpty(styled string) bool {
 			continue
 		}
 		found = true
-		if !prStyledPromptRowEmpty(rows[row]) {
+		// A hard line break can leave the marker row empty while later
+		// composer rows hold text. Only a framed, one-row composer is
+		// eligible for automatic submission.
+		if row == 0 || row+1 == len(lines) ||
+			!prHorizontalRule.MatchString(strings.TrimSpace(lines[row-1])) ||
+			!prHorizontalRule.MatchString(strings.TrimSpace(lines[row+1])) ||
+			!prStyledPromptRowEmpty(rows[row]) {
 			return false
 		}
 	}

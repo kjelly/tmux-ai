@@ -17,6 +17,8 @@ func TestPRStyledComposerEmpty(t *testing.T) {
 		{"cursor on faint placeholder", claude("❯ \x1b[7mT\x1b[27;2mry \"fix lint\""), true},
 		{"faint carried from the previous row", "\x1b[2m" + rule + "\n❯ Try \"fix lint\"\n" + claudeFooter, true},
 		{"typed text", claude("❯ fix the bug"), false},
+		{"Claude typed text after a hard line break", claude("❯\n  existing second line"), false},
+		{"Codex typed text after a hard line break", rule + "\n›\n  existing second line\n" + rule + "\n  ? for shortcuts", false},
 		{"typed text after a reset", claude("\x1b[2m\x1b[0m❯ fix the bug"), false},
 		{"faint turned off by 22", claude("❯ \x1b[2mTry\x1b[22m it"), false},
 		{"typed character under the cursor", claude("❯ \x1b[7mx\x1b[27m"), false},

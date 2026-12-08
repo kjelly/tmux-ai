@@ -384,6 +384,7 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 	const claudePlaceholder = claudeRule + "\n\x1b[39m❯ \x1b[2mTry \"create a util logging.py that…\"\n" + claudeFooter
 	const claudeCursorPlaceholder = claudeRule + "\n\x1b[39m❯\u00a0\x1b[7mT\x1b[27;2mry \"fix typecheck errors\"\n" + claudeFooter
 	const claudeTyped = claudeRule + "\n\x1b[39m❯ fix the bug\n" + claudeFooter
+	claudeMultiline := border + "\n❯\n  existing second line\n" + border + "\n  Opus | effort:high\n  ⏵⏵ auto mode on"
 	const codexRule = "\x1b[38;2;128;128;128m────────────────────────────────"
 	const codexFooter = "\n" + codexRule + "\n\x1b[39m  \x1b[38;5;3mGPT medium\x1b[39m · Context 0% used\n  \x1b[1m?\x1b[0m for shortcuts"
 	const codexPlaceholder = codexRule + "\n\x1b[1m\x1b[39m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m      " + codexFooter
@@ -408,6 +409,7 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 		{"Claude cursor on placeholder", "true", []string{claudeCursorPlaceholder, claudeCursorPlaceholder}, "", 1, ""},
 		{"Codex placeholder", "true", []string{codexPlaceholder, codexPlaceholder}, "", 1, ""},
 		{"Claude composer holds typed text", "true", []string{claudeTyped, claudeTyped}, "unsent text in its composer", 0, ""},
+		{"Claude composer holds a second line", "true", []string{claudeMultiline, claudeMultiline}, "unsent text in its composer", 0, ""},
 		{"Codex composer holds typed text", "true", []string{codexTyped, codexTyped}, "unsent text in its composer", 0, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
