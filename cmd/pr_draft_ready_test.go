@@ -508,6 +508,7 @@ esac
 		}
 		// The agent exits to its shell; the pane and its shell PID stay the same.
 		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||bash"
+		options.TaskReceiptTimeout = 5 * time.Second
 		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, observed, options, io.Discard); !errors.Is(err, errTaskAgentExited) ||
 			!strings.Contains(err.Error(), "handoff was retired") {
 			t.Fatalf("observe did not report the agent exit: %v", err)
@@ -522,7 +523,6 @@ esac
 		}
 		// A replacement agent in the same shell never read the retired task.
 		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
-		options.TaskReceiptTimeout = 5 * time.Second
 		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, observed, options, io.Discard); err == nil || !strings.Contains(err.Error(), "no resumable Draft task") {
 			t.Fatalf("observe waited on a task the restarted agent never received: %v", err)
 		}

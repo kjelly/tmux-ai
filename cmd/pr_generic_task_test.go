@@ -367,25 +367,49 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 
 func TestPRAgentLaunchRespectsCallerDeadline(t *testing.T) {
 	for _, tc := range []struct {
-		stall, session, cleanup string
+		name, stall, session string
+		created              bool
 	}{
-		{stall: "new-session", cleanup: "kill-session -t =tmux-ai-pr-33-"},
-		{stall: "new-window", session: "$1", cleanup: "kill-pane -t %9"},
-		{stall: "set-option"},
-		{stall: "kill-pane"},
+		{name: "created session", stall: "new-session", created: true},
+		{name: "existing session", stall: "new-session"},
+		{name: "created window", stall: "new-window", session: "$1", created: true},
+		{name: "existing ready window", stall: "new-window", session: "$1"},
+		{name: "set-option", stall: "set-option"},
+		{name: "kill-pane", stall: "kill-pane"},
 	} {
-		t.Run(tc.stall, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			t.Setenv("TMUXAI_TEST_STALL", tc.stall)
 			t.Setenv("TMUXAI_TEST_LOG", filepath.Join(dir, "log"))
+			t.Setenv("TMUXAI_TEST_CREATED_WINDOW", filepath.Join(dir, "window"))
+			if tc.created {
+				t.Setenv("TMUXAI_TEST_LAUNCH_CREATED", "yes")
+			} else {
+				t.Setenv("TMUXAI_TEST_LAUNCH_CREATED", "")
+			}
 			const shim = `#!/bin/sh
 echo "$*" >> "$TMUXAI_TEST_LOG"
-if [ "$1" = "$TMUXAI_TEST_STALL" ]; then exec sleep 6; fi
+if [ "$1" = "$TMUXAI_TEST_STALL" ]; then
+  if [ "$TMUXAI_TEST_LAUNCH_CREATED" = yes ]; then
+    while [ "$#" -gt 1 ]; do
+      if [ "$1" = "-n" ]; then
+        printf '%s\n' "$2" > "$TMUXAI_TEST_CREATED_WINDOW"
+        break
+      fi
+      shift
+    done
+  fi
+  exec sleep 6
+fi
 case "$1" in
   new-session) printf '$1 %%1\n' ;;
   new-window) printf '%%2\n' ;;
-  list-panes) printf '%%1|draft\n%%9|ready\n%%8|review\n' ;;
+  list-windows)
+    printf '@1|draft\n@9|ready\n@8|review\n'
+    if [ -f "$TMUXAI_TEST_CREATED_WINDOW" ]; then
+      printf '@12|%s\n' "$(cat "$TMUXAI_TEST_CREATED_WINDOW")"
+    fi ;;
 esac
 `
 			if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(shim), 0o700); err != nil {
@@ -406,18 +430,20 @@ esac
 			} else {
 				_, err = agents.launchAgent(ctx, 33, prReady, "test-agent")
 			}
-			if err == nil || time.Since(started) > 3*time.Second {
+			if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) > 3*time.Second {
 				t.Fatalf("%s: launch held the runner for %s: %v", tc.stall, time.Since(started), err)
 			}
 			log, _ := os.ReadFile(filepath.Join(dir, "log"))
 			if !strings.Contains(string(log), tc.stall) {
 				t.Fatalf("test missed the stalled %s command:\n%s", tc.stall, log)
 			}
-			if tc.cleanup != "" && !strings.Contains(string(log), tc.cleanup) {
-				t.Fatalf("interrupted launch was not cleaned up with %q:\n%s", tc.cleanup, log)
+			if got := strings.Contains(string(log), "kill-window -t @12\n"); got != tc.created {
+				t.Fatalf("interrupted launch cleanup = %t, want %t:\n%s", got, tc.created, log)
 			}
-			if strings.Contains(string(log), "kill-pane -t %1\n") && tc.stall != "kill-pane" {
-				t.Fatalf("cleanup closed a tracked pane:\n%s", log)
+			for _, command := range []string{"kill-session ", "kill-window -t @1\n", "kill-window -t @9\n", "kill-window -t @8\n"} {
+				if strings.Contains(string(log), command) {
+					t.Fatalf("cleanup could close an existing window:\n%s", log)
+				}
 			}
 		})
 	}

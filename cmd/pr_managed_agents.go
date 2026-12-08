@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -373,6 +374,11 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 		command = "exec env -u " + strings.Join(checkoutGitEnvironment, " -u ") + " \"$SHELL\" -c " + shellQuote(command)
 	}
 	paneName := string(phase)
+	var launchID [16]byte
+	if _, err := rand.Read(launchID[:]); err != nil {
+		return "", fmt.Errorf("identify %s agent launch: %w", phase, err)
+	}
+	launchWindow := fmt.Sprintf("tmux-ai-launch-%x", launchID)
 	kind := "PR"
 	switch phase {
 	case issueImplementation:
@@ -385,15 +391,14 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	var err error
 	if a.session == "" {
 		response, err = a.executor.ExecContext(ctx, "new-session", "-d", "-P", "-F", "#{session_id} #{pane_id}",
-			"-s", name, "-n", paneName, "-c", a.checkout, "--", command)
+			"-s", name, "-n", launchWindow, "-c", a.checkout, "--", command)
 	} else {
 		response, err = a.executor.ExecContext(ctx, "new-window", "-d", "-P", "-F", "#{pane_id}",
-			"-t", a.session+":", "-n", paneName, "-c", a.checkout, "--", command)
+			"-t", a.session+":", "-n", launchWindow, "-c", a.checkout, "--", command)
 	}
 	if err != nil {
-		if ctx.Err() != nil {
-			// The interrupted client may still have created the agent.
-			a.removeInterruptedLaunch(ctx, name, paneName)
+		if ctx.Err() != nil && !errors.Is(err, tmux.ErrClientNotStarted) {
+			a.removeInterruptedLaunch(ctx, name, launchWindow)
 		}
 		return "", fmt.Errorf("launch %s agent: %w", phase, err)
 	}
@@ -413,6 +418,9 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	pane := ids[0]
 	a.panes[phase] = pane
 	fmt.Fprintf(a.out, "%s #%d %s agent %s started in pane %s.\n", kind, number, phase, program, pane)
+	if _, err := a.executor.ExecContext(ctx, "rename-window", "-t", pane, paneName); err != nil {
+		return "", fmt.Errorf("name %s agent window for pane %s: %w", phase, pane, err)
+	}
 	if _, err := a.executor.ExecContext(ctx, "set-option", "-w", "-t", pane, "remain-on-exit", "on"); err != nil {
 		return "", fmt.Errorf("preserve agent pane %s: %w", pane, err)
 	}
@@ -423,26 +431,25 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 }
 
 // removeInterruptedLaunch releases an agent that an interrupted new-session or
-// new-window may have started without reporting its pane.
+// new-window may have started without reporting its pane. The temporary name
+// identifies this launch even when other windows have the same phase name or
+// the requested session name already exists.
 func (a *managedPRAgents) removeInterruptedLaunch(ctx context.Context, session, window string) {
 	cleanup, cancel := prTmuxCleanupContext(ctx)
 	defer cancel()
-	if a.session == "" {
-		_, _ = a.executor.ExecContext(cleanup, "kill-session", "-t", "="+session)
-		return
+	target := a.session
+	if target == "" {
+		target = "=" + session
 	}
-	out, err := a.executor.ExecContext(cleanup, "list-panes", "-s", "-t", a.session+":", "-F", "#{pane_id}|#{window_name}")
+	out, err := a.executor.ExecContext(cleanup, "list-windows", "-t", target, "-F", "#{window_id}|#{window_name}")
 	if err != nil {
 		return
 	}
-	tracked := make(map[string]bool, len(a.panes))
-	for _, pane := range a.panes {
-		tracked[pane] = true
-	}
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		pane, name, ok := strings.Cut(line, "|")
-		if ok && name == window && strings.HasPrefix(pane, "%") && !tracked[pane] {
-			_, _ = a.executor.ExecContext(cleanup, "kill-pane", "-t", pane)
+		id, name, ok := strings.Cut(line, "|")
+		if ok && name == window && strings.HasPrefix(id, "@") {
+			_, _ = a.executor.ExecContext(cleanup, "kill-window", "-t", id)
+			return
 		}
 	}
 }
