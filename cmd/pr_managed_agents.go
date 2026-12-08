@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
@@ -353,8 +352,6 @@ func (a *managedPRAgents) startAgent(ctx context.Context, number int, phase prPh
 	return a.launchAgent(ctx, number, phase, program)
 }
 
-var shellAssignmentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-
 func managedAgentCommand(program string) (string, error) {
 	// Preserve literal executable paths, including paths containing spaces.
 	if path, err := exec.LookPath(program); err == nil {
@@ -364,17 +361,7 @@ func managedAgentCommand(program string) (string, error) {
 		}
 		return "exec " + shellQuote(path), nil
 	}
-	// Make plain executable commands replace the launch shell. Compound
-	// commands keep their original shell behavior.
-	words := strings.Fields(program)
-	if len(words) != 0 && !strings.ContainsAny(program, ";&|<>()$"+"`"+"\\\n\r") {
-		if name, _, ok := strings.Cut(words[0], "="); ok && shellAssignmentName.MatchString(name) {
-			return "exec env " + program, nil
-		}
-		if _, err := exec.LookPath(words[0]); err == nil {
-			return "exec " + program, nil
-		}
-	}
+
 	return program, nil
 }
 

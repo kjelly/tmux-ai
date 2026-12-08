@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -16,6 +17,18 @@ import (
 
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
+
+func TestManagedAgentCommandPreservesShellLaunch(t *testing.T) {
+	const launch = `MODE=review exec /bin/sh -c 'printf "%s" "$MODE"'`
+	command, err := managedAgentCommand(launch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("/bin/sh", "-c", command).CombinedOutput()
+	if err != nil || string(out) != "review" {
+		t.Fatalf("managed agent launch output = %q, error = %v", out, err)
+	}
+}
 
 func TestPRLoopManagedDryRun(t *testing.T) {
 	dir := fakePRGH(t)
