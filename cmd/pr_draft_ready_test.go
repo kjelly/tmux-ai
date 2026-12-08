@@ -18,6 +18,7 @@ import (
 )
 
 func TestDraftReadyGate(t *testing.T) {
+	fakePRPaneForegroundGroup(t)
 	const (
 		prURL = "https://github.com/owner/repo/pull/104"
 		head  = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"

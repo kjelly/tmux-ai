@@ -277,7 +277,17 @@ printf '0|0||claude\n'
 	}
 }
 
+func fakePRPaneForegroundGroup(t *testing.T) {
+	t.Helper()
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "ps"), []byte("#!/bin/sh\nprintf '%s\n' \"$4\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
 func TestPRPromptSubmissionRespectsCallerDeadline(t *testing.T) {
+	fakePRPaneForegroundGroup(t)
 	for _, command := range []string{"initial-state", "load-buffer", "paste-buffer", "final-state", "if-shell"} {
 		t.Run(command, func(t *testing.T) {
 			dir := t.TempDir()

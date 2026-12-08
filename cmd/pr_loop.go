@@ -1267,7 +1267,7 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var pid int
+	var pid, foreground int
 	if beforeEnter != nil {
 		identity, err := draftPaneIdentity(ctx, ex, pane)
 		if err != nil {
@@ -1277,6 +1277,10 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 		pid, err = strconv.Atoi(parts[len(parts)-1])
 		if err != nil || len(parts) != 3 || pid <= 0 {
 			return fmt.Errorf("identify pane %s before recording its task: invalid pane process ID", pane)
+		}
+		foreground, err = paneForegroundGroup(ctx, pid)
+		if err != nil {
+			return err
 		}
 	}
 	state, err := nativePRPaneStateContext(ctx, ex, pane)
@@ -1313,7 +1317,31 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 	if err := beforeEnter(); err != nil {
 		return err
 	}
+	currentForeground, err := paneForegroundGroup(ctx, pid)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errPRSubmitRejected, err)
+	}
+	if currentForeground != foreground {
+		return fmt.Errorf("%w: pane %s foreground process changed before Enter", errPRSubmitRejected, pane)
+	}
 	return submitRecordedPRPrompt(ctx, ex, pane, pid, state.Command)
+}
+
+func paneForegroundGroup(ctx context.Context, panePID int) (int, error) {
+	command := exec.CommandContext(ctx, "ps", "-o", "tpgid=", "-p", strconv.Itoa(panePID))
+	command.WaitDelay = 100 * time.Millisecond
+	output, err := command.Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return 0, fmt.Errorf("read foreground group for pane PID %d: %w", panePID, err)
+	}
+	group, err := strconv.Atoi(strings.TrimSpace(string(output)))
+	if err != nil || group <= 0 {
+		return 0, fmt.Errorf("invalid foreground group for pane PID %d: %q", panePID, output)
+	}
+	return group, nil
 }
 
 func submitRecordedPRPrompt(ctx context.Context, ex tmux.Executor, pane string, pid int, command string) error {

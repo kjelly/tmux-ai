@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -791,6 +792,69 @@ func TestLiveRecordedPRPromptRejectsChangedPane(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLiveRecordedPRPromptRejectsChangedForegroundGroup(t *testing.T) {
+	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
+		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ex := tmux.NewExecutor()
+	run := func(args ...string) string {
+		t.Helper()
+		value, err := ex.ExecContext(ctx, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(value)
+	}
+	session := fmt.Sprintf("tmux-ai-recorded-foreground-%d", os.Getpid())
+	pane := run("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", session, "bash --noprofile --norc -i")
+	t.Cleanup(func() { _, _ = ex.Exec("kill-session", "-t", "="+session) })
+	pid, err := strconv.Atoi(run("display-message", "-p", "-t", pane, "#{pane_pid}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := filepath.Join(t.TempDir(), "replacement")
+	run("send-keys", "-l", "-t", pane, "cat >/dev/null; cat >"+shellQuote(output))
+	run("send-keys", "-t", pane, "Enter")
+	waitForCat := func(previousGroup int) int {
+		t.Helper()
+		for {
+			group, err := paneForegroundGroup(ctx, pid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if group != previousGroup && readPaneStateContext(ctx, ex, pane).Command == "cat" {
+				return group
+			}
+			if err := waitPRPoll(ctx, 20*time.Millisecond); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	original := waitForCat(pid)
+	err = submitNativePRCommand(ctx, ex, pane, "read the saved Draft task", 0, nil, func() error {
+		process, err := os.FindProcess(original)
+		if err != nil {
+			return err
+		}
+		if err := process.Kill(); err != nil {
+			return err
+		}
+		waitForCat(original)
+		return nil
+	})
+	if !errors.Is(err, errPRSubmitRejected) {
+		t.Fatalf("replacement foreground group did not reject Enter: %v", err)
+	}
+	if replacementPID := run("display-message", "-p", "-t", pane, "#{pane_pid}"); replacementPID != strconv.Itoa(pid) {
+		t.Fatalf("pane PID unexpectedly changed to %s", replacementPID)
+	}
+	if data, err := os.ReadFile(output); err != nil || len(data) != 0 {
+		t.Fatalf("replacement process input = %q, err = %v", data, err)
 	}
 }
 
