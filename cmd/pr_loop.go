@@ -1161,7 +1161,7 @@ func waitForPRPaneScreen(ctx context.Context, ex tmux.Executor, pane string, pol
 	}
 	reported := false
 	for ctx.Err() == nil {
-		state, err := prForegroundAgentPane(ex, pane)
+		state, err := prForegroundAgentPane(ctx, ex, pane)
 		if err != nil {
 			return err
 		}
@@ -1245,15 +1245,18 @@ func tmuxSubmitRejected(err error) bool {
 }
 
 func nativePRPaneState(ex tmux.Executor, pane string) (paneState, error) {
-	state, err := prForegroundAgentPane(ex, pane)
+	state, err := prForegroundAgentPane(context.Background(), ex, pane)
 	if err == nil && state.InMode {
 		err = fmt.Errorf("pane %s must be outside copy-mode to receive a command; state=%+v", pane, state)
 	}
 	return state, err
 }
 
-func prForegroundAgentPane(ex tmux.Executor, pane string) (paneState, error) {
-	state := readPaneState(ex, pane)
+func prForegroundAgentPane(ctx context.Context, ex tmux.Executor, pane string) (paneState, error) {
+	state := readPaneStateContext(ctx, ex, pane)
+	if err := ctx.Err(); err != nil {
+		return state, fmt.Errorf("check foreground agent in pane %s: %w", pane, err)
+	}
 	if !state.Known || state.Dead || isShellCommand(state.Command) || state.Command == "" {
 		return state, fmt.Errorf("pane %s must have a live foreground agent; state=%+v", pane, state)
 	}

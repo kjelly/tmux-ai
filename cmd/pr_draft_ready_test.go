@@ -233,6 +233,65 @@ esac
 		acceptTask(t, gate, task)
 		return gate
 	}
+	t.Run("observe bounds its pane identity probes before and after a receipt", func(t *testing.T) {
+		for _, phase := range []string{"before", "after"} {
+			t.Run(phase, func(t *testing.T) {
+				gate, _, _ := seed(t)
+				t.Setenv("TMPDIR", t.TempDir())
+				if err := gate.beginDraft(); err != nil {
+					t.Fatal(err)
+				}
+				task, err := newGenericPRTask(gate.number, prDraft, prURL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				task.pane = "%33"
+				ex := tmux.NewFakeExecutor()
+				ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{session_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401\n"
+				save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := save(); err != nil {
+					t.Fatal(err)
+				}
+				bin := t.TempDir()
+				t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+				t.Setenv("TMUXAI_TEST_PHASE", phase)
+				t.Setenv("TMUXAI_TEST_TASK", task.dir)
+				const shim = `#!/bin/sh
+case "$5" in
+  *socket_path*)
+    if [ "$TMUXAI_TEST_PHASE" = after ] && [ ! -e "$TMUXAI_TEST_TASK/received" ]; then
+      printf '/tmp/tmux/socket\n$42\n401\n'; exit 0
+    fi
+    : > "$TMUXAI_TEST_TASK/stalled"
+    exec sleep 3 ;;
+  *pane_current_command*)
+    mkdir "$TMUXAI_TEST_TASK/received"
+    printf '0|0||claude\n' ;;
+  *) exit 1 ;;
+esac
+`
+				if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(shim), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				options := testPRLoopOptions()
+				options.PollInterval = time.Millisecond
+				options.TaskReceiptTimeout = 350 * time.Millisecond
+				started := time.Now()
+				if _, err := gate.resumeDraftTask(ctx, tmux.NewExecutor(), task.pane, nil, options, io.Discard); !errors.Is(err, context.DeadlineExceeded) || time.Since(started) > time.Second {
+					t.Fatalf("observe deadline did not stop the stalled probe after %s: %v", time.Since(started), err)
+				}
+				if _, err := os.Stat(filepath.Join(task.dir, "stalled")); err != nil {
+					t.Fatalf("target identity probe did not run: %v", err)
+				}
+				if _, err := os.Stat(task.resumeReceipt); err != nil {
+					t.Fatalf("observe dropped the handoff after a timeout: %v", err)
+				}
+			})
+		}
+	})
 	t.Run("observe cannot resume a rejected first Draft submission", func(t *testing.T) {
 		gate, _, _ := seed(t)
 		t.Setenv("TMPDIR", t.TempDir())
@@ -480,7 +539,7 @@ esac
 		// keeps waiting on the original pane instead of resending it.
 		pendingOptions := testPRLoopOptions()
 		pendingOptions.PollInterval = time.Millisecond
-		pendingOptions.TaskReceiptTimeout = 20 * time.Millisecond
+		pendingOptions.TaskReceiptTimeout = 150 * time.Millisecond
 		pendingAgents := &managedPRAgents{options: agents.options}
 		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "1|0|copy-mode|claude"
 		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, pendingAgents, pendingOptions, io.Discard); err == nil ||

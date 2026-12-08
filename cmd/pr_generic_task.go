@@ -170,10 +170,7 @@ func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, promp
 // so the wait warns once and continues until the receipt appears, the agent
 // exits, or --task-receipt-timeout expires.
 func waitForTaskReceipt(ctx context.Context, ex tmux.Executor, pane, dir, kind string, options prLoopOptions, submitted time.Time, out io.Writer) error {
-	timeout := options.TaskReceiptTimeout
-	if timeout <= 0 {
-		timeout = defaultTaskReceiptTimeout
-	}
+	timeout := options.receiptTimeout()
 	receipt := filepath.Join(dir, "received")
 	fmt.Fprintf(out, "Waiting up to %s for pane %s to confirm receipt of the %s task.\n", timeout, pane, kind)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -216,6 +213,13 @@ func waitForTaskReceipt(ctx context.Context, ex tmux.Executor, pane, dir, kind s
 		status = "pane unavailable and receipt unconfirmed"
 	}
 	return fmt.Errorf("pane %s did not confirm receipt of the %s task: %s after %s: %w", pane, kind, status, receiptElapsed(submitted), ctx.Err())
+}
+
+func (o prLoopOptions) receiptTimeout() time.Duration {
+	if o.TaskReceiptTimeout > 0 {
+		return o.TaskReceiptTimeout
+	}
+	return defaultTaskReceiptTimeout
 }
 
 func receiptElapsed(started time.Time) time.Duration {

@@ -94,6 +94,9 @@ func (e *executorImpl) ExecContext(ctx context.Context, args ...string) (string,
 		return "", fmt.Errorf("tmux %s: %w: %w", strings.Join(args, " "), ErrClientNotStarted, err)
 	}
 	if err := cmd.Wait(); err != nil {
+		if ctx.Err() != nil {
+			err = errors.Join(ctx.Err(), err)
+		}
 		return "", fmt.Errorf("tmux %s: %w, output: %s", strings.Join(args, " "), err, out.String())
 	}
 	return out.String(), nil

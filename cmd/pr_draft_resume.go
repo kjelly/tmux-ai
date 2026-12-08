@@ -37,15 +37,15 @@ func (t *genericPRTask) canResumeDraftAfter(ctx context.Context, err error) bool
 	return ctx.Err() != nil || errors.As(err, &queryErr) || errors.Is(err, errDraftReadyUpdate) || errors.Is(err, errPRPromptDelivery)
 }
 
-func draftPaneIdentity(ex tmux.Executor, pane string) (string, error) {
-	return ex.Exec("display-message", "-p", "-t", pane, "#{socket_path}\n#{session_id}\n#{pane_pid}")
+func draftPaneIdentity(ctx context.Context, ex tmux.Executor, pane string) (string, error) {
+	return ex.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{socket_path}\n#{session_id}\n#{pane_pid}")
 }
 
 // The returned rollback undoes an unsent save. It reports whether a saved
 // handoff from before the save is still offered to --observe. A previous task
 // whose handoff it removes can no longer be resumed.
 func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Executor, task *genericPRTask, managed *managedPRAgents) (save func() error, rollback func(previous *genericPRTask) (bool, error), err error) {
-	identity, err := draftPaneIdentity(ex, task.pane)
+	identity, err := draftPaneIdentity(ctx, ex, task.pane)
 	if err != nil || strings.TrimSpace(identity) == "" {
 		return nil, nil, fmt.Errorf("could not identify Draft pane %s", task.pane)
 	}
@@ -137,14 +137,15 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 	if !pending && (err != nil || !received.IsDir()) {
 		return nil, fmt.Errorf("PR #%d saved Draft task has an invalid receipt; inspect pane %s before retrying", g.number, receipt.Pane)
 	}
+	ctx, cancel := context.WithTimeout(ctx, options.receiptTimeout())
+	defer cancel()
 	if !pending {
-		if _, err := prForegroundAgentPane(ex, receipt.Pane); err != nil {
+		if _, err := prForegroundAgentPane(ctx, ex, receipt.Pane); err != nil {
 			return nil, err
 		}
 	}
-	identity, err := draftPaneIdentity(ex, receipt.Pane)
-	if err != nil || identity != receipt.Identity {
-		return nil, fmt.Errorf("PR #%d Draft pane %s changed; omit --observe to send a new task", g.number, receipt.Pane)
+	if err := g.verifyDraftPane(ctx, ex, receipt); err != nil {
+		return nil, err
 	}
 	if err := g.verifyDraftTaskAssignment(ctx, receipt.DraftEvent); err != nil {
 		return nil, err
@@ -194,8 +195,8 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 		if !bytes.Equal(current, data) {
 			return nil, fmt.Errorf("PR #%d saved Draft handoff changed while waiting for its receipt; rerun with --observe to check the current task", g.number)
 		}
-		if identity, err := draftPaneIdentity(ex, receipt.Pane); err != nil || identity != receipt.Identity {
-			return nil, fmt.Errorf("PR #%d Draft pane %s changed; omit --observe to send a new task", g.number, receipt.Pane)
+		if err := g.verifyDraftPane(ctx, ex, receipt); err != nil {
+			return nil, err
 		}
 	}
 	if managed != nil {
@@ -210,6 +211,17 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 	fmt.Fprintf(out, "PR #%d: resumed Draft handoff from pane %s.\n", g.number, receipt.Pane)
 	return &genericPRTask{dir: receipt.Dir, pane: receipt.Pane, number: g.number, phase: prDraft, url: g.url,
 		resumeReceipt: path, resumeDraftEvent: receipt.DraftEvent, recordFinding: g.recordFinding}, nil
+}
+
+func (g *draftReadyGate) verifyDraftPane(ctx context.Context, ex tmux.Executor, receipt draftTaskReceipt) error {
+	identity, err := draftPaneIdentity(ctx, ex, receipt.Pane)
+	if err != nil {
+		return fmt.Errorf("PR #%d could not verify Draft pane %s; retry --observe after checking tmux: %w", g.number, receipt.Pane, err)
+	}
+	if identity != receipt.Identity {
+		return fmt.Errorf("PR #%d Draft pane %s changed; omit --observe to send a new task", g.number, receipt.Pane)
+	}
+	return nil
 }
 
 // retireDraftTask removes a saved Draft task that its agent exited without
