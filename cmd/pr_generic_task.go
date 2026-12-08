@@ -158,6 +158,8 @@ func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, promp
 		status := "submission failed"
 		if errors.Is(err, errPRSubmitRejected) {
 			status = "submission was rejected by tmux"
+		} else if errors.Is(err, errPRSubmitForegroundChanged) {
+			status = "submission may have reached a replacement process"
 		}
 		return fmt.Errorf("%s task %s in pane %s after %s; inspect the pane before retrying: %w", kind, status, pane, receiptElapsed(started), err)
 	}

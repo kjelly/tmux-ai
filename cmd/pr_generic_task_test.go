@@ -286,6 +286,65 @@ func fakePRPaneForegroundGroup(t *testing.T) {
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
+func TestPRPromptSubmissionReportsForegroundChangeDuringEnter(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMUXAI_TEST_SHIM_DIR", dir)
+	// The first two samples see the original group. A replacement takes the
+	// terminal after the last check before Enter, so the sample after Enter
+	// sees a new group.
+	const ps = `#!/bin/sh
+count=$(cat "$TMUXAI_TEST_SHIM_DIR/ps-count" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" > "$TMUXAI_TEST_SHIM_DIR/ps-count"
+if [ "$count" -le 2 ]; then echo 200; else echo "$TMUXAI_TEST_AFTER_ENTER_GROUP"; fi
+`
+	const shim = `#!/bin/sh
+if [ "$1" = display-message ] && [ "$5" = "$(printf '#{socket_path}\n#{session_id}\n#{pane_pid}')" ]; then
+  printf '/tmp/fake-socket\n$1\n123\n'
+  exit 0
+fi
+case "$1" in
+  display-message) printf '0|0||codex\n' ;;
+  if-shell) : > "$TMUXAI_TEST_SHIM_DIR/submitted" ;;
+esac
+`
+	for name, script := range map[string]string{"ps": ps, "tmux": shim} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	submit := func(afterEnter string) error {
+		t.Helper()
+		t.Setenv("TMUXAI_TEST_AFTER_ENTER_GROUP", afterEnter)
+		for _, name := range []string{"ps-count", "submitted"} {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+		}
+		err := submitNativePRCommand(context.Background(), tmux.NewExecutor(), "%1", "review PR 33", 0, nil, func() error { return nil })
+		if _, statErr := os.Stat(filepath.Join(dir, "submitted")); statErr != nil {
+			t.Fatalf("test did not reach Enter: %v", statErr)
+		}
+		return err
+	}
+	// The pane process (PID 123) owning the terminal again means the agent
+	// exited after Enter; the receipt wait handles that exit.
+	for _, group := range []string{"200", "123"} {
+		if err := submit(group); err != nil {
+			t.Fatalf("foreground group %s after Enter rejected a delivered task: %v", group, err)
+		}
+	}
+	err := submit("300")
+	if !errors.Is(err, errPRSubmitForegroundChanged) || errors.Is(err, errPRSubmitRejected) {
+		t.Fatalf("foreground change during Enter was not reported: %v", err)
+	}
+	task := &genericPRTask{number: 33, phase: prDraft, pane: "%1", resumeReceipt: "saved"}
+	if task.canResumeDraftAfter(context.Background(), fmt.Errorf("%w: %w", errPRPromptDelivery, err)) {
+		t.Fatal("--observe would wait for a task that may have reached a replacement process")
+	}
+}
+
 func TestPRPromptSubmissionRespectsCallerDeadline(t *testing.T) {
 	fakePRPaneForegroundGroup(t)
 	for _, command := range []string{"initial-state", "load-buffer", "paste-buffer", "final-state", "if-shell"} {

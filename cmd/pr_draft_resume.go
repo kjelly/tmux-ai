@@ -31,7 +31,9 @@ func (t *genericPRTask) canResumeDraftAfter(ctx context.Context, err error) bool
 		return false
 	}
 	var queryErr *prQueryError
-	if errors.Is(err, errTaskAgentExited) || errors.Is(err, errDraftAssignmentChanged) {
+	// A task that may have reached a replacement process is not tied to the
+	// recorded agent, so --observe must not wait for it.
+	if errors.Is(err, errTaskAgentExited) || errors.Is(err, errDraftAssignmentChanged) || errors.Is(err, errPRSubmitForegroundChanged) {
 		return false
 	}
 	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||

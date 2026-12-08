@@ -1388,6 +1388,10 @@ SIGTERM 可停止 runner；已送入 agent 的工作仍會繼續。
 與 Draft 指派，再於原 pane 繼續等待同一份回執，不會重送任務。原 pane 的 agent 在回執前退出時，
 `--observe` 會移除這份未收到的任務及其 CI 交接，即使之後在同一個 shell 重新啟動 agent 也不會再等待它；
 請檢查 pane 後省略 `--observe` 重新派工。
+tmux 無法在送出 Enter 的同一步驟核對前景 process group，因此 runner 會在 Enter 後再取樣一次。
+若前景已換成另一個 process group（例如同一個 shell 以同名指令取代了 agent），runner 會回報任務
+可能送到替換的 process，並移除這份任務及其交接，不會再提供給 `--observe`；請檢查 pane 後重新派工。
+若取樣時 agent 已結束（pane process 已退出或回到 shell），則交由回執等待判定。
 恢復時請使用同一個 tmux server 和暫存根目錄。
 若需要重新執行該階段，則省略此旗標。重新啟動前先查看 pane，處理可能尚未送出的輸入。
 若中斷發生在上一支合併後、`/new` 完成前，重啟前先在兩個 pane 完成 `/new`。

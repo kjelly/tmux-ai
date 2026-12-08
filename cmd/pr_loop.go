@@ -1263,6 +1263,10 @@ func sendNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text strin
 
 var errPRSubmitRejected = errors.New("tmux rejected prompt submission")
 
+// errPRSubmitForegroundChanged means Enter was sent, but the pane's foreground
+// process changed around it, so a replacement may have read the task.
+var errPRSubmitForegroundChanged = errors.New("pane foreground process changed during prompt submission")
+
 func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text string, delay time.Duration, confirmPaste, beforeEnter func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1324,7 +1328,30 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 	if currentForeground != foreground {
 		return fmt.Errorf("%w: pane %s foreground process changed before Enter", errPRSubmitRejected, pane)
 	}
-	return submitRecordedPRPrompt(ctx, ex, pane, pid, state.Command)
+	if err := submitRecordedPRPrompt(ctx, ex, pane, pid, state.Command); err != nil {
+		return err
+	}
+	// tmux cannot compare the foreground group in the same step as send-keys,
+	// so a replacement started after the check above can still read Enter.
+	// Sample the group again and never report that submission as delivered.
+	afterForeground, err := paneForegroundGroup(ctx, pid)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if err != nil {
+		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			// The pane process exited after Enter. The receipt wait sees the
+			// dead pane and does not keep an unreceived task.
+			return nil
+		}
+		return fmt.Errorf("%w: %w", errPRSubmitForegroundChanged, err)
+	}
+	if afterForeground != foreground && afterForeground != pid {
+		return fmt.Errorf("%w: pane %s foreground process changed during Enter", errPRSubmitForegroundChanged, pane)
+	}
+	// A foreground pane process means the agent exited after Enter. The
+	// receipt wait reports that exit and does not keep an unreceived task.
+	return nil
 }
 
 func paneForegroundGroup(ctx context.Context, panePID int) (int, error) {
