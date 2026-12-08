@@ -391,6 +391,8 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					return fmt.Errorf("prepare generic PR task: %w", err)
 				}
 				previous := genericTask
+				continuingDraftCI := phase == prDraft && draftGate != nil && managed != nil && managed.draftCI != nil &&
+					managed.draftCI.resume && previous != nil && previous.resumeReceipt != ""
 				defer func() {
 					if genericTask == next {
 						previous.cleanup(out)
@@ -433,6 +435,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 						return err
 					}
 					if err := next.send(ctx, ex, pane, prompt, runOptions, out, func() error {
+						if continuingDraftCI {
+							if err := draftGate.verifyDraftCIDelivery(ctx, ex, previous, pane, runOptions.receiptTimeout()); err != nil {
+								return err
+							}
+						}
 						if saveReceipt != nil {
 							if err := saveReceipt(); err != nil {
 								return err
@@ -548,11 +555,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					draftEvent = &genericTask.resumeDraftEvent
 				}
 				followup, waiting, err := managed.pollDraftCI(ctx, number, draftEvent)
-				if err == nil && followup != "" && draftEvent != nil {
-					if err := draftGate.verifyDraftTaskAssignment(ctx, *draftEvent); err != nil {
-						return "", err
-					}
-				}
 				if waiting || err != nil {
 					watch.resetSystemOne()
 					return followup, err

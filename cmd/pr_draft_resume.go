@@ -31,7 +31,7 @@ func (t *genericPRTask) canResumeDraftAfter(ctx context.Context, err error) bool
 		return false
 	}
 	var queryErr *prQueryError
-	if errors.Is(err, errTaskAgentExited) {
+	if errors.Is(err, errTaskAgentExited) || errors.Is(err, errDraftAssignmentChanged) {
 		return false
 	}
 	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
@@ -40,6 +40,26 @@ func (t *genericPRTask) canResumeDraftAfter(ctx context.Context, err error) bool
 
 func draftPaneIdentity(ctx context.Context, ex tmux.Executor, pane string) (string, error) {
 	return ex.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{socket_path}\n#{session_id}\n#{pane_pid}")
+}
+
+func (g *draftReadyGate) verifyDraftCIDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane string, timeout time.Duration) error {
+	if err := g.verifyDraftTaskAssignment(ctx, task.resumeDraftEvent); err != nil {
+		return err
+	}
+	data, err := readGenericPRReport(task.resumeReceipt)
+	if err != nil {
+		return err
+	}
+	var receipt draftTaskReceipt
+	if json.Unmarshal(data, &receipt) != nil || receipt.Dir != task.dir || receipt.Pane != pane || receipt.DraftEvent != task.resumeDraftEvent {
+		return fmt.Errorf("PR #%d saved Draft handoff changed before the CI follow-up; rerun with --observe to check the current task", g.number)
+	}
+	paneCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if _, err := nativePRPaneStateContext(paneCtx, ex, pane); err != nil {
+		return err
+	}
+	return g.verifyDraftPane(paneCtx, ex, receipt, timeout, false)
 }
 
 // The returned rollback undoes an unsent save. It reports whether a saved
