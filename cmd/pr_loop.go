@@ -381,11 +381,12 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 							prompt += fmt.Sprintf(" This dispatch is authorized only for the accepted HEAD %s and live base %s. If either revision differs, report a blocker and do not merge or enqueue.", approved.Head, approved.Base)
 						}
 					}
-					var saveReceipt, restoreReceipt func() error
+					var saveReceipt func() error
+					var rollbackReceipt func() (bool, error)
 					if phase == prDraft && draftGate != nil {
 						next.pane = pane
 						var err error
-						saveReceipt, restoreReceipt, err = draftGate.prepareDraftTaskReceipt(ctx, ex, next, managed)
+						saveReceipt, rollbackReceipt, err = draftGate.prepareDraftTaskReceipt(ctx, ex, next, managed)
 						if err != nil {
 							return fmt.Errorf("prepare Draft handoff for --observe before sending: %w", err)
 						}
@@ -399,14 +400,13 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 						genericTask = next
 						return nil
 					}); err != nil {
-						if errors.Is(err, errPRSubmitRejected) && restoreReceipt != nil {
-							if restoreErr := restoreReceipt(); restoreErr != nil {
-								err = errors.Join(err, fmt.Errorf("restore previous Draft handoff: %w", restoreErr))
-							} else {
-								genericTask = previous
-								if previous == nil {
-									fmt.Fprintf(out, "PR #%d: restored the previous Draft handoff; rerun with --observe to resume.\n", number)
-								}
+						if errors.Is(err, errPRSubmitRejected) && rollbackReceipt != nil {
+							genericTask = previous
+							restored, rollbackErr := rollbackReceipt()
+							if rollbackErr != nil {
+								err = errors.Join(err, fmt.Errorf("roll back unsent Draft handoff: %w", rollbackErr))
+							} else if restored && previous == nil {
+								fmt.Fprintf(out, "PR #%d: restored the previous Draft handoff; rerun with --observe to resume.\n", number)
 							}
 						}
 						return fmt.Errorf("%w: %w", errPRPromptDelivery, err)

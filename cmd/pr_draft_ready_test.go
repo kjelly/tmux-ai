@@ -233,6 +233,44 @@ esac
 		acceptTask(t, gate, task)
 		return gate
 	}
+	t.Run("observe cannot resume a rejected first Draft submission", func(t *testing.T) {
+		gate, _, _ := seed(t)
+		t.Setenv("TMPDIR", t.TempDir())
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		task, err := newGenericPRTask(gate.number, prDraft, prURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task.pane = "%33"
+		ex := tmux.NewFakeExecutor()
+		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{session_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
+		save, rollback, err := gate.prepareDraftTaskReceipt(ctx, ex, task, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
+		rejected := exec.Command("sh", "-c", "exit 1").Run()
+		ex.ExecHook = func(args []string) (string, bool, error) {
+			if args[0] == "send-keys" {
+				return "", true, rejected
+			}
+			return "", false, nil
+		}
+		if err := task.send(ctx, ex, task.pane, "draft", testPRLoopOptions(), io.Discard, save); !errors.Is(err, errPRSubmitRejected) {
+			t.Fatalf("tmux did not reject the submission: %v", err)
+		}
+		if restored, err := rollback(); err != nil || restored {
+			t.Fatalf("roll back the first unsent task: restored=%v, err=%v", restored, err)
+		}
+		if task.canResumeDraftAfter(ctx, errPRPromptDelivery) {
+			t.Fatal("unsent task can still be resumed")
+		}
+		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, nil, testPRLoopOptions(), io.Discard); err == nil || !strings.Contains(err.Error(), "no resumable Draft task") {
+			t.Fatalf("observe tried to resume the rejected task: %v", err)
+		}
+	})
 	t.Run("observe resumes the delivered Draft handoff from its saved pane", func(t *testing.T) {
 		gate, source, _ := seed(t)
 		t.Setenv("TMPDIR", t.TempDir())
@@ -295,6 +333,28 @@ esac
 			t.Fatalf("an unconfirmed resume dropped the CI handoff: %v", err)
 		}
 		pendingOptions.TaskReceiptTimeout = 5 * time.Second
+		paneChecks := 0
+		ex.ExecHook = func(args []string) (string, bool, error) {
+			if strings.Join(args, " ") == "display-message -p -t %33 "+paneStateFormat {
+				if paneChecks++; paneChecks == 2 {
+					t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "different-draft-assignment")
+					if err := os.Mkdir(filepath.Join(task.dir, "received"), 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			return "", false, nil
+		}
+		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, pendingAgents, pendingOptions, io.Discard); err == nil || !strings.Contains(err.Error(), "new Draft assignment") {
+			t.Fatalf("observe accepted a late receipt from a superseded Draft: %v", err)
+		}
+		if pendingAgents.draftCI != nil || pendingAgents.activePane != "" {
+			t.Fatal("late receipt from a superseded Draft adopted the old CI state")
+		}
+		if err := os.Remove(filepath.Join(task.dir, "received")); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "")
 		polls := 0
 		ex.ExecHook = func(args []string) (string, bool, error) {
 			if strings.Join(args, " ") == "display-message -p -t %33 "+paneStateFormat {
@@ -355,8 +415,8 @@ esac
 						if restore == nil {
 							t.Fatal("no rollback for a recorded CI continuation")
 						}
-						if restoreErr := restore(); restoreErr != nil {
-							t.Fatal(restoreErr)
+						if restored, restoreErr := restore(); restoreErr != nil || !restored {
+							t.Fatalf("restore previous handoff: restored=%v, err=%v", restored, restoreErr)
 						}
 					}
 					if err != nil {
@@ -397,8 +457,8 @@ esac
 		if err := saveReplacement(); err != nil {
 			t.Fatal(err)
 		}
-		if err := restorePrevious(); err != nil {
-			t.Fatal(err)
+		if restored, err := restorePrevious(); err != nil || !restored {
+			t.Fatalf("restore previous handoff: restored=%v, err=%v", restored, err)
 		}
 		if _, err := gate.resumeDraftTask(ctx, ex, "%33", nil, testPRLoopOptions(), io.Discard); err == nil {
 			t.Fatal("observe resumed a pane whose identity could not be verified")

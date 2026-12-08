@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -40,7 +41,7 @@ func draftPaneIdentity(ex tmux.Executor, pane string) (string, error) {
 	return ex.Exec("display-message", "-p", "-t", pane, "#{socket_path}\n#{session_id}\n#{pane_pid}")
 }
 
-func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Executor, task *genericPRTask, managed *managedPRAgents) (save, rollback func() error, err error) {
+func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Executor, task *genericPRTask, managed *managedPRAgents) (save func() error, rollback func() (bool, error), err error) {
 	identity, err := draftPaneIdentity(ex, task.pane)
 	if err != nil || strings.TrimSpace(identity) == "" {
 		return nil, nil, fmt.Errorf("could not identify Draft pane %s", task.pane)
@@ -78,20 +79,34 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 		task.resumeDraftEvent = receipt.DraftEvent
 		return nil
 	}
+	var restorePrevious bool
 	var old draftTaskReceipt
 	if previous != nil && json.Unmarshal(previous, &old) == nil && old.Pane != "" && old.Identity != "" && old.DraftEvent == receipt.DraftEvent &&
 		validDraftTempDir(old.Dir, "tmux-ai-pr-task-") {
 		// Restoring a receipt does not authorize using the old pane. Resume
 		// validates its live identity after tmux is reachable again.
-		if received, err := os.Lstat(filepath.Join(old.Dir, "received")); err == nil && received.IsDir() {
-			rollback = func() error {
-				if err := atomicReplaceFile(path, previous); err != nil {
-					return err
-				}
-				task.resumeReceipt = ""
-				return nil
-			}
+		received, err := os.Lstat(filepath.Join(old.Dir, "received"))
+		restorePrevious = err == nil && received.IsDir()
+	}
+	rollback = func() (bool, error) {
+		data, err := readGenericPRReport(path)
+		if err != nil {
+			return false, err
 		}
+		var current draftTaskReceipt
+		if data != nil && json.Unmarshal(data, &current) == nil && current.Dir == task.dir {
+			if restorePrevious {
+				if err := atomicReplaceFile(path, previous); err != nil {
+					return false, err
+				}
+			} else if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				return false, err
+			}
+			task.resumeReceipt = ""
+			return restorePrevious, nil
+		}
+		task.resumeReceipt = ""
+		return false, nil
 	}
 	return save, rollback, nil
 }
@@ -121,12 +136,8 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 	if err != nil || identity != receipt.Identity {
 		return nil, fmt.Errorf("PR #%d Draft pane %s changed; omit --observe to send a new task", g.number, receipt.Pane)
 	}
-	revision, err := g.readRevision(ctx)
-	if err != nil {
+	if err := g.verifyDraftTaskAssignment(ctx, receipt.DraftEvent); err != nil {
 		return nil, err
-	}
-	if revision.phase != prDraft || revision.draftEvent != receipt.DraftEvent {
-		return nil, fmt.Errorf("PR #%d has a new Draft assignment; omit --observe to send a new task", g.number)
 	}
 	if managed != nil {
 		if !strings.HasPrefix(receipt.Session, "$") || !filepath.IsAbs(receipt.Checkout) || receipt.Isolated != managed.options.IsolatedCheckout {
@@ -158,6 +169,19 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 			}
 			return nil, fmt.Errorf("PR #%d saved Draft task is still unconfirmed; inspect pane %s, then rerun with --observe to keep waiting: %w", g.number, receipt.Pane, err)
 		}
+		if err := g.verifyDraftTaskAssignment(ctx, receipt.DraftEvent); err != nil {
+			return nil, err
+		}
+		current, err := readGenericPRReport(path)
+		if err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(current, data) {
+			return nil, fmt.Errorf("PR #%d saved Draft handoff changed while waiting for its receipt; rerun with --observe to check the current task", g.number)
+		}
+		if identity, err := draftPaneIdentity(ex, receipt.Pane); err != nil || identity != receipt.Identity {
+			return nil, fmt.Errorf("PR #%d Draft pane %s changed; omit --observe to send a new task", g.number, receipt.Pane)
+		}
 	}
 	if managed != nil {
 		if receipt.CIDir != "" {
@@ -171,6 +195,17 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 	fmt.Fprintf(out, "PR #%d: resumed Draft handoff from pane %s.\n", g.number, receipt.Pane)
 	return &genericPRTask{dir: receipt.Dir, pane: receipt.Pane, number: g.number, phase: prDraft, url: g.url,
 		resumeReceipt: path, resumeDraftEvent: receipt.DraftEvent, recordFinding: g.recordFinding}, nil
+}
+
+func (g *draftReadyGate) verifyDraftTaskAssignment(ctx context.Context, draftEvent string) error {
+	revision, err := g.readRevision(ctx)
+	if err != nil {
+		return err
+	}
+	if revision.phase != prDraft || revision.draftEvent != draftEvent {
+		return fmt.Errorf("PR #%d has a new Draft assignment; omit --observe to send a new task", g.number)
+	}
+	return nil
 }
 
 func validDraftTempDir(dir, prefix string) bool {
