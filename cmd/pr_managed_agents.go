@@ -384,13 +384,17 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	var response string
 	var err error
 	if a.session == "" {
-		response, err = a.executor.Exec("new-session", "-d", "-P", "-F", "#{session_id} #{pane_id}",
+		response, err = a.executor.ExecContext(ctx, "new-session", "-d", "-P", "-F", "#{session_id} #{pane_id}",
 			"-s", name, "-n", paneName, "-c", a.checkout, "--", command)
 	} else {
-		response, err = a.executor.Exec("new-window", "-d", "-P", "-F", "#{pane_id}",
+		response, err = a.executor.ExecContext(ctx, "new-window", "-d", "-P", "-F", "#{pane_id}",
 			"-t", a.session+":", "-n", paneName, "-c", a.checkout, "--", command)
 	}
 	if err != nil {
+		if ctx.Err() != nil {
+			// The interrupted client may still have created the agent.
+			a.removeInterruptedLaunch(ctx, name, paneName)
+		}
 		return "", fmt.Errorf("launch %s agent: %w", phase, err)
 	}
 	ids := strings.Fields(response)
@@ -409,13 +413,58 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	pane := ids[0]
 	a.panes[phase] = pane
 	fmt.Fprintf(a.out, "%s #%d %s agent %s started in pane %s.\n", kind, number, phase, program, pane)
-	if _, err := a.executor.Exec("set-option", "-w", "-t", pane, "remain-on-exit", "on"); err != nil {
+	if _, err := a.executor.ExecContext(ctx, "set-option", "-w", "-t", pane, "remain-on-exit", "on"); err != nil {
 		return "", fmt.Errorf("preserve agent pane %s: %w", pane, err)
 	}
 	if err := a.waitForStartup(ctx, pane); err != nil {
 		return "", err
 	}
 	return pane, nil
+}
+
+// removeInterruptedLaunch releases an agent that an interrupted new-session or
+// new-window may have started without reporting its pane.
+func (a *managedPRAgents) removeInterruptedLaunch(ctx context.Context, session, window string) {
+	cleanup, cancel := prTmuxCleanupContext(ctx)
+	defer cancel()
+	if a.session == "" {
+		_, _ = a.executor.ExecContext(cleanup, "kill-session", "-t", "="+session)
+		return
+	}
+	out, err := a.executor.ExecContext(cleanup, "list-panes", "-s", "-t", a.session+":", "-F", "#{pane_id}|#{window_name}")
+	if err != nil {
+		return
+	}
+	tracked := make(map[string]bool, len(a.panes))
+	for _, pane := range a.panes {
+		tracked[pane] = true
+	}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		pane, name, ok := strings.Cut(line, "|")
+		if ok && name == window && strings.HasPrefix(pane, "%") && !tracked[pane] {
+			_, _ = a.executor.ExecContext(cleanup, "kill-pane", "-t", pane)
+		}
+	}
+}
+
+// prTmuxCleanupTimeout bounds tmux cleanup that runs after the caller's
+// context has ended, so a stalled server cannot hold the runner.
+const prTmuxCleanupTimeout = 500 * time.Millisecond
+
+func prTmuxCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx.Err() == nil {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), prTmuxCleanupTimeout)
+}
+
+// killPRPane closes a runner-owned pane within the caller's context, or within
+// a short cleanup window once that context has ended.
+func killPRPane(ctx context.Context, ex tmux.Executor, pane string) error {
+	cleanup, cancel := prTmuxCleanupContext(ctx)
+	defer cancel()
+	_, err := ex.ExecContext(cleanup, "kill-pane", "-t", pane)
+	return err
 }
 
 func (a *managedPRAgents) waitForStartup(ctx context.Context, pane string) error {
@@ -476,7 +525,7 @@ func (a *managedPRAgents) finishPR(ctx context.Context) error {
 	}
 	for _, phase := range []prPhase{prDraft, prReady, issueImplementation} {
 		if pane := a.panes[phase]; pane != "" {
-			if err := a.executor.KillPane(pane); err != nil {
+			if err := killPRPane(ctx, a.executor, pane); err != nil {
 				return fmt.Errorf("close managed %s agent pane %s: %w", phase, pane, err)
 			}
 		}

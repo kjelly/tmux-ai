@@ -364,3 +364,61 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 		})
 	}
 }
+
+func TestPRAgentLaunchRespectsCallerDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		stall, session, cleanup string
+	}{
+		{stall: "new-session", cleanup: "kill-session -t =tmux-ai-pr-33-"},
+		{stall: "new-window", session: "$1", cleanup: "kill-pane -t %9"},
+		{stall: "set-option"},
+		{stall: "kill-pane"},
+	} {
+		t.Run(tc.stall, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("TMUXAI_TEST_STALL", tc.stall)
+			t.Setenv("TMUXAI_TEST_LOG", filepath.Join(dir, "log"))
+			const shim = `#!/bin/sh
+echo "$*" >> "$TMUXAI_TEST_LOG"
+if [ "$1" = "$TMUXAI_TEST_STALL" ]; then exec sleep 6; fi
+case "$1" in
+  new-session) printf '$1 %%1\n' ;;
+  new-window) printf '%%2\n' ;;
+  list-panes) printf '%%1|draft\n%%9|ready\n%%8|review\n' ;;
+esac
+`
+			if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(shim), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			options := testPRLoopOptions()
+			agents := &managedPRAgents{executor: tmux.NewExecutor(), options: options, out: io.Discard, checkout: dir, session: tc.session}
+			if tc.session != "" {
+				agents.panes = map[prPhase]string{prDraft: "%1"}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			started := time.Now()
+			var err error
+			if tc.stall == "kill-pane" {
+				<-ctx.Done()
+				err = killPRPane(ctx, agents.executor, "%1")
+			} else {
+				_, err = agents.launchAgent(ctx, 33, prReady, "test-agent")
+			}
+			if err == nil || time.Since(started) > 3*time.Second {
+				t.Fatalf("%s: launch held the runner for %s: %v", tc.stall, time.Since(started), err)
+			}
+			log, _ := os.ReadFile(filepath.Join(dir, "log"))
+			if !strings.Contains(string(log), tc.stall) {
+				t.Fatalf("test missed the stalled %s command:\n%s", tc.stall, log)
+			}
+			if tc.cleanup != "" && !strings.Contains(string(log), tc.cleanup) {
+				t.Fatalf("interrupted launch was not cleaned up with %q:\n%s", tc.cleanup, log)
+			}
+			if strings.Contains(string(log), "kill-pane -t %1\n") && tc.stall != "kill-pane" {
+				t.Fatalf("cleanup closed a tracked pane:\n%s", log)
+			}
+		})
+	}
+}

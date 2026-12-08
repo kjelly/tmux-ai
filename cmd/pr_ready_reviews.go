@@ -152,7 +152,7 @@ func (r *prReadyReviews) runAgent(ctx context.Context, program string) (result e
 	agent.options.GenericPrompts = true
 	defer func() {
 		if pane := agent.panes[prSupplementalReview]; pane != "" {
-			if err := r.executor.KillPane(pane); err != nil {
+			if err := killPRPane(ctx, r.executor, pane); err != nil {
 				result = errors.Join(result, fmt.Errorf("close review agent pane %s: %w", pane, err))
 			}
 		}

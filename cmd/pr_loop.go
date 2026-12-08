@@ -322,7 +322,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			pane, err := reviewer.launchAgent(ctx, number, prSupplementalReview, runOptions.ReadyAgent)
 			if pane := reviewer.panes[prSupplementalReview]; pane != "" {
 				defer func() {
-					if err := ex.KillPane(pane); err != nil {
+					if err := killPRPane(ctx, ex, pane); err != nil {
 						fmt.Fprintf(out, "Could not close independent reviewer pane %s: %v\n", pane, err)
 					}
 				}()
