@@ -172,6 +172,13 @@ func (f *FakeExecutor) Exec(args ...string) (string, error) {
 	return "", nil
 }
 
+func (f *FakeExecutor) ExecContext(ctx context.Context, args ...string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return f.Exec(args...)
+}
+
 func joinArgs(args []string) string {
 	result := ""
 	for i, a := range args {

@@ -198,7 +198,7 @@ func waitForTaskReceipt(ctx context.Context, ex tmux.Executor, pane, dir, kind s
 		}
 		// Copy mode or a transient tmux query failure does not end the wait;
 		// only a dead pane or a shell that replaced the agent does.
-		state := readPaneState(ex, pane)
+		state := readPaneStateContext(ctx, ex, pane)
 		known = state.Known
 		if state.Dead || state.Known && (state.Command == "" || isShellCommand(state.Command)) {
 			// The agent may have written the receipt before the exit probe returned.

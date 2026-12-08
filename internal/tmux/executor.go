@@ -76,10 +76,17 @@ func NewExecutorWithOptions(options Options) Executor {
 }
 
 func (e *executorImpl) exec(args ...string) (string, error) {
+	return e.ExecContext(context.Background(), args...)
+}
+
+func (e *executorImpl) ExecContext(ctx context.Context, args ...string) (string, error) {
 	if e.command != nil {
 		return e.command(args...)
 	}
-	cmd := exec.Command("tmux", args...)
+	cmd := exec.CommandContext(ctx, "tmux", args...)
+	if ctx.Done() != nil {
+		cmd.WaitDelay = 100 * time.Millisecond
+	}
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
