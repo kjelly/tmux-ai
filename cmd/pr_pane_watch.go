@@ -253,7 +253,10 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		w.unavailable = 0
 		w.lastProgress = now
 	}
-	state := readPaneState(w.executor, paneID)
+	state := readPaneStateContext(ctx, w.executor, paneID)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var unavailable prPaneActivity
 	switch {
 	case paneID == "" || !state.Known || state.Command == "" && !state.Dead:
@@ -283,7 +286,10 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 	if w.quiet && w.diagnose == nil && w.systemOne == nil {
 		return nil
 	}
-	screen, err := w.executor.CaptureScreenClean(paneID)
+	screen, err := w.executor.CaptureScreenCleanContext(ctx, paneID)
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		return cancelErr
+	}
 	if err != nil {
 		w.resetSystemOne()
 		w.report(phase, paneID, prPaneUnavailable)

@@ -144,7 +144,11 @@ func (e *executorImpl) CapturePaneClean(paneID string, lines int) (string, error
 // visible screen: a TUI that redraws by scrolling pushes identical frames into
 // the scrollback, and including that history would read a repaint as output.
 func (e *executorImpl) CaptureScreenClean(paneID string) (string, error) {
-	out, err := e.exec("capture-pane", "-p", "-J", "-t", paneID)
+	return e.CaptureScreenCleanContext(context.Background(), paneID)
+}
+
+func (e *executorImpl) CaptureScreenCleanContext(ctx context.Context, paneID string) (string, error) {
+	out, err := e.ExecContext(ctx, "capture-pane", "-p", "-J", "-t", paneID)
 	if err != nil {
 		return "", err
 	}

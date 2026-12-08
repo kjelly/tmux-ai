@@ -186,6 +186,13 @@ func (f *FakeExecutor) ExecContext(ctx context.Context, args ...string) (string,
 	return f.Exec(args...)
 }
 
+func (f *FakeExecutor) CaptureScreenCleanContext(ctx context.Context, paneID string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return f.CaptureScreenClean(paneID)
+}
+
 func joinArgs(args []string) string {
 	result := ""
 	for i, a := range args {

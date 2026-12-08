@@ -1218,7 +1218,7 @@ func waitForPRPaneScreen(ctx context.Context, ex tmux.Executor, pane string, pol
 			return err
 		}
 		if !state.InMode {
-			screen, err := ex.CaptureScreenClean(pane)
+			screen, err := ex.CaptureScreenCleanContext(ctx, pane)
 			if err != nil {
 				return fmt.Errorf("read pane %s before starting the next PR: %w", pane, err)
 			}

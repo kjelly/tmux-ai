@@ -34,7 +34,8 @@ func (t *genericPRTask) canResumeDraftAfter(ctx context.Context, err error) bool
 	if errors.Is(err, errTaskAgentExited) {
 		return false
 	}
-	return ctx.Err() != nil || errors.As(err, &queryErr) || errors.Is(err, errDraftReadyUpdate) || errors.Is(err, errPRPromptDelivery)
+	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.As(err, &queryErr) || errors.Is(err, errDraftReadyUpdate) || errors.Is(err, errPRPromptDelivery)
 }
 
 func draftPaneIdentity(ctx context.Context, ex tmux.Executor, pane string) (string, error) {

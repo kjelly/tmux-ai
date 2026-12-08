@@ -114,14 +114,15 @@ func (t *genericPRTask) checkDraftProgress(ctx context.Context, ex tmux.Executor
 	if t == nil || phase != prDraft || t.phase != prDraft || t.pane == "" {
 		return nil
 	}
-	if _, err := nativePRPaneState(ex, t.pane); err != nil {
+	state, err := prForegroundAgentPane(ctx, ex, t.pane)
+	if err != nil || state.InMode {
 		t.draftIdle = prPaneIdle{}
-		return nil
+		return ctx.Err()
 	}
-	screen, err := ex.CaptureScreenClean(t.pane)
+	screen, err := ex.CaptureScreenCleanContext(ctx, t.pane)
 	if err != nil {
 		t.draftIdle = prPaneIdle{}
-		return nil
+		return ctx.Err()
 	}
 	if !t.draftIdle.settled(screen, now) {
 		return nil

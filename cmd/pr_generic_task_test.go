@@ -176,6 +176,45 @@ func TestPRTaskReceiptTimeoutInterruptsTmuxProbe(t *testing.T) {
 	}
 }
 
+func TestPRDraftMonitoringRespectsCallerDeadline(t *testing.T) {
+	for _, command := range []string{"display-message", "capture-pane"} {
+		t.Run(command, func(t *testing.T) {
+			bin := t.TempDir()
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("TMUXAI_TEST_STALLED_COMMAND", command)
+			const shim = `#!/bin/sh
+if [ "$1" = "$TMUXAI_TEST_STALLED_COMMAND" ]; then exec sleep 3; fi
+printf '0|0||claude\n'
+`
+			if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(shim), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			ex := tmux.NewExecutor()
+			task := &genericPRTask{number: 33, phase: prDraft, pane: "%1", resumeReceipt: "saved"}
+			watch := &prPaneWatch{executor: ex, number: 33, out: io.Discard}
+			for _, probe := range []func(context.Context, time.Time) error{
+				func(ctx context.Context, now time.Time) error {
+					return task.checkDraftProgress(ctx, ex, prDraft, now)
+				},
+				func(ctx context.Context, now time.Time) error {
+					return watch.poll(ctx, prDraft, task.pane, now)
+				},
+			} {
+				ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				started := time.Now()
+				err := probe(ctx, started)
+				cancel()
+				if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) > time.Second {
+					t.Fatalf("monitoring did not cancel the %s probe after %s: %v", command, time.Since(started), err)
+				}
+				if !task.canResumeDraftAfter(context.Background(), err) {
+					t.Fatal("monitoring timeout discarded the saved Draft task")
+				}
+			}
+		})
+	}
+}
+
 func TestPRTaskReceiptTimeoutKeepsPaneStatusFromInterruptedProbe(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
