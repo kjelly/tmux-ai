@@ -339,8 +339,13 @@ esac
 		}
 		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
 		rejected := exec.Command("sh", "-c", "exit 1").Run()
+		enterRejected := false
 		ex.ExecHook = func(args []string) (string, bool, error) {
+			if enterRejected {
+				t.Fatalf("queried tmux after definitive rejection and before rollback: %v", args)
+			}
 			if args[0] == "send-keys" {
+				enterRejected = true
 				return "", true, rejected
 			}
 			return "", false, nil
@@ -348,6 +353,7 @@ esac
 		if err := task.send(ctx, ex, task.pane, "draft", testPRLoopOptions(), io.Discard, save); !errors.Is(err, errPRSubmitRejected) {
 			t.Fatalf("tmux did not reject the submission: %v", err)
 		}
+		ex.ExecHook = nil
 		if restored, err := rollback(nil); err != nil || restored {
 			t.Fatalf("roll back the first unsent task: restored=%v, err=%v", restored, err)
 		}
@@ -584,28 +590,35 @@ esac
 			t.Fatalf("an unconfirmed resume dropped the CI handoff: %v", err)
 		}
 		pendingOptions.TaskReceiptTimeout = 5 * time.Second
-		paneChecks := 0
-		ex.ExecHook = func(args []string) (string, bool, error) {
-			if strings.Join(args, " ") == "display-message -p -t %33 "+paneStateFormat {
-				if paneChecks++; paneChecks == 1 {
-					t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "different-draft-assignment")
+		for _, changeDuring := range []string{"receipt", "identity"} {
+			paneChecks := 0
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				switch strings.Join(args, " ") {
+				case "display-message -p -t %33 " + paneStateFormat:
+					if changeDuring == "receipt" {
+						t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "different-draft-assignment")
+					}
 					if err := os.Mkdir(filepath.Join(task.dir, "received"), 0o700); err != nil {
 						t.Fatal(err)
 					}
+				case identityCommand:
+					if paneChecks++; paneChecks == 2 && changeDuring == "identity" {
+						t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "different-draft-assignment")
+					}
 				}
+				return "", false, nil
 			}
-			return "", false, nil
+			if _, err := gate.resumeDraftTask(ctx, ex, task.pane, pendingAgents, pendingOptions, io.Discard); err == nil || !strings.Contains(err.Error(), "new Draft assignment") {
+				t.Fatalf("observe accepted a receipt for a Draft superseded during %s: %v", changeDuring, err)
+			}
+			if pendingAgents.draftCI != nil || pendingAgents.activePane != "" {
+				t.Fatal("late receipt from a superseded Draft adopted the old CI state")
+			}
+			if err := os.Remove(filepath.Join(task.dir, "received")); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "")
 		}
-		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, pendingAgents, pendingOptions, io.Discard); err == nil || !strings.Contains(err.Error(), "new Draft assignment") {
-			t.Fatalf("observe accepted a late receipt from a superseded Draft: %v", err)
-		}
-		if pendingAgents.draftCI != nil || pendingAgents.activePane != "" {
-			t.Fatal("late receipt from a superseded Draft adopted the old CI state")
-		}
-		if err := os.Remove(filepath.Join(task.dir, "received")); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "")
 		polls := 0
 		ex.ExecHook = func(args []string) (string, bool, error) {
 			if strings.Join(args, " ") == "display-message -p -t %33 "+paneStateFormat {

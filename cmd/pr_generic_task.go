@@ -157,9 +157,6 @@ func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, promp
 		if errors.Is(err, errPRSubmitRejected) {
 			status = "submission was rejected by tmux"
 		}
-		if state := readPaneState(ex, pane); state.Dead || state.Known && isShellCommand(state.Command) {
-			status = "agent exited during submission"
-		}
 		return fmt.Errorf("%s task %s in pane %s after %s; inspect the pane before retrying: %w", kind, status, pane, receiptElapsed(started), err)
 	}
 	return waitForTaskReceipt(ctx, ex, pane, dir, kind, options, time.Now(), out)

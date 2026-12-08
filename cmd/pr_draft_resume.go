@@ -185,6 +185,9 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 			}
 			return nil, fmt.Errorf("PR #%d saved Draft task is still unconfirmed; inspect pane %s, then rerun with --observe to keep waiting: %w", g.number, receipt.Pane, err)
 		}
+		if err := g.verifyDraftPane(ctx, ex, receipt); err != nil {
+			return nil, err
+		}
 		if err := g.verifyDraftTaskAssignment(ctx, receipt.DraftEvent); err != nil {
 			return nil, err
 		}
@@ -194,9 +197,6 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 		}
 		if !bytes.Equal(current, data) {
 			return nil, fmt.Errorf("PR #%d saved Draft handoff changed while waiting for its receipt; rerun with --observe to check the current task", g.number)
-		}
-		if err := g.verifyDraftPane(ctx, ex, receipt); err != nil {
-			return nil, err
 		}
 	}
 	if managed != nil {
