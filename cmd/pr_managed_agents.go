@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -93,7 +94,19 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 		}
 	}
 	var nextCI *prDraftCI
-	if phase == prDraft && a.options.WaitDraftCI {
+	waitDraftCI := phase == prDraft && a.options.WaitDraftCI
+	if waitDraftCI && a.options.GenericPrompts {
+		verifyCtx, cancel := context.WithTimeout(ctx, a.options.receiptTimeout())
+		err := verifyDirectPRPane(verifyCtx, a.executor, pane)
+		cancel()
+		if errors.Is(err, errPRCIIndirectAgent) && !resumingDraft {
+			fmt.Fprintf(a.out, "PR #%d: the Draft agent will monitor CI because its launch shell owns pane %s.\n", number, pane)
+			waitDraftCI = false
+		} else if err != nil {
+			return fmt.Errorf("verify pane %s for CI follow-ups: %w", pane, err)
+		}
+	}
+	if waitDraftCI {
 		dir, err := os.MkdirTemp("", "tmux-ai-pr-ci-")
 		if err != nil {
 			return err
@@ -355,18 +368,38 @@ func (a *managedPRAgents) startAgent(ctx context.Context, number int, phase prPh
 	return a.launchAgent(ctx, number, phase, program)
 }
 
-func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prPhase, program string) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	command := program
+var shellAssignmentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func managedAgentCommand(program string) (string, error) {
 	// Preserve literal executable paths, including paths containing spaces.
 	if path, err := exec.LookPath(program); err == nil {
 		path, err = filepath.Abs(path)
 		if err != nil {
 			return "", err
 		}
-		command = "exec " + shellQuote(path)
+		return "exec " + shellQuote(path), nil
+	}
+	// Make plain executable commands replace the launch shell. Compound
+	// commands keep their original shell behavior.
+	words := strings.Fields(program)
+	if len(words) != 0 && !strings.ContainsAny(program, ";&|<>()$"+"`"+"\\\n\r") {
+		if name, _, ok := strings.Cut(words[0], "="); ok && shellAssignmentName.MatchString(name) {
+			return "exec env " + program, nil
+		}
+		if _, err := exec.LookPath(words[0]); err == nil {
+			return "exec " + program, nil
+		}
+	}
+	return program, nil
+}
+
+func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prPhase, program string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	command, err := managedAgentCommand(program)
+	if err != nil {
+		return "", err
 	}
 	if a.ownedCheckout {
 		// A running tmux server can still export Git variables from another
@@ -388,7 +421,6 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	}
 	name := fmt.Sprintf("tmux-ai-%s-%d-%d", strings.ToLower(kind), number, os.Getpid())
 	var response string
-	var err error
 	if a.session == "" {
 		response, err = a.executor.ExecContext(ctx, "new-session", "-d", "-P", "-F", "#{session_id} #{pane_id}",
 			"-s", name, "-n", launchWindow, "-c", a.checkout, "--", command)
