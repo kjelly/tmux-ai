@@ -102,6 +102,23 @@ func TestPRTaskReceiptReportsAgentExit(t *testing.T) {
 	}
 }
 
+func TestPRTaskReceiptWrittenDuringAgentExitProbe(t *testing.T) {
+	dir := t.TempDir()
+	ex := tmux.NewFakeExecutor()
+	ex.ExecHook = func(args []string) (string, bool, error) {
+		if args[0] != "display-message" {
+			return "", false, nil
+		}
+		if err := os.Mkdir(filepath.Join(dir, "received"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return "0|1||claude", true, nil
+	}
+	if err := waitForTaskReceipt(context.Background(), ex, "%1", dir, "generic PR", testPRLoopOptions(), time.Now(), &bytes.Buffer{}); err != nil {
+		t.Fatalf("receipt was written before the exit probe returned: %v", err)
+	}
+}
+
 func TestPRTaskReceiptTimeoutReportsUnavailablePane(t *testing.T) {
 	options := testPRLoopOptions()
 	options.PollInterval = time.Millisecond

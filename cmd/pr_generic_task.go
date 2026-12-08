@@ -179,6 +179,7 @@ func waitForTaskReceipt(ctx context.Context, ex tmux.Executor, pane, dir, kind s
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	warned, known := false, true
+	var agentExited bool
 	for {
 		info, err := os.Lstat(receipt)
 		switch {
@@ -189,6 +190,9 @@ func waitForTaskReceipt(ctx context.Context, ex tmux.Executor, pane, dir, kind s
 		case !os.IsNotExist(err):
 			return fmt.Errorf("read %s task receipt from pane %s: %w", kind, pane, err)
 		}
+		if agentExited {
+			return fmt.Errorf("pane %s: %s task not received after %s: %w", pane, kind, receiptElapsed(submitted), errTaskAgentExited)
+		}
 		if ctx.Err() != nil {
 			break
 		}
@@ -197,7 +201,9 @@ func waitForTaskReceipt(ctx context.Context, ex tmux.Executor, pane, dir, kind s
 		state := readPaneState(ex, pane)
 		known = state.Known
 		if state.Dead || state.Known && (state.Command == "" || isShellCommand(state.Command)) {
-			return fmt.Errorf("pane %s: %s task not received after %s: %w", pane, kind, receiptElapsed(submitted), errTaskAgentExited)
+			// The agent may have written the receipt before the exit probe returned.
+			agentExited = true
+			continue
 		}
 		if !warned && time.Since(submitted) >= taskReceiptWarning {
 			fmt.Fprintf(out, "Pane %s: %s task submitted %s ago; receipt still pending. Monitoring the original pane.\n", pane, kind, receiptElapsed(submitted))
