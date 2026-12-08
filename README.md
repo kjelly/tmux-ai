@@ -1313,7 +1313,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--observe` | `false` | 跳過清單中第一支 PR 起始階段的指令，等待下一次狀態變更；接回已儲存的內建 Draft 任務 |
 | `--watch-pane` | `false` | 監看目前階段的 agent 畫面並提醒 |
 | `--diagnose-idle-after` | `0`（System One 為 `1m`） | 畫面持續多久未有可辨識進展後，請 Ollama 診斷；明確指定 `0` 時停用 |
-| `--diagnose-systemone-model` | 空 | 使用指定的 Ollama decision 模型做 pane 狀態分類，例如 `tev1:4b` |
+| `--system-one-model` | 空 | 使用指定的 Ollama decision 模型提供流程建議及 pane 狀態分類，例如 `tev1:4b` |
 | `--dry-run` | `false` | 依序查詢並印出每支 PR 的初始動作，不連線 tmux、不切 branch、不送指令 |
 
 若要透過畫面追蹤 agent 的工作，可以開啟 pane 監看：
@@ -1341,7 +1341,7 @@ tmux-ai pr-loop 333 --draft-agent claude --ready-agent codex \
   --watch-pane --diagnose-idle-after 5m --phase-timeout 2h
 ```
 
-若設定 `--diagnose-systemone-model`，`pr-loop` 和 `issue-loop` 會用設定的 Ollama `--host`
+若設定 `--system-one-model`，`pr-loop` 和 `issue-loop` 會用設定的 Ollama `--host`
 呼叫 `/v1/systemone`。從監看 pane 的第一個有效畫面或最後一次可辨識的輸出／狀態變化
 開始計時，預設滿一分鐘後在下一次輪詢觸發。會送出兩張有長度限制的近期可見畫面：
 開始停滯時的畫面和現在的畫面。每一段持續停滯只查一次，已辨識出人工核准提示、
@@ -1349,13 +1349,27 @@ pane 在 copy mode、或 runner 已接手等待 CI 時會跳過。這個功能�
 
 ```bash
 tmux-ai pr-loop 333 --draft-agent claude --ready-agent codex \
-  --host http://rog:11434 --diagnose-systemone-model tev1:4b --diagnose-idle-after 45s
+  --host http://rog:11434 --system-one-model tev1:4b --diagnose-idle-after 45s
 ```
 
 結果會在後續輪詢顯示為 `working`、`waiting`、`needs_input`、`idle`、`error` 或 `unknown`，
 並附上模型信心值。查詢在背景執行，最多等 30 秒。畫面有新進展、切換 pane 或階段後，
 舊查詢會捨棄。分類只用於提示，runner 仍依程序、交接檔與 GitHub 來決定流程。
 可以用 [合成測試資料](examples/systemone-pane-status-cases.json) 評估其他 decision 模型。
+
+`--system-one-model` 也會在以下接點提供建議。
+
+| 接點 | 依據與建議 |
+|-------|------------|
+| Bot 將 PR 轉回 Draft | 背景分析該 HEAD 的失敗 checks、可取得的 GitHub check output 摘要和近期失敗紀錄，提示先查程式、暫時性故障或 CI 環境。 |
+| 派送 Ready 審查 | 根據最近的 review、runner 保存的 findings、目前的 diff 節錄和 checks，標出值得優先複查的項目。派送前重新比對 GitHub head 與 base 分支的 live tip。內建提示詞會附上建議，自訂指令模式在 runner 顯示。 |
+| 派送 Issue 實作 | 根據 Issue 說明與近期留言，提示先核對驗收條件、可能重複的工作或前置依賴，接著重新驗證 Issue 和 PR 的關聯。 |
+| PR 或 Issue 實作失敗 | 根據可取得的最後派工階段、checkout、CI 交接和 GitHub 狀態，提示先檢查哪一處。取消執行時直接使用本地提示。 |
+
+這些建議會將上述摘錄送到 `--host` 設定的 Ollama 服務。模型錯誤或逾時會略過建議，
+原有驗證和派工規則繼續生效。個別流程分析最多等 10 秒。使用 `--diagnose-idle-after 0`
+可只啟用流程建議。`--dry-run` 不呼叫模型。舊的 `--diagnose-systemone-model` 保留原本的
+pane 診斷行為。兩個參數同時指定時，以 `--system-one-model` 為準。
 
 runner 預設每階段最多等待 24 小時。手動關閉等待上限的用法如下。
 

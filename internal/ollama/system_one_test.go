@@ -67,3 +67,42 @@ func TestSystemOneChoose(t *testing.T) {
 		})
 	}
 }
+
+func TestSystemOneChooseManyValidatesEachAnswer(t *testing.T) {
+	const first = `"first":{"type":"choice","choice":"fix","confidence":0.9}`
+	const second = `"second":{"type":"choice","choice":"wait","confidence":0.7}`
+	client := NewSystemOneClient("http://ollama.invalid", "tev1:4b")
+	questions := map[string]ChoiceQuestion{
+		"first":  {Criteria: map[string]string{"fix": "Start fixing"}},
+		"second": {Criteria: map[string]string{"wait": "Wait"}},
+	}
+	for _, tc := range []struct{ name, answers, wantError string }{
+		{"both choices", first + "," + second, ""},
+		{"missing second choice", first, "invalid System One second choice"},
+		{"wrong choice under second key", first + "," + strings.Replace(second, "wait", "fix", 1), "invalid System One second choice"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client.http.Transport = systemOneTestTransport(func(req *http.Request) (*http.Response, error) {
+				var payload struct {
+					Questions map[string]struct{ Type string }
+				}
+				if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+					t.Fatal(err)
+				}
+				if len(payload.Questions) != 2 || payload.Questions["first"].Type != "choice" || payload.Questions["second"].Type != "choice" {
+					t.Fatalf("unexpected questions: %+v", payload.Questions)
+				}
+				return &http.Response{StatusCode: http.StatusOK,
+					Body: io.NopCloser(strings.NewReader(`{"answers":{` + tc.answers + `}}`))}, nil
+			})
+			answers, err := client.ChooseMany(context.Background(), nil, questions)
+			if tc.wantError != "" {
+				if err == nil || err.Error() != tc.wantError || answers != nil {
+					t.Fatalf("answers = %+v, error = %v, want %q", answers, err, tc.wantError)
+				}
+			} else if err != nil || answers["first"].Choice != "fix" || answers["second"].Choice != "wait" {
+				t.Fatalf("answers = %+v, error = %v", answers, err)
+			}
+		})
+	}
+}

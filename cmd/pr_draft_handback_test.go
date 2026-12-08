@@ -116,7 +116,10 @@ esac
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	want := prDraftCause{Converted: true, Actor: "github-actions", Bot: true, At: "2026-12-01T09:17:20Z",
-		Head: "0123456789abcdef", FailingChecks: []string{"CI / test"}}
+		Head: "0123456789abcdef", FailingChecks: []string{"CI / test"},
+		apiHost: "ghe.example.com", apiRepo: "org/tool",
+		failedRollup: []prCheckRollup{{Typename: "CheckRun", WorkflowName: "CI", Name: "test", Conclusion: "FAILURE"}},
+	}
 	for _, repo := range []string{"ghe.example.com/org/tool", ""} {
 		got, err := queryPRDraftCause(context.Background(), repo, 389)
 		if err != nil || !reflect.DeepEqual(got, want) {
