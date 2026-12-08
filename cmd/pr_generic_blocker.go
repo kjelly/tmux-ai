@@ -94,16 +94,19 @@ func (t *genericPRTask) checkBlocker(ctx context.Context, number int, phase prPh
 	if result == nil || t.staleBlocker != nil && *t.staleBlocker == *result {
 		return nil
 	}
-	current, head, err := queryGenericPRRevision(ctx, t.url, number)
+	revision, err := readGenericPRRevision(ctx, t.url, number)
 	if err != nil {
 		t.warnBlocker(out, fmt.Sprintf("could not verify blocker from pane %s: %v", t.pane, err))
 		return nil
 	}
-	if current != phase {
+	if revision.phase != phase {
 		// GitHub changed phase while the agent was reporting the blocker.
 		return nil
 	}
-	if head != result.Head {
+	if err := t.verifyDraftReportAssignment(revision.draftEvent, revision.draftHistoryKnown); err != nil {
+		return err
+	}
+	if revision.head != result.Head {
 		t.staleBlocker = result
 		t.warnBlocker(out, fmt.Sprintf("ignoring blocker from pane %s for an older HEAD", t.pane))
 		return nil
@@ -112,7 +115,37 @@ func (t *genericPRTask) checkBlocker(ctx context.Context, number int, phase prPh
 	if phase == prDraft {
 		label = "Draft"
 	}
-	return fmt.Errorf("PR #%d %s agent in pane %s reported a blocker at HEAD %.12s: %s", number, label, t.pane, head, result.Reason)
+	return fmt.Errorf("PR #%d %s agent in pane %s reported a blocker at HEAD %.12s: %s", number, label, t.pane, revision.head, result.Reason)
+}
+
+func (t *genericPRTask) verifyDraftReportAssignment(event string, known bool) error {
+	if t.phase != prDraft || t.resumeReceipt == "" {
+		return nil
+	}
+	if !known {
+		return fmt.Errorf("PR #%d could not verify the Draft assignment for the report", t.number)
+	}
+	if event != t.resumeDraftEvent {
+		return fmt.Errorf("PR #%d %w; omit --observe to send a new task", t.number, errDraftAssignmentChanged)
+	}
+	return nil
+}
+
+type prDraftTransitions struct {
+	Nodes []struct{ ID string }
+}
+
+func (t prDraftTransitions) assignment() (string, bool) {
+	switch {
+	case t.Nodes == nil:
+		return "", false
+	case len(t.Nodes) == 0:
+		return "", true
+	case len(t.Nodes) == 1 && t.Nodes[0].ID != "":
+		return t.Nodes[0].ID, true
+	default:
+		return "", false
+	}
 }
 
 func (t *genericPRTask) verifyReadyOutcome(number int, outcome, head string) error {
@@ -267,7 +300,7 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 				Labels          struct {
 					Nodes []struct{ Name string }
 				}
-				DraftTransitions struct{ Nodes []struct{ ID string } }
+				DraftTransitions prDraftTransitions
 				TimelineItems    *struct {
 					Nodes    []prQueueEvent
 					PageInfo *struct {
@@ -288,18 +321,13 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 	if pr.Number != number {
 		return genericPRRevision{}, fmt.Errorf("GitHub returned PR #%d, expected #%d", pr.Number, number)
 	}
-	revision := genericPRRevision{head: pr.HeadRefOid, base: pr.BaseRef.Target.Oid, draftHistoryKnown: pr.DraftTransitions.Nodes != nil}
+	draftEvent, draftHistoryKnown := pr.DraftTransitions.assignment()
+	revision := genericPRRevision{head: pr.HeadRefOid, base: pr.BaseRef.Target.Oid, draftEvent: draftEvent, draftHistoryKnown: draftHistoryKnown}
 	if timeline := pr.TimelineItems; timeline != nil && timeline.Nodes != nil && timeline.PageInfo != nil && timeline.PageInfo.HasPreviousPage != nil {
 		revision.queueHistoryKnown = validPRQueueHistory(timeline.Nodes)
 		revision.queueHistoryPartial = *timeline.PageInfo.HasPreviousPage
 		revision.queueHistoryCursor = timeline.PageInfo.StartCursor
 		revision.queueEvents = timeline.Nodes
-	}
-	for _, event := range pr.DraftTransitions.Nodes {
-		if event.ID == "" {
-			revision.draftHistoryKnown = false
-		}
-		revision.draftEvent = event.ID
 	}
 	for _, label := range pr.Labels.Nodes {
 		if strings.EqualFold(label.Name, "merge-queue") {

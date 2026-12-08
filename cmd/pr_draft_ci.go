@@ -210,10 +210,8 @@ type draftCIPage struct {
 				BaseRef    struct {
 					Target struct{ OID string }
 				}
-				DraftTransitions struct {
-					Nodes []struct{ ID string }
-				}
-				Commits struct {
+				DraftTransitions prDraftTransitions
+				Commits          struct {
 					Nodes []struct {
 						Commit struct {
 							OID               string
@@ -266,13 +264,9 @@ func draftCIFollowup(data []byte, number int, handoff *prDraftCIHandoff, draftEv
 			return prDraftCIFollowup{}, nil
 		}
 		if draftEvent != nil {
-			events := pr.DraftTransitions.Nodes
-			if events == nil || len(events) > 1 || len(events) == 1 && events[0].ID == "" {
+			current, known := pr.DraftTransitions.assignment()
+			if !known {
 				return prDraftCIFollowup{}, fmt.Errorf("PR #%d CI response is missing current Draft assignment", number)
-			}
-			current := ""
-			if len(events) == 1 {
-				current = events[0].ID
 			}
 			if current != *draftEvent {
 				return prDraftCIFollowup{}, fmt.Errorf("PR #%d %w; omit --observe to send a new task", number, errDraftAssignmentChanged)

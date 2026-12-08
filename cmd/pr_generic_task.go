@@ -18,8 +18,9 @@ type prPaneSender func(context.Context, string, string) error
 
 // prPaneGuard identifies the agent that should receive Enter.
 type prPaneGuard struct {
-	pid     int
-	command string
+	pid             int
+	command         string
+	foregroundGroup int
 }
 
 // prBeforeEnter can require tmux to check the agent as it submits the prompt.
