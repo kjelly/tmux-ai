@@ -742,6 +742,15 @@ func TestLivePRLoopNativeCommands(t *testing.T) {
 			}
 		}
 	}
+	const stalePrompt = "stale CI follow-up"
+	err := submitNativePRCommand(ctx, ex, target, stalePrompt, 0, nil, func() (int, error) { return 1, nil })
+	if !errors.Is(err, errPRSubmitRejected) {
+		t.Fatalf("PID guard should reject the wrong process: %v", err)
+	}
+	screen, err := ex.CaptureScreenClean(target)
+	if err != nil || strings.Contains(screen, "user: "+stalePrompt) {
+		t.Fatalf("stale prompt was submitted: screen = %q, err = %v", screen, err)
+	}
 }
 
 // Run the command itself against two real panes. Only gh is faked: the agent

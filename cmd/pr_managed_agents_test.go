@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -273,7 +274,7 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
-	for _, mode := range []string{"native", "generic", "blocked", "repair", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery"} {
+	for _, mode := range []string{"native", "generic", "blocked", "repair", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery", "superseded-ci-during-pane-check"} {
 		t.Run(mode, func(t *testing.T) { testLivePRLoopManagedAgents(t, mode) })
 	}
 }
@@ -299,7 +300,26 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	t.Setenv("TMUXAI_TEST_PR_STATE", state)
 	t.Setenv("TMUXAI_TEST_PR_STATE_NEXT", state+"-next")
 	t.Setenv("TMUXAI_TEST_PR_LOOP_MODE", mode)
-	lateReceipt := mode == "late-receipt" || mode == "superseded-ci" || mode == "superseded-ci-during-delivery"
+	lateReceipt := mode == "late-receipt" || strings.HasPrefix(mode, "superseded-ci")
+	if mode == "superseded-ci-during-pane-check" {
+		tmuxPath, err := exec.LookPath("tmux")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_TEST_REAL_TMUX", tmuxPath)
+		const shim = `#!/bin/sh
+case "$1 $5" in
+  display-message*'#{pane_pid}'*)
+    if [ -f "$TMUXAI_TEST_PR_STATE.ci-task-prepared" ]; then
+      : > "$TMUXAI_TEST_PR_STATE.ci-pane-checked"
+    fi ;;
+esac
+exec "$TMUXAI_TEST_REAL_TMUX" "$@"
+`
+		if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(shim), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	firstState := `{"number":333,"state":"OPEN","isDraft":false}`
 	if mode == "recommend-close" {
 		firstState = `{"number":333,"state":"OPEN","isDraft":true}`
@@ -430,7 +450,8 @@ view.update(isInMergeQueue=False, headRefOid=os.environ["TMUXAI_TEST_PR_HEAD"],
 # request, after delivery has started, sees the replacement assignment.
 if path.with_suffix(".ci-followup").exists():
     prepared = path.with_suffix(".ci-task-prepared")
-    if prepared.exists():
+    pane_checked = path.with_suffix(".ci-pane-checked")
+    if prepared.exists() and (os.environ["TMUXAI_TEST_PR_LOOP_MODE"] != "superseded-ci-during-pane-check" or pane_checked.exists()):
         view["draftTransitions"]["nodes"] = [{"id": "new-draft-assignment"}]
     else:
         prepared.touch()
@@ -485,7 +506,7 @@ while True:
         task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0]))
         prompt = task.read_text()
         receipt = pathlib.Path(json.loads(prompt.split("create the empty directory ", 1)[1].split(" to confirm receipt", 1)[0]))
-        if mode in ("late-receipt", "superseded-ci", "superseded-ci-during-delivery") and role == "draft" and count == 0:
+        if (mode == "late-receipt" or mode.startswith("superseded-ci")) and role == "draft" and count == 0:
             # Model an agent that reaches the queued task after the runner stopped.
             while not pathlib.Path(first + ".release-receipt").exists():
                 time.sleep(0.02)
@@ -697,7 +718,7 @@ while True:
 		if _, err := ex.Exec("send-keys", "-t", pane, "-X", "cancel"); err != nil {
 			t.Fatal(err)
 		}
-		if mode == "superseded-ci" || mode == "superseded-ci-during-delivery" {
+		if strings.HasPrefix(mode, "superseded-ci") {
 			// HEAD, base and the saved handoff stay the same.
 			if mode == "superseded-ci" {
 				t.Setenv("TMUXAI_TEST_CI_DRAFT_CHANGED", "true")

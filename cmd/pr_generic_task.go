@@ -16,6 +16,10 @@ import (
 
 type prPaneSender func(context.Context, string, string) error
 
+// prBeforeEnter can require tmux to check a pane PID as it submits the prompt.
+// A zero PID uses the regular Enter key send.
+type prBeforeEnter func() (panePID int, err error)
+
 type genericPRTask struct {
 	dir, url, pane   string
 	number           int
@@ -92,7 +96,7 @@ func (t *genericPRTask) cleanup(out io.Writer) {
 	}
 }
 
-func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt string, options prLoopOptions, out io.Writer, beforeEnter func() error) error {
+func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt string, options prLoopOptions, out io.Writer, beforeEnter prBeforeEnter) error {
 	t.pane = pane
 	prompt += t.closeRecommendationInstructions() + t.blockerInstructions() + t.repairInstructions()
 	if t.phase == prDraft {
@@ -143,7 +147,7 @@ const (
 
 var errTaskAgentExited = errors.New("agent exited before confirming task receipt")
 
-func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, prompt string, options prLoopOptions, out io.Writer, beforeEnter func() error) error {
+func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, prompt string, options prLoopOptions, out io.Writer, beforeEnter prBeforeEnter) error {
 	path := filepath.Join(dir, "prompt.txt")
 	receipt := filepath.Join(dir, "received")
 	instructions := "\n\nAfter reading this entire task and before carrying it out, create the empty directory " +

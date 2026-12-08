@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,24 +43,41 @@ func draftPaneIdentity(ctx context.Context, ex tmux.Executor, pane string) (stri
 	return ex.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{socket_path}\n#{session_id}\n#{pane_pid}")
 }
 
-func (g *draftReadyGate) verifyDraftCIDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane string, timeout time.Duration) error {
-	if err := g.verifyDraftTaskAssignment(ctx, task.resumeDraftEvent); err != nil {
-		return err
-	}
+func (g *draftReadyGate) verifyDraftCIDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane string, timeout time.Duration) (int, error) {
 	data, err := readGenericPRReport(task.resumeReceipt)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	var receipt draftTaskReceipt
 	if json.Unmarshal(data, &receipt) != nil || receipt.Dir != task.dir || receipt.Pane != pane || receipt.DraftEvent != task.resumeDraftEvent {
-		return fmt.Errorf("PR #%d saved Draft handoff changed before the CI follow-up; rerun with --observe to check the current task", g.number)
+		return 0, fmt.Errorf("PR #%d saved Draft handoff changed before the CI follow-up; rerun with --observe to check the current task", g.number)
+	}
+	identity := strings.Split(strings.TrimRight(receipt.Identity, "\n"), "\n")
+	pid, err := strconv.Atoi(identity[len(identity)-1])
+	if len(identity) != 3 || err != nil || pid <= 0 {
+		return 0, fmt.Errorf("PR #%d saved Draft pane %s has an invalid process ID", g.number, pane)
 	}
 	paneCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if _, err := nativePRPaneStateContext(paneCtx, ex, pane); err != nil {
-		return err
+		return 0, err
 	}
-	return g.verifyDraftPane(paneCtx, ex, receipt, timeout, false)
+	if err := g.verifyDraftPane(paneCtx, ex, receipt, timeout, false); err != nil {
+		return 0, err
+	}
+	// Keep the GitHub check last. The tmux server will check the pane PID
+	// again as part of sending Enter.
+	if err := g.verifyDraftTaskAssignment(ctx, task.resumeDraftEvent); err != nil {
+		return 0, err
+	}
+	current, err := readGenericPRReport(task.resumeReceipt)
+	if err != nil {
+		return 0, err
+	}
+	if !bytes.Equal(current, data) {
+		return 0, fmt.Errorf("PR #%d saved Draft handoff changed before the CI follow-up; rerun with --observe to check the current task", g.number)
+	}
+	return pid, nil
 }
 
 // The returned rollback undoes an unsent save. It reports whether a saved
