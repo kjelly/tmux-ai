@@ -316,7 +316,7 @@ esac
 			ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 			defer cancel()
 			started := time.Now()
-			err := submitNativePRCommand(ctx, tmux.NewExecutor(), "%1", "review PR 33", 0, nil, func() (int, error) { return 0, nil })
+			err := submitNativePRCommand(ctx, tmux.NewExecutor(), "%1", "review PR 33", 0, nil, func() (prPaneGuard, error) { return prPaneGuard{}, nil })
 			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errPRSubmitRejected) || time.Since(started) > time.Second {
 				t.Fatalf("%s: unexpected submission result after %s: %v", command, time.Since(started), err)
 			}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -743,13 +744,76 @@ func TestLivePRLoopNativeCommands(t *testing.T) {
 		}
 	}
 	const stalePrompt = "stale CI follow-up"
-	err := submitNativePRCommand(ctx, ex, target, stalePrompt, 0, nil, func() (int, error) { return 1, nil })
+	err := submitNativePRCommand(ctx, ex, target, stalePrompt, 0, nil, func() (prPaneGuard, error) { return prPaneGuard{pid: 1, command: "python3"}, nil })
 	if !errors.Is(err, errPRSubmitRejected) {
 		t.Fatalf("PID guard should reject the wrong process: %v", err)
 	}
 	screen, err := ex.CaptureScreenClean(target)
 	if err != nil || strings.Contains(screen, "user: "+stalePrompt) {
 		t.Fatalf("stale prompt was submitted: screen = %q, err = %v", screen, err)
+	}
+}
+
+func TestLivePRSubmissionRejectsReturningShell(t *testing.T) {
+	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
+		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ex := tmux.NewExecutor()
+	session := fmt.Sprintf("tmux-ai-submit-shell-%d", os.Getpid())
+	shellInput := filepath.Join(t.TempDir(), "shell-input")
+	const script = `tail -f /dev/null; IFS= read -r line; printf '%s' "$line" > "$1"`
+	output, err := ex.ExecContext(ctx, "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", session,
+		"--", "bash", "--norc", "-ic", script, "bash", shellInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = ex.Exec("kill-session", "-t", "="+session) })
+	pane := strings.TrimSpace(output)
+	waitForCommand := func(command string) error {
+		for {
+			if readPaneStateContext(ctx, ex, pane).Command == command {
+				return nil
+			}
+			if err := waitPRPoll(ctx, 20*time.Millisecond); err != nil {
+				return fmt.Errorf("wait for foreground command %s: %w", command, err)
+			}
+		}
+	}
+	if err := waitForCommand("tail"); err != nil {
+		t.Fatal(err)
+	}
+	readPID := func() (string, error) {
+		value, err := ex.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{pane_pid}")
+		return strings.TrimSpace(value), err
+	}
+	oldPID, err := readPID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(oldPID)
+	if err != nil || pid <= 0 {
+		t.Fatalf("could not read tmux pane PID %q: %v", oldPID, err)
+	}
+	err = submitNativePRCommand(ctx, ex, pane, "managed CI follow-up", 0, nil, func() (prPaneGuard, error) {
+		if _, err := ex.ExecContext(ctx, "send-keys", "-t", pane, "C-c"); err != nil {
+			return prPaneGuard{}, err
+		}
+		if err := waitForCommand("bash"); err != nil {
+			return prPaneGuard{}, err
+		}
+		newPID, err := readPID()
+		if err != nil || newPID != oldPID {
+			return prPaneGuard{}, fmt.Errorf("shell should keep pane PID %q, got %q: %w", oldPID, newPID, err)
+		}
+		return prPaneGuard{pid: pid, command: "tail"}, nil
+	})
+	if !errors.Is(err, errPRSubmitRejected) {
+		t.Fatalf("tmux should reject Enter after the pane returned to Bash: %v", err)
+	}
+	if _, err := os.Stat(shellInput); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the parent shell should still be waiting for input: %v", err)
 	}
 }
 

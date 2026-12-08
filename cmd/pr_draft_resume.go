@@ -43,45 +43,46 @@ func draftPaneIdentity(ctx context.Context, ex tmux.Executor, pane string) (stri
 	return ex.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{socket_path}\n#{session_id}\n#{pane_pid}")
 }
 
-func (g *draftReadyGate) verifyDraftCIDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane string, timeout time.Duration, ciResult *prDraftCIHandoff) (int, error) {
+func (g *draftReadyGate) verifyDraftCIDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane string, timeout time.Duration, ciResult *prDraftCIHandoff) (prPaneGuard, error) {
 	data, err := readGenericPRReport(task.resumeReceipt)
 	if err != nil {
-		return 0, err
+		return prPaneGuard{}, err
 	}
 	var receipt draftTaskReceipt
 	if json.Unmarshal(data, &receipt) != nil || receipt.Dir != task.dir || receipt.Pane != pane || receipt.DraftEvent != task.resumeDraftEvent {
-		return 0, fmt.Errorf("PR #%d saved Draft handoff changed before the CI follow-up; rerun with --observe to check the current task", g.number)
+		return prPaneGuard{}, fmt.Errorf("PR #%d saved Draft handoff changed before the CI follow-up; rerun with --observe to check the current task", g.number)
 	}
 	identity := strings.Split(strings.TrimRight(receipt.Identity, "\n"), "\n")
 	pid, err := strconv.Atoi(identity[len(identity)-1])
 	if len(identity) != 3 || err != nil || pid <= 0 {
-		return 0, fmt.Errorf("PR #%d saved Draft pane %s has an invalid process ID", g.number, pane)
+		return prPaneGuard{}, fmt.Errorf("PR #%d saved Draft pane %s has an invalid process ID", g.number, pane)
 	}
 	paneCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if _, err := nativePRPaneStateContext(paneCtx, ex, pane); err != nil {
-		return 0, err
+	paneState, err := nativePRPaneStateContext(paneCtx, ex, pane)
+	if err != nil {
+		return prPaneGuard{}, err
 	}
 	if err := g.verifyDraftPane(paneCtx, ex, receipt, timeout, false); err != nil {
-		return 0, err
+		return prPaneGuard{}, err
 	}
-	// Keep the GitHub check last. The tmux server will check the pane PID
-	// again as part of sending Enter.
+	// Keep the GitHub check last. The tmux server will check the pane PID and
+	// its foreground command again as part of sending Enter.
 	revision, err := g.readDraftTaskAssignment(ctx, task.resumeDraftEvent)
 	if err != nil {
-		return 0, err
+		return prPaneGuard{}, err
 	}
 	if ciResult != nil && (revision.head != ciResult.Head || revision.base != ciResult.Base) {
-		return 0, fmt.Errorf("PR #%d %w; rerun with --observe to refresh CI", g.number, errDraftCIRevisionChanged)
+		return prPaneGuard{}, fmt.Errorf("PR #%d %w; rerun with --observe to refresh CI", g.number, errDraftCIRevisionChanged)
 	}
 	current, err := readGenericPRReport(task.resumeReceipt)
 	if err != nil {
-		return 0, err
+		return prPaneGuard{}, err
 	}
 	if !bytes.Equal(current, data) {
-		return 0, fmt.Errorf("PR #%d saved Draft handoff changed before the CI follow-up; rerun with --observe to check the current task", g.number)
+		return prPaneGuard{}, fmt.Errorf("PR #%d saved Draft handoff changed before the CI follow-up; rerun with --observe to check the current task", g.number)
 	}
-	return pid, nil
+	return prPaneGuard{pid: pid, command: paneState.Command}, nil
 }
 
 // The returned rollback undoes an unsent save. It reports whether a saved

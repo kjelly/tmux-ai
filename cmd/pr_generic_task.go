@@ -16,9 +16,15 @@ import (
 
 type prPaneSender func(context.Context, string, string) error
 
-// prBeforeEnter can require tmux to check a pane PID as it submits the prompt.
-// A zero PID uses the regular Enter key send.
-type prBeforeEnter func() (panePID int, err error)
+// prPaneGuard identifies the agent that should receive Enter.
+type prPaneGuard struct {
+	pid     int
+	command string
+}
+
+// prBeforeEnter can require tmux to check the agent as it submits the prompt.
+// A zero guard uses the regular Enter key send.
+type prBeforeEnter func() (prPaneGuard, error)
 
 type genericPRTask struct {
 	dir, url, pane   string
