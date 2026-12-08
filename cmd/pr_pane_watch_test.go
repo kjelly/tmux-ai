@@ -62,6 +62,10 @@ func TestInspectPRPaneScreenClaude(t *testing.T) {
 			"⏵⏵ auto mode on · PR #32 · 1 shell · ← 2 agents · ↓ to manage", prPaneWorking},
 		{"truncated footer with background shells", composer + footer +
 			"⏵⏵ auto mode on · PR #32 · 2 shells", prPaneWorking},
+		{"prompt with a background shell and monitor", composer + footer +
+			"⏵⏵ auto mode on · PR #33 · 1 shell, 1 monitor · ← 2 agents · ↓ to manage", prPaneWorking},
+		{"prompt with only a running monitor", composer + footer +
+			"⏵⏵ auto mode on · PR #33 · 1 monitor · ← 2 agents · ↓ to manage", prPaneWorking},
 		{"completed background shells with stale transcript", "✻ Crunched for 38s · done 8:10 PM · 1 shell still running\n\n" + composer + footer +
 			"⏵⏵ auto mode on · PR #32 · ← 2 agents", prPanePrompt},
 	} {
