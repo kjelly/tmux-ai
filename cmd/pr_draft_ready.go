@@ -148,29 +148,61 @@ func (c draftReadyCandidate) valid(number int) bool {
 
 func (g *draftReadyGate) readRevision(ctx context.Context) (genericPRRevision, error) {
 	revision, err := readGenericPRRevision(ctx, g.url, g.number)
-	if err != nil {
-		return revision, err
+	if err == nil {
+		err = g.validateRevision(revision)
 	}
+	if err != nil && revision.phase != prDraft && (revision.nativeQueued || revision.queueLabeled || revision.nativeQueueCompleting || revision.uncertainNativeRemoval || revision.phase == prMerged && revision.queueEvent != "") {
+		err = errors.Join(err, g.recordIncompleteQueueRevision(revision))
+	}
+	return revision, err
+}
+
+func (g *draftReadyGate) validateRevision(revision genericPRRevision) error {
 	if revision.phase != "" && !revision.draftHistoryKnown {
-		return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d state response is missing its Draft transition history", g.number)}
+		return &prQueryError{fmt.Errorf("PR #%d state response is missing its Draft transition history", g.number)}
 	}
 	switch revision.phase {
 	case prDraft, prReady, prQueued:
 		if !genericPRSHA.MatchString(revision.base) {
-			return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d state response is missing a valid live base SHA", g.number)}
+			return &prQueryError{fmt.Errorf("PR #%d state response is missing a valid live base SHA", g.number)}
 		}
 	case prMerged:
 		if !genericPRSHA.MatchString(revision.head) {
-			return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d state response is missing a valid merged HEAD SHA", g.number)}
+			return &prQueryError{fmt.Errorf("PR #%d state response is missing a valid merged HEAD SHA", g.number)}
 		}
 	}
 	if (revision.phase == prReady || revision.phase == prQueued || revision.phase == prMerged) && !revision.queueHistoryKnown {
-		return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d state response is missing its queue history", g.number)}
+		return &prQueryError{fmt.Errorf("PR #%d state response is missing its queue history", g.number)}
 	}
-	if revision.nativeQueued && revision.queueEntry == "" {
-		return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d state response is missing its live native queue entry ID", g.number)}
+	if revision.phase == prQueued && revision.nativeQueued && revision.queueEntry == "" {
+		return &prQueryError{fmt.Errorf("PR #%d state response is missing its live native queue entry ID", g.number)}
 	}
-	return revision, nil
+	return nil
+}
+
+func (g *draftReadyGate) recordIncompleteQueueRevision(revision genericPRRevision) error {
+	approval, err := g.readApproval()
+	if err != nil || approval == nil {
+		return err
+	}
+	data, err := readGenericPRReport(filepath.Join(g.dir, queueConfirmedFile))
+	if err != nil {
+		return err
+	}
+	attempt := queueConfirmation{draftReadyCandidate: approval.draftReadyCandidate, Entry: revision.queueEntry,
+		DraftEvent: approval.DraftEvent, Unverified: true}
+	var prior queueConfirmation
+	if data != nil && json.Unmarshal(data, &prior) == nil && prior.draftReadyCandidate == attempt.draftReadyCandidate {
+		if !prior.Unverified && revision.nativeQueued && prior.Entry != "" && prior.Entry == revision.queueEntry &&
+			revision.head == approval.Head && revision.draftHistoryKnown && revision.draftEvent == approval.DraftEvent {
+			return nil
+		}
+		attempt.PriorEntryEvent = prior.PriorEntryEvent
+		if prior.Event != "" && (revision.nativeQueued || prior.Entry != "") {
+			attempt.PriorEntryEvent = prior.Event
+		}
+	}
+	return g.saveQueueConfirmation(attempt)
 }
 
 func (g *draftReadyGate) checkedDraft(ctx context.Context, candidate draftReadyCandidate) (string, error) {
@@ -406,9 +438,9 @@ func (g *draftReadyGate) verifyAcceptedQueueRevision(revision genericPRRevision,
 	var confirmed queueConfirmation
 	sameCandidate := data != nil && json.Unmarshal(data, &confirmed) == nil && confirmed.draftReadyCandidate == approval
 	confirmationMatches := sameCandidate && !confirmed.Unverified
-	if sameCandidate && revision.nativeQueued && confirmed.Entry != "" {
+	if sameCandidate && revision.nativeQueued {
 		expected.PriorEntryEvent = confirmed.PriorEntryEvent
-		if confirmed.Entry != expected.Entry && confirmed.Event != "" && confirmed.Event == expected.Event {
+		if confirmed.Entry != "" && confirmed.Entry != expected.Entry && confirmed.Event != "" && confirmed.Event == expected.Event {
 			expected.PriorEntryEvent = confirmed.Event
 		}
 		if expected.Event == expected.PriorEntryEvent {

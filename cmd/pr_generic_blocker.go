@@ -145,6 +145,9 @@ func (t *genericPRTask) warnBlocker(out io.Writer, message string) {
 // for a closed PR; the HEAD is set only for an open PR.
 func queryGenericPRRevision(ctx context.Context, prURL string, number int) (prPhase, string, error) {
 	revision, err := readGenericPRRevision(ctx, prURL, number)
+	if err != nil {
+		return "", "", err
+	}
 	if revision.phase == prMerged {
 		return prMerged, "", err
 	}
@@ -195,7 +198,7 @@ func readGenericPRRevision(ctx context.Context, prURL string, number int) (gener
 	}
 	revision, err := readPage(args)
 	if err != nil {
-		return genericPRRevision{}, err
+		return revision, err
 	}
 	for revision.phase != "" && revision.phase != prDraft && revision.queueHistoryPartial {
 		if revision.phase == prQueued && revision.queueEvent != "" &&
@@ -204,21 +207,21 @@ func readGenericPRRevision(ctx context.Context, prURL string, number int) (gener
 		}
 		cursor := revision.queueHistoryCursor
 		if cursor == "" {
-			return genericPRRevision{}, &prQueryError{fmt.Errorf("GitHub did not return an earlier queue history cursor for PR #%d", number)}
+			return revision, &prQueryError{fmt.Errorf("GitHub did not return an earlier queue history cursor for PR #%d", number)}
 		}
 		page, err := readPage(append(args, "-f", "queueBefore="+cursor))
 		if err != nil {
-			return genericPRRevision{}, err
+			return revision, err
 		}
 		if !page.queueHistoryKnown {
-			return genericPRRevision{}, &prQueryError{fmt.Errorf("GitHub did not return the requested queue history for PR #%d", number)}
+			return revision, &prQueryError{fmt.Errorf("GitHub did not return the requested queue history for PR #%d", number)}
 		}
 		if page.phase != revision.phase || page.head != revision.head || page.draftEvent != revision.draftEvent || page.draftHistoryKnown != revision.draftHistoryKnown ||
 			page.queueLabeled != revision.queueLabeled || page.nativeQueued != revision.nativeQueued || page.queueEntry != revision.queueEntry {
-			return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d changed while reading queue history", number)}
+			return revision, &prQueryError{fmt.Errorf("PR #%d changed while reading queue history", number)}
 		}
 		if page.queueHistoryPartial && page.queueHistoryCursor == cursor {
-			return genericPRRevision{}, &prQueryError{fmt.Errorf("GitHub repeated a queue history cursor for PR #%d", number)}
+			return revision, &prQueryError{fmt.Errorf("GitHub repeated a queue history cursor for PR #%d", number)}
 		}
 		revision.queueEvents = append(page.queueEvents, revision.queueEvents...)
 		revision.queueHistoryPartial = page.queueHistoryPartial
@@ -291,22 +294,22 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 	case "CLOSED":
 		return genericPRRevision{}, nil
 	case "OPEN":
+		revision.nativeQueued = pr.IsInMergeQueue != nil && *pr.IsInMergeQueue
+		if revision.nativeQueued {
+			revision.queueEntry = pr.MergeQueueEntry.ID
+		}
 		if pr.IsDraft == nil || pr.IsInMergeQueue == nil {
-			return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d state response is missing Draft or merge queue information", number)}
+			return revision, &prQueryError{fmt.Errorf("PR #%d state response is missing Draft or merge queue information", number)}
 		}
 		if !genericPRSHA.MatchString(pr.HeadRefOid) {
-			return genericPRRevision{}, &prQueryError{fmt.Errorf("PR #%d state response is missing a valid HEAD SHA", number)}
+			return revision, &prQueryError{fmt.Errorf("PR #%d state response is missing a valid HEAD SHA", number)}
 		}
 		revision.phase = prReady
 		if *pr.IsDraft {
 			revision.phase = prDraft
 			return revision, nil
 		}
-		if *pr.IsInMergeQueue {
-			revision.phase = prQueued
-			revision.nativeQueued = true
-			revision.queueEntry = pr.MergeQueueEntry.ID
-		} else if revision.queueLabeled {
+		if revision.nativeQueued || revision.queueLabeled {
 			revision.phase = prQueued
 		}
 		revision.resolveQueueEvent()

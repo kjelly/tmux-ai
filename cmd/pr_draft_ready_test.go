@@ -551,6 +551,38 @@ esac
 			t.Fatalf("terminal poll reused a superseded native confirmation: %v", err)
 		}
 	})
+	t.Run("an incomplete first queue observation is remembered across restart", func(t *testing.T) {
+		for _, missing := range []string{"entry ID", "live base", "queue history"} {
+			t.Run(missing, func(t *testing.T) {
+				gate := accepted(t)
+				t.Setenv("TMUXAI_GATE_QUEUED", "true")
+				t.Setenv("TMUXAI_GATE_BASE", advanced)
+				switch missing {
+				case "entry ID":
+					t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "")
+				case "live base":
+					t.Setenv("TMUXAI_GATE_BASE", "")
+				case "queue history":
+					t.Setenv("TMUXAI_GATE_MISSING_TIMELINE", "true")
+				}
+				var queryErr *prQueryError
+				if _, err := gate.poll(ctx, false); !errors.As(err, &queryErr) {
+					t.Fatalf("incomplete queue response: %v", err)
+				}
+				restarted, err := newDraftReadyGate(prURL, gate.number)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("TMUXAI_GATE_QUEUED", "false")
+				t.Setenv("TMUXAI_GATE_MISSING_TIMELINE", "false")
+				t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+				t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"MergedEvent"}]`)
+				if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+					t.Fatalf("incomplete queue observation accepted as a direct merge: %v", err)
+				}
+			})
+		}
+	})
 	t.Run("a witnessed native entry can wait for its timeline event", func(t *testing.T) {
 		gate := accepted(t)
 		t.Setenv("TMUXAI_GATE_QUEUED", "true")
@@ -1166,6 +1198,15 @@ esac
 		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
 		if phase, err := gate.poll(ctx, true); err != nil || phase != prReady {
 			t.Fatalf("poll outside the queue: %s, %v", phase, err)
+		}
+		restarted, err := newDraftReadyGate(prURL, gate.number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"AddedToMergeQueueEvent","id":"native-entry"},{"__typename":"MergedEvent"}]`)
+		if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("an anonymous replacement reused the earlier confirmation: %v", err)
 		}
 	})
 	t.Run("a re-entry can be witnessed before its new event replaces stale history", func(t *testing.T) {
