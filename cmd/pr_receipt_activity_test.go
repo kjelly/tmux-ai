@@ -15,6 +15,26 @@ import (
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
 
+// AGY's composer still holds unsubmitted text: neither a recognized idle
+// prompt nor visible work, so only the model can classify it.
+const agyReceiptAmbiguousFixture = "────────────────────────────────────────────────────────────\n" +
+	"> Read the entire tmux-ai PR task\n" +
+	"────────────────────────────────────────────────────────────\n" +
+	"? for shortcuts             Orchestrator · Gemini 4 Neon · medium"
+
+const agyReceiptIdleFixture = agyComposerFixture + "? for shortcuts             Orchestrator · Gemini 4 Neon · medium"
+
+func TestAGYReceiptFixtures(t *testing.T) {
+	for screen, want := range map[string]prPaneActivity{
+		agyReceiptAmbiguousFixture: prPaneUnknown,
+		agyReceiptIdleFixture:      prPanePrompt,
+	} {
+		if activity, _ := inspectPRPaneScreen(screen); activity != want {
+			t.Fatalf("activity = %v, want %v for %q", activity, want, screen)
+		}
+	}
+}
+
 type agyReceiptTestPane struct {
 	*tmux.FakeExecutor
 	screen string
@@ -42,7 +62,7 @@ func TestAGYReceiptWaitExtendsOnceForActivePane(t *testing.T) {
 		wantModel    bool
 	}{
 		{"visible work", agyRunningFixture, false},
-		{"ambiguous screen with model fallback", agyComposerFixture + "? for shortcuts", true},
+		{"ambiguous screen with model fallback", agyReceiptAmbiguousFixture, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -85,7 +105,8 @@ func TestAGYReceiptWaitStopsWithoutEvidenceOfWork(t *testing.T) {
 		wantModel          bool
 	}{
 		{"needs input", "Would you like to run this command?\n" + agyRunningFixture, "needs operator input", false},
-		{"inconclusive model", agyComposerFixture + "? for shortcuts", "receipt still pending", true},
+		{"idle prompt", agyReceiptIdleFixture, "idle at its input prompt", false},
+		{"inconclusive model", agyReceiptAmbiguousFixture, "receipt still pending", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			options := testPRLoopOptions()
@@ -94,6 +115,11 @@ func TestAGYReceiptWaitStopsWithoutEvidenceOfWork(t *testing.T) {
 			var calls atomic.Int32
 			options.receiptDiagnoser = func(context.Context, prPaneEvidence) (prPaneDiagnosis, error) {
 				calls.Add(1)
+				// A model that would extend must not be consulted for a
+				// recognized screen.
+				if !tt.wantModel {
+					return prPaneDiagnosis{State: "working"}, nil
+				}
 				return prPaneDiagnosis{State: "unknown"}, nil
 			}
 			ex := agyReceiptTestPane{tmux.NewFakeExecutor(), tt.screen}
@@ -116,7 +142,7 @@ func TestAGYReceiptPollingContinuesWhileModelIsRunning(t *testing.T) {
 	options := testPRLoopOptions()
 	options.TaskReceiptTimeout = 25 * time.Millisecond
 	options.PollInterval = 5 * time.Millisecond
-	ex := agyReceiptTestPane{tmux.NewFakeExecutor(), agyComposerFixture + "? for shortcuts"}
+	ex := agyReceiptTestPane{tmux.NewFakeExecutor(), agyReceiptAmbiguousFixture}
 	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||agy"
 	finished := make(chan error, 1)
 	options.receiptDiagnoser = func(ctx context.Context, _ prPaneEvidence) (prPaneDiagnosis, error) {

@@ -1142,11 +1142,12 @@ agent 確認已讀取後，runner 才開始等待 GitHub 狀態變化。收件�
 `--task-receipt-timeout`（預設五分鐘）。逾時或 agent 退出時，runner 會停下並顯示
 pane 與已等待的時間供檢查。
 
-使用 `--system-one-model` 且等待 AGY 收件逾時時，runner 會先檢查 pane 是否顯示正在工作
-或需要人工輸入。畫面無法判斷時，會把兩次畫面節錄送到 `--host` 的 Ollama 做分類，整段
-判斷最多六秒。若 AGY 仍在工作，收件期限從原截止時間延長一次、最多一分鐘。runner
-持續檢查原任務的 `received` 回執，模型結果只影響等待時間。偵測到需要人工輸入時，runner
-會在錯誤中指出原 pane。
+使用 `--system-one-model` 且等待 AGY 收件逾時時，runner 會先檢查 pane 是否顯示正在工作、
+需要人工輸入或已回到閒置的輸入提示。辨識出閒置提示時，runner 不呼叫模型也不延長期限。
+畫面無法判斷時，會把兩次畫面節錄送到 `--host` 的 Ollama 做分類，整段判斷最多六秒。
+若 AGY 仍在工作，收件期限從原截止時間延長一次、最多一分鐘。runner 持續檢查原任務的
+`received` 回執，模型結果只影響等待時間。偵測到需要人工輸入或閒置提示時，runner 會在
+錯誤中指出原 pane。
 
 Draft agent 會繼續修正可在該 PR 內處理的問題。Draft 或 Ready agent 遇到無法排除的
 阻礙時會回報原因。runner 向 GitHub 核對 PR 階段及 head 後會顯示原因，停止整批並保留

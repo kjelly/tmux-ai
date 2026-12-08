@@ -171,8 +171,18 @@ func waitForTaskReceipt(parent context.Context, ex tmux.Executor, pane, dir, kin
 	receipt := filepath.Join(dir, "received")
 	fmt.Fprintf(out, "Waiting up to %s for pane %s to confirm receipt of the %s task.\n", timeout, pane, kind)
 	deadline := time.Now().Add(timeout)
-	ctx, cancel := context.WithDeadline(parent, deadline)
+	// The deadline moves at most twice: for the AGY assessment and for one
+	// extension. Each move cancels the previous context, and so does return.
+	var ctx context.Context
+	cancel := func() {}
 	defer func() { cancel() }()
+	setDeadline := func(at time.Time) {
+		cancel()
+		var next context.CancelFunc
+		ctx, next = context.WithDeadline(parent, at)
+		cancel = next
+	}
+	setDeadline(deadline)
 	poll := min(options.PollInterval, taskReceiptProbeInterval)
 	warned, known := false, true
 	var agentExited, assessed bool
@@ -204,11 +214,13 @@ wait:
 			}
 			switch activity {
 			case "working":
-				cancel()
-				ctx, cancel = context.WithDeadline(parent, deadline.Add(agyReceiptGrace))
+				setDeadline(deadline.Add(agyReceiptGrace))
 				fmt.Fprintf(out, "Pane %s: AGY is still working; extending the receipt deadline once by %s.\n", pane, agyReceiptGrace)
 			case "needs_input":
 				status = "AGY needs operator input and receipt is still pending"
+				break wait
+			case "idle":
+				status = "AGY is idle at its input prompt and receipt is still pending"
 				break wait
 			default:
 				break wait
@@ -220,8 +232,7 @@ wait:
 				break
 			}
 			assessed = true
-			cancel()
-			ctx, cancel = context.WithDeadline(parent, deadline.Add(agyReceiptAssessmentTimeout))
+			setDeadline(deadline.Add(agyReceiptAssessmentTimeout))
 			assessment = startAGYReceiptAssessment(ctx, ex, pane, options.receiptDiagnoser)
 		}
 		if !warned && time.Since(submitted) >= taskReceiptWarning {

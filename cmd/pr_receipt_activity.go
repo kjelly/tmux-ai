@@ -43,6 +43,10 @@ func assessAGYReceiptActivity(ctx context.Context, ex tmux.Executor, pane string
 			return "working"
 		case prPaneNeedsInput:
 			return "needs_input"
+		case prPanePrompt:
+			// A recognized idle prompt is conclusive: AGY is not working on
+			// the task, so the model must not be asked to override it.
+			return "idle"
 		}
 		observations = append(observations, prPaneObservation{SecondsAgo: int64(1 - i), Pane: boundedPRPaneScreen(screen)})
 		if i == 0 && waitPRPoll(ctx, time.Second) != nil {
