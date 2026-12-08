@@ -251,9 +251,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			managed.clearDraftCI()
 		}
 	}()
-	paneForPhase := func(phase prPhase) (string, error) {
+	paneForPhase := func(ctx context.Context, phase prPhase) (string, error) {
 		if draftPane == "" {
-			draft, ready, err := resolvePRLoopTargets(ex, aliases.Resolve, runOptions.DraftPane, runOptions.ReadyPane, os.Getenv("TMUX_PANE"))
+			draft, ready, err := resolvePRLoopTargets(ctx, ex, aliases.Resolve, runOptions.DraftPane, runOptions.ReadyPane, os.Getenv("TMUX_PANE"))
 			if err != nil {
 				return "", err
 			}
@@ -292,7 +292,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		var draftGate *draftReadyGate
 		reviewDraft := func(ctx context.Context, candidate draftReadyCandidate, findings string) (draftReadyReview, error) {
 			if managed == nil {
-				pane, err := paneForPhase(prReady)
+				pane, err := paneForPhase(ctx, prReady)
 				if err != nil {
 					return draftReadyReview{}, err
 				}
@@ -445,7 +445,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				}
 				return managed.send(ctx, number, phase, text, deliver)
 			}
-			pane, err := paneForPhase(phase)
+			pane, err := paneForPhase(ctx, phase)
 			if err != nil {
 				return err
 			}
@@ -459,15 +459,17 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		checkPane := func(ctx context.Context, phase prPhase) (string, error) {
 			prActive = true
 			if phase == prDraft && runOptions.Observe && draftGate != nil && genericTask == nil {
+				resumeCtx, cancel := context.WithTimeout(ctx, runOptions.receiptTimeout())
+				defer cancel()
 				var pane string
 				var err error
 				if managed == nil {
-					pane, err = paneForPhase(prDraft)
+					pane, err = paneForPhase(resumeCtx, prDraft)
 					if err != nil {
 						return "", err
 					}
 				}
-				genericTask, err = draftGate.resumeDraftTask(ctx, ex, pane, managed, runOptions, out)
+				genericTask, err = draftGate.resumeDraftTask(resumeCtx, ex, pane, managed, runOptions, out)
 				if err != nil {
 					return "", err
 				}
@@ -529,7 +531,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				}
 				return "", nil
 			}
-			pane, err := paneForPhase(phase)
+			pane, err := paneForPhase(ctx, phase)
 			if err != nil {
 				return "", err
 			}
@@ -603,7 +605,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				guard.waitIdle = managed.waitForIdleAgent
 			} else {
 				guard.waitIdle = func(ctx context.Context) (bool, error) {
-					pane, err := paneForPhase(prReady)
+					pane, err := paneForPhase(ctx, prReady)
 					if err != nil {
 						return false, err
 					}
@@ -637,7 +639,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				return fmt.Errorf("after PR #%d: %w", number, err)
 			}
 		} else if resetPanes && prActive {
-			if _, err := paneForPhase(prDraft); err != nil {
+			if _, err := paneForPhase(ctx, prDraft); err != nil {
 				return fmt.Errorf("after PR #%d: %w", number, err)
 			}
 			if err := resetPRPanes(ctx, ex, []string{draftPane, readyPane}, runOptions, out); err != nil {
@@ -670,7 +672,7 @@ func parseLoopNumbers(args []string, kind string) ([]int, error) {
 
 // Anchor numeric windows to the caller pane's session, never tmux's most recent
 // client or a numeric session name. Resolve both targets once to pin pane IDs.
-func resolvePRLoopTargets(ex tmux.Executor, alias func(string) string, draft, ready, callerPane string) (string, string, error) {
+func resolvePRLoopTargets(ctx context.Context, ex tmux.Executor, alias func(string) string, draft, ready, callerPane string) (string, string, error) {
 	targets := []string{alias(draft), alias(ready)}
 	session := ""
 	for i, target := range targets {
@@ -679,7 +681,7 @@ func resolvePRLoopTargets(ex tmux.Executor, alias func(string) string, draft, re
 				return "", "", fmt.Errorf("window numbers require a current tmux pane (TMUX_PANE); use session:window outside tmux")
 			}
 			if session == "" {
-				out, err := ex.Exec("display-message", "-p", "-t", callerPane, "#{session_id}")
+				out, err := ex.ExecContext(ctx, "display-message", "-p", "-t", callerPane, "#{session_id}")
 				if err != nil {
 					return "", "", fmt.Errorf("find current tmux session: %w", err)
 				}
@@ -690,7 +692,7 @@ func resolvePRLoopTargets(ex tmux.Executor, alias func(string) string, draft, re
 			}
 			target = session + ":" + target
 		}
-		pane, err := ex.ResolveTarget(target)
+		pane, err := ex.ResolveTargetContext(ctx, target)
 		if err != nil {
 			return "", "", fmt.Errorf("resolve pane %q: %w", target, err)
 		}

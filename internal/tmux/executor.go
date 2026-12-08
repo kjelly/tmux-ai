@@ -422,7 +422,11 @@ func (e *executorImpl) ListWindows(sessionID string) ([]string, error) {
 // ResolveTarget converts any tmux target (alias, session:window, session:window.pane, %id)
 // to a canonical %pane_id by asking tmux directly.
 func (e *executorImpl) ResolveTarget(target string) (string, error) {
-	out, err := e.exec("display-message", "-p", "-t", target, "#{pane_id}")
+	return e.ResolveTargetContext(context.Background(), target)
+}
+
+func (e *executorImpl) ResolveTargetContext(ctx context.Context, target string) (string, error) {
+	out, err := e.ExecContext(ctx, "display-message", "-p", "-t", target, "#{pane_id}")
 	if err != nil {
 		return "", fmt.Errorf("cannot resolve target %q: %w", target, err)
 	}

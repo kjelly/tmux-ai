@@ -24,6 +24,7 @@ type Executor interface {
 	ListWindows(sessionID string) ([]string, error)
 	ListPanesDetailed() ([]PaneInfo, error)
 	ResolveTarget(target string) (string, error)
+	ResolveTargetContext(ctx context.Context, target string) (string, error)
 	Exec(args ...string) (string, error)
 	ExecContext(ctx context.Context, args ...string) (string, error)
 }

@@ -155,6 +155,13 @@ func (f *FakeExecutor) ResolveTarget(target string) (string, error) {
 	return target, nil
 }
 
+func (f *FakeExecutor) ResolveTargetContext(ctx context.Context, target string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return f.ResolveTarget(target)
+}
+
 func (f *FakeExecutor) Exec(args ...string) (string, error) {
 	f.ExecCalls = append(f.ExecCalls, append([]string(nil), args...))
 	key := joinArgs(args)

@@ -126,9 +126,9 @@ case "$1 $2" in
       *) printf '%s' "$TMUXAI_GATE_CHECKS";;
     esac;;
   "pr view")
-    case "$5" in
-      number,url,headRefName) printf '%s' '{"number":104,"url":"https://github.com/owner/repo/pull/104","headRefName":"fix"}';;
-      number,state,isDraft,labels) printf '%s' '{"number":104,"state":"OPEN","isDraft":true,"labels":[]}';;
+    case "$*" in
+      *'--json number,url,headRefName') printf '%s' '{"number":104,"url":"https://github.com/owner/repo/pull/104","headRefName":"fix"}';;
+      *'--json number,state,isDraft,labels') printf '%s' '{"number":104,"state":"OPEN","isDraft":true,"labels":[]}';;
       *) exit 42;;
     esac;;
   "pr ready")
@@ -233,6 +233,34 @@ esac
 		acceptTask(t, gate, task)
 		return gate
 	}
+	t.Run("prestarted observe bounds pane target resolution", func(t *testing.T) {
+		gate, _, _ := seed(t)
+		bin := t.TempDir()
+		marker := filepath.Join(bin, "probe")
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("TMUXAI_TEST_PROBE", marker)
+		const shim = `#!/bin/sh
+printf '%s\n' "$5" > "$TMUXAI_TEST_PROBE"
+exec sleep 3
+`
+		if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(shim), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		options := testPRLoopOptions()
+		options.GenericPrompts = true
+		options.Observe = true
+		options.StablePolls = 1
+		options.TaskReceiptTimeout = 250 * time.Millisecond
+		options.DraftPane, options.ReadyPane = "%137", "%138"
+		started := time.Now()
+		err := runPRBatch(ctx, options, []int{gate.number}, nil, io.Discard)
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) > time.Second {
+			t.Fatalf("observe deadline did not stop target resolution after %s: %v", time.Since(started), err)
+		}
+		if data, err := os.ReadFile(marker); err != nil || strings.TrimSpace(string(data)) != "#{pane_id}" {
+			t.Fatalf("expected a pane lookup without sending input: %q, %v", data, err)
+		}
+	})
 	t.Run("observe bounds its pane identity probes before and after a receipt", func(t *testing.T) {
 		for _, phase := range []string{"before", "after"} {
 			t.Run(phase, func(t *testing.T) {

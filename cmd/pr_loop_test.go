@@ -308,7 +308,7 @@ func TestPRLoopNumericTargetsUseCallerSession(t *testing.T) {
 		return "$7\n", true, nil
 	}
 	identity := func(target string) string { return target }
-	draft, ready, err := resolvePRLoopTargets(ex, identity, "1", "2", "%99")
+	draft, ready, err := resolvePRLoopTargets(context.Background(), ex, identity, "1", "2", "%99")
 	if err != nil || draft != "%11" || ready != "%12" || len(ex.ExecCalls) != 1 {
 		t.Fatalf("resolved=(%q,%q), session lookups=%d, err=%v", draft, ready, len(ex.ExecCalls), err)
 	}
@@ -330,7 +330,7 @@ func TestPRLoopExplicitTargetsAndAliasesNeedNoCallerSession(t *testing.T) {
 			}
 			return target
 		}
-		draft, ready, err := resolvePRLoopTargets(ex, alias, test.draft, test.ready, "")
+		draft, ready, err := resolvePRLoopTargets(context.Background(), ex, alias, test.draft, test.ready, "")
 		if err != nil || draft != "%11" || ready != "%12" || len(ex.ExecCalls) != 0 {
 			t.Fatalf("targets=%+v: resolved=(%q,%q), err=%v", test, draft, ready, err)
 		}
@@ -340,18 +340,18 @@ func TestPRLoopExplicitTargetsAndAliasesNeedNoCallerSession(t *testing.T) {
 func TestPRLoopTargetResolutionFailures(t *testing.T) {
 	identity := func(target string) string { return target }
 	ex := tmux.NewFakeExecutor()
-	if _, _, err := resolvePRLoopTargets(ex, identity, "1", "2", ""); err == nil || !strings.Contains(err.Error(), "session:window") {
+	if _, _, err := resolvePRLoopTargets(context.Background(), ex, identity, "1", "2", ""); err == nil || !strings.Contains(err.Error(), "session:window") {
 		t.Fatalf("numeric targets outside tmux should fail: %v", err)
 	}
-	if _, _, err := resolvePRLoopTargets(ex, identity, "1", "2", "%99"); err == nil {
+	if _, _, err := resolvePRLoopTargets(context.Background(), ex, identity, "1", "2", "%99"); err == nil {
 		t.Fatal("accepted an unknown caller session")
 	}
 	ex.ExecError = errors.New("caller pane no longer exists")
-	if _, _, err := resolvePRLoopTargets(ex, identity, "1", "2", "%99"); !errors.Is(err, ex.ExecError) {
+	if _, _, err := resolvePRLoopTargets(context.Background(), ex, identity, "1", "2", "%99"); !errors.Is(err, ex.ExecError) {
 		t.Fatalf("lost session lookup failure: %v", err)
 	}
 	ex.ResolveResult = map[string]string{"project:1": "%11", "same-pane": "%11"}
-	if _, _, err := resolvePRLoopTargets(ex, identity, "project:1", "same-pane", ""); err == nil {
+	if _, _, err := resolvePRLoopTargets(context.Background(), ex, identity, "project:1", "same-pane", ""); err == nil {
 		t.Fatal("accepted two targets resolving to the same pane")
 	}
 }
