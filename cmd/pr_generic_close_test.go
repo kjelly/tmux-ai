@@ -43,6 +43,7 @@ esac
 		want                   string
 		finish                 bool
 		linkLost               bool
+		assignmentChanged      bool
 	}{
 		{name: "verified recommendation without labeling", pr: 333, reportHead: head, reportBase: base, liveState: "OPEN", draft: true,
 			replacement: "https://github.com/owner/repo/pull/332", want: "replacement PR: https://github.com/owner/repo/pull/332", finish: true},
@@ -52,6 +53,8 @@ esac
 			label: "lookup denied", want: "label lookup denied", finish: true},
 		{name: "lost issue link prevents acceptance and labeling", pr: 333, reportHead: head, reportBase: base,
 			liveState: "OPEN", draft: true, label: "recommended-close", linkLost: true},
+		{name: "changed Draft assignment prevents labeling", pr: 333, reportHead: head, reportBase: base,
+			liveState: "OPEN", draft: true, label: "recommended-close", assignmentChanged: true},
 		{name: "stale head", pr: 333, reportHead: stale, reportBase: base, liveState: "OPEN", draft: true, want: "older head or base"},
 		{name: "stale live base", pr: 333, reportHead: head, reportBase: stale, liveState: "OPEN", draft: true, want: "older head or base"},
 		{name: "wrong PR", pr: 334, reportHead: head, reportBase: base, liveState: "OPEN", draft: true, want: "invalid or mismatched close recommendation"},
@@ -71,6 +74,11 @@ esac
 				verifyLink = func(context.Context) error { return linkLost }
 			}
 			task := &genericPRTask{dir: t.TempDir(), number: 333, phase: prDraft, url: "https://github.com/owner/repo/pull/333"}
+			if tc.assignmentChanged {
+				task.resumeReceipt = filepath.Join(task.dir, "active-draft.json")
+				task.resumeDraftEvent = "original-draft"
+				t.Setenv("TMUXAI_CLOSE_PR_STATE", fmt.Sprintf(`{"data":{"resource":{"id":"pr","number":333,"state":"OPEN","isDraft":true,"isInMergeQueue":false,"headRefOid":%q,"baseRef":{"target":{"oid":%q}},"draftTransitions":{"nodes":[{"id":"new-draft"}]},"repository":{"label":{"id":"label"}}}}}`, head, base))
+			}
 			writeReport := func(reportHead, reportBase string) {
 				t.Helper()
 				data, err := json.Marshal(genericCloseRecommendation{
@@ -92,6 +100,15 @@ esac
 				}
 				if _, err := os.Stat(mutations); !os.IsNotExist(err) {
 					t.Fatalf("GitHub mutation attempted after link loss: %v", err)
+				}
+				return
+			}
+			if tc.assignmentChanged {
+				if !errors.Is(err, errDraftAssignmentChanged) || out.Len() != 0 {
+					t.Fatalf("old Draft recommendation accepted: error = %v, output = %q", err, &out)
+				}
+				if _, err := os.Stat(mutations); !os.IsNotExist(err) {
+					t.Fatalf("GitHub mutation attempted for an old Draft assignment: %v", err)
 				}
 				return
 			}

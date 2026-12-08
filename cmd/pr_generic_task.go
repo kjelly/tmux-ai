@@ -16,9 +16,16 @@ import (
 
 type prPaneSender func(context.Context, string, string) error
 
-// prBeforeEnter can require tmux to check a pane PID as it submits the prompt.
-// A zero PID uses the regular Enter key send.
-type prBeforeEnter func() (panePID int, err error)
+// prPaneGuard identifies the agent that should receive Enter.
+type prPaneGuard struct {
+	pid             int
+	command         string
+	foregroundGroup int
+}
+
+// prBeforeEnter can require tmux to check the agent as it submits the prompt.
+// A zero guard uses the regular Enter key send.
+type prBeforeEnter func() (prPaneGuard, error)
 
 type genericPRTask struct {
 	dir, url, pane   string
@@ -147,8 +154,12 @@ func (t *genericPRTask) checkDraftProgress(ctx context.Context, ex tmux.Executor
 	if gate == nil || t.resumeReceipt == "" {
 		return fmt.Errorf("PR #%d Draft agent in pane %s returned to its input prompt without a saved task or a report", t.number, t.pane)
 	}
-	verify := func() (int, error) {
-		return gate.verifyDraftTaskDelivery(ctx, ex, t, t.pane, "idle reminder", options.receiptTimeout())
+	delivery, err := gate.checkDraftTaskPane(ctx, ex, t, t.pane, "idle reminder", options.receiptTimeout())
+	if err != nil {
+		return err
+	}
+	verify := func() (prPaneGuard, error) {
+		return gate.verifyDraftTaskDelivery(ctx, ex, t, t.pane, "idle reminder", options.receiptTimeout(), nil, delivery)
 	}
 	if _, err := verify(); err != nil {
 		return err

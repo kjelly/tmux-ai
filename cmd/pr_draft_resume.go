@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -43,41 +44,81 @@ func draftPaneIdentity(ctx context.Context, ex tmux.Executor, pane string) (stri
 	return ex.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{socket_path}\n#{session_id}\n#{pane_pid}")
 }
 
-func (g *draftReadyGate) verifyDraftTaskDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane, action string, timeout time.Duration) (int, error) {
+type draftTaskDelivery struct {
+	guard prPaneGuard
+	saved []byte
+}
+
+func (g *draftReadyGate) checkDraftTaskPane(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane, action string, timeout time.Duration) (draftTaskDelivery, error) {
 	data, err := readGenericPRReport(task.resumeReceipt)
 	if err != nil {
-		return 0, err
+		return draftTaskDelivery{}, err
 	}
 	var receipt draftTaskReceipt
 	if json.Unmarshal(data, &receipt) != nil || receipt.Dir != task.dir || receipt.Pane != pane || receipt.DraftEvent != task.resumeDraftEvent {
-		return 0, fmt.Errorf("PR #%d saved Draft handoff changed before the %s; rerun with --observe to check the current task", g.number, action)
+		return draftTaskDelivery{}, fmt.Errorf("PR #%d saved Draft handoff changed before the %s; rerun with --observe to check the current task", g.number, action)
 	}
 	identity := strings.Split(strings.TrimRight(receipt.Identity, "\n"), "\n")
 	pid, err := strconv.Atoi(identity[len(identity)-1])
 	if len(identity) != 3 || err != nil || pid <= 0 {
-		return 0, fmt.Errorf("PR #%d saved Draft pane %s has an invalid process ID", g.number, pane)
+		return draftTaskDelivery{}, fmt.Errorf("PR #%d saved Draft pane %s has an invalid process ID", g.number, pane)
 	}
 	paneCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if _, err := nativePRPaneStateContext(paneCtx, ex, pane); err != nil {
-		return 0, err
+	paneState, err := nativePRPaneStateContext(paneCtx, ex, pane)
+	if err != nil {
+		return draftTaskDelivery{}, err
 	}
 	if err := g.verifyDraftPane(paneCtx, ex, receipt, timeout, false); err != nil {
-		return 0, err
+		return draftTaskDelivery{}, err
 	}
-	// Keep the GitHub check last. The tmux server will check the pane PID
-	// again as part of sending Enter.
-	if err := g.verifyDraftTaskAssignment(ctx, task.resumeDraftEvent); err != nil {
-		return 0, err
+	group, err := paneForegroundGroup(paneCtx, pid)
+	if err != nil {
+		return draftTaskDelivery{}, err
+	}
+	return draftTaskDelivery{guard: prPaneGuard{pid: pid, command: paneState.Command, foregroundGroup: group}, saved: data}, nil
+}
+
+func paneForegroundGroup(ctx context.Context, pid int) (int, error) {
+	output, err := exec.CommandContext(ctx, "ps", "-o", "tpgid=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		return 0, fmt.Errorf("read foreground process group for pane PID %d: %w", pid, err)
+	}
+	group, err := strconv.Atoi(strings.TrimSpace(string(output)))
+	if err != nil || group <= 0 {
+		return 0, fmt.Errorf("invalid foreground process group for pane PID %d: %q", pid, output)
+	}
+	return group, nil
+}
+
+func (g *draftReadyGate) verifyDraftTaskDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane, action string, timeout time.Duration, ciResult *prDraftCIHandoff, expected draftTaskDelivery) (prPaneGuard, error) {
+	currentPane, err := g.checkDraftTaskPane(ctx, ex, task, pane, action, timeout)
+	if err != nil {
+		return prPaneGuard{}, err
+	}
+	if currentPane.guard != expected.guard || !bytes.Equal(currentPane.saved, expected.saved) {
+		return prPaneGuard{}, fmt.Errorf("PR #%d pane %s or its Draft handoff changed during delivery; Enter was not sent", g.number, pane)
+	}
+	// Keep the GitHub check last. The tmux server will verify the foreground
+	// process group again when submitting.
+	revision, err := g.readDraftTaskAssignment(ctx, task.resumeDraftEvent)
+	if err != nil {
+		return prPaneGuard{}, err
+	}
+	if ciResult != nil && (revision.head != ciResult.Head || revision.base != ciResult.Base) {
+		return prPaneGuard{}, fmt.Errorf("PR #%d %w; rerun with --observe to refresh CI", g.number, errDraftCIRevisionChanged)
 	}
 	current, err := readGenericPRReport(task.resumeReceipt)
 	if err != nil {
-		return 0, err
+		return prPaneGuard{}, err
 	}
-	if !bytes.Equal(current, data) {
-		return 0, fmt.Errorf("PR #%d saved Draft handoff changed before the %s; rerun with --observe to check the current task", g.number, action)
+	if !bytes.Equal(current, expected.saved) {
+		return prPaneGuard{}, fmt.Errorf("PR #%d saved Draft handoff changed before the %s; rerun with --observe to check the current task", g.number, action)
 	}
-	return pid, nil
+	return expected.guard, nil
 }
 
 // The returned rollback undoes an unsent save. It reports whether a saved
@@ -296,17 +337,23 @@ func (g *draftReadyGate) retireDraftTask(path string, saved []byte, receipt draf
 }
 
 func (g *draftReadyGate) verifyDraftTaskAssignment(ctx context.Context, draftEvent string) error {
+	_, err := g.readDraftTaskAssignment(ctx, draftEvent)
+	return err
+}
+
+func (g *draftReadyGate) readDraftTaskAssignment(ctx context.Context, draftEvent string) (genericPRRevision, error) {
 	revision, err := g.readRevision(ctx)
 	if err != nil {
-		return err
+		return genericPRRevision{}, err
 	}
 	if revision.phase != prDraft || revision.draftEvent != draftEvent {
-		return fmt.Errorf("PR #%d %w; omit --observe to send a new task", g.number, errDraftAssignmentChanged)
+		return genericPRRevision{}, fmt.Errorf("PR #%d %w; omit --observe to send a new task", g.number, errDraftAssignmentChanged)
 	}
-	return nil
+	return revision, nil
 }
 
 var errDraftAssignmentChanged = errors.New("has a new Draft assignment")
+var errDraftCIRevisionChanged = errors.New("HEAD or base changed before sending CI results")
 
 func validDraftTempDir(dir, prefix string) bool {
 	root, err := filepath.Abs(os.TempDir())

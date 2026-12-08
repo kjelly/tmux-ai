@@ -356,7 +356,7 @@ esac
 			}
 			return "", false, nil
 		}
-		if err := task.send(ctx, ex, task.pane, "draft", testPRLoopOptions(), io.Discard, func() (int, error) { return 0, save() }); !errors.Is(err, errPRSubmitRejected) {
+		if err := task.send(ctx, ex, task.pane, "draft", testPRLoopOptions(), io.Discard, func() (prPaneGuard, error) { return prPaneGuard{}, save() }); !errors.Is(err, errPRSubmitRejected) {
 			t.Fatalf("tmux did not reject the submission: %v", err)
 		}
 		ex.ExecHook = nil
@@ -408,7 +408,7 @@ esac
 			}
 			return "", false, nil
 		}
-		if err := next.send(ctx, ex, next.pane, "replacement", testPRLoopOptions(), io.Discard, func() (int, error) { return 0, save() }); !errors.Is(err, errPRSubmitRejected) {
+		if err := next.send(ctx, ex, next.pane, "replacement", testPRLoopOptions(), io.Discard, func() (prPaneGuard, error) { return prPaneGuard{}, save() }); !errors.Is(err, errPRSubmitRejected) {
 			t.Fatalf("tmux did not reject the replacement: %v", err)
 		}
 		if restored, err := rollback(previous); err != nil || !restored {
@@ -464,7 +464,7 @@ esac
 			}
 			return "", false, nil
 		}
-		if err := next.send(ctx, ex, next.pane, "new assignment", testPRLoopOptions(), io.Discard, func() (int, error) { return 0, save() }); !errors.Is(err, errPRSubmitRejected) {
+		if err := next.send(ctx, ex, next.pane, "new assignment", testPRLoopOptions(), io.Discard, func() (prPaneGuard, error) { return prPaneGuard{}, save() }); !errors.Is(err, errPRSubmitRejected) {
 			t.Fatalf("tmux did not reject the replacement: %v", err)
 		}
 		if kept, err := rollback(previous); err != nil || kept {
@@ -814,7 +814,7 @@ esac
 				next.pane = pane
 				saveNext, restore, err := gate.prepareDraftTaskReceipt(ctx, ex, next, agents)
 				if err == nil {
-					err = next.send(ctx, sender, pane, prompt, agents.options, io.Discard, func() (int, error) { return 0, saveNext() })
+					err = next.send(ctx, sender, pane, prompt, agents.options, io.Discard, func() (prPaneGuard, error) { return prPaneGuard{}, saveNext() })
 					if errors.Is(err, errPRSubmitRejected) {
 						if restore == nil {
 							t.Fatal("no rollback for a recorded CI continuation")

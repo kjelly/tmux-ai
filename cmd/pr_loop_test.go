@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -743,13 +745,122 @@ func TestLivePRLoopNativeCommands(t *testing.T) {
 		}
 	}
 	const stalePrompt = "stale CI follow-up"
-	err := submitNativePRCommand(ctx, ex, target, stalePrompt, 0, nil, func() (int, error) { return 1, nil })
+	err := submitNativePRCommand(ctx, ex, target, stalePrompt, 0, nil, func() (prPaneGuard, error) { return prPaneGuard{pid: 1, command: "python3"}, nil })
 	if !errors.Is(err, errPRSubmitRejected) {
 		t.Fatalf("PID guard should reject the wrong process: %v", err)
 	}
 	screen, err := ex.CaptureScreenClean(target)
 	if err != nil || strings.Contains(screen, "user: "+stalePrompt) {
 		t.Fatalf("stale prompt was submitted: screen = %q, err = %v", screen, err)
+	}
+}
+
+func TestLivePRSubmissionRejectsForegroundReplacement(t *testing.T) {
+	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
+		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
+	}
+	// The CI verification may read the foreground command before or after the
+	// agent exits. Either way tmux must refuse Enter for the returning shell.
+	for _, tc := range []struct {
+		name, verified string
+		restart        bool
+	}{
+		{name: "verified before exit", verified: "tail"},
+		{name: "verified after exit", verified: "bash"},
+		{name: "same command in a new foreground group", verified: "tail", restart: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testLivePRSubmissionRejectsForegroundReplacement(t, tc.verified, tc.restart)
+		})
+	}
+}
+
+func testLivePRSubmissionRejectsForegroundReplacement(t *testing.T, verified string, restart bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ex := tmux.NewExecutor()
+	session := fmt.Sprintf("tmux-ai-submit-shell-%d-%s", os.Getpid(), verified)
+	dir := t.TempDir()
+	shellInput := filepath.Join(dir, "shell-input")
+	agentPIDFile := filepath.Join(dir, "agent-pid")
+	// The foreground stand-in records its PID so the test can end it without
+	// SIGINT: Bash may exit on an interrupted foreground job, but it continues
+	// after a child ends from SIGTERM and keeps the same pane PID.
+	const script = `sh -c 'echo $$ > "$1"; exec tail -f /dev/null' sh "$2"
+if [ "$3" = true ]; then tail -f /dev/null; fi
+IFS= read -r line; printf '%s' "$line" > "$1"`
+	output, err := ex.ExecContext(ctx, "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", session,
+		"--", "bash", "--norc", "-ic", script, "bash", shellInput, agentPIDFile, strconv.FormatBool(restart))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = ex.Exec("kill-session", "-t", "="+session) })
+	pane := strings.TrimSpace(output)
+	waitForCommand := func(command string) error {
+		for {
+			if readPaneStateContext(ctx, ex, pane).Command == command {
+				return nil
+			}
+			if err := waitPRPoll(ctx, 20*time.Millisecond); err != nil {
+				return fmt.Errorf("wait for foreground command %s: %w", command, err)
+			}
+		}
+	}
+	if err := waitForCommand("tail"); err != nil {
+		t.Fatal(err)
+	}
+	readPID := func() (string, error) {
+		value, err := ex.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{pane_pid}")
+		return strings.TrimSpace(value), err
+	}
+	oldPID, err := readPID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(oldPID)
+	if err != nil || pid <= 0 {
+		t.Fatalf("could not read tmux pane PID %q: %v", oldPID, err)
+	}
+	oldGroup, err := paneForegroundGroup(ctx, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = submitNativePRCommand(ctx, ex, pane, "managed CI follow-up", 0, nil, func() (prPaneGuard, error) {
+		data, err := os.ReadFile(agentPIDFile)
+		if err != nil {
+			return prPaneGuard{}, err
+		}
+		agentPID, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil || agentPID <= 0 {
+			return prPaneGuard{}, fmt.Errorf("invalid foreground PID %q: %w", data, err)
+		}
+		if err := syscall.Kill(agentPID, syscall.SIGTERM); err != nil {
+			return prPaneGuard{}, err
+		}
+		if restart {
+			for {
+				newGroup, err := paneForegroundGroup(ctx, pid)
+				if err == nil && newGroup != oldGroup && readPaneStateContext(ctx, ex, pane).Command == "tail" {
+					break
+				}
+				if err := waitPRPoll(ctx, 20*time.Millisecond); err != nil {
+					return prPaneGuard{}, fmt.Errorf("wait for replacement process group: %w", err)
+				}
+			}
+		} else if err := waitForCommand("bash"); err != nil {
+			return prPaneGuard{}, err
+		}
+		newPID, err := readPID()
+		if err != nil || newPID != oldPID {
+			return prPaneGuard{}, fmt.Errorf("shell should keep pane PID %q, got %q: %w", oldPID, newPID, err)
+		}
+		return prPaneGuard{pid: pid, command: verified, foregroundGroup: oldGroup}, nil
+	})
+	if !errors.Is(err, errPRSubmitRejected) {
+		t.Fatalf("tmux should reject Enter after the foreground process changed: %v", err)
+	}
+	if _, err := os.Stat(shellInput); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the parent shell should still be waiting for input: %v", err)
 	}
 }
 

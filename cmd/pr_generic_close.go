@@ -19,6 +19,9 @@ const genericPRLabelQuery = `query($url: URI!, $label: String!, $applyLabel: Boo
     ... on PullRequest {
       id number state isDraft isInMergeQueue headRefOid
       baseRef { target { oid } }
+      draftTransitions: timelineItems(last: 1, itemTypes: [CONVERT_TO_DRAFT_EVENT]) {
+        nodes { ... on ConvertToDraftEvent { id } }
+      }
       repository { label(name: $label) @include(if: $applyLabel) { id } }
       labels(first: 100) { nodes { name } }
     }
@@ -76,15 +79,16 @@ func readGenericCloseRecommendation(path string, number int) (*genericCloseRecom
 }
 
 type genericPRLabelState struct {
-	ID             string
-	Number         int
-	State          string
-	IsDraft        *bool
-	IsInMergeQueue *bool
-	HeadRefOid     string
-	BaseRef        struct{ Target struct{ Oid string } }
-	Repository     struct{ Label struct{ ID string } }
-	Labels         struct{ Nodes []struct{ Name string } }
+	ID               string
+	Number           int
+	State            string
+	IsDraft          *bool
+	IsInMergeQueue   *bool
+	HeadRefOid       string
+	BaseRef          struct{ Target struct{ Oid string } }
+	DraftTransitions prDraftTransitions
+	Repository       struct{ Label struct{ ID string } }
+	Labels           struct{ Nodes []struct{ Name string } }
 }
 
 func (t *genericPRTask) checkCloseRecommendation(ctx context.Context, number int, phase prPhase, label string, beforeAccept func(context.Context) error, out io.Writer) error {
@@ -141,6 +145,10 @@ func (t *genericPRTask) checkCloseRecommendation(ctx context.Context, number int
 	}
 	if *pr.IsDraft != (phase == prDraft) || *pr.IsInMergeQueue {
 		return nil
+	}
+	event, known := pr.DraftTransitions.assignment()
+	if err := t.verifyDraftReportAssignment(event, known); err != nil {
+		return err
 	}
 	if phase == prReady {
 		for _, current := range pr.Labels.Nodes {

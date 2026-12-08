@@ -317,7 +317,7 @@ esac
 			ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 			defer cancel()
 			started := time.Now()
-			err := submitNativePRCommand(ctx, tmux.NewExecutor(), "%1", "review PR 33", 0, nil, func() (int, error) { return 0, nil })
+			err := submitNativePRCommand(ctx, tmux.NewExecutor(), "%1", "review PR 33", 0, nil, func() (prPaneGuard, error) { return prPaneGuard{}, nil })
 			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errPRSubmitRejected) || time.Since(started) > time.Second {
 				t.Fatalf("%s: unexpected submission result after %s: %v", command, time.Since(started), err)
 			}
@@ -368,6 +368,9 @@ func TestPRLoopChecksDraftAgentThatReturnsToItsPrompt(t *testing.T) {
 printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMergeQueue":false,"headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"draftTransitions":{"nodes":[{"id":"%s"}]}}}}' "$TMUXAI_TEST_DRAFT_IDLE_STATE" "$TMUXAI_TEST_DRAFT_IDLE_EVENT"
 `
 	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(gh), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\nprintf '12345\n'\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -434,7 +437,8 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 					return "", false, nil
 				}
 				guarded++
-				if !strings.Contains(args[4], "#{pane_pid},12345") || args[5] != "send-keys -t %7 Enter" {
+				if !strings.Contains(args[3], "tpgid=") || !strings.Contains(args[4], "#{pane_pid},12345") ||
+					!strings.Contains(args[4], "send-keys -t %7 Enter") {
 					t.Errorf("unexpected guarded submission: %v", args)
 				}
 				if tc.changeAfterPaste == "submit" {

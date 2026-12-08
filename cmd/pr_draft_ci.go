@@ -21,7 +21,13 @@ type prDraftCI struct {
 	prURL       string
 	resume      bool
 	handoff     *prDraftCIHandoff
+	result      *prDraftCIHandoff
 	queryErrors int
+}
+
+type prDraftCIFollowup struct {
+	prompt string
+	result *prDraftCIHandoff
 }
 
 type prDraftCIHandoff struct {
@@ -124,7 +130,7 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 		fmt.Fprintf(a.out, "PR #%d: waiting for %d CI checks at HEAD %.12s.\n", number, len(handoff.Checks), handoff.Head)
 	}
 
-	followup, err = queryDraftCI(ctx, ci.prURL, number, ci.handoff, draftEvent)
+	response, err := queryDraftCI(ctx, ci.prURL, number, ci.handoff, draftEvent)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", true, ctx.Err()
@@ -140,6 +146,7 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 		return "", true, nil
 	}
 	ci.queryErrors = 0
+	followup = response.prompt
 	if followup != "" {
 		screen, captureErr := a.executor.CaptureScreenCleanContext(ctx, pane)
 		if ctx.Err() != nil {
@@ -149,6 +156,7 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 			return "", false, nil
 		}
 		ci.resume = true
+		ci.result = response.result
 		fmt.Fprintf(a.out, "PR #%d: resuming draft agent. %s\n", number, followup)
 	}
 	return followup, true, err
@@ -202,10 +210,8 @@ type draftCIPage struct {
 				BaseRef    struct {
 					Target struct{ OID string }
 				}
-				DraftTransitions struct {
-					Nodes []struct{ ID string }
-				}
-				Commits struct {
+				DraftTransitions prDraftTransitions
+				Commits          struct {
 					Nodes []struct {
 						Commit struct {
 							OID               string
@@ -223,24 +229,24 @@ type draftCIPage struct {
 	}
 }
 
-func queryDraftCI(ctx context.Context, prURL string, number int, handoff *prDraftCIHandoff, draftEvent *string) (string, error) {
+func queryDraftCI(ctx context.Context, prURL string, number int, handoff *prDraftCIHandoff, draftEvent *string) (prDraftCIFollowup, error) {
 	parsed, err := url.Parse(prURL)
 	if err != nil {
-		return "", err
+		return prDraftCIFollowup{}, err
 	}
 	parts := strings.Split(strings.Trim(parsed.Path, "/"), "/")
 	if parsed.Host == "" || len(parts) != 4 || parts[0] == "" || parts[1] == "" {
-		return "", fmt.Errorf("invalid URL %q for PR #%d", prURL, number)
+		return prDraftCIFollowup{}, fmt.Errorf("invalid URL %q for PR #%d", prURL, number)
 	}
 	data, err := runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", parsed.Host, "graphql", "--paginate",
 		"-f", "query="+prDraftCIQuery, "-f", "owner="+parts[0], "-f", "name="+parts[1], "-F", "number="+strconv.Itoa(number))
 	if err != nil {
-		return "", &prQueryError{err}
+		return prDraftCIFollowup{}, &prQueryError{err}
 	}
 	return draftCIFollowup(data, number, handoff, draftEvent)
 }
 
-func draftCIFollowup(data []byte, number int, handoff *prDraftCIHandoff, draftEvent *string) (string, error) {
+func draftCIFollowup(data []byte, number int, handoff *prDraftCIHandoff, draftEvent *string) (prDraftCIFollowup, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	var checks []draftCICheck
 	more := true
@@ -248,31 +254,27 @@ func draftCIFollowup(data []byte, number int, handoff *prDraftCIHandoff, draftEv
 	for more {
 		var page draftCIPage
 		if err := decoder.Decode(&page); err != nil {
-			return "", fmt.Errorf("decode PR #%d CI response: %w", number, err)
+			return prDraftCIFollowup{}, fmt.Errorf("decode PR #%d CI response: %w", number, err)
 		}
 		pr := page.Data.Repository.PullRequest
 		if pr.Number != number || pr.State == "" || pr.IsDraft == nil {
-			return "", fmt.Errorf("PR #%d CI response is missing PR state", number)
+			return prDraftCIFollowup{}, fmt.Errorf("PR #%d CI response is missing PR state", number)
 		}
 		if pr.State != "OPEN" || !*pr.IsDraft {
-			return "", nil
+			return prDraftCIFollowup{}, nil
 		}
 		if draftEvent != nil {
-			events := pr.DraftTransitions.Nodes
-			if events == nil || len(events) > 1 || len(events) == 1 && events[0].ID == "" {
-				return "", fmt.Errorf("PR #%d CI response is missing current Draft assignment", number)
-			}
-			current := ""
-			if len(events) == 1 {
-				current = events[0].ID
+			current, known := pr.DraftTransitions.assignment()
+			if !known {
+				return prDraftCIFollowup{}, fmt.Errorf("PR #%d CI response is missing current Draft assignment", number)
 			}
 			if current != *draftEvent {
-				return "", fmt.Errorf("PR #%d %w; omit --observe to send a new task", number, errDraftAssignmentChanged)
+				return prDraftCIFollowup{}, fmt.Errorf("PR #%d %w; omit --observe to send a new task", number, errDraftAssignmentChanged)
 			}
 		}
 		liveBase := pr.BaseRef.Target.OID
 		if !prCISHA.MatchString(pr.HeadRefOid) || !prCISHA.MatchString(liveBase) || len(pr.Commits.Nodes) != 1 {
-			return "", fmt.Errorf("PR #%d CI response is missing valid head or base revisions", number)
+			return prDraftCIFollowup{}, fmt.Errorf("PR #%d CI response is missing valid head or base revisions", number)
 		}
 		commit := pr.Commits.Nodes[0].Commit
 		stale = stale || pr.HeadRefOid != handoff.Head || liveBase != handoff.Base || commit.OID != handoff.Head
@@ -281,7 +283,7 @@ func draftCIFollowup(data []byte, number int, handoff *prDraftCIHandoff, draftEv
 		checks = append(checks, contexts.Nodes...)
 	}
 	if stale {
-		return "CI handoff expired because the PR head or base changed. Refresh both revisions and revalidate before proceeding.", nil
+		return prDraftCIFollowup{prompt: "CI handoff expired because the PR head or base changed. Refresh both revisions and revalidate before proceeding."}, nil
 	}
 
 	status := make(map[string]string, len(checks))
@@ -306,15 +308,21 @@ func draftCIFollowup(data []byte, number int, handoff *prDraftCIHandoff, draftEv
 		}
 	}
 	if len(failed) != 0 {
-		return "CI did not pass at HEAD " + handoff.Head + ": " + strings.Join(failed, ", ") +
-			". Investigate and repair the failed checks before attempting Ready. Hand off again only once new CI has started.", nil
+		return prDraftCIFollowup{
+			prompt: "CI did not pass at HEAD " + handoff.Head + ": " + strings.Join(failed, ", ") +
+				". Investigate and repair the failed checks before attempting Ready. Hand off again only once new CI has started.",
+			result: handoff,
+		}, nil
 	}
 	if allPassed {
-		return "The handed-off CI checks passed at HEAD " + handoff.Head + " and base " + handoff.Base +
-			". Recheck the current PR revision and all repository Ready requirements, then follow your Draft task's Ready instructions if eligible." +
-			" Do not hand off the same completed checks again.", nil
+		return prDraftCIFollowup{
+			prompt: "The handed-off CI checks passed at HEAD " + handoff.Head + " and base " + handoff.Base +
+				". Recheck the current PR revision and all repository Ready requirements, then follow your Draft task's Ready instructions if eligible." +
+				" Do not hand off the same completed checks again.",
+			result: handoff,
+		}, nil
 	}
-	return "", nil
+	return prDraftCIFollowup{}, nil
 }
 
 func (c draftCICheck) draftCIResult() string {
