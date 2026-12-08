@@ -349,7 +349,7 @@ esac
 			}
 			return "", false, nil
 		}
-		if err := task.send(ctx, ex, task.pane, "draft", testPRLoopOptions(), io.Discard, func() (prPaneGuard, error) { return prPaneGuard{}, save() }); !errors.Is(err, errPRSubmitRejected) {
+		if err := task.send(ctx, ex, task.pane, "draft", testPRLoopOptions(), io.Discard, save); !errors.Is(err, errPRSubmitRejected) {
 			t.Fatalf("tmux did not reject the submission: %v", err)
 		}
 		ex.ExecHook = nil
@@ -401,7 +401,7 @@ esac
 			}
 			return "", false, nil
 		}
-		if err := next.send(ctx, ex, next.pane, "replacement", testPRLoopOptions(), io.Discard, func() (prPaneGuard, error) { return prPaneGuard{}, save() }); !errors.Is(err, errPRSubmitRejected) {
+		if err := next.send(ctx, ex, next.pane, "replacement", testPRLoopOptions(), io.Discard, save); !errors.Is(err, errPRSubmitRejected) {
 			t.Fatalf("tmux did not reject the replacement: %v", err)
 		}
 		if restored, err := rollback(previous); err != nil || !restored {
@@ -457,7 +457,7 @@ esac
 			}
 			return "", false, nil
 		}
-		if err := next.send(ctx, ex, next.pane, "new assignment", testPRLoopOptions(), io.Discard, func() (prPaneGuard, error) { return prPaneGuard{}, save() }); !errors.Is(err, errPRSubmitRejected) {
+		if err := next.send(ctx, ex, next.pane, "new assignment", testPRLoopOptions(), io.Discard, save); !errors.Is(err, errPRSubmitRejected) {
 			t.Fatalf("tmux did not reject the replacement: %v", err)
 		}
 		if kept, err := rollback(previous); err != nil || kept {

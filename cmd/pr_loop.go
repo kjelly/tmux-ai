@@ -432,14 +432,14 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					if err != nil {
 						return err
 					}
-					if err := next.send(ctx, ex, pane, prompt, runOptions, out, func() (prPaneGuard, error) {
+					if err := next.send(ctx, ex, pane, prompt, runOptions, out, func() error {
 						if saveReceipt != nil {
 							if err := saveReceipt(); err != nil {
-								return prPaneGuard{}, err
+								return err
 							}
 						}
 						genericTask = next
-						return prPaneGuard{}, nil
+						return nil
 					}); err != nil {
 						if errors.Is(err, errPRSubmitRejected) && rollbackReceipt != nil {
 							genericTask = previous
@@ -1251,7 +1251,7 @@ func sendNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text strin
 
 var errPRSubmitRejected = errors.New("tmux rejected prompt submission")
 
-func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text string, delay time.Duration, confirmPaste func() error, beforeEnter prBeforeEnter) error {
+func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text string, delay time.Duration, confirmPaste, beforeEnter func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1282,43 +1282,14 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 	if !after.Known || after.Dead || after.InMode || after.Command != state.Command {
 		return fmt.Errorf("pane %s changed during delivery; Enter was not sent", pane)
 	}
-	var guard prPaneGuard
 	if beforeEnter != nil {
-		guard, err = beforeEnter()
-		if err != nil {
+		if err := beforeEnter(); err != nil {
 			return err
 		}
-		// The guard must name the agent that received the paste. A command
-		// read after it exited would let tmux press Enter in the shell.
-		if guard.pid != 0 && guard.command != state.Command {
-			return fmt.Errorf("%w: pane %s foreground command changed from %q to %q before submit", errPRSubmitRejected, pane, state.Command, guard.command)
-		}
 	}
-	err = submitPRPaneEnter(ctx, ex, pane, guard)
+	_, err = ex.ExecContext(ctx, "send-keys", "-t", pane, "Enter")
 	if beforeEnter != nil && tmuxSubmitRejected(err) {
 		return fmt.Errorf("%w: %w", errPRSubmitRejected, err)
-	}
-	return err
-}
-
-func submitPRPaneEnter(ctx context.Context, ex tmux.Executor, pane string, guard prPaneGuard) error {
-	if guard.pid == 0 {
-		_, err := ex.ExecContext(ctx, "send-keys", "-t", pane, "Enter")
-		return err
-	}
-	paneID, ok := strings.CutPrefix(pane, "%")
-	id, err := strconv.ParseUint(paneID, 10, 64)
-	if !ok || err != nil {
-		return fmt.Errorf("%w: invalid CI follow-up pane %q", errPRSubmitRejected, pane)
-	}
-	const rejected = "tmux-ai: pane changed before submit"
-	command := strings.NewReplacer("#", "##", ",", "#,", "}", "#}").Replace(guard.command)
-	condition := fmt.Sprintf("#{&&:#{==:#{pane_pid},%d},#{&&:#{==:#{pane_current_command},%s},#{&&:#{==:#{pane_in_mode},0},#{==:#{pane_dead},0}}}}", guard.pid, command)
-	submit := fmt.Sprintf("send-keys -t %%%d Enter", id)
-	reject := "display-message -p " + strconv.Quote(rejected)
-	out, err := ex.ExecContext(ctx, "if-shell", "-F", "-t", pane, condition, submit, reject)
-	if err == nil && strings.TrimSpace(out) == rejected {
-		return fmt.Errorf("%w: pane %s changed after CI verification", errPRSubmitRejected, pane)
 	}
 	return err
 }
