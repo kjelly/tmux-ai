@@ -72,29 +72,27 @@ func (g *draftReadyGate) checkDraftTaskPane(ctx context.Context, ex tmux.Executo
 	if err := g.verifyDraftPane(paneCtx, ex, receipt, timeout, false); err != nil {
 		return draftTaskDelivery{}, err
 	}
-	if err := verifyDirectPaneAgent(paneCtx, pid, paneState.Command); err != nil {
+	if err := verifyDirectPaneAgent(paneCtx, pid); err != nil {
 		return draftTaskDelivery{}, err
 	}
 	return draftTaskDelivery{guard: prPaneGuard{pid: pid, command: paneState.Command}, saved: data}, nil
 }
 
-func paneProcess(ctx context.Context, pid int) (group int, name string, err error) {
-	command := exec.CommandContext(ctx, "ps", "-o", "tpgid=", "-o", "comm=", "-p", strconv.Itoa(pid))
+func paneForegroundGroup(ctx context.Context, pid int) (int, error) {
+	command := exec.CommandContext(ctx, "ps", "-o", "tpgid=", "-p", strconv.Itoa(pid))
 	command.WaitDelay = 100 * time.Millisecond
 	output, err := command.Output()
 	if err != nil {
 		if ctx.Err() != nil {
-			return 0, "", ctx.Err()
+			return 0, ctx.Err()
 		}
-		return 0, "", fmt.Errorf("read foreground process for pane PID %d: %w", pid, err)
+		return 0, fmt.Errorf("read foreground process group for pane PID %d: %w", pid, err)
 	}
-	groupText, name, ok := strings.Cut(strings.TrimSpace(string(output)), " ")
-	group, err = strconv.Atoi(groupText)
-	name = strings.TrimSpace(name)
-	if !ok || err != nil || group <= 0 || name == "" {
-		return 0, "", fmt.Errorf("invalid foreground process information for pane PID %d: %q", pid, output)
+	group, err := strconv.Atoi(strings.TrimSpace(string(output)))
+	if err != nil || group <= 0 {
+		return 0, fmt.Errorf("invalid foreground process group for pane PID %d: %q", pid, output)
 	}
-	return group, name, nil
+	return group, nil
 }
 
 var errPRCIIndirectAgent = errors.New("the agent does not own its tmux pane")
@@ -102,20 +100,23 @@ var errPRCIIndirectAgent = errors.New("the agent does not own its tmux pane")
 // tmux can compare the pane PID as it sends Enter, but cannot atomically
 // identify a foreground child of a launch shell. For automatic CI delivery,
 // require the agent itself to hold the pane PID.
-func verifyDirectPaneAgent(ctx context.Context, pid int, command string) error {
-	group, owner, err := paneProcess(ctx, pid)
+//
+// tmux names the pane after the foreground group leader, so a group led by the
+// pane PID means tmux's pane_current_command describes that process. Do not
+// compare it with ps: ps truncates or expands names differently by platform.
+func verifyDirectPaneAgent(ctx context.Context, pid int) error {
+	group, err := paneForegroundGroup(ctx, pid)
 	if err != nil {
 		return err
 	}
-	if pid != group || owner != command {
+	if pid != group {
 		return fmt.Errorf("%w; use exec in the launch command for automatic follow-ups", errPRCIIndirectAgent)
 	}
 	return nil
 }
 
 func verifyDirectPRPane(ctx context.Context, ex tmux.Executor, pane string) error {
-	state, err := nativePRPaneStateContext(ctx, ex, pane)
-	if err != nil {
+	if _, err := nativePRPaneStateContext(ctx, ex, pane); err != nil {
 		return err
 	}
 	output, err := ex.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{pane_pid}")
@@ -126,7 +127,7 @@ func verifyDirectPRPane(ctx context.Context, ex tmux.Executor, pane string) erro
 	if err != nil || pid <= 0 {
 		return fmt.Errorf("invalid PID for pane %s: %q", pane, output)
 	}
-	return verifyDirectPaneAgent(ctx, pid, state.Command)
+	return verifyDirectPaneAgent(ctx, pid)
 }
 
 func (g *draftReadyGate) verifyDraftTaskDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane, action string, timeout time.Duration, ciResult *prDraftCIHandoff, expected draftTaskDelivery) (prPaneGuard, error) {

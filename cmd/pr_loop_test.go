@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -821,7 +822,7 @@ IFS= read -r line; printf '%s' "$line" > "$1"`
 	if err != nil || pid <= 0 {
 		t.Fatalf("could not read tmux pane PID %q: %v", oldPID, err)
 	}
-	oldGroup, _, err := paneProcess(ctx, pid)
+	oldGroup, err := paneForegroundGroup(ctx, pid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -839,7 +840,7 @@ IFS= read -r line; printf '%s' "$line" > "$1"`
 		}
 		if restart {
 			for {
-				newGroup, _, err := paneProcess(ctx, pid)
+				newGroup, err := paneForegroundGroup(ctx, pid)
 				if err == nil && newGroup != oldGroup && readPaneStateContext(ctx, ex, pane).Command == "tail" {
 					break
 				}
@@ -855,7 +856,7 @@ IFS= read -r line; printf '%s' "$line" > "$1"`
 			return prPaneGuard{}, fmt.Errorf("shell should keep pane PID %q, got %q: %w", oldPID, newPID, err)
 		}
 		if restart {
-			return prPaneGuard{}, verifyDirectPaneAgent(ctx, pid, verified)
+			return prPaneGuard{}, verifyDirectPaneAgent(ctx, pid)
 		}
 		return prPaneGuard{pid: pid, command: verified}, nil
 	})
@@ -868,6 +869,43 @@ IFS= read -r line; printf '%s' "$line" > "$1"`
 	}
 	if _, err := os.Stat(shellInput); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the parent shell should still be waiting for input: %v", err)
+	}
+}
+
+// ps truncates Linux process names to 15 bytes and prints the executable path
+// on macOS, while tmux names the pane from argv[0]. An agent that holds the
+// pane PID must still qualify for automatic CI follow-ups.
+func TestLiveDirectPRPaneAcceptsLongAgentName(t *testing.T) {
+	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
+		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is required")
+	}
+	const name = "tmux-ai-long-agent-name"
+	agent := filepath.Join(t.TempDir(), name)
+	if err := os.Symlink(bash, agent); err != nil {
+		t.Fatal(err)
+	}
+	ex := tmux.NewExecutor()
+	session := fmt.Sprintf("tmux-ai-direct-long-%d", os.Getpid())
+	output, err := ex.ExecContext(ctx, "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", session,
+		"--", agent, "--norc", "--noprofile", "-c", "IFS= read -r line")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = ex.Exec("kill-session", "-t", "="+session) })
+	pane := strings.TrimSpace(output)
+	for readPaneStateContext(ctx, ex, pane).Command != name {
+		if err := waitPRPoll(ctx, 20*time.Millisecond); err != nil {
+			t.Fatalf("wait for agent %s: %v; state=%+v", name, err, readPaneStateContext(ctx, ex, pane))
+		}
+	}
+	if err := verifyDirectPRPane(ctx, ex, pane); err != nil {
+		t.Fatalf("an agent holding its pane PID should qualify for CI follow-ups: %v", err)
 	}
 }
 
