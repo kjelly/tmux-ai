@@ -271,6 +271,58 @@ esac
 			t.Fatalf("observe tried to resume the rejected task: %v", err)
 		}
 	})
+	t.Run("a rejected replacement preserves a previous task with a pending receipt", func(t *testing.T) {
+		gate, _, _ := seed(t)
+		t.Setenv("TMPDIR", t.TempDir())
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		ex := tmux.NewFakeExecutor()
+		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{session_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
+		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
+		newDraftTask := func() *genericPRTask {
+			t.Helper()
+			task, err := newGenericPRTask(gate.number, prDraft, prURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			task.pane = "%33"
+			return task
+		}
+		previous := newDraftTask()
+		save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, previous, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := save(); err != nil {
+			t.Fatal(err)
+		}
+		next := newDraftTask()
+		save, rollback, err := gate.prepareDraftTaskReceipt(ctx, ex, next, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rejected := exec.Command("sh", "-c", "exit 1").Run()
+		ex.ExecHook = func(args []string) (string, bool, error) {
+			if args[0] == "send-keys" {
+				return "", true, rejected
+			}
+			return "", false, nil
+		}
+		if err := next.send(ctx, ex, next.pane, "replacement", testPRLoopOptions(), io.Discard, save); !errors.Is(err, errPRSubmitRejected) {
+			t.Fatalf("tmux did not reject the replacement: %v", err)
+		}
+		if restored, err := rollback(); err != nil || !restored {
+			t.Fatalf("roll back to the previous pending task: restored=%v, err=%v", restored, err)
+		}
+		if err := os.Mkdir(filepath.Join(previous.dir, "received"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		resumed, err := gate.resumeDraftTask(ctx, ex, previous.pane, nil, testPRLoopOptions(), io.Discard)
+		if err != nil || resumed.dir != previous.dir {
+			t.Fatalf("observe lost the previous task after its receipt arrived: %v", err)
+		}
+	})
 	t.Run("observe resumes the delivered Draft handoff from its saved pane", func(t *testing.T) {
 		gate, source, _ := seed(t)
 		t.Setenv("TMPDIR", t.TempDir())

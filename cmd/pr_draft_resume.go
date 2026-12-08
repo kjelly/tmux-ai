@@ -83,10 +83,10 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 	var old draftTaskReceipt
 	if previous != nil && json.Unmarshal(previous, &old) == nil && old.Pane != "" && old.Identity != "" && old.DraftEvent == receipt.DraftEvent &&
 		validDraftTempDir(old.Dir, "tmux-ai-pr-task-") {
-		// Restoring a receipt does not authorize using the old pane. Resume
-		// validates its live identity after tmux is reachable again.
+		// A previous submission can still receive its receipt after a rejected
+		// replacement. Resume verifies the old pane and waits if needed.
 		received, err := os.Lstat(filepath.Join(old.Dir, "received"))
-		restorePrevious = err == nil && received.IsDir()
+		restorePrevious = os.IsNotExist(err) || err == nil && received.IsDir()
 	}
 	rollback = func() (bool, error) {
 		data, err := readGenericPRReport(path)
