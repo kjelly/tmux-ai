@@ -569,6 +569,45 @@ esac
 		if err := saveReceipt(); err != nil {
 			t.Fatal(err)
 		}
+		t.Run("acknowledged handoff replaced during verification", func(t *testing.T) {
+			receiptPath := filepath.Join(task.dir, "received")
+			if err := os.Mkdir(receiptPath, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Remove(receiptPath); err != nil {
+					t.Error(err)
+				}
+			})
+			replacement, err := newGenericPRTask(gate.number, prDraft, prURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { replacement.cleanup(io.Discard) })
+			replacement.pane = task.pane
+			saveReplacement, _, err := gate.prepareDraftTaskReceipt(ctx, ex, replacement, agents)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				if strings.Join(args, " ") == identityCommand {
+					return ex.ExecResult[identityCommand], true, saveReplacement()
+				}
+				return "", false, nil
+			}
+			defer func() { ex.ExecHook = nil }()
+			observed := &managedPRAgents{options: agents.options}
+			if _, err := gate.resumeDraftTask(ctx, ex, task.pane, observed, testPRLoopOptions(), io.Discard); err == nil ||
+				!strings.Contains(err.Error(), "saved Draft handoff changed during verification") {
+				t.Fatalf("observe accepted a superseded acknowledgment: %v", err)
+			}
+			if observed.draftCI != nil || observed.activePane != "" {
+				t.Fatal("observe adopted superseded managed state")
+			}
+		})
+		if err := saveReceipt(); err != nil {
+			t.Fatal(err)
+		}
 		// A runner stopped while the agent had not yet read the task. --observe
 		// keeps waiting on the original pane instead of resending it.
 		pendingOptions := testPRLoopOptions()

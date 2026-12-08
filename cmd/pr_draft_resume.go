@@ -192,13 +192,13 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 		if err := g.verifyDraftTaskAssignment(ctx, receipt.DraftEvent); err != nil {
 			return nil, err
 		}
-		current, err := readGenericPRReport(path)
-		if err != nil {
-			return nil, err
-		}
-		if !bytes.Equal(current, data) {
-			return nil, fmt.Errorf("PR #%d saved Draft handoff changed while waiting for its receipt; rerun with --observe to check the current task", g.number)
-		}
+	}
+	current, err := readGenericPRReport(path)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(current, data) {
+		return nil, fmt.Errorf("PR #%d saved Draft handoff changed during verification; rerun with --observe to check the current task", g.number)
 	}
 	if managed != nil {
 		if receipt.CIDir != "" {

@@ -684,7 +684,7 @@ while True:
 		if got := strings.Split(strings.TrimSpace(string(data)), "\n"); err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("late receipt lifecycle = %v, want %v, err %v\n%s", got, want, err, &out)
 		}
-		for _, want := range []string{"has no receipt yet", "resumed Draft handoff from pane", "merged; stopped"} {
+		for _, want := range []string{"has no receipt yet", "resumed Draft handoff from pane", "confirmed receipt; waiting for the independent Draft review verdict", "merged; stopped"} {
 			if !strings.Contains(out.String(), want) {
 				t.Fatalf("late receipt output is missing %q:\n%s", want, &out)
 			}

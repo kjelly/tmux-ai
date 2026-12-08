@@ -957,6 +957,7 @@ func runDraftReadyReview(ctx context.Context, ex tmux.Executor, pane string, can
 	if err := sendAgentTask(ctx, ex, pane, dir, "Draft acceptance review", prompt, options, out, nil); err != nil {
 		return result, err
 	}
+	fmt.Fprintf(out, "PR #%d: pane %s confirmed receipt; waiting for the independent Draft review verdict.\n", candidate.PR, pane)
 	var idle prPaneIdle
 	for ctx.Err() == nil {
 		data, err := readGenericPRReport(path)
