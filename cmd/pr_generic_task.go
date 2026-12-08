@@ -101,7 +101,15 @@ func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt
 	if t.phase == prReady && options.ReadyToMergeLabel != "" {
 		prompt += t.readyToMergeInstructions()
 	}
-	return sendAgentTask(ctx, ex, pane, t.dir, "generic PR", prompt, options, out, beforeEnter)
+	err := sendAgentTask(ctx, ex, pane, t.dir, "generic PR", prompt, options, out, beforeEnter)
+	if t.phase == prReady && errors.Is(err, errTaskAgentExited) {
+		// A Ready agent can acknowledge and exit after queuing the PR. Draft
+		// tasks must stay associated with the process that received them.
+		if info, statErr := os.Lstat(filepath.Join(t.dir, "received")); statErr == nil && info.IsDir() {
+			return nil
+		}
+	}
+	return err
 }
 
 func (t *genericPRTask) draftApprovalSuperseded(draftEvent string) bool {
@@ -155,13 +163,6 @@ func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, promp
 	// Keep the pasted text short so the agent can read the full task from disk.
 	promptKind := strings.TrimPrefix(kind, "generic ")
 	if err := submitNativePRCommand(ctx, ex, pane, "Read the entire tmux-ai "+promptKind+" task at "+strconv.Quote(path)+" and follow its instructions.", options.SubmitDelay, nil, beforeEnter); err != nil {
-		if errors.Is(err, errTaskAgentExited) {
-			// A short-lived agent can acknowledge immediately and exit.
-			// A shell returning to the foreground alone is not a receipt.
-			if info, statErr := os.Lstat(receipt); statErr == nil && info.IsDir() {
-				return nil
-			}
-		}
 		status := "submission failed"
 		if errors.Is(err, errPRSubmitRejected) {
 			status = "submission was rejected by tmux"

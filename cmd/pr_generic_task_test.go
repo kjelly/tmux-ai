@@ -316,7 +316,7 @@ esac
 			t.Fatal(err)
 		}
 	}
-	submit := func(afterEnter string, sendTask bool, acknowledge bool) error {
+	submit := func(afterEnter string, phase prPhase, acknowledge bool) error {
 		t.Helper()
 		t.Setenv("TMUXAI_TEST_AFTER_ENTER_GROUP", afterEnter)
 		t.Setenv("TMUXAI_TEST_CREATE_RECEIPT", fmt.Sprint(acknowledge))
@@ -328,8 +328,11 @@ esac
 		ctx, ex := context.Background(), tmux.NewExecutor()
 		record := func() error { return nil }
 		var err error
-		if sendTask {
-			err = sendAgentTask(ctx, ex, "%1", dir, "generic PR", "review PR 33", testPRLoopOptions(), io.Discard, record)
+		if phase != "" {
+			task := &genericPRTask{dir: dir, number: 33, phase: phase}
+			options := testPRLoopOptions()
+			options.SubmitDelay = 0
+			err = task.send(ctx, ex, "%1", "review PR 33", options, io.Discard, record)
 		} else {
 			err = submitNativePRCommand(ctx, ex, "%1", "review PR 33", 0, nil, record)
 		}
@@ -338,16 +341,19 @@ esac
 		}
 		return err
 	}
-	if err := submit("200", false, false); err != nil {
+	if err := submit("200", "", false); err != nil {
 		t.Fatalf("original foreground group rejected a delivered task: %v", err)
 	}
-	if err := submit("123", true, false); !errors.Is(err, errTaskAgentExited) || !errors.Is(err, errPRSubmitForegroundChanged) {
+	if err := submit("123", prDraft, false); !errors.Is(err, errTaskAgentExited) || !errors.Is(err, errPRSubmitForegroundChanged) {
 		t.Fatalf("return to the pane shell without a receipt confirmed delivery: %v", err)
 	}
-	if err := submit("123", true, true); err != nil {
-		t.Fatalf("a short-lived agent's written receipt was ignored: %v", err)
+	if err := submit("123", prDraft, true); !errors.Is(err, errPRSubmitForegroundChanged) {
+		t.Fatalf("a receipt from a changed foreground process was accepted for Draft: %v", err)
 	}
-	err := submit("300", false, false)
+	if err := submit("123", prReady, true); err != nil {
+		t.Fatalf("a short-lived Ready agent's written receipt was ignored: %v", err)
+	}
+	err := submit("300", "", false)
 	if !errors.Is(err, errPRSubmitForegroundChanged) || errors.Is(err, errPRSubmitRejected) {
 		t.Fatalf("foreground change during Enter was not reported: %v", err)
 	}
