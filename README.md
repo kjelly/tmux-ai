@@ -1359,7 +1359,7 @@ tmux-ai pr-loop 333 --draft-agent claude --ready-agent codex \
 | 接點 | 依據與建議 |
 |-------|------------|
 | Bot 將 PR 轉回 Draft | 背景分析該 HEAD 的失敗 checks、可取得的 GitHub check output 摘要和近期失敗紀錄，提示先查程式、暫時性故障或 CI 環境。 |
-| 派送 Ready 審查 | 根據最近的 review、runner 保存的 findings、目前的 diff 節錄和 checks，標出值得優先複查的項目。派送前重新比對 GitHub head 與 base。內建提示詞會附上建議，自訂指令模式在 runner 顯示。 |
+| 派送 Ready 審查 | 根據最近的 review、runner 保存的 findings、目前的 diff 節錄和 checks，標出值得優先複查的項目。派送前重新比對 GitHub head 與 base 分支的 live tip。內建提示詞會附上建議，自訂指令模式在 runner 顯示。 |
 | 派送 Issue 實作 | 根據 Issue 說明與近期留言，提示先核對驗收條件、可能重複的工作或前置依賴，接著重新驗證 Issue 和 PR 的關聯。 |
 | PR 或 Issue 實作失敗 | 根據可取得的最後派工階段、checkout、CI 交接和 GitHub 狀態，提示先檢查哪一處。取消執行時直接使用本地提示。 |
 

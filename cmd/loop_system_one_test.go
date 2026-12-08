@@ -81,23 +81,26 @@ func TestSystemOneCIAdviceRunsOnceWithoutWaiting(t *testing.T) {
 }
 
 func TestSystemOneReviewAdviceUsesCurrentRevision(t *testing.T) {
+	const cachedBase = "3333333333333333333333333333333333333333"
 	t.Setenv("TMUXAI_TEST_HEAD", loopTestHead)
+	t.Setenv("TMUXAI_TEST_BASE", loopTestBase)
+	t.Setenv("TMUXAI_TEST_DRAFT", "false")
 	mockLoopGH(t, fmt.Sprintf(`
 case "$*" in
-  *url,headRefOid,baseRefOid,reviews,statusCheckRollup)
-    printf '%%s' '{"url":"https://github.com/owner/repo/pull/7","headRefOid":"%s","baseRefOid":"%s","reviews":[{"state":"CHANGES_REQUESTED","body":"stale revision issue"}],"statusCheckRollup":[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS"}]}' ;;
+  'api --hostname github.com graphql '*'url=https://github.com/owner/repo/pull/7')
+    printf '{"data":{"resource":{"number":7,"state":"OPEN","isDraft":%%s,"headRefOid":"%%s","baseRef":{"target":{"oid":"%%s"}}}}}' "$TMUXAI_TEST_DRAFT" "$TMUXAI_TEST_HEAD" "$TMUXAI_TEST_BASE" ;;
+  *url,headRefOid,reviews,statusCheckRollup)
+    printf '{"url":"https://github.com/owner/repo/pull/7","headRefOid":"%%s","baseRefOid":"%s","reviews":[{"state":"CHANGES_REQUESTED","body":"stale revision issue"}],"statusCheckRollup":[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS"}]}' "$TMUXAI_TEST_HEAD" ;;
   *pulls/7/comments*) printf '%%s' '[{"id":72,"body":"inline review issue","path":"file.go"}]' ;;
-  *headRefOid,baseRefOid,state,isDraft)
-    printf '{"headRefOid":"%%s","baseRefOid":"%s","state":"OPEN","isDraft":false}' "$TMUXAI_TEST_HEAD" ;;
   'pr diff 7 --color=never'*) printf '%%s' '+new correction' ;;
   *) exit 2 ;;
-esac`, loopTestHead, loopTestBase, loopTestBase))
+esac`, cachedBase))
 	a := &loopSystemOne{choose: func(_ context.Context, evidence any, qs map[string]ollama.ChoiceQuestion) (map[string]ollama.ChoiceAnswer, error) {
 		payload, err := json.Marshal(evidence)
 		if err != nil {
 			return nil, err
 		}
-		for _, want := range []string{"stale revision issue", "inline review issue", "new correction", "SUCCESS"} {
+		for _, want := range []string{"stale revision issue", "inline review issue", "new correction", "SUCCESS", loopTestBase} {
 			if !strings.Contains(string(payload), want) {
 				t.Fatalf("missing %q in %s", want, payload)
 			}
@@ -110,12 +113,28 @@ esac`, loopTestHead, loopTestBase, loopTestBase))
 	ctx := context.Background()
 	options := prLoopOptions{Number: 7}
 	snapshot, guidance := a.review(ctx, options, "")
-	if !snapshot.current(ctx, options) || !strings.Contains(guidance, "discussion_r72") || strings.Contains(guidance, "inline review issue") {
+	if snapshot.Base != loopTestBase || !snapshot.current(ctx, options) ||
+		!strings.Contains(guidance, "discussion_r72") || strings.Contains(guidance, "inline review issue") {
 		t.Fatalf("unexpected snapshot or guidance: %+v, %q", snapshot, guidance)
 	}
+	// The cached baseRefOid stays unchanged while the live base branch advances.
+	t.Setenv("TMUXAI_TEST_BASE", cachedBase)
+	if snapshot.current(ctx, options) {
+		t.Fatal("advice survived a live base change with an unchanged HEAD")
+	}
+	t.Setenv("TMUXAI_TEST_BASE", loopTestBase)
+	t.Setenv("TMUXAI_TEST_DRAFT", "true")
+	if snapshot.current(ctx, options) {
+		t.Fatal("advice survived a return to Draft")
+	}
+	t.Setenv("TMUXAI_TEST_DRAFT", "false")
 	t.Setenv("TMUXAI_TEST_HEAD", loopTestBase)
 	if snapshot.current(ctx, options) {
 		t.Fatal("advice survived a HEAD change")
+	}
+	t.Setenv("TMUXAI_TEST_HEAD", loopTestHead)
+	if !snapshot.current(ctx, options) {
+		t.Fatal("advice rejected the reviewed revision")
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -170,7 +171,53 @@ func loopCheckEvidenceFor(checks []loopCheckRollup) []loopCheckEvidence {
 }
 
 type loopReviewSnapshot struct {
-	Head, Base string
+	URL, Head, Base string
+}
+
+type loopPRRevision struct {
+	Head, Base, State string
+	IsDraft           bool
+}
+
+// loopLivePRRevision reads the base branch tip, not the cached baseRefOid,
+// which can lag behind a base branch update while the PR HEAD is unchanged.
+func loopLivePRRevision(ctx context.Context, prURL string, number int) (loopPRRevision, bool) {
+	if _, err := reviewRepoFromPRURL(prURL, number); err != nil {
+		return loopPRRevision{}, false
+	}
+	link, err := url.Parse(prURL)
+	if err != nil {
+		return loopPRRevision{}, false
+	}
+	const query = `query($url: URI!) {
+  resource(url: $url) {
+    ... on PullRequest { number state isDraft headRefOid baseRef { target { oid } } }
+  }
+}`
+	data, err := runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", link.Host, "graphql", "-f", "query="+query, "-f", "url="+prURL)
+	if err != nil {
+		return loopPRRevision{}, false
+	}
+	var response struct {
+		Data struct {
+			Resource *struct {
+				Number     int
+				State      string
+				IsDraft    bool
+				HeadRefOid string
+				BaseRef    *struct{ Target *struct{ OID string } }
+			}
+		}
+	}
+	if json.Unmarshal(data, &response) != nil {
+		return loopPRRevision{}, false
+	}
+	pr := response.Data.Resource
+	if pr == nil || pr.Number != number || pr.BaseRef == nil || pr.BaseRef.Target == nil ||
+		!prHeadSHA.MatchString(pr.HeadRefOid) || !prHeadSHA.MatchString(pr.BaseRef.Target.OID) {
+		return loopPRRevision{}, false
+	}
+	return loopPRRevision{pr.HeadRefOid, pr.BaseRef.Target.OID, pr.State, pr.IsDraft}, true
 }
 
 type loopReviewFinding struct {
@@ -219,15 +266,18 @@ func (a *loopSystemOne) review(ctx context.Context, o prLoopOptions, saved strin
 	var view struct {
 		URL     string
 		Head    string            `json:"headRefOid"`
-		Base    string            `json:"baseRefOid"`
 		Checks  []loopCheckRollup `json:"statusCheckRollup"`
 		Reviews []struct {
 			Body, State string
 			Commit      struct{ OID string }
 		}
 	}
-	if loopGitHubView(ctx, "pr", o.Repo, o.Number, "url,headRefOid,baseRefOid,reviews,statusCheckRollup", &view) != nil ||
-		!prHeadSHA.MatchString(view.Head) || !prHeadSHA.MatchString(view.Base) {
+	if loopGitHubView(ctx, "pr", o.Repo, o.Number, "url,headRefOid,reviews,statusCheckRollup", &view) != nil ||
+		!prHeadSHA.MatchString(view.Head) {
+		return loopReviewSnapshot{}, ""
+	}
+	live, ok := loopLivePRRevision(ctx, view.URL, o.Number)
+	if !ok || live.Head != view.Head {
 		return loopReviewSnapshot{}, ""
 	}
 	findings := make([]loopReviewFinding, 0, 4)
@@ -258,7 +308,7 @@ func (a *loopSystemOne) review(ctx context.Context, o prLoopOptions, saved strin
 		Head, Base, Diff string
 		Findings         []loopReviewFinding
 		Checks           []loopCheckEvidence
-	}{view.Head, view.Base, loopEvidenceText(string(diff), 16000), findings, loopCheckEvidenceFor(view.Checks)}
+	}{view.Head, live.Base, loopEvidenceText(string(diff), 16000), findings, loopCheckEvidenceFor(view.Checks)}
 	criteria := map[string]string{
 		"likely_addressed": "The diff appears to address this feedback. Verify the relevant code and checks.",
 		"needs_review":     "Prioritize this feedback: a concern appears unresolved or may need targeted validation.",
@@ -278,20 +328,14 @@ func (a *loopSystemOne) review(ctx context.Context, o prLoopOptions, saved strin
 		answer := answers[strconv.Itoa(i)]
 		fmt.Fprintf(&guidance, "\n- %s (%.2f): %s", finding.Source, *answer.Confidence, criteria[answer.Choice])
 	}
-	return loopReviewSnapshot{view.Head, view.Base}, guidance.String()
+	return loopReviewSnapshot{view.URL, view.Head, live.Base}, guidance.String()
 }
 
 func (s loopReviewSnapshot) current(ctx context.Context, o prLoopOptions) bool {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	var view struct {
-		Head    string `json:"headRefOid"`
-		Base    string `json:"baseRefOid"`
-		IsDraft bool
-		State   string
-	}
-	return loopGitHubView(ctx, "pr", o.Repo, o.Number, "headRefOid,baseRefOid,state,isDraft", &view) == nil &&
-		view.State == "OPEN" && !view.IsDraft && view.Head == s.Head && view.Base == s.Base
+	live, ok := loopLivePRRevision(ctx, s.URL, o.Number)
+	return ok && live.State == "OPEN" && !live.IsDraft && live.Head == s.Head && live.Base == s.Base
 }
 
 func (a *loopSystemOne) issue(ctx context.Context, repo string, status issueLoopStatus) string {
