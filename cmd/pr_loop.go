@@ -1267,6 +1267,18 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	var pid int
+	if beforeEnter != nil {
+		identity, err := draftPaneIdentity(ctx, ex, pane)
+		if err != nil {
+			return fmt.Errorf("identify pane %s before recording its task: %w", pane, err)
+		}
+		parts := strings.Split(strings.TrimSpace(identity), "\n")
+		pid, err = strconv.Atoi(parts[len(parts)-1])
+		if err != nil || len(parts) != 3 || pid <= 0 {
+			return fmt.Errorf("identify pane %s before recording its task: invalid pane process ID", pane)
+		}
+	}
 	state, err := nativePRPaneStateContext(ctx, ex, pane)
 	if err != nil {
 		return err
@@ -1301,10 +1313,10 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 	if err := beforeEnter(); err != nil {
 		return err
 	}
-	return submitRecordedPRPrompt(ctx, ex, pane, state.Command)
+	return submitRecordedPRPrompt(ctx, ex, pane, pid, state.Command)
 }
 
-func submitRecordedPRPrompt(ctx context.Context, ex tmux.Executor, pane, command string) error {
+func submitRecordedPRPrompt(ctx context.Context, ex tmux.Executor, pane string, pid int, command string) error {
 	rawID, ok := strings.CutPrefix(pane, "%")
 	id, err := strconv.ParseUint(rawID, 10, 64)
 	if !ok || err != nil {
@@ -1313,7 +1325,7 @@ func submitRecordedPRPrompt(ctx context.Context, ex tmux.Executor, pane, command
 	// Have tmux check input mode in its own command queue so copy mode cannot
 	// consume Enter between the last client-side check and submission.
 	escaped := strings.NewReplacer("#", "##", ",", "#,", "}", "#}").Replace(command)
-	condition := fmt.Sprintf("#{&&:#{==:#{pane_current_command},%s},#{&&:#{==:#{pane_in_mode},0},#{==:#{pane_dead},0}}}", escaped)
+	condition := fmt.Sprintf("#{&&:#{==:#{pane_pid},%d},#{&&:#{==:#{pane_current_command},%s},#{&&:#{==:#{pane_in_mode},0},#{==:#{pane_dead},0}}}}", pid, escaped)
 	const rejected = "tmux-ai: pane cannot receive the recorded prompt"
 	submit := fmt.Sprintf("send-keys -t %%%d Enter", id)
 	result, err := ex.ExecContext(ctx, "if-shell", "-F", "-t", pane, condition, submit, "display-message -p "+strconv.Quote(rejected))

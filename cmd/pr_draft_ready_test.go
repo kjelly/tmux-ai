@@ -611,6 +611,7 @@ esac
 			}
 			ex.ExecHook = func(args []string) (string, bool, error) {
 				if strings.Join(args, " ") == identityCommand {
+					ex.ExecHook = nil
 					return ex.ExecResult[identityCommand], true, saveReplacement()
 				}
 				return "", false, nil

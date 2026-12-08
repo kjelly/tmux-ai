@@ -91,6 +91,13 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 		return nil, nil, err
 	}
 	save = func() error {
+		currentIdentity, err := draftPaneIdentity(ctx, ex, task.pane)
+		if err != nil {
+			return fmt.Errorf("verify Draft pane %s before saving its task: %w", task.pane, err)
+		}
+		if currentIdentity != receipt.Identity {
+			return fmt.Errorf("%w: Draft pane %s changed before saving its task", errPRSubmitRejected, task.pane)
+		}
 		receipt.Submitted = time.Now()
 		data, err := json.Marshal(receipt)
 		if err != nil {

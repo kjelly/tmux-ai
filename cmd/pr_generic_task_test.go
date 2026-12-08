@@ -286,6 +286,10 @@ func TestPRPromptSubmissionRespectsCallerDeadline(t *testing.T) {
 			t.Setenv("TMUXAI_TEST_STALL", command)
 			t.Setenv("TMUXAI_TEST_SHIM_DIR", dir)
 			const shim = `#!/bin/sh
+if [ "$1" = display-message ] && [ "$5" = "$(printf '#{socket_path}\n#{session_id}\n#{pane_pid}')" ]; then
+  printf '/tmp/fake-socket\n$1\n123\n'
+  exit 0
+fi
 step="$1"
 if [ "$step" = display-message ]; then
   step=initial-state
