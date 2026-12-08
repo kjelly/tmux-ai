@@ -37,7 +37,7 @@ func queryPRCheckoutTarget(ctx context.Context, repo string, number int) (prChec
 	args = append(args, "--json", "number,url,headRefName")
 	data, err := runPRCheckoutCommand(ctx, "", "gh", args...)
 	if err != nil {
-		return prCheckoutTarget{}, err
+		return prCheckoutTarget{}, &prQueryError{err}
 	}
 	var target prCheckoutTarget
 	if err := json.Unmarshal(data, &target); err != nil {

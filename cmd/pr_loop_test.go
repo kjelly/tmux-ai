@@ -491,7 +491,7 @@ func TestPRLoopBatchCommand(t *testing.T) {
 		},
 		{
 			name: "closed stops before next PR", args: []string{"333", "336", "334"},
-			wantQueries: "333\n336\n", wantError: "PR #336 [2/3]: PR #336 is closed without being merged",
+			wantQueries: "333\n333\n336\n336\n", wantError: "PR #336 [2/3]: PR #336 is closed without being merged",
 		},
 		{
 			name: "duplicate rejected before GitHub access", args: []string{"333", "0333"},
@@ -508,6 +508,11 @@ func TestPRLoopBatchCommand(t *testing.T) {
 			t.Setenv("TMUXAI_TEST_PR_QUERY_LOG", logPath)
 			const gh = `#!/bin/sh
 printf '%s\n' "$3" >> "$TMUXAI_TEST_PR_QUERY_LOG"
+case "$*" in
+  *' --json number,url,headRefName')
+    printf '{"number":%s,"url":"https://github.com/owner/repo/pull/%s","headRefName":"head-%s"}' "$3" "$3" "$3"
+    exit 0 ;;
+esac
 case "$3" in
   333) printf '%s' '{"number":333,"state":"MERGED"}' ;;
   334) printf '%s' '{"number":334,"state":"OPEN","isDraft":false}' ;;

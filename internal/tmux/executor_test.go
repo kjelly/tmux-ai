@@ -3,6 +3,9 @@ package tmux
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -181,5 +184,27 @@ func TestTrimLineEndsRestoresCapturePaneTrimming(t *testing.T) {
 	got := trimLineEnds("marker  \n  indented\t\nplain")
 	if want := "marker\n  indented\nplain"; got != want {
 		t.Fatalf("trimLineEnds() = %q, want %q", got, want)
+	}
+}
+
+func TestExecMarksOnlyUnstartedClients(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	e := &executorImpl{}
+	if _, err := e.Exec("send-keys", "-t", "%1", "Enter"); !errors.Is(err, ErrClientNotStarted) {
+		t.Fatalf("missing tmux error = %v, want ErrClientNotStarted", err)
+	}
+	for name, body := range map[string]string{"exit": "echo refused >&2; exit 1", "signal": "kill -TERM $$"} {
+		if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_, err := e.Exec("send-keys", "-t", "%1", "Enter")
+		var exitErr *exec.ExitError
+		if errors.Is(err, ErrClientNotStarted) || !errors.As(err, &exitErr) {
+			t.Fatalf("%s: started client error = %v", name, err)
+		}
+		if name == "exit" && !strings.Contains(err.Error(), "refused") {
+			t.Fatalf("exit error lost client output: %v", err)
+		}
 	}
 }

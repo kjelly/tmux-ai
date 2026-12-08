@@ -25,5 +25,4 @@ type Executor interface {
 	ListPanesDetailed() ([]PaneInfo, error)
 	ResolveTarget(target string) (string, error)
 	Exec(args ...string) (string, error)
-	ExecContext(ctx context.Context, args ...string) (string, error)
 }

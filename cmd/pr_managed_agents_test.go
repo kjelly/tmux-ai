@@ -294,12 +294,16 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	logPath := filepath.Join(dir, "commands")
 	cache := filepath.Join(dir, "cache")
 	t.Setenv("XDG_CACHE_HOME", cache)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "xdg-state"))
 	t.Setenv("TMUXAI_TEST_PR_STATE", state)
 	t.Setenv("TMUXAI_TEST_PR_STATE_NEXT", state+"-next")
 	t.Setenv("TMUXAI_TEST_PR_LOOP_MODE", mode)
 	firstState := `{"number":333,"state":"OPEN","isDraft":false}`
-	if mode == "recommend-close" || mode == "late-receipt" {
+	if mode == "recommend-close" {
 		firstState = `{"number":333,"state":"OPEN","isDraft":true}`
+	}
+	if mode == "late-receipt" {
+		firstState = `{"number":333,"state":"OPEN","isDraft":true,"enteredDraft":true}`
 	}
 	for path, json := range map[string]string{
 		state:           firstState,
@@ -346,6 +350,38 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
       exit 0 ;;
   esac
 fi
+case "$*" in
+  'pr view 333 --json number,state,isDraft,labels,headRefOid,url --repo owner/repo'|'pr view 334 --json number,state,isDraft,labels,headRefOid,url --repo owner/repo')
+    exec python3 - "$3" <<'PY'
+import json, os, pathlib, sys
+number = int(sys.argv[1])
+path = pathlib.Path(os.environ["TMUXAI_TEST_PR_STATE"] + ("" if number == 333 else "-next"))
+view = json.loads(path.read_text())
+view.update(headRefOid=os.environ["TMUXAI_TEST_PR_HEAD"], url=f"https://github.com/owner/repo/pull/{number}")
+print(json.dumps(view))
+if number == 334 and view.get("labels"):
+    path.write_text(json.dumps({"number": number, "state": "MERGED"}))
+PY
+    ;;
+  'pr ready https://github.com/owner/repo/pull/333')
+    exec python3 - <<'PY'
+import json, os, pathlib
+path = pathlib.Path(os.environ["TMUXAI_TEST_PR_STATE"])
+state = json.loads(path.read_text())
+state["isDraft"] = False
+path.write_text(json.dumps(state))
+PY
+    ;;
+esac
+if [ "$1 $2" = 'pr checks' ]; then
+  printf '%s' '[]'
+  exit 0
+fi
+case "$6" in
+  *refUpdateRule*)
+    printf '%s' '{"data":{"resource":{"mergeStateStatus":"CLEAN","baseRef":{"rules":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}'
+    exit 0 ;;
+esac
 if [ "$1 $2 $3 $4 $5" = 'api --hostname github.com graphql --paginate' ]; then
   counter="$TMUXAI_TEST_PR_STATE.ci-count"
   count=$(cat "$counter" 2>/dev/null || printf 0)
@@ -363,19 +399,24 @@ if [ "$1 $2 $3 $4 $5" = 'api --hostname github.com graphql --paginate' ]; then
   printf '{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":"%s","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"commits":{"nodes":[{"commit":{"oid":"%s","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","checkSuite":{"workflowRun":{"workflow":{"name":"CI"}}},"name":"ci-success","status":"%s","conclusion":"%s"}]}}}}]}}}}}' "$head" "$head" "$status" "$conclusion"
   exit 0
 fi
-if [ "$TMUXAI_TEST_PR_LOOP_MODE" = repair ] && [ "$1 $2 $3 $4 $5 $7 $8" = 'api --hostname github.com graphql -f -f url=https://github.com/owner/repo/pull/333' ]; then
-  draft=false
-  case "$(cat "$TMUXAI_TEST_PR_STATE")" in *'"isDraft": true'*) draft=true ;; esac
-  printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMergeQueue":false,"headRefOid":"%s","labels":{"nodes":[]}}}}' "$draft" "$TMUXAI_TEST_PR_HEAD"
-  # GitHub reports the Ready agent's Draft conversion on a later poll.
-  if [ -f "$TMUXAI_TEST_PR_STATE.repair" ]; then
-    mv "$TMUXAI_TEST_PR_STATE.repair" "$TMUXAI_TEST_PR_STATE"
-  fi
-  exit 0
-fi
 if [ "$1 $2 $3 $4 $5 $7 $8" = 'api --hostname github.com graphql -f -f url=https://github.com/owner/repo/pull/333' ]; then
-  printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":false,"isInMergeQueue":false,"headRefOid":"%s","labels":{"nodes":[]}}}}' "$TMUXAI_TEST_PR_HEAD"
-  exit 0
+  exec python3 - <<'PY'
+import json, os, pathlib
+path = pathlib.Path(os.environ["TMUXAI_TEST_PR_STATE"])
+# Release a late receipt once a resumed runner reads the PR revision.
+if path.with_suffix(".arm-release").exists():
+    path.with_suffix(".arm-release").replace(path.with_suffix(".release-receipt"))
+view = json.loads(path.read_text())
+view.update(isInMergeQueue=False, headRefOid=os.environ["TMUXAI_TEST_PR_HEAD"],
+            baseRef={"target": {"oid": "b" * 40}}, labels={"nodes": view.get("labels", [])},
+            draftTransitions={"nodes": [{"id": "draft-assignment"}] if view.get("enteredDraft") else []},
+            timelineItems={"nodes": [], "pageInfo": {"hasPreviousPage": False}})
+print(json.dumps({"data": {"resource": view}}))
+# GitHub reports the Ready agent's Draft conversion on a later poll.
+repair = path.with_suffix(".repair")
+if repair.exists():
+    repair.replace(path)
+PY
 fi
 if [ "$*" = 'pr view https://github.com/owner/repo/pull/333 --json headRefOid' ] &&
    [ "$(cat "$TMUXAI_TEST_PR_STATE.ci-count" 2>/dev/null)" = 3 ]; then
@@ -397,7 +438,7 @@ fi
 		t.Fatal(err)
 	}
 	agentPath := filepath.Join(dir, "fake agent.py")
-	const agent = `import json, os, pathlib, subprocess, sys, time
+	const agent = `import json, os, pathlib, re, subprocess, sys, time
 flag, role, first, log, repo, mode = sys.argv[1:]
 assert flag == "--dangerously-skip-permissions"
 if role == "draft":
@@ -405,13 +446,14 @@ if role == "draft":
 assert not os.path.samefile(os.getcwd(), repo)
 assert "GIT_INDEX_FILE" not in os.environ
 local = subprocess.check_output(["git", "branch", "--show-current"], text=True).strip()
+published_head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 branch = subprocess.check_output(["git", "config", f"branch.{local}.merge"], text=True).strip().removeprefix("refs/heads/")
 number = int(branch.removeprefix("pr-"))
 path = first if number == 333 else first + "-next"
 def log_line(message):
     with open(log, "a") as out:
         out.write(f"{role}:{message}\n")
-log_line(f"start:{branch}")
+started = False
 count = 0
 while True:
     prompt = input("❯\u00a0Try \"fix typecheck errors\" " if role == "draft" else "> ")
@@ -421,9 +463,23 @@ while True:
         prompt = task.read_text()
         receipt = pathlib.Path(json.loads(prompt.split("create the empty directory ", 1)[1].split(" to confirm receipt", 1)[0]))
         if mode == "late-receipt" and role == "draft" and count == 0:
+            # Model an agent that reaches the queued task after the runner stopped.
             while not pathlib.Path(first + ".release-receipt").exists():
                 time.sleep(0.02)
+            time.sleep(0.5)
         receipt.mkdir()
+        if prompt.startswith("Independently review Draft PR "):
+            head, base = re.findall(r"[a-f0-9]{40}", prompt)[:2]
+            verdict = pathlib.Path(json.loads(prompt.split("Atomically write ", 1)[1].split(" as ", 1)[0]))
+            temp = verdict.with_suffix(".tmp")
+            temp.write_text(json.dumps({"pr": number, "head_sha": head, "base_sha": base,
+                                        "approved": True, "reason": "verified by fake reviewer", "checks": []}))
+            temp.replace(verdict)
+            continue
+    if not started:
+        log_line(f"start:{branch}")
+        started = True
+    if mode != "native":
         if mode == "manual-merge":
             assert role == "ready"
             assert prompt.startswith(f"Review Ready PR #{number}")
@@ -434,7 +490,7 @@ while True:
             tmp = report.with_suffix(".tmp")
             tmp.write_text(json.dumps({
                 "pr": number,
-                "head_sha": os.environ["TMUXAI_TEST_PR_HEAD"],
+                "head_sha": published_head,
                 "base_sha": "b" * 40,
             }))
             os.replace(tmp, report)
@@ -442,12 +498,13 @@ while True:
         if mode == "recommend-close":
             assert prompt.startswith(f"Handle Draft PR #{number}" if role == "draft" else f"Review Ready PR #{number}")
             assert "You can recommend closing this PR" in prompt
-            report = pathlib.Path(json.loads(prompt.split("Atomically write ", 1)[1].split(" as ", 1)[0]))
+            instructions = prompt.split("You can recommend closing this PR", 1)[1]
+            report = pathlib.Path(json.loads(instructions.split("Atomically write ", 1)[1].split(" as ", 1)[0]))
             assert report.name == "recommend-close.json"
             tmp = report.with_suffix(".tmp")
             tmp.write_text(json.dumps({
                 "pr": number,
-                "head_sha": os.environ["TMUXAI_TEST_PR_HEAD"],
+                "head_sha": published_head,
                 "base_sha": "b" * 40,
                 "reason": "superseded",
                 "replacement_pr_url": "https://github.com/owner/repo/pull/332",
@@ -459,12 +516,12 @@ while True:
     if role == "draft":
         if mode != "native":
             assert prompt.startswith(f"Handle Draft PR #{number} at {url} ")
-            assert "gh pr ready" in prompt
+            assert "Only the runner may mark it Ready" in prompt
         else:
             assert prompt.startswith(f"/repair {number} ")
         if mode == "repair":
             assert count == 1
-            assert "for repair at HEAD " + os.environ["TMUXAI_TEST_PR_HEAD"] + " with this finding: invalid probabilities stop the collector." in prompt
+            assert "for repair at HEAD " + published_head + " with this finding: invalid probabilities stop the collector." in prompt
         if count == 2:
             assert '"CI / ci-success" (FAILURE)' in prompt
         if count == 3:
@@ -483,6 +540,12 @@ while True:
             }))
             os.replace(tmp_handoff, handoff)
             continue
+        if mode != "native":
+            report = task.with_name("ready.json")
+            temp = report.with_suffix(".tmp")
+            temp.write_text(json.dumps({"pr": number, "head_sha": published_head, "base_sha": "b" * 40}))
+            temp.replace(report)
+            continue
     else:
         if mode != "native":
             assert prompt.startswith(f"Review Ready PR #{number} at {url} ")
@@ -492,7 +555,7 @@ while True:
                 tmp = blocker.with_suffix(".tmp")
                 tmp.write_text(json.dumps({
                     "pr": number,
-                    "head_sha": os.environ["TMUXAI_TEST_PR_HEAD"],
+                    "head_sha": published_head,
                     "reason": "PR has a merge conflict",
                 }))
                 os.replace(tmp, blocker)
@@ -503,13 +566,13 @@ while True:
                 tmp = report.with_suffix(".tmp")
                 tmp.write_text(json.dumps({
                     "pr": number,
-                    "head_sha": os.environ["TMUXAI_TEST_PR_HEAD"],
+                    "head_sha": published_head,
                     "reason": "invalid probabilities stop the collector",
                 }))
                 os.replace(tmp, report)
                 # Publish the Draft conversion that GitHub reports later.
                 with open(path + ".repair.tmp", "w") as out:
-                    json.dump({"number": number, "state": "OPEN", "isDraft": True, "labels": []}, out)
+                    json.dump({"number": number, "state": "OPEN", "isDraft": True, "enteredDraft": True, "labels": []}, out)
                 os.replace(path + ".repair.tmp", path + ".repair")
                 log_line(f"repair {number}")
                 continue
@@ -520,7 +583,7 @@ while True:
     merged = role == "ready" and not queued and (count == 2 or mode == "late-receipt")
     with open(path + ".tmp", "w") as out:
         json.dump({"number": number, "state": "MERGED" if merged else "OPEN",
-                   "isDraft": role == "ready" and not (queued or merged),
+                   "isDraft": role == "ready" and not (queued or merged), "enteredDraft": number == 333,
                    "labels": [{"name": "merge-queue"}] if queued else []}, out)
     os.replace(path + ".tmp", path)
     if queued:
@@ -551,7 +614,7 @@ while True:
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
 	args := append([]string{"333", "334", "--repo", "owner/repo", "--draft-agent", draftAgent,
-		"--ready-agent", readyAgent, "--wait-draft-ci", "--isolated-checkout", "--stable-polls", "1", "--poll-interval", "40ms", "--submit-delay", "30ms"},
+		"--ready-agent", readyAgent, "--isolated-checkout", "--wait-draft-ci", "--stable-polls", "1", "--poll-interval", "40ms", "--submit-delay", "30ms"},
 		promptArgs...)
 	var out bytes.Buffer
 	run := func(args []string) error {
@@ -563,27 +626,27 @@ while True:
 	}
 	if mode == "late-receipt" {
 		args = append(args[:1], args[2:]...)
-		if err := run(append(args, "--task-receipt-timeout", "200ms")); err == nil ||
-			!strings.Contains(err.Error(), "receipt still pending") || !strings.Contains(out.String(), "with --observe") {
-			t.Fatalf("initial receipt timeout did not preserve the Draft task: %v\n%s", err, &out)
+		err := run(append(args, "--task-receipt-timeout", "300ms"))
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "receipt still pending") ||
+			!strings.Contains(out.String(), "rerun with --observe") {
+			t.Fatalf("receipt timeout did not keep the Draft task for --observe: %v\n%s", err, &out)
 		}
-		if err := run(args); err == nil || !strings.Contains(err.Error(), "already has a saved Draft task") {
-			t.Fatalf("a normal restart should not re-send the Draft task: %v\n%s", err, &out)
-		}
-		if err := os.WriteFile(state+".release-receipt", nil, 0o600); err != nil {
+		if err := os.WriteFile(state+".arm-release", nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := run(append(args, "--observe")); err != nil {
-			t.Fatalf("observe did not resume the original Draft task: %v\n%s", err, &out)
+			t.Fatalf("--observe did not resume the original Draft task: %v\n%s", err, &out)
 		}
+		data, err := os.ReadFile(logPath)
 		want := []string{"draft:start:pr-333", "draft:/repair 333 turn 1", "draft:/repair 333 turn 2",
 			"draft:/repair 333 turn 3", "draft:/repair 333 turn 4", "ready:start:pr-333", "ready:$review 333"}
-		log, err := os.ReadFile(logPath)
-		if got := strings.Split(strings.TrimSpace(string(log)), "\n"); err != nil || !reflect.DeepEqual(got, want) {
-			t.Fatalf("agent lifecycle = %v, want %v, err %v\n%s", got, want, err, &out)
+		if got := strings.Split(strings.TrimSpace(string(data)), "\n"); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("late receipt lifecycle = %v, want %v, err %v\n%s", got, want, err, &out)
 		}
-		if !strings.Contains(out.String(), "resuming the saved Draft task") || !strings.Contains(out.String(), "merged; stopped") {
-			t.Fatalf("missing recovery or merge status:\n%s", &out)
+		for _, want := range []string{"has no receipt yet", "resumed Draft handoff from pane", "merged; stopped"} {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("late receipt output is missing %q:\n%s", want, &out)
+			}
 		}
 		return
 	}
@@ -599,6 +662,15 @@ while True:
 		return
 	}
 	if err != nil {
+		for _, number := range []int{333, 334} {
+			name := fmt.Sprintf("tmux-ai-pr-%d-%d", number, os.Getpid())
+			panes, _ := ex.Exec("list-panes", "-s", "-t", "="+name, "-F", "#{pane_id}")
+			for _, pane := range strings.Fields(panes) {
+				if screen, captureErr := ex.CaptureScreenClean(pane); captureErr == nil {
+					t.Logf("last output in %s pane %s:\n%s", name, pane, screen)
+				}
+			}
+		}
 		t.Fatalf("managed PR loop failed: %v\n%s", err, out.String())
 	}
 	data, err := os.ReadFile(logPath)

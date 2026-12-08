@@ -34,11 +34,7 @@ type paneState struct {
 const paneStateFormat = "#{pane_in_mode}|#{pane_dead}|#{pane_mode}|#{pane_current_command}"
 
 func readPaneState(ex tmux.Executor, paneID string) paneState {
-	return readPaneStateContext(context.Background(), ex, paneID)
-}
-
-func readPaneStateContext(ctx context.Context, ex tmux.Executor, paneID string) paneState {
-	out, err := ex.ExecContext(ctx, "display-message", "-p", "-t", paneID, paneStateFormat)
+	out, err := ex.Exec("display-message", "-p", "-t", paneID, paneStateFormat)
 	if err != nil {
 		return paneState{}
 	}

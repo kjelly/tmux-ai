@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,7 @@ func TestPRLoopStopsWhenGenericPromptReceiptIsMissing(t *testing.T) {
 	options.StablePolls = 1
 	options.SubmitDelay = 0
 	options.PollInterval = time.Millisecond
+	options.AgentStartTimeout = time.Hour
 	options.TaskReceiptTimeout = 10 * time.Millisecond
 	options.ReadyCommand = genericReadyPRPrompt
 	task := &genericPRTask{dir: t.TempDir()}
@@ -37,7 +39,8 @@ func TestPRLoopStopsWhenGenericPromptReceiptIsMissing(t *testing.T) {
 			return task.send(ctx, ex, "%1", prompt, options, &out, nil)
 		},
 		nil, nil, nil, nil, waitPRPoll, time.Now, &out)
-	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "pane %1; receipt still pending") {
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "pane %1 did not confirm receipt") ||
+		!strings.Contains(err.Error(), "receipt still pending") {
 		t.Fatalf("unconfirmed dispatch = %v", err)
 	}
 	if queries != 1 || submits != 1 || strings.Contains(out.String(), "Waiting for PR state to change") {
@@ -57,21 +60,26 @@ func TestPRTaskReceiptWarnsAndAcceptsLateReceipt(t *testing.T) {
 	options := testPRLoopOptions()
 	options.PollInterval = time.Millisecond
 	ex := tmux.NewFakeExecutor()
-	var checks int
+	checks := 0
 	ex.ExecHook = func(args []string) (string, bool, error) {
 		if args[0] != "display-message" {
 			return "", false, nil
 		}
-		checks++
-		if checks == 2 {
+		// Copy mode and a transient tmux failure do not end the wait.
+		switch checks++; checks {
+		case 1:
+			return "1|0|copy-mode|claude", true, nil
+		case 2:
+			return "", true, errors.New("transient tmux error")
+		case 3:
 			if err := os.Mkdir(filepath.Join(dir, "received"), 0o700); err != nil {
 				t.Fatal(err)
 			}
 		}
-		return "0|0||agy", true, nil
+		return "0|0||claude", true, nil
 	}
 	var out bytes.Buffer
-	if err := waitForTaskReceipt(context.Background(), ex, "%1", dir, "generic PR", options, time.Now().Add(-2*time.Minute), time.Minute, &out); err != nil {
+	if err := waitForTaskReceipt(context.Background(), ex, "%1", dir, "generic PR", options, time.Now().Add(-2*time.Minute), &out); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Count(out.String(), "receipt still pending") != 1 || len(ex.SendLinesCalls) != 0 {
@@ -80,32 +88,93 @@ func TestPRTaskReceiptWarnsAndAcceptsLateReceipt(t *testing.T) {
 }
 
 func TestPRTaskReceiptReportsAgentExit(t *testing.T) {
-	ex := tmux.NewFakeExecutor()
-	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|1||"
-	err := waitForTaskReceipt(context.Background(), ex, "%1", t.TempDir(), "generic PR", testPRLoopOptions(), time.Now(), time.Minute, &bytes.Buffer{})
-	if !errors.Is(err, errTaskDelivery) || !errors.Is(err, errTaskAgentExited) || !strings.Contains(err.Error(), "pane %1 agent exited") {
-		t.Fatalf("unexpected exit message: %v", err)
+	for _, state := range []string{"0|1||claude", "0|0||zsh"} {
+		ex := tmux.NewFakeExecutor()
+		ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = state
+		err := waitForTaskReceipt(context.Background(), ex, "%1", t.TempDir(), "generic PR", testPRLoopOptions(), time.Now(), &bytes.Buffer{})
+		if !errors.Is(err, errTaskAgentExited) || !strings.Contains(err.Error(), "pane %1") {
+			t.Fatalf("%s: unexpected exit message: %v", state, err)
+		}
+		task := &genericPRTask{phase: prDraft, resumeReceipt: "saved"}
+		if task.canResumeDraftAfter(context.Background(), fmt.Errorf("%w: %w", errPRPromptDelivery, err)) {
+			t.Fatal("a Draft task whose agent exited must not be offered for --observe")
+		}
 	}
 }
 
-func TestPRTaskReceiptCanceledPaneQueryKeepsLastState(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	dir := t.TempDir()
+func TestPRTaskReceiptTimeoutReportsUnavailablePane(t *testing.T) {
 	options := testPRLoopOptions()
 	options.PollInterval = time.Millisecond
+	options.TaskReceiptTimeout = 10 * time.Millisecond
 	ex := tmux.NewFakeExecutor()
-	var checks int
-	ex.ExecHook = func([]string) (string, bool, error) {
-		checks++
-		if checks == 2 {
-			cancel()
-			return "", true, context.Canceled
-		}
-		return "0|0||agy", true, nil
+	ex.ExecHook = func([]string) (string, bool, error) { return "", true, errors.New("no server") }
+	err := waitForTaskReceipt(context.Background(), ex, "%1", t.TempDir(), "generic PR", options, time.Now(), &bytes.Buffer{})
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "pane unavailable and receipt unconfirmed") {
+		t.Fatalf("unexpected timeout message: %v", err)
 	}
-	err := waitForTaskReceipt(ctx, ex, "%1", dir, "generic PR", options, time.Now(), time.Minute, &bytes.Buffer{})
-	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "pane %1; receipt still pending") {
-		t.Fatalf("unexpected cancellation message: %v", err)
+}
+
+func TestPRLoopChecksDraftAgentThatReturnsToItsPrompt(t *testing.T) {
+	dir := t.TempDir()
+	const gh = `#!/bin/sh
+printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMergeQueue":false,"headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}' "$TMUXAI_TEST_DRAFT_IDLE_STATE"
+`
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(gh), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	const border = "──────────────────────"
+	const footer = "\n~/repo (draft)\n0.0%/272k (auto)"
+	const idle = border + "\n\n" + border + footer
+	const working = "── ⠋ Working ────────\n\n" + border + footer
+
+	for _, tc := range []struct {
+		name, liveDraft string
+		screens         []string
+		wantError       bool
+	}{
+		{"abandoned Draft", "true", []string{working, idle, idle}, true},
+		{"working resets the idle timer", "true", []string{idle, working, idle}, false},
+		{"agy composer stays visible while working", "true", []string{agyRunningFixture, agyWaitingForSubagentFixture, agyWaitingForTimerFixture}, false},
+		{"Ready appears before the stop", "false", []string{idle, idle}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TMUXAI_TEST_DRAFT_IDLE_STATE", tc.liveDraft)
+			options := testPRLoopOptions()
+			options.GenericPrompts = true
+			options.StablePolls = 1
+			options.PollInterval = 10 * time.Second
+			now := time.Unix(0, 0)
+			task := &genericPRTask{number: options.Number, phase: prDraft, pane: "%7", url: "https://github.com/owner/repo/pull/333"}
+			ex := tmux.NewFakeExecutor()
+			ex.ExecResult["display-message -p -t %7 "+paneStateFormat] = "0|0||pi"
+			polls, sends := 0, 0
+			var out bytes.Buffer
+			err := runPRLoop(context.Background(), options,
+				func(context.Context, string, int) (prPhase, error) {
+					if polls == len(tc.screens) {
+						return prMerged, nil
+					}
+					return prDraft, nil
+				},
+				func(context.Context, prPhase, string) error { sends++; return nil }, nil,
+				func(ctx context.Context, phase prPhase) (string, error) {
+					ex.Captures["%7"] = tc.screens[polls]
+					polls++
+					return "", task.checkDraftProgress(ctx, ex, phase, now)
+				}, nil, nil,
+				func(_ context.Context, delay time.Duration) error { now = now.Add(delay); return nil },
+				func() time.Time { return now }, &out)
+			if tc.wantError {
+				if err == nil || !strings.Contains(err.Error(), "pane %7 returned to its input prompt without a handoff or blocker report") {
+					t.Fatalf("expected a Draft completion error, got %v", err)
+				}
+			} else if err != nil || !strings.Contains(out.String(), "merged; stopped") {
+				t.Fatalf("expected continued polling, got %v, output = %q", err, out.String())
+			}
+			if sends != 1 || polls != len(tc.screens) {
+				t.Fatalf("sends = %d, pane polls = %d", sends, polls)
+			}
+		})
 	}
 }

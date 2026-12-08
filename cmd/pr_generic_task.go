@@ -17,15 +17,21 @@ import (
 type prPaneSender func(context.Context, string, string) error
 
 type genericPRTask struct {
-	dir, url, pane string
-	number         int
-	phase          prPhase
-	staleBlocker   *genericReadyBlocker
-	blockerWarning string
-	staleClose     *genericCloseRecommendation
-	closeWarning   string
+	dir, url, pane   string
+	number           int
+	phase            prPhase
+	staleBlocker     *genericPRBlocker
+	blockerWarning   string
+	staleClose       *genericCloseRecommendation
+	closeWarning     string
+	draftIdle        prPaneIdle
+	recordFinding    func(genericPRBlocker) error
+	readyAccepted    bool
+	readyDraftEvent  string
+	resumeReceipt    string
+	resumeDraftEvent string
 	// Repair handoff state; see pr_generic_repair.go.
-	repair, pendingRepair, staleRepair *genericReadyBlocker
+	repair, pendingRepair, staleRepair *genericPRBlocker
 	repairSince                        time.Time
 	repairTimeout                      time.Duration
 	repairInTime                       bool
@@ -79,6 +85,7 @@ func newAgentTaskDir(prefix string) (string, error) {
 
 func (t *genericPRTask) cleanup(out io.Writer) {
 	if t != nil {
+		t.forgetDraftTask(out)
 		if err := os.RemoveAll(t.dir); err != nil {
 			fmt.Fprintf(out, "Could not remove generic PR task directory %q: %v\n", t.dir, err)
 		}
@@ -88,10 +95,43 @@ func (t *genericPRTask) cleanup(out io.Writer) {
 func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt string, options prLoopOptions, out io.Writer, beforeEnter func() error) error {
 	t.pane = pane
 	prompt += t.closeRecommendationInstructions() + t.blockerInstructions() + t.repairInstructions()
+	if t.phase == prDraft {
+		prompt += t.readyCandidateInstructions()
+	}
 	if t.phase == prReady && options.ReadyToMergeLabel != "" {
 		prompt += t.readyToMergeInstructions()
 	}
 	return sendAgentTask(ctx, ex, pane, t.dir, "generic PR", prompt, options, out, beforeEnter)
+}
+
+func (t *genericPRTask) draftApprovalSuperseded(draftEvent string) bool {
+	return t != nil && t.phase == prDraft && t.readyAccepted && t.readyDraftEvent != draftEvent
+}
+
+// Call after checking reports and CI handoffs, and only after task delivery.
+// Allow time for the terminal to settle and for a final GitHub update to appear.
+func (t *genericPRTask) checkDraftProgress(ctx context.Context, ex tmux.Executor, phase prPhase, now time.Time) error {
+	if t == nil || phase != prDraft || t.phase != prDraft || t.pane == "" {
+		return nil
+	}
+	if _, err := nativePRPaneState(ex, t.pane); err != nil {
+		t.draftIdle = prPaneIdle{}
+		return nil
+	}
+	screen, err := ex.CaptureScreenClean(t.pane)
+	if err != nil {
+		t.draftIdle = prPaneIdle{}
+		return nil
+	}
+	if !t.draftIdle.settled(screen, now) {
+		return nil
+	}
+	current, _, err := queryGenericPRRevision(ctx, t.url, t.number)
+	if err != nil || current != prDraft {
+		t.draftIdle = prPaneIdle{}
+		return nil
+	}
+	return fmt.Errorf("PR #%d Draft agent in pane %s returned to its input prompt without a handoff or blocker report; PR is still Draft", t.number, t.pane)
 }
 
 const (
@@ -99,10 +139,7 @@ const (
 	taskReceiptWarning        = time.Minute
 )
 
-var (
-	errTaskDelivery    = errors.New("task delivery")
-	errTaskAgentExited = errors.New("task agent exited")
-)
+var errTaskAgentExited = errors.New("agent exited before confirming task receipt")
 
 func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, prompt string, options prLoopOptions, out io.Writer, beforeEnter func() error) error {
 	path := filepath.Join(dir, "prompt.txt")
@@ -111,66 +148,70 @@ func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, promp
 		strconv.Quote(receipt) + " to confirm receipt. Then carry out the task.\n"
 	started := time.Now()
 	if err := os.WriteFile(path, []byte(prompt+instructions), 0o600); err != nil {
-		return fmt.Errorf("%w: submission failed before Enter for pane %s after %s: prepare %s task: %w: %w", errTaskDelivery, pane, receiptElapsed(started), kind, errPRNotSubmitted, err)
+		return fmt.Errorf("write %s task: %w", kind, err)
 	}
+	// Keep the pasted text short so the agent can read the full task from disk.
 	promptKind := strings.TrimPrefix(kind, "generic ")
-	if err := submitNativePRCommand(ctx, ex, pane, "Read the entire tmux-ai "+promptKind+" task at "+strconv.Quote(path)+" and follow its instructions.", options.SubmitDelay, beforeEnter); err != nil {
-		status := "submission could not be confirmed; inspect the original pane before retrying"
-		if errors.Is(err, errPRNotSubmitted) {
-			status = "submission failed before Enter; inspect the original pane before retrying"
+	if err := submitNativePRCommand(ctx, ex, pane, "Read the entire tmux-ai "+promptKind+" task at "+strconv.Quote(path)+" and follow its instructions.", options.SubmitDelay, nil, beforeEnter); err != nil {
+		status := "submission failed"
+		if errors.Is(err, errPRSubmitRejected) {
+			status = "submission was rejected by tmux"
 		}
-		state := readPaneState(ex, pane)
-		if state.Dead || state.Known && isShellCommand(state.Command) {
-			status = "agent exited during submission; inspect the original pane before retrying"
+		if state := readPaneState(ex, pane); state.Dead || state.Known && isShellCommand(state.Command) {
+			status = "agent exited during submission"
 		}
-		return fmt.Errorf("%w: %s in pane %s after %s: %w", errTaskDelivery, status, pane, receiptElapsed(started), err)
+		return fmt.Errorf("%s task %s in pane %s after %s; inspect the pane before retrying: %w", kind, status, pane, receiptElapsed(started), err)
 	}
-	return waitForTaskReceipt(ctx, ex, pane, dir, kind, options, time.Now(), taskReceiptWarning, out)
+	return waitForTaskReceipt(ctx, ex, pane, dir, kind, options, time.Now(), out)
 }
 
-func waitForTaskReceipt(ctx context.Context, ex tmux.Executor, pane, dir, kind string, options prLoopOptions, submitted time.Time, warnAfter time.Duration, out io.Writer) error {
+// waitForTaskReceipt waits for a submitted task's receipt independently of
+// agent startup. The agent may need more than a minute to reach a queued task,
+// so the wait warns once and continues until the receipt appears, the agent
+// exits, or --task-receipt-timeout expires.
+func waitForTaskReceipt(ctx context.Context, ex tmux.Executor, pane, dir, kind string, options prLoopOptions, submitted time.Time, out io.Writer) error {
 	timeout := options.TaskReceiptTimeout
-	if timeout == 0 {
+	if timeout <= 0 {
 		timeout = defaultTaskReceiptTimeout
 	}
-	fmt.Fprintf(out, "Pane %s: %s task submitted; waiting for its receipt (up to %s).\n", pane, kind, timeout)
+	receipt := filepath.Join(dir, "received")
+	fmt.Fprintf(out, "Waiting up to %s for pane %s to confirm receipt of the %s task.\n", timeout, pane, kind)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	warned := false
-	var state paneState
-	for ctx.Err() == nil {
-		next := readPaneStateContext(ctx, ex, pane)
+	warned, known := false, true
+	for {
+		info, err := os.Lstat(receipt)
+		switch {
+		case err == nil && info.IsDir():
+			return nil
+		case err == nil:
+			return fmt.Errorf("invalid %s task receipt from pane %s", kind, pane)
+		case !os.IsNotExist(err):
+			return fmt.Errorf("read %s task receipt from pane %s: %w", kind, pane, err)
+		}
 		if ctx.Err() != nil {
 			break
 		}
-		state = next
+		// Copy mode or a transient tmux query failure does not end the wait;
+		// only a dead pane or a shell that replaced the agent does.
+		state := readPaneState(ex, pane)
+		known = state.Known
 		if state.Dead || state.Known && (state.Command == "" || isShellCommand(state.Command)) {
-			return fmt.Errorf("%w: pane %s agent exited while waiting for the %s receipt after %s; inspect the original pane: %w", errTaskDelivery, pane, kind, receiptElapsed(submitted), errTaskAgentExited)
+			return fmt.Errorf("pane %s: %s task not received after %s: %w", pane, kind, receiptElapsed(submitted), errTaskAgentExited)
 		}
-		info, err := os.Lstat(filepath.Join(dir, "received"))
-		switch {
-		case err == nil && info.IsDir() && state.Known:
-			return nil
-		case err == nil && !info.IsDir():
-			return fmt.Errorf("%w: invalid %s task receipt from pane %s after %s", errTaskDelivery, kind, pane, receiptElapsed(submitted))
-		case err != nil && !os.IsNotExist(err):
-			return fmt.Errorf("%w: read %s task receipt from pane %s after %s: %w", errTaskDelivery, kind, pane, receiptElapsed(submitted), err)
-		}
-		if !warned && time.Since(submitted) >= warnAfter {
+		if !warned && time.Since(submitted) >= taskReceiptWarning {
 			fmt.Fprintf(out, "Pane %s: %s task submitted %s ago; receipt still pending. Monitoring the original pane.\n", pane, kind, receiptElapsed(submitted))
 			warned = true
 		}
-		if err := waitPRPoll(ctx, min(options.PollInterval, 250*time.Millisecond)); err != nil {
-			break
-		}
+		_ = waitPRPoll(ctx, min(options.PollInterval, 250*time.Millisecond))
 	}
 	status := "receipt still pending"
-	if !state.Known {
+	if !known {
 		status = "pane unavailable and receipt unconfirmed"
 	}
-	return fmt.Errorf("%w: %s task submitted in pane %s; %s after %s: %w", errTaskDelivery, kind, pane, status, receiptElapsed(submitted), ctx.Err())
+	return fmt.Errorf("pane %s did not confirm receipt of the %s task: %s after %s: %w", pane, kind, status, receiptElapsed(submitted), ctx.Err())
 }
 
 func receiptElapsed(started time.Time) time.Duration {
-	return time.Since(started).Round(time.Millisecond)
+	return time.Since(started).Round(100 * time.Millisecond)
 }
