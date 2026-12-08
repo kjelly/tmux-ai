@@ -40,3 +40,12 @@ func TestPRStyledComposerEmpty(t *testing.T) {
 		})
 	}
 }
+
+// capture-pane -e writes underline styles with colon subparameters. The plain
+// form must still match CaptureScreenClean or the reminder never fires.
+func TestPlainPRCaptureStripsColonSubparameters(t *testing.T) {
+	styled := "\x1b[1m\x1b[39m›\x1b[0m \x1b[2mAsk Codex\n\x1b[0;4:3m\x1b[58;2;255;0;0mcurly\x1b[0m \x1b]8;;https://x.y\x1b\\link\x1b]8;;\x1b\\   \n"
+	if got, want := plainPRCapture(styled), "› Ask Codex\ncurly link"; got != want {
+		t.Fatalf("plainPRCapture() = %q, want %q", got, want)
+	}
+}
