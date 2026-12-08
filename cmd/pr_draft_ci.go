@@ -95,7 +95,10 @@ func readPRDraftCIHandoff(path string) (*prDraftCIHandoff, error) {
 func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int) (followup string, waiting bool, err error) {
 	ci := a.draftCI
 	pane := a.panes[prDraft]
-	state := readPaneState(a.executor, pane)
+	state := readPaneStateContext(ctx, a.executor, pane)
+	if err := ctx.Err(); err != nil {
+		return "", true, err
+	}
 	if !state.Known || state.Dead || state.InMode || state.Command == "" || isShellCommand(state.Command) {
 		return "", false, nil
 	}
@@ -104,7 +107,10 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int) (followup
 		if err != nil || handoff == nil {
 			return "", false, err
 		}
-		screen, err := a.executor.CaptureScreenClean(pane)
+		screen, err := a.executor.CaptureScreenCleanContext(ctx, pane)
+		if ctx.Err() != nil {
+			return "", true, ctx.Err()
+		}
 		if err != nil || !managedPRStartupReady(screen) {
 			return "", false, nil
 		}
@@ -131,7 +137,10 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int) (followup
 	}
 	ci.queryErrors = 0
 	if followup != "" {
-		screen, captureErr := a.executor.CaptureScreenClean(pane)
+		screen, captureErr := a.executor.CaptureScreenCleanContext(ctx, pane)
+		if ctx.Err() != nil {
+			return "", true, ctx.Err()
+		}
 		if captureErr != nil || !managedPRStartupReady(screen) {
 			return "", false, nil
 		}

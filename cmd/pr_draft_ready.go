@@ -969,10 +969,13 @@ func runDraftReadyReview(ctx context.Context, ex tmux.Executor, pane string, can
 			}
 			return result, nil
 		}
-		if _, err := nativePRPaneState(ex, pane); err != nil {
+		if _, err := nativePRPaneStateContext(ctx, ex, pane); err != nil {
 			return result, err
 		}
-		screen, err := ex.CaptureScreenClean(pane)
+		screen, err := ex.CaptureScreenCleanContext(ctx, pane)
+		if ctx.Err() != nil {
+			break
+		}
 		if err != nil {
 			idle = prPaneIdle{}
 		} else if idle.settled(screen, time.Now()) {

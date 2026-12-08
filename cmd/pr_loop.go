@@ -1297,7 +1297,11 @@ func tmuxSubmitRejected(err error) bool {
 }
 
 func nativePRPaneState(ex tmux.Executor, pane string) (paneState, error) {
-	state, err := prForegroundAgentPane(context.Background(), ex, pane)
+	return nativePRPaneStateContext(context.Background(), ex, pane)
+}
+
+func nativePRPaneStateContext(ctx context.Context, ex tmux.Executor, pane string) (paneState, error) {
+	state, err := prForegroundAgentPane(ctx, ex, pane)
 	if err == nil && state.InMode {
 		err = fmt.Errorf("pane %s must be outside copy-mode to receive a command; state=%+v", pane, state)
 	}
