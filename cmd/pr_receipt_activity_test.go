@@ -65,7 +65,21 @@ func (o *agyReceiptTestOutput) Write(p []byte) (int, error) {
 	return o.Buffer.Write(p)
 }
 
+func fakeAGYReceiptOwner(t *testing.T) {
+	t.Helper()
+	bin := t.TempDir()
+	const ps = `#!/bin/sh
+printf '%s\n' "$TMUXAI_TEST_AGY_OWNER"
+`
+	if err := os.WriteFile(filepath.Join(bin, "ps"), []byte(ps), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMUXAI_TEST_AGY_OWNER", "42 agy")
+}
+
 func TestAGYReceiptWaitExtendsOnceForActivePane(t *testing.T) {
+	fakeAGYReceiptOwner(t)
 	for _, tt := range []struct {
 		name, screen string
 		wantModel    bool
@@ -76,7 +90,7 @@ func TestAGYReceiptWaitExtendsOnceForActivePane(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
 			options := testPRLoopOptions()
-			options.TaskReceiptTimeout = 25 * time.Millisecond
+			options.TaskReceiptTimeout = 100 * time.Millisecond
 			options.PollInterval = 5 * time.Millisecond
 			ex := agyReceiptTestPane{tmux.NewFakeExecutor(), tt.screen}
 			ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||agy"
@@ -109,6 +123,7 @@ func TestAGYReceiptWaitExtendsOnceForActivePane(t *testing.T) {
 }
 
 func TestAGYReceiptWaitStopsWithoutEvidenceOfWork(t *testing.T) {
+	fakeAGYReceiptOwner(t)
 	for _, tt := range []struct {
 		name, screen, want string
 		wantModel          bool
@@ -119,7 +134,7 @@ func TestAGYReceiptWaitStopsWithoutEvidenceOfWork(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			options := testPRLoopOptions()
-			options.TaskReceiptTimeout = 25 * time.Millisecond
+			options.TaskReceiptTimeout = 100 * time.Millisecond
 			options.PollInterval = 5 * time.Millisecond
 			var calls atomic.Int32
 			options.receiptDiagnoser = func(context.Context, prPaneEvidence) (prPaneDiagnosis, error) {
@@ -147,9 +162,10 @@ func TestAGYReceiptWaitStopsWithoutEvidenceOfWork(t *testing.T) {
 }
 
 func TestAGYReceiptPollingContinuesWhileModelIsRunning(t *testing.T) {
+	fakeAGYReceiptOwner(t)
 	dir := t.TempDir()
 	options := testPRLoopOptions()
-	options.TaskReceiptTimeout = 25 * time.Millisecond
+	options.TaskReceiptTimeout = 100 * time.Millisecond
 	options.PollInterval = 5 * time.Millisecond
 	ex := agyReceiptTestPane{tmux.NewFakeExecutor(), agyReceiptAmbiguousFixture}
 	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||agy"
@@ -188,6 +204,7 @@ func (e agyGuardTestExecutor) ExecContext(_ context.Context, args ...string) (st
 }
 
 func TestAGYReceiptAssessmentRejectsChangedPaneBeforeModel(t *testing.T) {
+	fakeAGYReceiptOwner(t)
 	for _, tc := range []struct {
 		name, changed string
 	}{
@@ -234,5 +251,16 @@ func TestAGYReceiptAssessmentRejectsChangedPaneBeforeModel(t *testing.T) {
 				t.Fatalf("assessment = %q, captures = %d", got, captures)
 			}
 		})
+	}
+}
+
+func TestAGYReceiptGuardRefusesIndirectAgent(t *testing.T) {
+	fakeAGYReceiptOwner(t)
+	ex := agyReceiptTestPane{tmux.NewFakeExecutor(), agyReceiptAmbiguousFixture}
+	for _, owner := range []string{"43 agy", "42 bash"} {
+		t.Setenv("TMUXAI_TEST_AGY_OWNER", owner)
+		if guard := readAGYReceiptGuard(context.Background(), ex, "%1"); guard.pid != 0 {
+			t.Fatalf("indirect agent received a capture guard: %+v", guard)
+		}
 	}
 }

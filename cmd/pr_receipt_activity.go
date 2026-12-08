@@ -34,6 +34,11 @@ func readAGYReceiptGuard(ctx context.Context, ex tmux.Executor, pane string) prP
 	if err != nil || n <= 0 || !isAGYReceiptPane(state) {
 		return prPaneGuard{}
 	}
+	// The pane PID is stable only for AGY itself. A launcher shell can
+	// retain that PID while replacing one foreground child with another.
+	if verifyDirectPaneAgent(ctx, n, state.Command) != nil {
+		return prPaneGuard{}
+	}
 	return prPaneGuard{pid: n, command: state.Command}
 }
 
