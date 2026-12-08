@@ -172,6 +172,13 @@ type genericPRRevision struct {
 	queueHistoryKnown      bool
 	queueHistoryCursor     string
 	queueEvents            []prQueueEvent
+	queueSnapshotChanged   bool
+}
+
+// showsQueue reports queue evidence that must survive an incomplete read.
+func (r genericPRRevision) showsQueue() bool {
+	return r.phase != prDraft && (r.nativeQueued || r.queueLabeled || r.nativeQueueCompleting ||
+		r.uncertainNativeRemoval || r.phase == prMerged && r.queueEvent != "")
 }
 
 type prQueueEvent struct {
@@ -211,14 +218,22 @@ func readGenericPRRevision(ctx context.Context, prURL string, number int) (gener
 		}
 		page, err := readPage(append(args, "-f", "queueBefore="+cursor))
 		if err != nil {
+			if page.showsQueue() {
+				page.queueSnapshotChanged = true
+				return page, err
+			}
 			return revision, err
-		}
-		if !page.queueHistoryKnown {
-			return revision, &prQueryError{fmt.Errorf("GitHub did not return the requested queue history for PR #%d", number)}
 		}
 		if page.phase != revision.phase || page.head != revision.head || page.draftEvent != revision.draftEvent || page.draftHistoryKnown != revision.draftHistoryKnown ||
 			page.queueLabeled != revision.queueLabeled || page.nativeQueued != revision.nativeQueued || page.queueEntry != revision.queueEntry {
+			if page.showsQueue() {
+				revision = page
+			}
+			revision.queueSnapshotChanged = true
 			return revision, &prQueryError{fmt.Errorf("PR #%d changed while reading queue history", number)}
+		}
+		if !page.queueHistoryKnown {
+			return revision, &prQueryError{fmt.Errorf("GitHub did not return the requested queue history for PR #%d", number)}
 		}
 		if page.queueHistoryPartial && page.queueHistoryCursor == cursor {
 			return revision, &prQueryError{fmt.Errorf("GitHub repeated a queue history cursor for PR #%d", number)}

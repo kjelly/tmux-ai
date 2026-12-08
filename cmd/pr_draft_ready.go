@@ -151,7 +151,7 @@ func (g *draftReadyGate) readRevision(ctx context.Context) (genericPRRevision, e
 	if err == nil {
 		err = g.validateRevision(revision)
 	}
-	if err != nil && revision.phase != prDraft && (revision.nativeQueued || revision.queueLabeled || revision.nativeQueueCompleting || revision.uncertainNativeRemoval || revision.phase == prMerged && revision.queueEvent != "") {
+	if err != nil && revision.showsQueue() {
 		err = errors.Join(err, g.recordIncompleteQueueRevision(revision))
 	}
 	return revision, err
@@ -193,7 +193,7 @@ func (g *draftReadyGate) recordIncompleteQueueRevision(revision genericPRRevisio
 		DraftEvent: approval.DraftEvent, Unverified: true}
 	var prior queueConfirmation
 	if data != nil && json.Unmarshal(data, &prior) == nil && prior.draftReadyCandidate == attempt.draftReadyCandidate {
-		if !prior.Unverified && revision.nativeQueued && prior.Entry != "" && prior.Entry == revision.queueEntry &&
+		if !prior.Unverified && !revision.queueSnapshotChanged && revision.nativeQueued && prior.Entry != "" && prior.Entry == revision.queueEntry &&
 			revision.head == approval.Head && revision.draftHistoryKnown && revision.draftEvent == approval.DraftEvent {
 			return nil
 		}
