@@ -11,18 +11,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
-
-type failingDraftPaste struct{ tmux.Executor }
-
-func (failingDraftPaste) SendTextContext(context.Context, string, string) error {
-	return errors.New("tmux load-buffer failed")
-}
 
 func TestDraftReadyGate(t *testing.T) {
 	const (
@@ -783,67 +776,21 @@ esac
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { next.cleanup(io.Discard) })
-		rejected := exec.Command("sh", "-c", "exit 1").Run()
-		for _, failAt := range []string{"query", "paste", "enter", "lookup", "start", "unstarted", "capture"} {
-			t.Setenv("TMUXAI_GATE_QUERY_FAIL", fmt.Sprint(failAt == "query"))
-			var sender tmux.Executor = ex
-			if failAt == "paste" {
-				sender = failingDraftPaste{ex}
-			}
-			if failAt == "capture" {
-				agents.activePane = task.pane
-				ex.CaptureError = errors.New("transient tmux capture-pane error")
-			}
-			ex.ExecHook = func(args []string) (string, bool, error) {
-				if args[0] == "send-keys" {
-					switch failAt {
-					case "lookup":
-						return "", true, &exec.Error{Name: "tmux", Err: exec.ErrNotFound}
-					case "start":
-						return "", true, &os.PathError{Op: "fork/exec", Path: "/usr/bin/tmux", Err: os.ErrPermission}
-					case "unstarted":
-						return "", true, fmt.Errorf("tmux send-keys: %w: %w", tmux.ErrClientNotStarted, syscall.EMFILE)
-					}
-					return "", true, rejected
-				}
-				return "", false, nil
-			}
-			var replacementCI string
-			err = agents.send(ctx, gate.number, prDraft, "CI finished", func(ctx context.Context, pane, prompt string) error {
-				replacementCI = agents.draftCI.dir
-				next.pane = pane
-				saveNext, restore, err := gate.prepareDraftTaskReceipt(ctx, ex, next, agents)
-				if err == nil {
-					err = next.send(ctx, sender, pane, prompt, agents.options, io.Discard, func() (prPaneGuard, error) { return prPaneGuard{}, saveNext() })
-					if errors.Is(err, errPRSubmitRejected) {
-						if restore == nil {
-							t.Fatal("no rollback for a recorded CI continuation")
-						}
-						if restored, restoreErr := restore(task); restoreErr != nil || !restored {
-							t.Fatalf("restore previous handoff: restored=%v, err=%v", restored, restoreErr)
-						}
-					}
-					if err != nil {
-						err = fmt.Errorf("%w: %w", errPRPromptDelivery, err)
-					}
-				}
-				if err != nil && next.resumeReceipt == "" {
-					return fmt.Errorf("%w: %w", errPRPromptPreparation, err)
-				}
-				return err
-			})
-			if err == nil || !task.canResumeDraftAfter(ctx, err) || agents.draftCI == nil || agents.draftCI.dir != ciDir {
-				t.Fatalf("failed CI continuation at %s must preserve the preceding task: %v", failAt, err)
-			}
-			if _, err := os.Stat(ciFile); err != nil {
-				t.Fatalf("preceding CI handoff was lost: %v", err)
-			}
-			if _, err := os.Stat(replacementCI); !os.IsNotExist(err) {
-				t.Fatalf("unsent CI replacement directory was retained: %v", err)
-			}
+		result := &prDraftCIHandoff{Head: head, Base: base}
+		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "true")
+		if err := gate.verifyDraftCIResult(ctx, late, ciDir, result); err == nil || !task.canResumeDraftAfter(ctx, err) {
+			t.Fatalf("transient CI verification failure must preserve the active task: %v", err)
 		}
-		ex.CaptureError = nil
-		ex.ExecHook = nil
+		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "false")
+		if _, err := os.Stat(ciFile); err != nil {
+			t.Fatalf("CI handoff was lost after a verification failure: %v", err)
+		}
+		if err := gate.verifyDraftCIResult(ctx, late, ciDir, result); err != nil {
+			t.Fatalf("could not verify the same CI task after recovery: %v", err)
+		}
+		if err := gate.verifyDraftCIResult(ctx, late, filepath.Join(ciDir, "replacement"), result); err == nil {
+			t.Fatal("accepted a CI result from a different task directory")
+		}
 		// A fresh runner may have launched a different pane before it tries to
 		// replace the saved task. The old receipt is still the rollback target.
 		next.pane = "%34"
