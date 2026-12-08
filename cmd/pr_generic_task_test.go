@@ -349,19 +349,6 @@ func TestPRTaskReceiptTimeoutKeepsPaneStatusFromInterruptedProbe(t *testing.T) {
 	}
 }
 
-type draftReminderTestExecutor struct {
-	*tmux.FakeExecutor
-	afterPaste func(string)
-}
-
-func (e draftReminderTestExecutor) SendTextContext(ctx context.Context, pane, text string) error {
-	if err := e.FakeExecutor.SendTextContext(ctx, pane, text); err != nil {
-		return err
-	}
-	e.afterPaste(text)
-	return nil
-}
-
 func TestPRLoopChecksDraftAgentThatReturnsToItsPrompt(t *testing.T) {
 	dir := t.TempDir()
 	const gh = `#!/bin/sh
@@ -438,7 +425,7 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 			if err := os.WriteFile(task.resumeReceipt, receipt, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			ex := draftReminderTestExecutor{FakeExecutor: tmux.NewFakeExecutor()}
+			ex := tmux.NewFakeExecutor()
 			const identityQuery = "display-message -p -t %7 #{socket_path}\n#{session_id}\n#{pane_pid}"
 			ex.ExecResult[identityQuery] = identity
 			ex.ExecResult["display-message -p -t %7 "+paneStateFormat] = "0|0||pi"
@@ -448,7 +435,7 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 				ex.ExecResult[inputQuery] = "1|0|0"
 			}
 			pastes := 0
-			ex.afterPaste = func(text string) {
+			afterPaste := func(text string) {
 				pastes++
 				if tc.changeAfterPaste == "text" {
 					text = "unsent user draft " + text
@@ -461,29 +448,55 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 					ex.ExecResult[identityQuery] = "/tmp/test-tmux\n$1\n12346"
 				}
 			}
-			guarded, enters := 0, 0
-			styled := ""
+			guarded, enters, watchdogs := 0, 0, 0
+			styled, pending := "", ""
+			locked := false
 			ex.ExecHook = func(args []string) (string, bool, error) {
 				if strings.Join(args, " ") == "capture-pane -p -e -J -t %7" {
 					return styled, true, nil
 				}
-				if args[0] == "send-keys" {
-					t.Error("reminder sent Enter without the tmux pane guard")
+				switch args[0] {
+				case "set-buffer":
+					pending = args[3]
+				case "run-shell":
+					watchdogs++
+					restore := args[len(args)-1]
+					if !strings.Contains(restore, "##{==:##{"+draftReminderLeaseOption+"}") ||
+						!strings.Contains(restore, "select-pane -e") {
+						t.Errorf("watchdog cannot restore pane input: %v", args)
+					}
+				case "send-keys":
+					t.Error("reminder sent Enter outside of a guarded tmux command")
+				case "if-shell":
+					switch action := args[5]; {
+					case strings.Contains(action, "paste-buffer"):
+						if !locked || !strings.Contains(action, "select-pane -d -t %7") {
+							t.Errorf("paste did not preserve input isolation: %v", args)
+						}
+						afterPaste(pending)
+					case strings.Contains(action, "send-keys"):
+						guarded++
+						if !locked || !strings.Contains(args[4], "#{pane_pid},12345") ||
+							!strings.Contains(args[4], "#{pane_current_command},pi") ||
+							!strings.Contains(args[4], "#{session_attached},0") ||
+							!strings.Contains(args[4], "#{window_linked},0") ||
+							!strings.Contains(args[4], "#{pane_input_off},1") ||
+							!strings.Contains(args[4], draftReminderLeaseOption) {
+							t.Errorf("unexpected guarded submission: %v", args)
+						}
+						if tc.changeAfterPaste == "submit" {
+							return "tmux-ai: Draft reminder guard rejected", true, nil
+						}
+						locked = false
+						enters++
+					case strings.Contains(action, "select-pane -d"):
+						locked = true
+					case strings.Contains(action, "select-pane -e"):
+						locked = false
+					}
+					return "", true, nil
 				}
-				if args[0] != "if-shell" {
-					return "", false, nil
-				}
-				guarded++
-				if !strings.Contains(args[4], "#{pane_pid},12345") || !strings.Contains(args[4], "#{pane_current_command},pi") ||
-					!strings.Contains(args[4], "#{session_attached},0") ||
-					!strings.Contains(args[4], "#{window_linked},0") || args[5] != "send-keys -t %7 Enter" {
-					t.Errorf("unexpected guarded submission: %v", args)
-				}
-				if tc.changeAfterPaste == "submit" {
-					return "tmux-ai: pane changed before submit", true, nil
-				}
-				enters++
-				return "", true, nil
+				return "", false, nil
 			}
 			polls, sends := 0, 0
 			var out bytes.Buffer
@@ -520,8 +533,11 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 			if tc.changeAfterPaste != "" && tc.changeAfterPaste != "attached" {
 				wantPastes++
 			}
-			if guarded != wantGuarded || pastes != wantPastes {
-				t.Fatalf("guarded submissions = %d, want %d; pastes = %d, want %d", guarded, wantGuarded, pastes, wantPastes)
+			if locked {
+				t.Error("reminder did not release pane input")
+			}
+			if guarded != wantGuarded || pastes != wantPastes || watchdogs != wantPastes {
+				t.Fatalf("guarded submissions = %d, want %d; pastes = %d and watchdogs = %d, want %d each", guarded, wantGuarded, pastes, watchdogs, wantPastes)
 			}
 		})
 	}

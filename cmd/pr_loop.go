@@ -1359,11 +1359,7 @@ func submitPRPaneEnter(ctx context.Context, ex tmux.Executor, pane string, guard
 
 func (g prPaneGuard) condition() string {
 	command := strings.NewReplacer("#", "##", ",", "#,", "}", "#}").Replace(g.command)
-	condition := fmt.Sprintf("#{&&:#{==:#{pane_pid},%d},#{&&:#{==:#{pane_current_command},%s},#{&&:#{==:#{pane_in_mode},0},#{==:#{pane_dead},0}}}}", g.pid, command)
-	if g.detached {
-		return "#{&&:" + condition + ",#{&&:#{==:#{session_attached},0},#{&&:#{==:#{window_linked},0},#{==:#{pane_input_off},0}}}}"
-	}
-	return condition
+	return fmt.Sprintf("#{&&:#{==:#{pane_pid},%d},#{&&:#{==:#{pane_current_command},%s},#{&&:#{==:#{pane_in_mode},0},#{==:#{pane_dead},0}}}}", g.pid, command)
 }
 
 func tmuxSubmitRejected(err error) bool {
