@@ -1213,7 +1213,9 @@ checks 會繼續等待，受 `--phase-timeout` 限制。每次喚回都計入 `-
 等待已交接的 CI 時，若 `gh pr view` 執行失敗，runner 會保留交接並在階段時限內
 重試。GitHub 再次確認 PR 仍為 Draft 後，才會繼續查 CI 和派工。
 需要轉 Ready 才會開始的 checks 須依專案規則處理。`--wait-draft-ci` 適用於
-`--draft-agent` / `--ready-agent` 啟動模式。
+`--draft-agent` / `--ready-agent` 啟動模式。runner 只在 agent 本身就是 pane 程序時
+代為喚回，以便 tmux 在送出 Enter 的同一步驟核對 agent。單一可執行檔的啟動指令會以
+`exec` 啟動；由啟動 shell 持有 pane 的複合指令，改由 draft agent 自行等待 CI。
 
 若要沿用已啟動的 agent，改用 `--draft-pane` 和 `--ready-pane`：
 

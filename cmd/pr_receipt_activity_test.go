@@ -69,13 +69,13 @@ func fakeAGYReceiptOwner(t *testing.T) {
 	t.Helper()
 	bin := t.TempDir()
 	const ps = `#!/bin/sh
-printf '%s\n' "$TMUXAI_TEST_AGY_OWNER"
+printf '%s\n' "$TMUXAI_TEST_AGY_GROUP"
 `
 	if err := os.WriteFile(filepath.Join(bin, "ps"), []byte(ps), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("TMUXAI_TEST_AGY_OWNER", "42 agy")
+	t.Setenv("TMUXAI_TEST_AGY_GROUP", "42")
 }
 
 func TestAGYReceiptWaitExtendsOnceForActivePane(t *testing.T) {
@@ -257,8 +257,8 @@ func TestAGYReceiptAssessmentRejectsChangedPaneBeforeModel(t *testing.T) {
 func TestAGYReceiptGuardRefusesIndirectAgent(t *testing.T) {
 	fakeAGYReceiptOwner(t)
 	ex := agyReceiptTestPane{tmux.NewFakeExecutor(), agyReceiptAmbiguousFixture}
-	for _, owner := range []string{"43 agy", "42 bash"} {
-		t.Setenv("TMUXAI_TEST_AGY_OWNER", owner)
+	for _, owner := range []string{"43", "0"} {
+		t.Setenv("TMUXAI_TEST_AGY_GROUP", owner)
 		if guard := readAGYReceiptGuard(context.Background(), ex, "%1"); guard.pid != 0 {
 			t.Fatalf("indirect agent received a capture guard: %+v", guard)
 		}
