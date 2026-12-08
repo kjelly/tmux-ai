@@ -107,6 +107,12 @@ func (t *genericPRTask) checkCloseRecommendation(ctx context.Context, number int
 	if err != nil || target.Host == "" {
 		return fmt.Errorf("invalid URL for PR #%d", number)
 	}
+	// An issue-link check may outlive the Draft assignment it started with.
+	if beforeAccept != nil {
+		if err := beforeAccept(ctx); err != nil {
+			return err
+		}
+	}
 	query := func(applyLabel bool) ([]byte, error) {
 		return runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", target.Host, "graphql",
 			"-f", "query="+genericPRLabelQuery, "-f", "url="+t.url,
@@ -161,11 +167,6 @@ func (t *genericPRTask) checkCloseRecommendation(ctx context.Context, number int
 		t.staleClose = result
 		t.warnCloseRecommendation(out, "ignoring close recommendation for an older head or base")
 		return nil
-	}
-	if beforeAccept != nil {
-		if err := beforeAccept(ctx); err != nil {
-			return err
-		}
 	}
 	fmt.Fprintf(out, "PR #%d: recommend closing at HEAD %.12s and base %.12s: %s\n", number, result.Head, result.Base, result.Reason)
 	if result.Replacement != "" {
