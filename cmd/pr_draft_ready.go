@@ -193,7 +193,9 @@ func (g *draftReadyGate) recordIncompleteQueueRevision(revision genericPRRevisio
 		DraftEvent: approval.DraftEvent, Unverified: true}
 	var prior queueConfirmation
 	if data != nil && json.Unmarshal(data, &prior) == nil && prior.draftReadyCandidate == attempt.draftReadyCandidate {
-		if !prior.Unverified && !revision.queueSnapshotChanged && revision.nativeQueued && prior.Entry != "" && prior.Entry == revision.queueEntry &&
+		// A live native entry ID identifies the attempt independently of
+		// timeline pagination and concurrent label changes.
+		if !prior.Unverified && revision.nativeQueued && prior.Entry != "" && prior.Entry == revision.queueEntry &&
 			revision.head == approval.Head && revision.draftHistoryKnown && revision.draftEvent == approval.DraftEvent {
 			return nil
 		}

@@ -40,6 +40,7 @@ case "$1 $2" in
     nodes="$TMUXAI_GATE_TIMELINE_NODES"
     queued="$TMUXAI_GATE_QUEUED"
     entry="$TMUXAI_GATE_QUEUE_ENTRY"
+    labels="$TMUXAI_GATE_LABELS"
     previous_page="${TMUXAI_GATE_PREVIOUS_PAGE:-false}"
     case "$#" in
       8) ;;
@@ -49,6 +50,7 @@ case "$1 $2" in
         nodes="$TMUXAI_GATE_PREVIOUS_TIMELINE_NODES"
         queued="${TMUXAI_GATE_PREVIOUS_QUEUED:-$queued}"
         entry="${TMUXAI_GATE_PREVIOUS_ENTRY:-$entry}"
+        labels="${TMUXAI_GATE_PREVIOUS_LABELS:-$labels}"
         previous_page=false ;;
       *) exit 43 ;;
     esac
@@ -112,7 +114,7 @@ case "$1 $2" in
         draft_transitions=$(printf '{"nodes":[{"id":"%s"}]}' "$draft_event")
       fi
     fi
-    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"mergeQueueEntry":{"id":"%s"},"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"draftTransitions":%s,"timelineItems":%s}}}' "$TMUXAI_GATE_STATE" "$draft" "${queued:-false}" "$entry" "$head" "$TMUXAI_GATE_BASE" "$TMUXAI_GATE_LABELS" "$draft_transitions" "$timeline";;
+    printf '{"data":{"resource":{"number":104,"state":"%s","isDraft":%s,"isInMergeQueue":%s,"mergeQueueEntry":{"id":"%s"},"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"labels":{"nodes":%s},"draftTransitions":%s,"timelineItems":%s}}}' "$TMUXAI_GATE_STATE" "$draft" "${queued:-false}" "$entry" "$head" "$TMUXAI_GATE_BASE" "$labels" "$draft_transitions" "$timeline";;
   "pr checks")
     case "$*" in
       *--required*)
@@ -169,6 +171,7 @@ esac
 		t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "false")
 		t.Setenv("TMUXAI_GATE_PREVIOUS_QUEUED", "")
 		t.Setenv("TMUXAI_GATE_PREVIOUS_ENTRY", "")
+		t.Setenv("TMUXAI_GATE_PREVIOUS_LABELS", "")
 		t.Setenv("TMUXAI_GATE_MISSING_TIMELINE", "false")
 		t.Setenv("TMUXAI_GATE_MISSING_DRAFT_HISTORY", "false")
 		t.Setenv("TMUXAI_GATE_MISSING_DRAFT_ID", "false")
@@ -944,6 +947,36 @@ esac
 					t.Fatalf("queue observation during pagination accepted as a direct merge: %v", err)
 				}
 			})
+		}
+	})
+	t.Run("a label changing during pagination preserves a confirmed native entry", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "native-event")
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("confirm native queue entry: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
+		t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "true")
+		t.Setenv("TMUXAI_GATE_PREVIOUS_EVENT", "native-event")
+		const label = `[{"name":"merge-queue"}]`
+		t.Setenv("TMUXAI_GATE_PREVIOUS_LABELS", label)
+		var queryErr *prQueryError
+		if _, err := gate.poll(ctx, false); !errors.As(err, &queryErr) || !strings.Contains(err.Error(), "changed while reading queue history") {
+			t.Fatalf("inconsistent label between history pages: %v", err)
+		}
+		restarted, err := newDraftReadyGate(prURL, gate.number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_LABELS", label)
+		if phase, err := restarted.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("confirmed entry after restart with advanced base: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if phase, err := restarted.poll(ctx, false); phase != prMerged || err != nil {
+			t.Fatalf("confirmed entry after merge: %s, %v", phase, err)
 		}
 	})
 	t.Run("a native entry cannot reuse a removed label confirmation", func(t *testing.T) {
