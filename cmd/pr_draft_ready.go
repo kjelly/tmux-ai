@@ -419,8 +419,21 @@ func (g *draftReadyGate) verifyAcceptedQueueRevision(revision genericPRRevision,
 		confirmed.DraftEvent == expected.DraftEvent && confirmed.Transition == expected.Transition &&
 		(revision.phase == prMerged || revision.nativeQueueCompleting || confirmed.Entry == expected.Entry)
 	verified = verified || confirmationMatches && confirmed.matchesUncertainNativeRemoval(revision)
+	recordUnverified := func(err error) error {
+		// GitHub can omit the queue event on a later terminal read. Preserve
+		// the observed attempt so it cannot be mistaken for a direct merge.
+		expected.Unverified = true
+		if saveErr := g.saveQueueConfirmation(expected); saveErr != nil {
+			return errors.Join(err, fmt.Errorf("record unverified queue entry: %w", saveErr))
+		}
+		return err
+	}
 	if revision.head != approval.Head {
-		return fmt.Errorf("PR #%d changed phase or HEAD; expected %s at HEAD %.12s", g.number, revision.phase, approval.Head)
+		err := fmt.Errorf("PR #%d changed phase or HEAD; expected %s at HEAD %.12s", g.number, revision.phase, approval.Head)
+		if revision.phase == prQueued {
+			return recordUnverified(err)
+		}
+		return err
 	}
 	if confirmationMatches && revision.nativeQueued && expected.Entry != "" && confirmed.Entry == expected.Entry &&
 		confirmed.DraftEvent == expected.DraftEvent && (confirmed.Event == "" || expected.Event == "") {
@@ -444,18 +457,10 @@ func (g *draftReadyGate) verifyAcceptedQueueRevision(revision genericPRRevision,
 		return nil
 	}
 	if revision.nativeQueueCompleting {
-		return fmt.Errorf("PR #%d left the queue to merge before its entry could be verified at the accepted HEAD and base", g.number)
+		return recordUnverified(fmt.Errorf("PR #%d left the queue to merge before its entry could be verified at the accepted HEAD and base", g.number))
 	}
 	if err := g.verifyRevision(revision, prQueued, approval); err != nil {
-		if sameCandidate {
-			// Persist the superseding entry even though it was rejected. A
-			// later terminal poll may still show the earlier timeline event.
-			expected.Unverified = true
-			if saveErr := g.saveQueueConfirmation(expected); saveErr != nil {
-				return errors.Join(err, fmt.Errorf("record unverified queue replacement: %w", saveErr))
-			}
-		}
-		return err
+		return recordUnverified(err)
 	}
 	return g.saveQueueConfirmation(expected)
 }

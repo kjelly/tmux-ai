@@ -492,6 +492,39 @@ esac
 			})
 		}
 	})
+	t.Run("a rejected first queue entry is remembered across restart", func(t *testing.T) {
+		for _, kind := range []string{"base changed", "HEAD changed", "native completion"} {
+			t.Run(kind, func(t *testing.T) {
+				gate := accepted(t)
+				switch kind {
+				case "base changed":
+					t.Setenv("TMUXAI_GATE_BASE", advanced)
+				case "HEAD changed":
+					t.Setenv("TMUXAI_GATE_HEAD", advanced)
+				}
+				if kind == "native completion" {
+					t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"RemovedFromMergeQueueEvent","id":"removal","reason":"merged"}]`)
+				} else {
+					t.Setenv("TMUXAI_GATE_QUEUED", "true")
+					t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "first-entry")
+				}
+				if phase, err := gate.poll(ctx, false); phase != prQueued || err == nil {
+					t.Fatalf("unreviewed queue attempt: %s, %v", phase, err)
+				}
+				restarted, err := newDraftReadyGate(prURL, gate.number)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("TMUXAI_GATE_QUEUED", "false")
+				t.Setenv("TMUXAI_GATE_HEAD", head)
+				t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+				t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"MergedEvent"}]`)
+				if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+					t.Fatalf("unreviewed queue attempt accepted as a direct merge: %v", err)
+				}
+			})
+		}
+	})
 	t.Run("a rejected replacement invalidates a prior entry across restart", func(t *testing.T) {
 		gate := accepted(t)
 		t.Setenv("TMUXAI_GATE_QUEUED", "true")
@@ -1327,8 +1360,10 @@ esac
 		if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
 			t.Fatalf("unconfirmed queue entry: %v", err)
 		}
-		if _, err := os.Stat(filepath.Join(gate.dir, queueConfirmedFile)); !os.IsNotExist(err) {
-			t.Fatalf("failed check recorded a queue confirmation: %v", err)
+		data, err := os.ReadFile(filepath.Join(gate.dir, queueConfirmedFile))
+		var attempt queueConfirmation
+		if err != nil || json.Unmarshal(data, &attempt) != nil || !attempt.Unverified {
+			t.Fatalf("failed check did not record the rejected attempt: %s, %v", data, err)
 		}
 	})
 	t.Run("leaving the queue requires a new entry to match the accepted base", func(t *testing.T) {
