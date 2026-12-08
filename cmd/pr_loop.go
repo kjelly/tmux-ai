@@ -1294,14 +1294,34 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 	if !after.Known || after.Dead || after.InMode || after.Command != state.Command {
 		return fmt.Errorf("pane %s changed during delivery; Enter was not sent", pane)
 	}
-	if beforeEnter != nil {
-		if err := beforeEnter(); err != nil {
-			return err
-		}
+	if beforeEnter == nil {
+		_, err = ex.ExecContext(ctx, "send-keys", "-t", pane, "Enter")
+		return err
 	}
-	_, err = ex.ExecContext(ctx, "send-keys", "-t", pane, "Enter")
-	if beforeEnter != nil && tmuxSubmitRejected(err) {
+	if err := beforeEnter(); err != nil {
+		return err
+	}
+	return submitRecordedPRPrompt(ctx, ex, pane, state.Command)
+}
+
+func submitRecordedPRPrompt(ctx context.Context, ex tmux.Executor, pane, command string) error {
+	rawID, ok := strings.CutPrefix(pane, "%")
+	id, err := strconv.ParseUint(rawID, 10, 64)
+	if !ok || err != nil {
+		return fmt.Errorf("%w: invalid pane ID %q", errPRSubmitRejected, pane)
+	}
+	// Have tmux check input mode in its own command queue so copy mode cannot
+	// consume Enter between the last client-side check and submission.
+	escaped := strings.NewReplacer("#", "##", ",", "#,", "}", "#}").Replace(command)
+	condition := fmt.Sprintf("#{&&:#{==:#{pane_current_command},%s},#{&&:#{==:#{pane_in_mode},0},#{==:#{pane_dead},0}}}", escaped)
+	const rejected = "tmux-ai: pane cannot receive the recorded prompt"
+	submit := fmt.Sprintf("send-keys -t %%%d Enter", id)
+	result, err := ex.ExecContext(ctx, "if-shell", "-F", "-t", pane, condition, submit, "display-message -p "+strconv.Quote(rejected))
+	if tmuxSubmitRejected(err) {
 		return fmt.Errorf("%w: %w", errPRSubmitRejected, err)
+	}
+	if err == nil && strings.TrimSpace(result) == rejected {
+		return fmt.Errorf("%w: pane %s changed before Enter", errPRSubmitRejected, pane)
 	}
 	return err
 }

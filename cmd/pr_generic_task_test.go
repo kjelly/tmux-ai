@@ -278,7 +278,7 @@ printf '0|0||claude\n'
 }
 
 func TestPRPromptSubmissionRespectsCallerDeadline(t *testing.T) {
-	for _, command := range []string{"initial-state", "load-buffer", "paste-buffer", "final-state", "send-keys"} {
+	for _, command := range []string{"initial-state", "load-buffer", "paste-buffer", "final-state", "if-shell"} {
 		t.Run(command, func(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -298,7 +298,7 @@ if [ "$step" = "$TMUXAI_TEST_STALL" ]; then
 fi
 case "$1" in
   display-message) printf '0|0||codex\n' ;;
-  send-keys) : > "$TMUXAI_TEST_SHIM_DIR/submitted" ;;
+  if-shell) : > "$TMUXAI_TEST_SHIM_DIR/submitted" ;;
 esac
 `
 			if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(shim), 0o700); err != nil {

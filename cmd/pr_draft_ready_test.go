@@ -343,7 +343,7 @@ esac
 			if enterRejected {
 				t.Fatalf("queried tmux after definitive rejection and before rollback: %v", args)
 			}
-			if args[0] == "send-keys" {
+			if args[0] == "if-shell" {
 				enterRejected = true
 				return "", true, rejected
 			}
@@ -396,7 +396,7 @@ esac
 		}
 		rejected := exec.Command("sh", "-c", "exit 1").Run()
 		ex.ExecHook = func(args []string) (string, bool, error) {
-			if args[0] == "send-keys" {
+			if args[0] == "if-shell" {
 				return "", true, rejected
 			}
 			return "", false, nil
@@ -452,7 +452,7 @@ esac
 		}
 		rejected := exec.Command("sh", "-c", "exit 1").Run()
 		ex.ExecHook = func(args []string) (string, bool, error) {
-			if args[0] == "send-keys" {
+			if args[0] == "if-shell" {
 				return "", true, rejected
 			}
 			return "", false, nil

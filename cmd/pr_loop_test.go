@@ -744,6 +744,39 @@ func TestLivePRLoopNativeCommands(t *testing.T) {
 	}
 }
 
+func TestLiveRecordedPRPromptRejectsCopyMode(t *testing.T) {
+	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
+		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ex := tmux.NewExecutor()
+	session := fmt.Sprintf("tmux-ai-recorded-prompt-%d", os.Getpid())
+	output, err := ex.ExecContext(ctx, "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", session, "exec cat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = ex.Exec("kill-session", "-t", "="+session) })
+	pane := strings.TrimSpace(output)
+	for readPaneStateContext(ctx, ex, pane).Command != "cat" {
+		if err := waitPRPoll(ctx, 20*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	err = submitNativePRCommand(ctx, ex, pane, "read the saved Draft task", 0, nil, func() error {
+		// Change modes after the client's final probe, as it saves the task.
+		_, err := ex.ExecContext(ctx, "copy-mode", "-t", pane)
+		return err
+	})
+	if !errors.Is(err, errPRSubmitRejected) {
+		t.Fatalf("copy mode did not reject Enter and let the caller roll back: %v", err)
+	}
+	if state := readPaneStateContext(ctx, ex, pane); !state.InMode {
+		t.Fatalf("guarded Enter changed copy mode: %+v", state)
+	}
+}
+
 // Run the command itself against two real panes. Only gh is faked: the agent
 // stand-ins publish draft -> ready -> draft -> ready -> merged for the first PR,
 // and draft -> ready -> merged for the second. No GitHub repository is contacted.
