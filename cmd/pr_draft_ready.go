@@ -356,10 +356,11 @@ type queueConfirmation struct {
 	Transition      string `json:"queue_transition,omitempty"`
 	DraftEvent      string `json:"draft_event,omitempty"`
 	PriorEntryEvent string `json:"prior_entry_event,omitempty"`
+	Unverified      bool   `json:"unverified,omitempty"`
 }
 
 func (c queueConfirmation) matchesUncertainNativeRemoval(revision genericPRRevision) bool {
-	if revision.nativeQueued && (c.Entry == "" || c.Entry != revision.queueEntry) {
+	if c.Unverified || revision.nativeQueued && (c.Entry == "" || c.Entry != revision.queueEntry) {
 		return false
 	}
 	return revision.uncertainNativeEvent != "" && c.Event == revision.uncertainNativeEvent && c.Transition == "" &&
@@ -376,7 +377,7 @@ func (g *draftReadyGate) waitForLabeledQueueMerge(revision genericPRRevision) (b
 		return false, err
 	}
 	var confirmed queueConfirmation
-	if json.Unmarshal(data, &confirmed) != nil || confirmed.Event != revision.queueEvent ||
+	if json.Unmarshal(data, &confirmed) != nil || confirmed.Unverified || confirmed.Event != revision.queueEvent ||
 		confirmed.Transition != revision.queueTransition || confirmed.Head != revision.head || confirmed.DraftEvent != revision.draftEvent {
 		return false, nil
 	}
@@ -403,8 +404,9 @@ func (g *draftReadyGate) verifyAcceptedQueueRevision(revision genericPRRevision,
 		return err
 	}
 	var confirmed queueConfirmation
-	confirmationMatches := data != nil && json.Unmarshal(data, &confirmed) == nil && confirmed.draftReadyCandidate == approval
-	if confirmationMatches && revision.nativeQueued && confirmed.Entry != "" {
+	sameCandidate := data != nil && json.Unmarshal(data, &confirmed) == nil && confirmed.draftReadyCandidate == approval
+	confirmationMatches := sameCandidate && !confirmed.Unverified
+	if sameCandidate && revision.nativeQueued && confirmed.Entry != "" {
 		expected.PriorEntryEvent = confirmed.PriorEntryEvent
 		if confirmed.Entry != expected.Entry && confirmed.Event != "" && confirmed.Event == expected.Event {
 			expected.PriorEntryEvent = confirmed.Event
@@ -445,6 +447,14 @@ func (g *draftReadyGate) verifyAcceptedQueueRevision(revision genericPRRevision,
 		return fmt.Errorf("PR #%d left the queue to merge before its entry could be verified at the accepted HEAD and base", g.number)
 	}
 	if err := g.verifyRevision(revision, prQueued, approval); err != nil {
+		if sameCandidate {
+			// Persist the superseding entry even though it was rejected. A
+			// later terminal poll may still show the earlier timeline event.
+			expected.Unverified = true
+			if saveErr := g.saveQueueConfirmation(expected); saveErr != nil {
+				return errors.Join(err, fmt.Errorf("record unverified queue replacement: %w", saveErr))
+			}
+		}
 		return err
 	}
 	return g.saveQueueConfirmation(expected)
@@ -478,7 +488,7 @@ func (g *draftReadyGate) leaveQueue() error {
 		return err
 	}
 	var confirmed queueConfirmation
-	if data != nil && json.Unmarshal(data, &confirmed) == nil && confirmed.Event != "" {
+	if data != nil && json.Unmarshal(data, &confirmed) == nil && (confirmed.Event != "" || confirmed.Unverified) {
 		return nil
 	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
@@ -552,7 +562,7 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	if err := g.markReady(ctx, approval); err != nil {
 		return false, err
 	}
-	g.lastObserved, g.lastDraftEvent = prDraft, draftEvent
+	g.lastObserved, g.lastDraftEvent = prReady, draftEvent
 	task.readyDraftEvent = draftEvent
 	fmt.Fprintf(out, "PR #%d: independent review and checks accepted HEAD %.12s; marked Ready.\n", g.number, candidate.Head)
 	return true, nil

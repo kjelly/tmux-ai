@@ -303,7 +303,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				}
 				return result, waitForPRPanePrompt(ctx, ex, pane, runOptions, out)
 			}
-			reviewer := managedPRAgents{executor: ex, options: runOptions, out: out, checkout: managed.checkout}
+			reviewer := managedPRAgents{executor: ex, options: runOptions, out: out, checkout: managed.checkout, ownedCheckout: managed.ownedCheckout}
 			pane, err := reviewer.launchAgent(ctx, number, prSupplementalReview, runOptions.ReadyAgent)
 			if pane := reviewer.panes[prSupplementalReview]; pane != "" {
 				defer func() {
