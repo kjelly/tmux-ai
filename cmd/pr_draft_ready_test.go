@@ -949,6 +949,45 @@ esac
 			})
 		}
 	})
+	t.Run("a replacement on either history page invalidates the earlier entry", func(t *testing.T) {
+		for _, replacementFirst := range []bool{false, true} {
+			t.Run(fmt.Sprint(replacementFirst), func(t *testing.T) {
+				gate := accepted(t)
+				const original, replacement = "original-entry", "replacement-entry"
+				t.Setenv("TMUXAI_GATE_QUEUED", "true")
+				t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "original-event")
+				t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", original)
+				if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+					t.Fatalf("confirm original native entry: %s, %v", phase, err)
+				}
+				first, second := original, replacement
+				if replacementFirst {
+					first, second = second, first
+				}
+				t.Setenv("TMUXAI_GATE_BASE", advanced)
+				t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "")
+				t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", first)
+				t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "true")
+				t.Setenv("TMUXAI_GATE_PREVIOUS_ENTRY", second)
+				t.Setenv("TMUXAI_GATE_PREVIOUS_EVENT", "original-event")
+				var queryErr *prQueryError
+				if _, err := gate.poll(ctx, false); !errors.As(err, &queryErr) || !strings.Contains(err.Error(), "changed while reading queue history") {
+					t.Fatalf("different entries between history pages: %v", err)
+				}
+				restarted, err := newDraftReadyGate(prURL, gate.number)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("TMUXAI_GATE_QUEUED", "false")
+				t.Setenv("TMUXAI_GATE_PREVIOUS_PAGE", "false")
+				t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+				t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[{"__typename":"AddedToMergeQueueEvent","id":"original-event"},{"__typename":"MergedEvent"}]`)
+				if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+					t.Fatalf("replacement reused the original queue confirmation: %v", err)
+				}
+			})
+		}
+	})
 	t.Run("a label changing during pagination preserves a confirmed native entry", func(t *testing.T) {
 		gate := accepted(t)
 		t.Setenv("TMUXAI_GATE_QUEUED", "true")

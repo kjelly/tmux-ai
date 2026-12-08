@@ -151,7 +151,7 @@ func (g *draftReadyGate) readRevision(ctx context.Context) (genericPRRevision, e
 	if err == nil {
 		err = g.validateRevision(revision)
 	}
-	if err != nil && revision.showsQueue() {
+	if err != nil && (revision.showsQueue() || revision.conflictingQueuePage != nil) {
 		err = errors.Join(err, g.recordIncompleteQueueRevision(revision))
 	}
 	return revision, err
@@ -189,22 +189,26 @@ func (g *draftReadyGate) recordIncompleteQueueRevision(revision genericPRRevisio
 	if err != nil {
 		return err
 	}
-	attempt := queueConfirmation{draftReadyCandidate: approval.draftReadyCandidate, Entry: revision.queueEntry,
-		DraftEvent: approval.DraftEvent, Unverified: true}
 	var prior queueConfirmation
-	if data != nil && json.Unmarshal(data, &prior) == nil && prior.draftReadyCandidate == attempt.draftReadyCandidate {
-		// A live native entry ID identifies the attempt independently of
-		// timeline pagination and concurrent label changes.
-		if !prior.Unverified && revision.nativeQueued && prior.Entry != "" && prior.Entry == revision.queueEntry &&
-			revision.head == approval.Head && revision.draftHistoryKnown && revision.draftEvent == approval.DraftEvent {
-			return nil
+	sameCandidate := data != nil && json.Unmarshal(data, &prior) == nil && prior.draftReadyCandidate == approval.draftReadyCandidate
+	for _, observation := range []*genericPRRevision{&revision, revision.conflictingQueuePage} {
+		if observation == nil || !observation.showsQueue() {
+			continue
 		}
-		attempt.PriorEntryEvent = prior.PriorEntryEvent
-		if prior.Event != "" && (revision.nativeQueued || prior.Entry != "") {
-			attempt.PriorEntryEvent = prior.Event
+		if sameCandidate && prior.matchesIncompleteObservation(*observation, approval.DraftEvent) {
+			continue
 		}
+		attempt := queueConfirmation{draftReadyCandidate: approval.draftReadyCandidate, Entry: observation.queueEntry,
+			DraftEvent: approval.DraftEvent, Unverified: true}
+		if sameCandidate {
+			attempt.PriorEntryEvent = prior.PriorEntryEvent
+			if prior.Event != "" && (observation.nativeQueued || prior.Entry != "") {
+				attempt.PriorEntryEvent = prior.Event
+			}
+		}
+		return g.saveQueueConfirmation(attempt)
 	}
-	return g.saveQueueConfirmation(attempt)
+	return nil
 }
 
 func (g *draftReadyGate) checkedDraft(ctx context.Context, candidate draftReadyCandidate) (string, error) {
@@ -391,6 +395,25 @@ type queueConfirmation struct {
 	DraftEvent      string `json:"draft_event,omitempty"`
 	PriorEntryEvent string `json:"prior_entry_event,omitempty"`
 	Unverified      bool   `json:"unverified,omitempty"`
+}
+
+func (c queueConfirmation) matchesIncompleteObservation(r genericPRRevision, draftEvent string) bool {
+	if c.Unverified || c.Head != r.head || !r.draftHistoryKnown || r.draftEvent != draftEvent || c.DraftEvent != draftEvent {
+		return false
+	}
+	// A native entry ID identifies the attempt across concurrent label and
+	// timeline changes. Before trusting a timeline event, require its history.
+	if r.nativeQueued {
+		return c.Entry != "" && c.Entry == r.queueEntry
+	}
+	if !r.queueHistoryKnown || r.queueHistoryPartial {
+		return false
+	}
+	if c.matchesUncertainNativeRemoval(r) {
+		return true
+	}
+	return c.Event != "" && c.Event == r.queueEvent && c.Transition == r.queueTransition &&
+		(r.queueEventFromLabel && c.Entry == "" || !r.queueEventFromLabel && c.Entry != "" && (r.phase == prMerged || r.nativeQueueCompleting))
 }
 
 func (c queueConfirmation) matchesUncertainNativeRemoval(revision genericPRRevision) bool {

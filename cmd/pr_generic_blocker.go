@@ -172,6 +172,7 @@ type genericPRRevision struct {
 	queueHistoryKnown      bool
 	queueHistoryCursor     string
 	queueEvents            []prQueueEvent
+	conflictingQueuePage   *genericPRRevision
 }
 
 // showsQueue reports queue evidence that must survive an incomplete read.
@@ -218,14 +219,14 @@ func readGenericPRRevision(ctx context.Context, prURL string, number int) (gener
 		page, err := readPage(append(args, "-f", "queueBefore="+cursor))
 		if err != nil {
 			if page.showsQueue() {
-				return page, err
+				revision.conflictingQueuePage = &page
 			}
 			return revision, err
 		}
 		if page.phase != revision.phase || page.head != revision.head || page.draftEvent != revision.draftEvent || page.draftHistoryKnown != revision.draftHistoryKnown ||
 			page.queueLabeled != revision.queueLabeled || page.nativeQueued != revision.nativeQueued || page.queueEntry != revision.queueEntry {
 			if page.showsQueue() {
-				revision = page
+				revision.conflictingQueuePage = &page
 			}
 			return revision, &prQueryError{fmt.Errorf("PR #%d changed while reading queue history", number)}
 		}
