@@ -223,19 +223,33 @@ func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, promp
 	return waitForTaskReceipt(ctx, ex, pane, dir, kind, options, time.Now(), out)
 }
 
-// waitForTaskReceipt waits for a submitted task's receipt independently of
-// agent startup. The agent may need more than a minute to reach a queued task,
-// so the wait warns once and continues until the receipt appears, the agent
-// exits, or --task-receipt-timeout expires.
-func waitForTaskReceipt(ctx context.Context, ex tmux.Executor, pane, dir, kind string, options prLoopOptions, submitted time.Time, out io.Writer) error {
+// waitForTaskReceipt continues to require an on-disk receipt, including when
+// the AGY activity check grants more time on the original pane.
+func waitForTaskReceipt(parent context.Context, ex tmux.Executor, pane, dir, kind string, options prLoopOptions, submitted time.Time, out io.Writer) error {
 	timeout := options.receiptTimeout()
 	receipt := filepath.Join(dir, "received")
 	fmt.Fprintf(out, "Waiting up to %s for pane %s to confirm receipt of the %s task.\n", timeout, pane, kind)
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	deadline := time.Now().Add(timeout)
+	// The deadline moves at most twice: for the AGY assessment and for one
+	// extension. Each move cancels the previous context, and so does return.
+	var ctx context.Context
+	cancel := func() {}
+	defer func() { cancel() }()
+	setDeadline := func(at time.Time) {
+		cancel()
+		var next context.CancelFunc
+		ctx, next = context.WithDeadline(parent, at)
+		cancel = next
+	}
+	setDeadline(deadline)
 	poll := min(options.PollInterval, taskReceiptProbeInterval)
 	warned, known := false, true
-	var agentExited bool
+	var agentExited, assessed bool
+	var lastState paneState
+	var agyGuard prPaneGuard
+	var assessment <-chan string
+	status := "receipt still pending"
+wait:
 	for {
 		info, err := os.Lstat(receipt)
 		switch {
@@ -249,8 +263,37 @@ func waitForTaskReceipt(ctx context.Context, ex tmux.Executor, pane, dir, kind s
 		if agentExited {
 			return fmt.Errorf("pane %s: %s task not received after %s: %w", pane, kind, receiptElapsed(submitted), errTaskAgentExited)
 		}
-		if ctx.Err() != nil {
+		if parent.Err() != nil || assessed && ctx.Err() != nil {
 			break
+		}
+		select {
+		case activity := <-assessment:
+			assessment = nil
+			if !isAGYReceiptPane(lastState) || lastState.Command != agyGuard.command {
+				break wait
+			}
+			switch activity {
+			case "working":
+				setDeadline(deadline.Add(agyReceiptGrace))
+				fmt.Fprintf(out, "Pane %s: AGY is still working; extending the receipt deadline once by %s.\n", pane, agyReceiptGrace)
+			case "needs_input":
+				status = "AGY needs operator input and receipt is still pending"
+				break wait
+			case "idle":
+				status = "AGY is idle at its input prompt and receipt is still pending"
+				break wait
+			default:
+				break wait
+			}
+		default:
+		}
+		if ctx.Err() != nil {
+			if assessed || agyGuard.pid == 0 || !isAGYReceiptPane(lastState) || lastState.Command != agyGuard.command {
+				break
+			}
+			assessed = true
+			setDeadline(deadline.Add(agyReceiptAssessmentTimeout))
+			assessment = startAGYReceiptAssessment(ctx, ex, pane, agyGuard, options.receiptDiagnoser)
 		}
 		if !warned && time.Since(submitted) >= taskReceiptWarning {
 			fmt.Fprintf(out, "Pane %s: %s task submitted %s ago; receipt still pending. Monitoring the original pane.\n", pane, kind, receiptElapsed(submitted))
@@ -261,10 +304,13 @@ func waitForTaskReceipt(ctx context.Context, ex tmux.Executor, pane, dir, kind s
 		probeStart := time.Now()
 		probe, stop := context.WithTimeout(ctx, taskReceiptProbeInterval)
 		state := readPaneStateContext(probe, ex, pane)
+		if !assessed && agyGuard.pid == 0 && options.receiptDiagnoser != nil && isAGYReceiptPane(state) {
+			agyGuard = readAGYReceiptGuard(probe, ex, pane)
+		}
 		probeErr := probe.Err()
 		stop()
 		if probeErr == nil {
-			known = state.Known
+			lastState, known = state, state.Known
 			if state.Dead || state.Known && (state.Command == "" || isShellCommand(state.Command)) {
 				// Recheck the receipt in case the agent wrote it before exiting.
 				agentExited = true
@@ -273,11 +319,14 @@ func waitForTaskReceipt(ctx context.Context, ex tmux.Executor, pane, dir, kind s
 		}
 		_ = waitPRPoll(ctx, poll-time.Since(probeStart))
 	}
-	status := "receipt still pending"
 	if !known {
 		status = "pane unavailable and receipt unconfirmed"
 	}
-	return fmt.Errorf("pane %s did not confirm receipt of the %s task: %s after %s: %w", pane, kind, status, receiptElapsed(submitted), ctx.Err())
+	err := parent.Err()
+	if err == nil {
+		err = context.DeadlineExceeded
+	}
+	return fmt.Errorf("pane %s did not confirm receipt of the %s task: %s after %s: %w", pane, kind, status, receiptElapsed(submitted), err)
 }
 
 func (o prLoopOptions) receiptTimeout() time.Duration {

@@ -44,6 +44,7 @@ type prLoopOptions struct {
 	DiagnoseIdleAfter                time.Duration
 	SystemOneModel                   string
 	legacyPaneDiagnostics            bool
+	receiptDiagnoser                 prSystemOneDiagnoser
 	StablePolls, MaxActions          int
 	MaxAutoDrafts                    int
 	Observe, DryRun, WatchPane       bool
@@ -232,10 +233,14 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	if runOptions.SystemOneModel != "" && !runOptions.DryRun && !runOptions.legacyPaneDiagnostics {
 		client := ollama.NewSystemOneClient(ollamaHost, runOptions.SystemOneModel)
 		advisor = &loopSystemOne{choose: client.ChooseMany, out: out}
+		runOptions.receiptDiagnoser = newPRSystemOneDiagnoser(ollamaHost, runOptions.SystemOneModel)
 	}
 	if runOptions.DiagnoseIdleAfter > 0 && !runOptions.DryRun {
 		if runOptions.SystemOneModel != "" {
-			systemOne = newPRSystemOneDiagnoser(ollamaHost, runOptions.SystemOneModel)
+			systemOne = runOptions.receiptDiagnoser
+			if systemOne == nil {
+				systemOne = newPRSystemOneDiagnoser(ollamaHost, runOptions.SystemOneModel)
+			}
 		} else {
 			client := ollama.NewClient(ollamaHost, model)
 			diagnose = func(ctx context.Context, screen string) (prPaneDiagnosis, error) {
@@ -245,6 +250,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	}
 	if issues != nil {
 		issues.systemOne, issues.advisor = systemOne, advisor
+		issues.options.receiptDiagnoser = runOptions.receiptDiagnoser
 	}
 	var genericTask *genericPRTask
 	var managed *managedPRAgents
@@ -1341,15 +1347,19 @@ func submitPRPaneEnter(ctx context.Context, ex tmux.Executor, pane string, guard
 		return fmt.Errorf("%w: invalid pane for guarded submission %q", errPRSubmitRejected, pane)
 	}
 	const rejected = "tmux-ai: pane changed before submit"
-	command := strings.NewReplacer("#", "##", ",", "#,", "}", "#}").Replace(guard.command)
-	condition := fmt.Sprintf("#{&&:#{==:#{pane_pid},%d},#{&&:#{==:#{pane_current_command},%s},#{&&:#{==:#{pane_in_mode},0},#{==:#{pane_dead},0}}}}", guard.pid, command)
 	submit := fmt.Sprintf("send-keys -t %%%d Enter", id)
+	condition := guard.condition()
 	reject := "display-message -p " + strconv.Quote(rejected)
 	out, err := ex.ExecContext(ctx, "if-shell", "-F", "-t", pane, condition, submit, reject)
 	if err == nil && strings.TrimSpace(out) == rejected {
 		return fmt.Errorf("%w: pane %s changed after verification", errPRSubmitRejected, pane)
 	}
 	return err
+}
+
+func (g prPaneGuard) condition() string {
+	command := strings.NewReplacer("#", "##", ",", "#,", "}", "#}").Replace(g.command)
+	return fmt.Sprintf("#{&&:#{==:#{pane_pid},%d},#{&&:#{==:#{pane_current_command},%s},#{&&:#{==:#{pane_in_mode},0},#{==:#{pane_dead},0}}}}", g.pid, command)
 }
 
 func tmuxSubmitRejected(err error) bool {

@@ -42,6 +42,10 @@ func readPaneStateContext(ctx context.Context, ex tmux.Executor, paneID string) 
 	if err != nil {
 		return paneState{}
 	}
+	return parsePaneState(out)
+}
+
+func parsePaneState(out string) paneState {
 	fields := strings.SplitN(strings.TrimSpace(out), "|", 4)
 	if len(fields) < 4 {
 		return paneState{}
