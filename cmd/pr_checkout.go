@@ -72,10 +72,10 @@ func checkoutPRBranch(ctx context.Context, ex tmux.Executor, pane, repo string, 
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if _, err := nativePRPaneState(ex, pane); err != nil {
+	if _, err := nativePRPaneStateContext(ctx, ex, pane); err != nil {
 		return "", err
 	}
-	path, err := ex.Exec("display-message", "-p", "-t", pane, "#{pane_current_path}")
+	path, err := ex.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{pane_current_path}")
 	if err != nil {
 		return "", fmt.Errorf("read target pane working directory: %w", err)
 	}

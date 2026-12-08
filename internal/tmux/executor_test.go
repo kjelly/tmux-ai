@@ -63,10 +63,10 @@ func TestPasteTextChunkUsesUniqueNamedBuffer(t *testing.T) {
 		calls = append(calls, append([]string(nil), args...))
 		return "", nil
 	}}
-	if err := e.pasteTextChunk("%42", "first"); err != nil {
+	if err := e.pasteTextChunk(context.Background(), "%42", "first"); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.pasteTextChunk("%42", "second"); err != nil {
+	if err := e.pasteTextChunk(context.Background(), "%42", "second"); err != nil {
 		t.Fatal(err)
 	}
 	if len(calls) != 4 {
@@ -96,7 +96,7 @@ func TestPasteTextChunkCleansUpNamedBufferOnPasteFailure(t *testing.T) {
 		}
 		return "", nil
 	}}
-	if err := e.pasteTextChunk("%42", "body"); err == nil {
+	if err := e.pasteTextChunk(context.Background(), "%42", "body"); err == nil {
 		t.Fatal("pasteTextChunk() error = nil")
 	}
 	if len(calls) != 3 || calls[2][0] != "delete-buffer" || calls[2][1] != "-b" || calls[2][2] != calls[0][2] {

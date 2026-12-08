@@ -197,9 +197,9 @@ printf '0|0||claude\n'
 			if err := os.WriteFile(filepath.Join(ciDir, "handoff.json"), []byte(handoff), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			managed := &managedPRAgents{executor: ex, out: io.Discard, panes: map[prPhase]string{prDraft: task.pane}, draftCI: &prDraftCI{dir: ciDir}}
 			options := testPRLoopOptions()
 			options.Number = 33
+			managed := &managedPRAgents{executor: ex, options: options, out: io.Discard, activePane: task.pane, panes: map[prPhase]string{prDraft: task.pane}, draftCI: &prDraftCI{dir: ciDir}}
 			for _, probe := range []func(context.Context, time.Time) error{
 				func(ctx context.Context, now time.Time) error {
 					return task.checkDraftProgress(ctx, ex, prDraft, now)
@@ -215,6 +215,13 @@ printf '0|0||claude\n'
 					_, err := waitForPRPaneIdle(ctx, ex, task.pane, options, io.Discard)
 					return err
 				},
+				func(ctx context.Context, now time.Time) error {
+					return managed.send(ctx, 33, prDraft, "CI follow-up", nil)
+				},
+				func(ctx context.Context, now time.Time) error {
+					_, err := managed.waitForIdleAgent(ctx)
+					return err
+				},
 			} {
 				ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 				started := time.Now()
@@ -226,6 +233,50 @@ printf '0|0||claude\n'
 				if !task.canResumeDraftAfter(context.Background(), err) {
 					t.Fatal("monitoring timeout discarded the saved Draft task")
 				}
+			}
+		})
+	}
+}
+
+func TestPRPromptSubmissionRespectsCallerDeadline(t *testing.T) {
+	for _, command := range []string{"initial-state", "load-buffer", "paste-buffer", "final-state", "send-keys"} {
+		t.Run(command, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("TMPDIR", dir)
+			t.Setenv("TMUXAI_TEST_STALL", command)
+			t.Setenv("TMUXAI_TEST_SHIM_DIR", dir)
+			const shim = `#!/bin/sh
+step="$1"
+if [ "$step" = display-message ]; then
+  step=initial-state
+  [ ! -e "$TMUXAI_TEST_SHIM_DIR/first" ] || step=final-state
+  : > "$TMUXAI_TEST_SHIM_DIR/first"
+fi
+if [ "$step" = "$TMUXAI_TEST_STALL" ]; then
+  : > "$TMUXAI_TEST_SHIM_DIR/stalled"
+  exec sleep 3
+fi
+case "$1" in
+  display-message) printf '0|0||codex\n' ;;
+  send-keys) : > "$TMUXAI_TEST_SHIM_DIR/submitted" ;;
+esac
+`
+			if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(shim), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+			defer cancel()
+			started := time.Now()
+			err := submitNativePRCommand(ctx, tmux.NewExecutor(), "%1", "review PR 33", 0, nil, func() error { return nil })
+			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errPRSubmitRejected) || time.Since(started) > time.Second {
+				t.Fatalf("%s: unexpected submission result after %s: %v", command, time.Since(started), err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "stalled")); err != nil {
+				t.Fatalf("test missed the stalled %s command: %v", command, err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "submitted")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("Enter reached the pane: %v", err)
 			}
 		})
 	}

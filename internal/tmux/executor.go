@@ -170,7 +170,7 @@ func (e *executorImpl) SendKeysContext(ctx context.Context, paneID, keys string)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_, err := e.exec("send-keys", "-t", paneID, "Enter")
+	_, err := e.ExecContext(ctx, "send-keys", "-t", paneID, "Enter")
 	return err
 }
 
@@ -185,9 +185,9 @@ func (e *executorImpl) SendTextContext(ctx context.Context, paneID, content stri
 func (e *executorImpl) sendTextChunks(ctx context.Context, paneID, content string) error {
 	return sendMixedTextWith(
 		ctx, content, e.options.PasteChunkRunes, e.options.PasteChunkDelay,
-		func(chunk string) error { return e.pasteTextChunk(paneID, chunk) },
+		func(chunk string) error { return e.pasteTextChunk(ctx, paneID, chunk) },
 		func(control rune) error {
-			_, err := e.exec("send-keys", "-t", paneID, string(control))
+			_, err := e.ExecContext(ctx, "send-keys", "-t", paneID, string(control))
 			return err
 		},
 	)
@@ -251,7 +251,7 @@ func sendMixedTextWith(
 	return flush()
 }
 
-func (e *executorImpl) pasteTextChunk(paneID, content string) error {
+func (e *executorImpl) pasteTextChunk(ctx context.Context, paneID, content string) error {
 	tmpfile, err := os.CreateTemp("", "tmux-ai-*")
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
@@ -259,6 +259,7 @@ func (e *executorImpl) pasteTextChunk(paneID, content string) error {
 	defer os.Remove(tmpfile.Name())
 
 	if _, err := tmpfile.WriteString(content); err != nil {
+		_ = tmpfile.Close()
 		return fmt.Errorf("write temp file: %w", err)
 	}
 	if err := tmpfile.Close(); err != nil {
@@ -269,24 +270,25 @@ func (e *executorImpl) pasteTextChunk(paneID, content string) error {
 	if err != nil {
 		return fmt.Errorf("create buffer name: %w", err)
 	}
-	loaded := false
-	defer func() {
-		if loaded {
-			_, _ = e.exec("delete-buffer", "-b", bufferName)
+	cleanupBuffer := func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Millisecond)
+		defer cancel()
+		_, _ = e.ExecContext(cleanup, "delete-buffer", "-b", bufferName)
+	}
+	if _, err := e.ExecContext(ctx, "load-buffer", "-b", bufferName, tmpfile.Name()); err != nil {
+		// An interrupted client may have loaded the buffer before exiting.
+		if ctx.Err() != nil && !errors.Is(err, ErrClientNotStarted) {
+			cleanupBuffer()
 		}
-	}()
-
-	if _, err := e.exec("load-buffer", "-b", bufferName, tmpfile.Name()); err != nil {
 		return fmt.Errorf("load buffer: %w", err)
 	}
-	loaded = true
 	// Preserve newlines and use bracketed-paste mode when the destination TUI
 	// requests it. Agent editors can otherwise treat a large multi-line relay as
 	// individually typed lines and swallow the subsequent submit key.
-	if _, err := e.exec("paste-buffer", "-b", bufferName, "-d", "-p", "-r", "-t", paneID); err != nil {
+	if _, err := e.ExecContext(ctx, "paste-buffer", "-b", bufferName, "-d", "-p", "-r", "-t", paneID); err != nil {
+		cleanupBuffer()
 		return fmt.Errorf("paste buffer: %w", err)
 	}
-	loaded = false // paste-buffer -d removed the named buffer.
 	return nil
 }
 

@@ -1179,7 +1179,7 @@ func resetPRPane(ctx context.Context, ex tmux.Executor, pane string, o prLoopOpt
 					if err := ctx.Err(); err != nil {
 						return false, err
 					}
-					if _, err := ex.Exec("send-keys", "-t", pane, "Enter"); err != nil {
+					if _, err := ex.ExecContext(ctx, "send-keys", "-t", pane, "Enter"); err != nil {
 						return false, err
 					}
 					selected = true
@@ -1247,7 +1247,7 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	state, err := nativePRPaneState(ex, pane)
+	state, err := nativePRPaneStateContext(ctx, ex, pane)
 	if err != nil {
 		return err
 	}
@@ -1267,19 +1267,19 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 	}
 	// The agent may have exited during the paste/submit delay. Never press
 	// Enter into a shell that replaced it, and never retry an ambiguous send.
-	after := readPaneState(ex, pane)
-	if !after.Known || after.Dead || after.InMode || after.Command != state.Command {
-		return fmt.Errorf("pane %s changed during delivery; Enter was not sent", pane)
-	}
+	after := readPaneStateContext(ctx, ex, pane)
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if !after.Known || after.Dead || after.InMode || after.Command != state.Command {
+		return fmt.Errorf("pane %s changed during delivery; Enter was not sent", pane)
 	}
 	if beforeEnter != nil {
 		if err := beforeEnter(); err != nil {
 			return err
 		}
 	}
-	_, err = ex.Exec("send-keys", "-t", pane, "Enter")
+	_, err = ex.ExecContext(ctx, "send-keys", "-t", pane, "Enter")
 	if beforeEnter != nil && tmuxSubmitRejected(err) {
 		return fmt.Errorf("%w: %w", errPRSubmitRejected, err)
 	}
@@ -1294,10 +1294,6 @@ func tmuxSubmitRejected(err error) bool {
 	return errors.Is(err, tmux.ErrClientNotStarted) || errors.As(err, &lookupErr) ||
 		errors.As(err, &startErr) && startErr.Op == "fork/exec" ||
 		errors.As(err, &exitErr) && exitErr.ExitCode() > 0
-}
-
-func nativePRPaneState(ex tmux.Executor, pane string) (paneState, error) {
-	return nativePRPaneStateContext(context.Background(), ex, pane)
 }
 
 func nativePRPaneStateContext(ctx context.Context, ex tmux.Executor, pane string) (paneState, error) {

@@ -424,13 +424,16 @@ func (a *managedPRAgents) waitForStartup(ctx context.Context, pane string) error
 	poll := min(a.options.PollInterval, 250*time.Millisecond)
 	var promptSince time.Time
 	for ctx.Err() == nil {
-		state := readPaneState(a.executor, pane)
+		state := readPaneStateContext(ctx, a.executor, pane)
+		if ctx.Err() != nil {
+			break
+		}
 		if !state.Known || state.Dead {
 			return fmt.Errorf("agent in pane %s exited or became unavailable during startup", pane)
 		}
 		ready := false
 		if state.Command != "" && !state.InMode && !isShellCommand(state.Command) {
-			screen, err := a.executor.CaptureScreenClean(pane)
+			screen, err := a.executor.CaptureScreenCleanContext(ctx, pane)
 			if err != nil {
 				return fmt.Errorf("read agent startup in pane %s: %w", pane, err)
 			}
@@ -456,7 +459,7 @@ func (a *managedPRAgents) waitForStartup(ctx context.Context, pane string) error
 }
 
 func (a *managedPRAgents) waitForActiveAgent(ctx context.Context) error {
-	if readPaneState(a.executor, a.activePane).Dead {
+	if readPaneStateContext(ctx, a.executor, a.activePane).Dead {
 		return nil
 	}
 	return waitForPRPaneScreen(ctx, a.executor, a.activePane, a.options.PollInterval, a.options.PhaseTimeout,
@@ -532,10 +535,10 @@ func (a *managedPRAgents) checkCheckoutCleanup(ctx context.Context) error {
 // waitForIdleAgent lets a bot-made Draft hand-back wait for the active agent,
 // then the runner confirms the PR state before it starts the next agent.
 func (a *managedPRAgents) waitForIdleAgent(ctx context.Context) (bool, error) {
-	if a.activePane == "" || readPaneState(a.executor, a.activePane).Dead {
+	if a.activePane == "" || readPaneStateContext(ctx, a.executor, a.activePane).Dead {
 		return false, nil
 	}
-	if screen, err := a.executor.CaptureScreenClean(a.activePane); err == nil && managedPRStartupReady(screen) {
+	if screen, err := a.executor.CaptureScreenCleanContext(ctx, a.activePane); err == nil && managedPRStartupReady(screen) {
 		return false, nil
 	}
 	return true, a.waitForActiveAgent(ctx)
