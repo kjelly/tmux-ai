@@ -1329,14 +1329,17 @@ func submitPRPaneEnter(ctx context.Context, ex tmux.Executor, pane string, guard
 		return fmt.Errorf("%w: invalid CI follow-up pane %q", errPRSubmitRejected, pane)
 	}
 	const rejected = "tmux-ai: pane changed before submit"
-	command := strings.NewReplacer("#", "##", ",", "#,", "}", "#}").Replace(guard.command)
-	condition := fmt.Sprintf("#{&&:#{==:#{pane_pid},%d},#{&&:#{==:#{pane_current_command},%s},#{&&:#{==:#{pane_in_mode},0},#{==:#{pane_dead},0}}}}", guard.pid, command)
 	submit := fmt.Sprintf("send-keys -t %%%d Enter", id)
-	out, err := ex.ExecContext(ctx, "if-shell", "-F", "-t", pane, condition, submit, "display-message -p "+strconv.Quote(rejected))
+	out, err := ex.ExecContext(ctx, "if-shell", "-F", "-t", pane, guard.condition(), submit, "display-message -p "+strconv.Quote(rejected))
 	if err == nil && strings.TrimSpace(out) == rejected {
 		return fmt.Errorf("%w: pane %s changed after CI verification", errPRSubmitRejected, pane)
 	}
 	return err
+}
+
+func (g prPaneGuard) condition() string {
+	command := strings.NewReplacer("#", "##", ",", "#,", "}", "#}").Replace(g.command)
+	return fmt.Sprintf("#{&&:#{==:#{pane_pid},%d},#{&&:#{==:#{pane_current_command},%s},#{&&:#{==:#{pane_in_mode},0},#{==:#{pane_dead},0}}}}", g.pid, command)
 }
 
 func tmuxSubmitRejected(err error) bool {

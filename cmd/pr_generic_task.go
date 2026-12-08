@@ -197,6 +197,7 @@ func waitForTaskReceipt(parent context.Context, ex tmux.Executor, pane, dir, kin
 	warned, known := false, true
 	var agentExited, assessed bool
 	var lastState paneState
+	var agyGuard prPaneGuard
 	var assessment <-chan string
 	status := "receipt still pending"
 wait:
@@ -219,7 +220,7 @@ wait:
 		select {
 		case activity := <-assessment:
 			assessment = nil
-			if !isAGYReceiptPane(lastState) {
+			if !isAGYReceiptPane(lastState) || lastState.Command != agyGuard.command {
 				break wait
 			}
 			switch activity {
@@ -238,12 +239,12 @@ wait:
 		default:
 		}
 		if ctx.Err() != nil {
-			if assessed || options.receiptDiagnoser == nil || !isAGYReceiptPane(lastState) {
+			if assessed || agyGuard.pid == 0 || !isAGYReceiptPane(lastState) || lastState.Command != agyGuard.command {
 				break
 			}
 			assessed = true
 			setDeadline(deadline.Add(agyReceiptAssessmentTimeout))
-			assessment = startAGYReceiptAssessment(ctx, ex, pane, options.receiptDiagnoser)
+			assessment = startAGYReceiptAssessment(ctx, ex, pane, agyGuard, options.receiptDiagnoser)
 		}
 		if !warned && time.Since(submitted) >= taskReceiptWarning {
 			fmt.Fprintf(out, "Pane %s: %s task submitted %s ago; receipt still pending. Monitoring the original pane.\n", pane, kind, receiptElapsed(submitted))
@@ -254,6 +255,9 @@ wait:
 		probeStart := time.Now()
 		probe, stop := context.WithTimeout(ctx, taskReceiptProbeInterval)
 		state := readPaneStateContext(probe, ex, pane)
+		if !assessed && agyGuard.pid == 0 && options.receiptDiagnoser != nil && isAGYReceiptPane(state) {
+			agyGuard = readAGYReceiptGuard(probe, ex, pane)
+		}
 		probeErr := probe.Err()
 		stop()
 		if probeErr == nil {

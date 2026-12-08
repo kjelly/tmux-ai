@@ -40,8 +40,17 @@ type agyReceiptTestPane struct {
 	screen string
 }
 
-func (p agyReceiptTestPane) CaptureScreenCleanContext(ctx context.Context, _ string) (string, error) {
-	return p.screen, ctx.Err()
+func (p agyReceiptTestPane) ExecContext(ctx context.Context, args ...string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if args[0] == "if-shell" {
+		return p.screen, nil
+	}
+	if args[0] == "display-message" && args[4] == agyReceiptGuardFormat {
+		return "42|0|0||agy", nil
+	}
+	return p.FakeExecutor.ExecContext(ctx, args...)
 }
 
 type agyReceiptTestOutput struct {
@@ -166,5 +175,64 @@ func TestAGYReceiptPollingContinuesWhileModelIsRunning(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("model request did not stop after receipt arrived")
+	}
+}
+
+type agyGuardTestExecutor struct {
+	*tmux.FakeExecutor
+	exec func([]string) (string, error)
+}
+
+func (e agyGuardTestExecutor) ExecContext(_ context.Context, args ...string) (string, error) {
+	return e.exec(args)
+}
+
+func TestAGYReceiptAssessmentRejectsChangedPaneBeforeModel(t *testing.T) {
+	for _, tc := range []struct {
+		name, changed string
+	}{
+		{"Vim replaces AGY before the second capture", "before"},
+		{"Vim replaces AGY during the second capture", "during"},
+		{"a replacement AGY has a different pane PID", "pid"},
+		{"copy mode starts before the second capture", "copy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			captures := 0
+			guardState := "42|0|0||agy"
+			ex := agyGuardTestExecutor{FakeExecutor: tmux.NewFakeExecutor()}
+			ex.exec = func(args []string) (string, error) {
+				if args[0] == "display-message" && args[4] == agyReceiptGuardFormat {
+					return guardState, nil
+				}
+				if args[0] != "if-shell" || !strings.Contains(args[4], "#{pane_pid},42") ||
+					!strings.Contains(args[4], "#{pane_current_command},agy") || args[5] != "capture-pane -p -J -t %1" {
+					t.Fatalf("unprotected capture: %v", args)
+				}
+				captures++
+				if captures == 1 {
+					return agyReceiptAmbiguousFixture, nil
+				}
+				switch tc.changed {
+				case "during":
+					guardState = "42|0|0||vim"
+					return "private editor buffer", nil
+				case "pid":
+					guardState = "43|0|0||agy"
+				case "copy":
+					guardState = "42|1|0|copy-mode|agy"
+				default:
+					guardState = "42|0|0||vim"
+				}
+				return "tmux-ai: AGY pane changed before capture", nil
+			}
+			got := assessAGYReceiptActivity(context.Background(), ex, "%1", prPaneGuard{pid: 42, command: "agy"},
+				func(context.Context, prPaneEvidence) (prPaneDiagnosis, error) {
+					t.Fatal("model received evidence after the original AGY pane changed")
+					return prPaneDiagnosis{}, nil
+				})
+			if got != "unknown" || captures != 2 {
+				t.Fatalf("assessment = %q, captures = %d", got, captures)
+			}
+		})
 	}
 }
