@@ -338,13 +338,36 @@ func (s loopReviewSnapshot) current(ctx context.Context, o prLoopOptions) bool {
 	return ok && live.State == "OPEN" && !live.IsDraft && live.Head == s.Head && live.Base == s.Base
 }
 
-// Build and verify the underlying prompt before the final live revision read.
-func preparePRReviewPrompt(ctx context.Context, o prLoopOptions, out io.Writer, prepare func(context.Context, string) (string, error), snapshot loopReviewSnapshot, guidance, prompt string) (string, error) {
-	prompt, err := prepare(ctx, prompt)
-	if err != nil {
-		return "", err
+// Reuse the final validated Draft revision for advice. A second GitHub
+// observation would let the prompt and its approval rely on different states.
+func preparePRReviewPrompt(ctx context.Context, o prLoopOptions, out io.Writer,
+	verifyReviews func(context.Context) error, verifyDraft func(context.Context) (draftReadyCandidate, error),
+	snapshot loopReviewSnapshot, guidance, prompt string,
+) (string, error) {
+	if verifyReviews != nil {
+		if err := verifyReviews(ctx); err != nil {
+			return "", fmt.Errorf("%w: %w", errPRReadyReviews, err)
+		}
 	}
-	if guidance == "" || !snapshot.current(ctx, o) {
+	var approved draftReadyCandidate
+	if verifyDraft != nil {
+		var err error
+		approved, err = verifyDraft(ctx)
+		if err != nil {
+			return "", err
+		}
+	}
+	if approved.Head != "" {
+		prompt += fmt.Sprintf(" This dispatch is authorized only for the accepted HEAD %s and live base %s. If either revision differs, report a blocker and do not merge or enqueue.", approved.Head, approved.Base)
+	}
+	if guidance == "" {
+		return prompt, nil
+	}
+	if approved.Head != "" {
+		if approved.Head != snapshot.Head || approved.Base != snapshot.Base {
+			return prompt, nil
+		}
+	} else if !snapshot.current(ctx, o) {
 		return prompt, nil
 	}
 	fmt.Fprintf(out, "PR #%d System One review triage for HEAD %s:%s\n", o.Number, snapshot.Head, guidance)

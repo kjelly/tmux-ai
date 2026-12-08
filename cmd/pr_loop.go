@@ -346,24 +346,20 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				}
 				snapshot, guidance = advisor.review(ctx, runOptions, saved)
 			}
+			var verifyReviews func(context.Context) error
+			var verifyDraft func(context.Context) (draftReadyCandidate, error)
+			if phase == prReady {
+				if reviews != nil {
+					verifyReviews = reviews.verify
+				}
+				if draftGate != nil && runOptions.GenericPrompts {
+					verifyDraft = func(ctx context.Context) (draftReadyCandidate, error) {
+						return draftGate.verified(ctx, prReady)
+					}
+				}
+			}
 			preparePrompt := func(ctx context.Context, prompt string) (string, error) {
-				return preparePRReviewPrompt(ctx, runOptions, out, func(ctx context.Context, prompt string) (string, error) {
-					if phase == prReady && reviews != nil {
-						if err := reviews.verify(ctx); err != nil {
-							return "", fmt.Errorf("%w: %w", errPRReadyReviews, err)
-						}
-					}
-					if draftGate != nil && phase == prReady && runOptions.GenericPrompts {
-						approved, err := draftGate.verified(ctx, prReady)
-						if err != nil {
-							return "", err
-						}
-						if approved.Head != "" {
-							prompt += fmt.Sprintf(" This dispatch is authorized only for the accepted HEAD %s and live base %s. If either revision differs, report a blocker and do not merge or enqueue.", approved.Head, approved.Base)
-						}
-					}
-					return prompt, nil
-				}, snapshot, guidance, prompt)
+				return preparePRReviewPrompt(ctx, runOptions, out, verifyReviews, verifyDraft, snapshot, guidance, prompt)
 			}
 			deliver := func(ctx context.Context, pane, prompt string) error {
 				prompt, err := preparePrompt(ctx, prompt)

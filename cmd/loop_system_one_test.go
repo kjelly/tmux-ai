@@ -150,13 +150,44 @@ esac`, loopTestHead))
 	options := prLoopOptions{Number: 7, GenericPrompts: true}
 	snapshot := loopReviewSnapshot{"https://github.com/owner/repo/pull/7", loopTestHead, loopTestBase}
 	var out bytes.Buffer
-	verify := func(_ context.Context, prompt string) (string, error) {
+	verify := func(context.Context) error {
 		t.Setenv("TMUXAI_TEST_LIVE_BASE", advancedBase)
-		return prompt, nil
+		return nil
 	}
-	prompt, err := preparePRReviewPrompt(context.Background(), options, &out, verify, snapshot, "unverified guidance", "Ready")
+	prompt, err := preparePRReviewPrompt(context.Background(), options, &out, verify, nil, snapshot, "unverified guidance", "Ready")
 	if err != nil || prompt != "Ready" || out.Len() > 0 {
 		t.Fatalf("stale advice delivered: prompt = %q, log = %q, err = %v", prompt, out.String(), err)
+	}
+}
+
+func TestReviewPromptUsesVerifiedDraftRevisionForAdvice(t *testing.T) {
+	mockLoopGH(t, "exit 2")
+	options := prLoopOptions{Number: 7, GenericPrompts: true}
+	snapshot := loopReviewSnapshot{"https://github.com/owner/repo/pull/7", loopTestHead, loopTestBase}
+	for _, tc := range []struct {
+		name, base string
+		wantAdvice bool
+	}{
+		{"matching approval requires no later GitHub read", loopTestBase, true},
+		{"changed base discards advice", strings.Repeat("3", 40), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			verify := func(context.Context) (draftReadyCandidate, error) {
+				return draftReadyCandidate{PR: 7, Head: loopTestHead, Base: tc.base}, nil
+			}
+			prompt, err := preparePRReviewPrompt(context.Background(), options, &out, nil, verify, snapshot, "triage", "Ready")
+			if err != nil || !strings.Contains(prompt, "live base "+tc.base) ||
+				strings.Contains(prompt, "triage") != tc.wantAdvice || (out.Len() > 0) != tc.wantAdvice {
+				t.Fatalf("prompt = %q, log = %q, err = %v", prompt, out.String(), err)
+			}
+		})
+	}
+	stale := errors.New("PR revision changed before dispatch")
+	prompt, err := preparePRReviewPrompt(context.Background(), options, &bytes.Buffer{}, nil,
+		func(context.Context) (draftReadyCandidate, error) { return draftReadyCandidate{}, stale }, snapshot, "triage", "Ready")
+	if !errors.Is(err, stale) || prompt != "" {
+		t.Fatalf("a stale Draft approval allowed dispatch: prompt = %q, err = %v", prompt, err)
 	}
 }
 
