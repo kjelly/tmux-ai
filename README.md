@@ -1141,6 +1141,13 @@ agent 確認已讀取後，runner 才開始等待 GitHub 狀態變化。收件�
 送出滿一分鐘仍無回執時會提示仍在等待，直到收到回執、agent 退出或超過
 `--task-receipt-timeout`（預設五分鐘）。逾時或 agent 退出時，runner 會停下並顯示
 pane 與已等待的時間供檢查。
+
+使用 `--system-one-model` 且等待 AGY 收件逾時時，runner 會先檢查 pane 是否顯示正在工作
+或需要人工輸入。畫面無法判斷時，會把兩次畫面節錄送到 `--host` 的 Ollama 做分類，整段
+判斷最多六秒。若 AGY 仍在工作，收件期限從原截止時間延長一次、最多一分鐘。runner
+持續檢查原任務的 `received` 回執，模型結果只影響等待時間。偵測到需要人工輸入時，runner
+會在錯誤中指出原 pane。
+
 Draft agent 會繼續修正可在該 PR 內處理的問題。Draft 或 Ready agent 遇到無法排除的
 阻礙時會回報原因。runner 向 GitHub 核對 PR 階段及 head 後會顯示原因，停止整批並保留
 pane。若 Draft agent 回到輸入提示後持續閒置，且 PR 仍是 Draft、沒有交接或有效的阻礙
@@ -1300,7 +1307,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--ready-to-merge-label` | 空 | 審查通過後貼上既有的 GitHub 標籤，供手動合併。啟用內建提示詞，與自訂階段指令擇一 |
 | `--recommend-close-label` | 空 | 對已核實的關閉建議加上既有的 GitHub 標籤，適用於內建提示詞 |
 | `--agent-start-timeout` | `1m` | 等待新啟動的 agent 可接收輸入的上限 |
-| `--task-receipt-timeout` | `5m` | 送出通用任務後，等待 agent 寫出收件確認的上限 |
+| `--task-receipt-timeout` | `5m` | 送出通用任務後的收件期限。啟用 System One 時，仍在工作的 AGY 最多延長一次 |
 | `--draft-pane` / `--ready-pane` | 空 | 已啟動 agent 的 window 編號或完整 pane target，與 agent 參數擇一組 |
 | `--draft-command` | 內建提示詞 | 自訂 Draft 階段指令，需同時指定 `--ready-command` |
 | `--ready-command` | 內建提示詞 | 自訂 Ready 階段指令，需同時指定 `--draft-command` |
@@ -1368,7 +1375,7 @@ tmux-ai pr-loop 333 --draft-agent claude --ready-agent codex \
 
 這些建議會將上述摘錄送到 `--host` 設定的 Ollama 服務。模型錯誤或逾時會略過建議，
 原有驗證和派工規則繼續生效。個別流程分析最多等 10 秒。使用 `--diagnose-idle-after 0`
-可只啟用流程建議。`--dry-run` 不呼叫模型。舊的 `--diagnose-systemone-model` 保留原本的
+可啟用流程建議和收件逾時判斷，並停用閒置畫面診斷。`--dry-run` 不呼叫模型。舊的 `--diagnose-systemone-model` 保留原本的
 pane 診斷行為。兩個參數同時指定時，以 `--system-one-model` 為準。
 
 runner 預設每階段最多等待 24 小時。手動關閉等待上限的用法如下。

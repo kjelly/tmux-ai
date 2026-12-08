@@ -44,6 +44,7 @@ type prLoopOptions struct {
 	DiagnoseIdleAfter                time.Duration
 	SystemOneModel                   string
 	legacyPaneDiagnostics            bool
+	receiptDiagnoser                 prSystemOneDiagnoser
 	StablePolls, MaxActions          int
 	MaxAutoDrafts                    int
 	Observe, DryRun, WatchPane       bool
@@ -232,10 +233,14 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	if runOptions.SystemOneModel != "" && !runOptions.DryRun && !runOptions.legacyPaneDiagnostics {
 		client := ollama.NewSystemOneClient(ollamaHost, runOptions.SystemOneModel)
 		advisor = &loopSystemOne{choose: client.ChooseMany, out: out}
+		runOptions.receiptDiagnoser = newPRSystemOneDiagnoser(ollamaHost, runOptions.SystemOneModel)
 	}
 	if runOptions.DiagnoseIdleAfter > 0 && !runOptions.DryRun {
 		if runOptions.SystemOneModel != "" {
-			systemOne = newPRSystemOneDiagnoser(ollamaHost, runOptions.SystemOneModel)
+			systemOne = runOptions.receiptDiagnoser
+			if systemOne == nil {
+				systemOne = newPRSystemOneDiagnoser(ollamaHost, runOptions.SystemOneModel)
+			}
 		} else {
 			client := ollama.NewClient(ollamaHost, model)
 			diagnose = func(ctx context.Context, screen string) (prPaneDiagnosis, error) {
@@ -245,6 +250,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	}
 	if issues != nil {
 		issues.systemOne, issues.advisor = systemOne, advisor
+		issues.options.receiptDiagnoser = runOptions.receiptDiagnoser
 	}
 	var genericTask *genericPRTask
 	var managed *managedPRAgents
