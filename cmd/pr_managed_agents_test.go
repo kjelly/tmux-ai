@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -273,7 +274,7 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
-	for _, mode := range []string{"native", "generic", "blocked", "repair", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery"} {
+	for _, mode := range []string{"native", "generic", "blocked", "repair", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery", "superseded-ci-during-pane-check", "superseded-ci-head", "superseded-ci-base"} {
 		t.Run(mode, func(t *testing.T) { testLivePRLoopManagedAgents(t, mode) })
 	}
 }
@@ -299,7 +300,26 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	t.Setenv("TMUXAI_TEST_PR_STATE", state)
 	t.Setenv("TMUXAI_TEST_PR_STATE_NEXT", state+"-next")
 	t.Setenv("TMUXAI_TEST_PR_LOOP_MODE", mode)
-	lateReceipt := mode == "late-receipt" || mode == "superseded-ci" || mode == "superseded-ci-during-delivery"
+	lateReceipt := mode == "late-receipt" || strings.HasPrefix(mode, "superseded-ci")
+	if mode == "superseded-ci-during-pane-check" {
+		tmuxPath, err := exec.LookPath("tmux")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_TEST_REAL_TMUX", tmuxPath)
+		const shim = `#!/bin/sh
+case "$1 $5" in
+  display-message*'#{pane_pid}'*)
+    if [ -f "$TMUXAI_TEST_PR_STATE.ci-task-prepared" ]; then
+      : > "$TMUXAI_TEST_PR_STATE.ci-pane-checked"
+    fi ;;
+esac
+exec "$TMUXAI_TEST_REAL_TMUX" "$@"
+`
+		if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(shim), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	firstState := `{"number":333,"state":"OPEN","isDraft":false}`
 	if mode == "recommend-close" {
 		firstState = `{"number":333,"state":"OPEN","isDraft":true}`
@@ -411,6 +431,9 @@ if [ "$1 $2 $3 $4 $5" = 'api --hostname github.com graphql --paginate' ]; then
     conclusion=FAILURE
     status=COMPLETED
   fi
+  if [ "$status" = COMPLETED ]; then
+    printf '%s' "$head" > "$TMUXAI_TEST_PR_STATE.ci-result-head"
+  fi
   printf '{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":"%s","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"draftTransitions":{"nodes":%s},"commits":{"nodes":[{"commit":{"oid":"%s","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","checkSuite":{"workflowRun":{"workflow":{"name":"CI"}}},"name":"ci-success","status":"%s","conclusion":"%s"}]}}}}]}}}}}' "$head" "$draft_events" "$head" "$status" "$conclusion"
   exit 0
 fi
@@ -426,12 +449,22 @@ view.update(isInMergeQueue=False, headRefOid=os.environ["TMUXAI_TEST_PR_HEAD"],
             baseRef={"target": {"oid": "b" * 40}}, labels={"nodes": view.get("labels", [])},
             draftTransitions={"nodes": [{"id": "draft-assignment"}] if view.get("enteredDraft") else []},
             timelineItems={"nodes": [], "pageInfo": {"hasPreviousPage": False}})
+ci_head = path.with_suffix(".ci-result-head")
+if ci_head.exists():
+    view["headRefOid"] = ci_head.read_text()
 # The receipt is prepared against the original assignment. Only the next
 # request, after delivery has started, sees the replacement assignment.
 if path.with_suffix(".ci-followup").exists():
     prepared = path.with_suffix(".ci-task-prepared")
-    if prepared.exists():
-        view["draftTransitions"]["nodes"] = [{"id": "new-draft-assignment"}]
+    pane_checked = path.with_suffix(".ci-pane-checked")
+    if prepared.exists() and (os.environ["TMUXAI_TEST_PR_LOOP_MODE"] != "superseded-ci-during-pane-check" or pane_checked.exists()):
+        case = os.environ["TMUXAI_TEST_PR_LOOP_MODE"]
+        if case == "superseded-ci-head":
+            view["headRefOid"] = "e" * 40
+        elif case == "superseded-ci-base":
+            view["baseRef"]["target"]["oid"] = "e" * 40
+        else:
+            view["draftTransitions"]["nodes"] = [{"id": "new-draft-assignment"}]
     else:
         prepared.touch()
 print(json.dumps({"data": {"resource": view}}))
@@ -485,7 +518,7 @@ while True:
         task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0]))
         prompt = task.read_text()
         receipt = pathlib.Path(json.loads(prompt.split("create the empty directory ", 1)[1].split(" to confirm receipt", 1)[0]))
-        if mode in ("late-receipt", "superseded-ci", "superseded-ci-during-delivery") and role == "draft" and count == 0:
+        if (mode == "late-receipt" or mode.startswith("superseded-ci")) and role == "draft" and count == 0:
             # Model an agent that reaches the queued task after the runner stopped.
             while not pathlib.Path(first + ".release-receipt").exists():
                 time.sleep(0.02)
@@ -547,11 +580,13 @@ while True:
             assert "for repair at HEAD " + published_head + " with this finding: invalid probabilities stop the collector." in prompt
         if count == 2:
             assert '"CI / ci-success" (FAILURE)' in prompt
+            pathlib.Path(first + ".ci-result-head").unlink(missing_ok=True)
         if count == 3:
             assert "CI handoff expired" in prompt
         if count == 4:
             assert "CI checks passed at HEAD " + "d" * 40 in prompt
             assert "all repository Ready requirements" in prompt
+            pathlib.Path(first + ".ci-result-head").unlink(missing_ok=True)
         log_line(f"/repair {number} turn {count}")
         if count < 4 and mode != "repair":
             handoff = pathlib.Path(json.loads(prompt.split("atomically write ", 1)[1].split(" as ", 1)[0]))
@@ -697,17 +732,25 @@ while True:
 		if _, err := ex.Exec("send-keys", "-t", pane, "-X", "cancel"); err != nil {
 			t.Fatal(err)
 		}
-		if mode == "superseded-ci" || mode == "superseded-ci-during-delivery" {
-			// HEAD, base and the saved handoff stay the same.
+		if strings.HasPrefix(mode, "superseded-ci") {
+			// The saved handoff stays the same while GitHub reports a new
+			// assignment or revision at a specific point in the CI flow.
 			if mode == "superseded-ci" {
 				t.Setenv("TMUXAI_TEST_CI_DRAFT_CHANGED", "true")
 			} else {
 				t.Setenv("TMUXAI_TEST_CI_CHANGES_DURING_DELIVERY", "true")
 			}
+			expected := errDraftAssignmentChanged
+			if mode == "superseded-ci-head" || mode == "superseded-ci-base" {
+				expected = errDraftCIRevisionChanged
+			}
 			start := out.Len()
 			err := run(append(args, "--observe"))
-			if !errors.Is(err, errDraftAssignmentChanged) || strings.Contains(out.String()[start:], "saved Draft handoff; rerun with --observe") {
+			if !errors.Is(err, expected) {
 				t.Fatalf("--observe did not reject the stale CI result: %v\n%s", err, &out)
+			}
+			if preserved := strings.Contains(out.String()[start:], "saved Draft handoff; rerun with --observe"); preserved != (expected == errDraftCIRevisionChanged) {
+				t.Fatalf("saved handoff preservation = %t after %v\n%s", preserved, err, &out)
 			}
 			log, err := os.ReadFile(logPath)
 			want := []string{"draft:start:pr-333", "draft:/repair 333 turn 1"}

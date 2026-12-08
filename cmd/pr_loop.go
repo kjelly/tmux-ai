@@ -399,6 +399,10 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				previous := genericTask
 				continuingDraftCI := phase == prDraft && draftGate != nil && managed != nil && managed.draftCI != nil &&
 					managed.draftCI.resume && previous != nil && previous.resumeReceipt != ""
+				var ciResult *prDraftCIHandoff
+				if continuingDraftCI {
+					ciResult = managed.draftCI.result
+				}
 				defer func() {
 					if genericTask == next {
 						previous.cleanup(out)
@@ -410,6 +414,12 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					next.recordFinding = draftGate.recordFinding
 				}
 				deliver = func(ctx context.Context, pane, prompt string) error {
+					if continuingDraftCI {
+						prompt += fmt.Sprintf("\nBefore acting on the CI result, verify the PR is still Draft and its latest ConvertToDraftEvent matches %q. An empty ID means no such event exists. Discard this CI result if the assignment changed.", previous.resumeDraftEvent)
+						if ciResult != nil {
+							prompt += fmt.Sprintf(" Only use these CI results while the live HEAD is %s and the live base is %s.", ciResult.Head, ciResult.Base)
+						}
+					}
 					if phase == prDraft {
 						finding, err := previous.repairPrompt(ctx, number, out)
 						if err != nil {
@@ -440,19 +450,22 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					if err != nil {
 						return err
 					}
-					if err := next.send(ctx, ex, pane, prompt, runOptions, out, func() error {
+					if err := next.send(ctx, ex, pane, prompt, runOptions, out, func() (prPaneGuard, error) {
+						var paneGuard prPaneGuard
 						if continuingDraftCI {
-							if err := draftGate.verifyDraftCIDelivery(ctx, ex, previous, pane, runOptions.receiptTimeout()); err != nil {
-								return err
+							guard, err := draftGate.verifyDraftCIDelivery(ctx, ex, previous, pane, runOptions.receiptTimeout(), ciResult)
+							if err != nil {
+								return prPaneGuard{}, err
 							}
+							paneGuard = guard
 						}
 						if saveReceipt != nil {
 							if err := saveReceipt(); err != nil {
-								return err
+								return prPaneGuard{}, err
 							}
 						}
 						genericTask = next
-						return nil
+						return paneGuard, nil
 					}); err != nil {
 						if errors.Is(err, errPRSubmitRejected) && rollbackReceipt != nil {
 							genericTask = previous
@@ -1260,7 +1273,7 @@ func sendNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text strin
 
 var errPRSubmitRejected = errors.New("tmux rejected prompt submission")
 
-func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text string, delay time.Duration, confirmPaste, beforeEnter func() error) error {
+func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text string, delay time.Duration, confirmPaste func() error, beforeEnter prBeforeEnter) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1291,14 +1304,37 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 	if !after.Known || after.Dead || after.InMode || after.Command != state.Command {
 		return fmt.Errorf("pane %s changed during delivery; Enter was not sent", pane)
 	}
+	var guard prPaneGuard
 	if beforeEnter != nil {
-		if err := beforeEnter(); err != nil {
+		guard, err = beforeEnter()
+		if err != nil {
 			return err
 		}
 	}
-	_, err = ex.ExecContext(ctx, "send-keys", "-t", pane, "Enter")
+	err = submitPRPaneEnter(ctx, ex, pane, guard)
 	if beforeEnter != nil && tmuxSubmitRejected(err) {
 		return fmt.Errorf("%w: %w", errPRSubmitRejected, err)
+	}
+	return err
+}
+
+func submitPRPaneEnter(ctx context.Context, ex tmux.Executor, pane string, guard prPaneGuard) error {
+	if guard.pid == 0 {
+		_, err := ex.ExecContext(ctx, "send-keys", "-t", pane, "Enter")
+		return err
+	}
+	paneID, ok := strings.CutPrefix(pane, "%")
+	id, err := strconv.ParseUint(paneID, 10, 64)
+	if !ok || err != nil {
+		return fmt.Errorf("%w: invalid CI follow-up pane %q", errPRSubmitRejected, pane)
+	}
+	const rejected = "tmux-ai: pane changed before submit"
+	command := strings.NewReplacer("#", "##", ",", "#,", "}", "#}").Replace(guard.command)
+	condition := fmt.Sprintf("#{&&:#{==:#{pane_pid},%d},#{&&:#{==:#{pane_current_command},%s},#{&&:#{==:#{pane_in_mode},0},#{==:#{pane_dead},0}}}}", guard.pid, command)
+	submit := fmt.Sprintf("send-keys -t %%%d Enter", id)
+	out, err := ex.ExecContext(ctx, "if-shell", "-F", "-t", pane, condition, submit, "display-message -p "+strconv.Quote(rejected))
+	if err == nil && strings.TrimSpace(out) == rejected {
+		return fmt.Errorf("%w: pane %s changed after CI verification", errPRSubmitRejected, pane)
 	}
 	return err
 }
