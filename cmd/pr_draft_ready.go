@@ -199,10 +199,13 @@ func (g *draftReadyGate) recordIncompleteQueueRevision(revision genericPRRevisio
 			continue
 		}
 		attempt := queueConfirmation{draftReadyCandidate: approval.draftReadyCandidate, Entry: observation.queueEntry,
-			DraftEvent: approval.DraftEvent, Unverified: true}
+			DraftEvent: approval.DraftEvent, Event: observation.queueEvent, Transition: observation.queueTransition, Unverified: true}
+		if observation.uncertainNativeEvent != "" {
+			attempt.Event = observation.uncertainNativeEvent
+		}
 		if sameCandidate {
 			attempt.PriorEntryEvent = prior.PriorEntryEvent
-			if prior.Event != "" && (observation.nativeQueued || prior.Entry != "") {
+			if !prior.Unverified && prior.Event != "" && (observation.nativeQueued || prior.Entry != "") {
 				attempt.PriorEntryEvent = prior.Event
 			}
 		}
@@ -319,7 +322,7 @@ func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhas
 	if revision.nativeQueueCompleting && revision.phase == prReady {
 		revision.phase = prQueued
 	}
-	if revision.phase == prReady && revision.uncertainNativeEvent != "" {
+	if revision.phase == prReady && revision.uncertainNativeRemoval {
 		data, err := readGenericPRReport(filepath.Join(g.dir, queueConfirmedFile))
 		if err != nil {
 			return "", err
@@ -327,6 +330,8 @@ func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhas
 		var confirmation queueConfirmation
 		if data != nil && json.Unmarshal(data, &confirmation) == nil && confirmation.matchesUncertainNativeRemoval(revision) {
 			revision.phase = prQueued
+		} else if err := g.recordIncompleteQueueRevision(revision); err != nil {
+			return "", err
 		}
 	}
 	approval, err := g.readApproval()

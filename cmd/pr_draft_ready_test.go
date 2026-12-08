@@ -534,6 +534,31 @@ esac
 			})
 		}
 	})
+	t.Run("an uncertain replacement seen while Ready invalidates the prior entry across restart", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "first-entry")
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "first-event")
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("confirm original native entry: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		t.Setenv("TMUXAI_GATE_QUEUED", "false")
+		const first = `{"__typename":"AddedToMergeQueueEvent","id":"first-event"}`
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+first+`,{"__typename":"RemovedFromMergeQueueEvent","id":"removed","reason":"dequeued"},{"__typename":"AddedToMergeQueueEvent","id":"replacement-event"},{"__typename":"RemovedFromMergeQueueEvent","id":"done","reason":null}]`)
+		if phase, err := gate.poll(ctx, true); phase != prReady || err != nil {
+			t.Fatalf("Ready snapshot with an uncertain replacement: %s, %v", phase, err)
+		}
+		restarted, err := newDraftReadyGate(prURL, gate.number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+first+`,{"__typename":"MergedEvent"}]`)
+		if _, err := restarted.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "before its queue entry could be verified") {
+			t.Fatalf("later terminal poll reused the superseded confirmation: %v", err)
+		}
+	})
 	t.Run("a replacement first seen merged invalidates a prior entry across restart", func(t *testing.T) {
 		for _, removalReason := range []string{`"merged"`, `null`} {
 			t.Run(removalReason, func(t *testing.T) {
