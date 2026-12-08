@@ -41,7 +41,10 @@ func draftPaneIdentity(ex tmux.Executor, pane string) (string, error) {
 	return ex.Exec("display-message", "-p", "-t", pane, "#{socket_path}\n#{session_id}\n#{pane_pid}")
 }
 
-func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Executor, task *genericPRTask, managed *managedPRAgents) (save func() error, rollback func() (bool, error), err error) {
+// The returned rollback undoes an unsent save. It reports whether a saved
+// handoff from before the save is still offered to --observe. A previous task
+// whose handoff it removes can no longer be resumed.
+func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Executor, task *genericPRTask, managed *managedPRAgents) (save func() error, rollback func(previous *genericPRTask) (bool, error), err error) {
 	identity, err := draftPaneIdentity(ex, task.pane)
 	if err != nil || strings.TrimSpace(identity) == "" {
 		return nil, nil, fmt.Errorf("could not identify Draft pane %s", task.pane)
@@ -88,24 +91,29 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 		received, err := os.Lstat(filepath.Join(old.Dir, "received"))
 		restorePrevious = os.IsNotExist(err) || err == nil && received.IsDir()
 	}
-	rollback = func() (bool, error) {
+	rollback = func(previousTask *genericPRTask) (bool, error) {
 		data, err := readGenericPRReport(path)
 		if err != nil {
 			return false, err
 		}
+		task.resumeReceipt = ""
 		var current draftTaskReceipt
-		if data != nil && json.Unmarshal(data, &current) == nil && current.Dir == task.dir {
-			if restorePrevious {
-				if err := atomicReplaceFile(path, previous); err != nil {
-					return false, err
-				}
-			} else if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		if data == nil || json.Unmarshal(data, &current) != nil || current.Dir != task.dir {
+			// The save did not happen, so any earlier handoff is untouched.
+			return data != nil, nil
+		}
+		if restorePrevious {
+			if err := atomicReplaceFile(path, previous); err != nil {
 				return false, err
 			}
-			task.resumeReceipt = ""
-			return restorePrevious, nil
+			return true, nil
 		}
-		task.resumeReceipt = ""
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return false, err
+		}
+		if previousTask != nil && previousTask.resumeReceipt == path {
+			previousTask.resumeReceipt = ""
+		}
 		return false, nil
 	}
 	return save, rollback, nil

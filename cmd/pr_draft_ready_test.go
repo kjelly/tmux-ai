@@ -261,7 +261,7 @@ esac
 		if err := task.send(ctx, ex, task.pane, "draft", testPRLoopOptions(), io.Discard, save); !errors.Is(err, errPRSubmitRejected) {
 			t.Fatalf("tmux did not reject the submission: %v", err)
 		}
-		if restored, err := rollback(); err != nil || restored {
+		if restored, err := rollback(nil); err != nil || restored {
 			t.Fatalf("roll back the first unsent task: restored=%v, err=%v", restored, err)
 		}
 		if task.canResumeDraftAfter(ctx, errPRPromptDelivery) {
@@ -312,7 +312,7 @@ esac
 		if err := next.send(ctx, ex, next.pane, "replacement", testPRLoopOptions(), io.Discard, save); !errors.Is(err, errPRSubmitRejected) {
 			t.Fatalf("tmux did not reject the replacement: %v", err)
 		}
-		if restored, err := rollback(); err != nil || !restored {
+		if restored, err := rollback(previous); err != nil || !restored {
 			t.Fatalf("roll back to the previous pending task: restored=%v, err=%v", restored, err)
 		}
 		if err := os.Mkdir(filepath.Join(previous.dir, "received"), 0o700); err != nil {
@@ -321,6 +321,61 @@ esac
 		resumed, err := gate.resumeDraftTask(ctx, ex, previous.pane, nil, testPRLoopOptions(), io.Discard)
 		if err != nil || resumed.dir != previous.dir {
 			t.Fatalf("observe lost the previous task after its receipt arrived: %v", err)
+		}
+	})
+	t.Run("a rejected replacement for a new Draft assignment does not offer the superseded task", func(t *testing.T) {
+		gate, _, _ := seed(t)
+		t.Setenv("TMPDIR", t.TempDir())
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		ex := tmux.NewFakeExecutor()
+		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{session_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
+		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
+		newDraftTask := func() *genericPRTask {
+			t.Helper()
+			task, err := newGenericPRTask(gate.number, prDraft, prURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			task.pane = "%33"
+			return task
+		}
+		previous := newDraftTask()
+		save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, previous, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := save(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(previous.dir, "received"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "different-draft-assignment")
+		next := newDraftTask()
+		save, rollback, err := gate.prepareDraftTaskReceipt(ctx, ex, next, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rejected := exec.Command("sh", "-c", "exit 1").Run()
+		ex.ExecHook = func(args []string) (string, bool, error) {
+			if args[0] == "send-keys" {
+				return "", true, rejected
+			}
+			return "", false, nil
+		}
+		if err := next.send(ctx, ex, next.pane, "new assignment", testPRLoopOptions(), io.Discard, save); !errors.Is(err, errPRSubmitRejected) {
+			t.Fatalf("tmux did not reject the replacement: %v", err)
+		}
+		if kept, err := rollback(previous); err != nil || kept {
+			t.Fatalf("roll back the new assignment: kept=%v, err=%v", kept, err)
+		}
+		if previous.canResumeDraftAfter(ctx, errPRPromptDelivery) || next.canResumeDraftAfter(ctx, errPRPromptDelivery) {
+			t.Fatal("rejected replacement still offers a Draft task for --observe")
+		}
+		if _, err := gate.resumeDraftTask(ctx, ex, previous.pane, nil, testPRLoopOptions(), io.Discard); err == nil || !strings.Contains(err.Error(), "no resumable Draft task") {
+			t.Fatalf("observe found a Draft handoff after rollback: %v", err)
 		}
 	})
 	t.Run("observe resumes the delivered Draft handoff from its saved pane", func(t *testing.T) {
@@ -469,7 +524,7 @@ esac
 						if restore == nil {
 							t.Fatal("no rollback for a recorded CI continuation")
 						}
-						if restored, restoreErr := restore(); restoreErr != nil || !restored {
+						if restored, restoreErr := restore(task); restoreErr != nil || !restored {
 							t.Fatalf("restore previous handoff: restored=%v, err=%v", restored, restoreErr)
 						}
 					}
@@ -511,7 +566,7 @@ esac
 		if err := saveReplacement(); err != nil {
 			t.Fatal(err)
 		}
-		if restored, err := restorePrevious(); err != nil || !restored {
+		if restored, err := restorePrevious(nil); err != nil || !restored {
 			t.Fatalf("restore previous handoff: restored=%v, err=%v", restored, err)
 		}
 		if _, err := gate.resumeDraftTask(ctx, ex, "%33", nil, testPRLoopOptions(), io.Discard); err == nil {

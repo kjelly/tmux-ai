@@ -382,7 +382,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 						}
 					}
 					var saveReceipt func() error
-					var rollbackReceipt func() (bool, error)
+					var rollbackReceipt func(*genericPRTask) (bool, error)
 					if phase == prDraft && draftGate != nil {
 						next.pane = pane
 						var err error
@@ -402,7 +402,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					}); err != nil {
 						if errors.Is(err, errPRSubmitRejected) && rollbackReceipt != nil {
 							genericTask = previous
-							restored, rollbackErr := rollbackReceipt()
+							restored, rollbackErr := rollbackReceipt(previous)
 							if rollbackErr != nil {
 								err = errors.Join(err, fmt.Errorf("roll back unsent Draft handoff: %w", rollbackErr))
 							} else if restored && previous == nil {
