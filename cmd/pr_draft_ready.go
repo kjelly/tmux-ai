@@ -355,6 +355,9 @@ type queueConfirmation struct {
 }
 
 func (c queueConfirmation) matchesUncertainNativeRemoval(revision genericPRRevision) bool {
+	if revision.nativeQueued && (c.Entry == "" || c.Entry != revision.queueEntry) {
+		return false
+	}
 	return revision.uncertainNativeEvent != "" && c.Event == revision.uncertainNativeEvent && c.Transition == "" &&
 		c.Head == revision.head && c.DraftEvent == revision.draftEvent
 }
@@ -404,6 +407,15 @@ func (g *draftReadyGate) verifyAcceptedQueueRevision(revision genericPRRevision,
 	if revision.head != approval.Head {
 		return fmt.Errorf("PR #%d changed phase or HEAD; expected %s at HEAD %.12s", g.number, revision.phase, approval.Head)
 	}
+	if confirmationMatches && revision.nativeQueued && expected.Entry != "" && confirmed.Entry == expected.Entry &&
+		confirmed.DraftEvent == expected.DraftEvent && (confirmed.Event == "" || expected.Event == "") {
+		// The live entry ID identifies the same attempt while its timeline
+		// event is missing. Tie the confirmation to the event once it appears.
+		if confirmed.Event == "" && expected.Event != "" {
+			return g.saveQueueConfirmation(expected)
+		}
+		return nil
+	}
 	if revision.phase == prMerged {
 		if !verified && (data != nil || revision.queueEvent != "" || revision.queueLabeled || revision.nativeQueueCompleting || revision.uncertainNativeRemoval) {
 			return fmt.Errorf("PR #%d merged before its queue entry could be verified at the accepted HEAD and base", g.number)
@@ -422,11 +434,15 @@ func (g *draftReadyGate) verifyAcceptedQueueRevision(revision genericPRRevision,
 	if err := g.verifyRevision(revision, prQueued, approval); err != nil {
 		return err
 	}
-	data, err = json.Marshal(expected)
+	return g.saveQueueConfirmation(expected)
+}
+
+func (g *draftReadyGate) saveQueueConfirmation(confirmation queueConfirmation) error {
+	data, err := json.Marshal(confirmation)
 	if err != nil {
 		return err
 	}
-	return atomicReplaceFile(path, data)
+	return atomicReplaceFile(filepath.Join(g.dir, queueConfirmedFile), data)
 }
 
 func (g *draftReadyGate) tracked() (bool, error) {

@@ -476,6 +476,12 @@ esac
 					if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
 						t.Fatalf("Ready snapshot lost confirmed native queue: %s, %v", phase, err)
 					}
+					t.Setenv("TMUXAI_GATE_QUEUED", "true")
+					t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "replacement-entry")
+					if _, err := gate.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+						t.Fatalf("replacement entry inherited previous native confirmation: %v", err)
+					}
+					t.Setenv("TMUXAI_GATE_QUEUED", "false")
 				}
 				t.Setenv("TMUXAI_GATE_STATE", "MERGED")
 				t.Setenv("TMUXAI_GATE_TIMELINE_NODES", `[`+entry+`,`+label+`,`+removal+`,{"__typename":"MergedEvent"}]`)
@@ -490,6 +496,26 @@ esac
 					}
 				}
 			})
+		}
+	})
+	t.Run("a witnessed native entry can wait for its timeline event", func(t *testing.T) {
+		gate := accepted(t)
+		t.Setenv("TMUXAI_GATE_QUEUED", "true")
+		t.Setenv("TMUXAI_GATE_QUEUE_ENTRY", "live-entry")
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("live entry without timeline event: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_BASE", advanced)
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("same live entry after base advance: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_QUEUE_EVENT", "delayed-event")
+		if phase, err := gate.poll(ctx, false); phase != prQueued || err != nil {
+			t.Fatalf("same live entry with eventual timeline event: %s, %v", phase, err)
+		}
+		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
+		if phase, err := gate.poll(ctx, false); phase != prMerged || err != nil {
+			t.Fatalf("confirmed live entry with eventual merge: %s, %v", phase, err)
 		}
 	})
 	t.Run("queue events without IDs cannot authorize merge or re-entry", func(t *testing.T) {
