@@ -378,6 +378,62 @@ esac
 			t.Fatalf("observe found a Draft handoff after rollback: %v", err)
 		}
 	})
+	t.Run("observe retires a pending Draft task whose agent exited before restarting in the same pane", func(t *testing.T) {
+		gate, _, _ := seed(t)
+		t.Setenv("TMPDIR", t.TempDir())
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		task, err := newGenericPRTask(gate.number, prDraft, prURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task.pane = "%33"
+		ex := tmux.NewFakeExecutor()
+		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{session_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
+		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
+		ciDir, err := os.MkdirTemp("", "tmux-ai-pr-ci-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		agents := &managedPRAgents{executor: ex, options: prLoopOptions{WaitDraftCI: true}, out: io.Discard,
+			checkout: t.TempDir(), session: "$42", panes: map[prPhase]string{prDraft: task.pane},
+			draftCI: &prDraftCI{dir: ciDir, resume: true}}
+		save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, agents)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := save(); err != nil {
+			t.Fatal(err)
+		}
+		options := testPRLoopOptions()
+		options.PollInterval = time.Millisecond
+		options.TaskReceiptTimeout = 20 * time.Millisecond
+		observed := &managedPRAgents{options: agents.options}
+		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, observed, options, io.Discard); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("observe did not time out waiting for the receipt: %v", err)
+		}
+		// The agent exits to its shell; the pane and its shell PID stay the same.
+		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||bash"
+		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, observed, options, io.Discard); !errors.Is(err, errTaskAgentExited) ||
+			!strings.Contains(err.Error(), "handoff was retired") {
+			t.Fatalf("observe did not report the agent exit: %v", err)
+		}
+		if observed.draftCI != nil || observed.activePane != "" {
+			t.Fatal("observe adopted the managed state of an unreceived task")
+		}
+		for _, path := range []string{filepath.Join(gate.dir, "active-draft.json"), task.dir, ciDir} {
+			if _, err := os.Lstat(path); !os.IsNotExist(err) {
+				t.Fatalf("unreceived Draft task left %s: %v", path, err)
+			}
+		}
+		// A replacement agent in the same shell never read the retired task.
+		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
+		options.TaskReceiptTimeout = 5 * time.Second
+		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, observed, options, io.Discard); err == nil || !strings.Contains(err.Error(), "no resumable Draft task") {
+			t.Fatalf("observe waited on a task the restarted agent never received: %v", err)
+		}
+	})
 	t.Run("observe resumes the delivered Draft handoff from its saved pane", func(t *testing.T) {
 		gate, source, _ := seed(t)
 		t.Setenv("TMPDIR", t.TempDir())

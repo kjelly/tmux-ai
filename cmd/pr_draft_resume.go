@@ -175,7 +175,12 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 		fmt.Fprintf(out, "PR #%d: saved Draft task in pane %s has no receipt yet.\n", g.number, receipt.Pane)
 		if err := waitForTaskReceipt(ctx, ex, receipt.Pane, receipt.Dir, "generic PR", options, submitted, out); err != nil {
 			if errors.Is(err, errTaskAgentExited) {
-				return nil, fmt.Errorf("PR #%d saved Draft task was not received; inspect pane %s, then omit --observe to send a new task: %w", g.number, receipt.Pane, err)
+				// A replacement agent started in the same shell keeps the pane
+				// identity but never read this task, so it cannot be resumed.
+				if retireErr := g.retireDraftTask(path, data, receipt, out); retireErr != nil {
+					err = errors.Join(err, retireErr)
+				}
+				return nil, fmt.Errorf("PR #%d saved Draft task was not received and its handoff was retired; inspect pane %s, then omit --observe to send a new task: %w", g.number, receipt.Pane, err)
 			}
 			return nil, fmt.Errorf("PR #%d saved Draft task is still unconfirmed; inspect pane %s, then rerun with --observe to keep waiting: %w", g.number, receipt.Pane, err)
 		}
@@ -205,6 +210,30 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 	fmt.Fprintf(out, "PR #%d: resumed Draft handoff from pane %s.\n", g.number, receipt.Pane)
 	return &genericPRTask{dir: receipt.Dir, pane: receipt.Pane, number: g.number, phase: prDraft, url: g.url,
 		resumeReceipt: path, resumeDraftEvent: receipt.DraftEvent, recordFinding: g.recordFinding}, nil
+}
+
+// retireDraftTask removes a saved Draft task that its agent exited without
+// receiving, together with its task and CI handoff directories. It leaves a
+// handoff that another runner replaced while this one waited.
+func (g *draftReadyGate) retireDraftTask(path string, saved []byte, receipt draftTaskReceipt, out io.Writer) error {
+	current, err := readGenericPRReport(path)
+	if err != nil {
+		return fmt.Errorf("retire unreceived Draft task: %w", err)
+	}
+	if !bytes.Equal(current, saved) {
+		return nil
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("retire unreceived Draft task: %w", err)
+	}
+	for _, dir := range []struct{ path, prefix string }{{receipt.Dir, "tmux-ai-pr-task-"}, {receipt.CIDir, "tmux-ai-pr-ci-"}} {
+		if dir.path != "" && validDraftTempDir(dir.path, dir.prefix) {
+			if err := os.RemoveAll(dir.path); err != nil {
+				fmt.Fprintf(out, "Could not remove unreceived Draft task directory %q: %v\n", dir.path, err)
+			}
+		}
+	}
+	return nil
 }
 
 func (g *draftReadyGate) verifyDraftTaskAssignment(ctx context.Context, draftEvent string) error {

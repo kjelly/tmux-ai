@@ -1371,7 +1371,8 @@ SIGTERM 可停止 runner；已送入 agent 的工作仍會繼續。
 如果 agent 還在處理當前 PR，將該 PR 放在第一個並加上 `--observe`。
 使用內建 Draft 提示詞時，按下 Enter 前會保存 pane 和交接目錄，`--observe` 會接續處理該任務的交接檔。
 若 runner 在收到回執前停止（例如超過 `--task-receipt-timeout`），`--observe` 會先核對原 pane
-與 Draft 指派，再於原 pane 繼續等待同一份回執，不會重送任務。原 pane 的 agent 已退出時，
+與 Draft 指派，再於原 pane 繼續等待同一份回執，不會重送任務。原 pane 的 agent 在回執前退出時，
+`--observe` 會移除這份未收到的任務及其 CI 交接，即使之後在同一個 shell 重新啟動 agent 也不會再等待它；
 請檢查 pane 後省略 `--observe` 重新派工。
 恢復時請使用同一個 tmux server 和暫存根目錄。
 若需要重新執行該階段，則省略此旗標。重新啟動前先查看 pane，處理可能尚未送出的輸入。
