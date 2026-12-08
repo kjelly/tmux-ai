@@ -506,8 +506,14 @@ func (g *draftReadyGate) verifyAcceptedQueueRevision(revision genericPRRevision,
 			err := fmt.Errorf("PR #%d merged before its queue entry could be verified at the accepted HEAD and base", g.number)
 			// A newly observed enqueue or transition supersedes the confirmed
 			// entry even if a later read omits the new event.
-			superseded := expected.Event != "" && expected.Event != confirmed.Event && expected.Event != confirmed.PriorEntryEvent ||
-				expected.Transition != "" && expected.Transition != confirmed.Transition
+			superseded := expected.Transition != "" && expected.Transition != confirmed.Transition
+			for _, event := range []string{expected.Event, revision.uncertainNativeEvent} {
+				if event != "" && event != confirmed.Event && event != confirmed.PriorEntryEvent {
+					expected.Event = event
+					superseded = true
+					break
+				}
+			}
 			if !confirmationMatches || superseded {
 				return recordUnverified(err)
 			}
