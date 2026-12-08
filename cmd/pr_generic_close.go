@@ -107,66 +107,78 @@ func (t *genericPRTask) checkCloseRecommendation(ctx context.Context, number int
 	if err != nil || target.Host == "" {
 		return fmt.Errorf("invalid URL for PR #%d", number)
 	}
-	// An issue-link check may outlive the Draft assignment it started with.
-	if beforeAccept != nil {
-		if err := beforeAccept(ctx); err != nil {
-			return err
-		}
-	}
 	query := func(applyLabel bool) ([]byte, error) {
 		return runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", target.Host, "graphql",
 			"-f", "query="+genericPRLabelQuery, "-f", "url="+t.url,
 			"-f", "label="+label, "-F", "applyLabel="+strconv.FormatBool(applyLabel))
 	}
-	data, err := query(label != "")
 	var labelLookupErr error
-	if err != nil && label != "" && ctx.Err() == nil {
-		// GraphQL can fail the query because of the optional label field.
-		labelLookupErr = err
-		data, err = query(false)
-	}
-	if err != nil {
-		t.warnCloseRecommendation(out, fmt.Sprintf("could not verify close recommendation: %v", err))
-		return nil
-	}
-	var response struct {
-		Data struct{ Resource genericPRLabelState }
-	}
-	if err := json.Unmarshal(data, &response); err != nil {
-		t.warnCloseRecommendation(out, fmt.Sprintf("could not decode PR state for close recommendation: %v", err))
-		return nil
-	}
-	pr := response.Data.Resource
-	if pr.Number != number || pr.State == "" {
-		t.warnCloseRecommendation(out, "could not verify PR identity for close recommendation")
-		return nil
-	}
-	if pr.State != "OPEN" {
-		return nil
-	}
-	if pr.IsDraft == nil || pr.IsInMergeQueue == nil ||
-		!genericPRSHA.MatchString(pr.HeadRefOid) || !genericPRSHA.MatchString(pr.BaseRef.Target.Oid) {
-		t.warnCloseRecommendation(out, "could not verify open PR revision or phase for close recommendation")
-		return nil
-	}
-	if *pr.IsDraft != (phase == prDraft) || *pr.IsInMergeQueue {
-		return nil
-	}
-	event, known := pr.DraftTransitions.assignment()
-	if err := t.verifyDraftReportAssignment(event, known); err != nil {
-		return err
-	}
-	if phase == prReady {
-		for _, current := range pr.Labels.Nodes {
-			if strings.EqualFold(current.Name, "merge-queue") {
-				return nil
+	verify := func() (*genericPRLabelState, error) {
+		data, err := query(label != "")
+		labelLookupErr = nil
+		if err != nil && label != "" && ctx.Err() == nil {
+			// GraphQL can fail the query because of the optional label field.
+			labelLookupErr = err
+			data, err = query(false)
+		}
+		if err != nil {
+			t.warnCloseRecommendation(out, fmt.Sprintf("could not verify close recommendation: %v", err))
+			return nil, nil
+		}
+		var response struct {
+			Data struct{ Resource genericPRLabelState }
+		}
+		if err := json.Unmarshal(data, &response); err != nil {
+			t.warnCloseRecommendation(out, fmt.Sprintf("could not decode PR state for close recommendation: %v", err))
+			return nil, nil
+		}
+		pr := response.Data.Resource
+		if pr.Number != number || pr.State == "" {
+			t.warnCloseRecommendation(out, "could not verify PR identity for close recommendation")
+			return nil, nil
+		}
+		if pr.State != "OPEN" {
+			return nil, nil
+		}
+		if pr.IsDraft == nil || pr.IsInMergeQueue == nil ||
+			!genericPRSHA.MatchString(pr.HeadRefOid) || !genericPRSHA.MatchString(pr.BaseRef.Target.Oid) {
+			t.warnCloseRecommendation(out, "could not verify open PR revision or phase for close recommendation")
+			return nil, nil
+		}
+		if *pr.IsDraft != (phase == prDraft) || *pr.IsInMergeQueue {
+			return nil, nil
+		}
+		event, known := pr.DraftTransitions.assignment()
+		if err := t.verifyDraftReportAssignment(event, known); err != nil {
+			return nil, err
+		}
+		if phase == prReady {
+			for _, current := range pr.Labels.Nodes {
+				if strings.EqualFold(current.Name, "merge-queue") {
+					return nil, nil
+				}
 			}
 		}
+		if pr.HeadRefOid != result.Head || pr.BaseRef.Target.Oid != result.Base {
+			t.staleClose = result
+			t.warnCloseRecommendation(out, "ignoring close recommendation for an older head or base")
+			return nil, nil
+		}
+		return &pr, nil
 	}
-	if pr.HeadRefOid != result.Head || pr.BaseRef.Target.Oid != result.Base {
-		t.staleClose = result
-		t.warnCloseRecommendation(out, "ignoring close recommendation for an older head or base")
-		return nil
+	pr, err := verify()
+	if err != nil || pr == nil {
+		return err
+	}
+	if beforeAccept != nil {
+		if err := beforeAccept(ctx); err != nil {
+			return err
+		}
+		// The issue-link check may outlive the verified Draft assignment.
+		pr, err = verify()
+		if err != nil || pr == nil {
+			return err
+		}
 	}
 	fmt.Fprintf(out, "PR #%d: recommend closing at HEAD %.12s and base %.12s: %s\n", number, result.Head, result.Base, result.Reason)
 	if result.Replacement != "" {

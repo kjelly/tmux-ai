@@ -58,6 +58,8 @@ esac
 			liveState: "OPEN", draft: true, label: "recommended-close", assignmentChanged: true},
 		{name: "Draft changes while verifying the issue link", pr: 333, reportHead: head, reportBase: base,
 			liveState: "OPEN", draft: true, label: "recommended-close", assignmentChanged: true, linkCheckChangesDraft: true},
+		{name: "stale recommendation skips issue lookup", pr: 333, reportHead: stale, reportBase: base,
+			liveState: "OPEN", draft: true, label: "recommended-close", linkLost: true, want: "older head or base"},
 		{name: "stale head", pr: 333, reportHead: stale, reportBase: base, liveState: "OPEN", draft: true, want: "older head or base"},
 		{name: "stale live base", pr: 333, reportHead: head, reportBase: stale, liveState: "OPEN", draft: true, want: "older head or base"},
 		{name: "wrong PR", pr: 334, reportHead: head, reportBase: base, liveState: "OPEN", draft: true, want: "invalid or mismatched close recommendation"},
@@ -108,7 +110,7 @@ esac
 			writeReport(tc.reportHead, tc.reportBase)
 			var out bytes.Buffer
 			err := task.checkCloseRecommendation(context.Background(), 333, prDraft, tc.label, verifyLink, &out)
-			if tc.linkLost {
+			if tc.linkLost && tc.reportHead == head && tc.reportBase == base {
 				if !errors.Is(err, linkLost) || out.Len() != 0 {
 					t.Fatalf("recommendation accepted after link loss: error = %v, output = %q", err, &out)
 				}
