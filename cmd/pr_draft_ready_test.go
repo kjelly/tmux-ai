@@ -826,19 +826,47 @@ esac
 		t.Cleanup(func() { next.cleanup(io.Discard) })
 		result := &prDraftCIHandoff{Head: head, Base: base}
 		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "true")
-		if err := gate.verifyDraftCIResult(ctx, late, ciDir, result); err == nil || !task.canResumeDraftAfter(ctx, err) {
+		if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, pendingOptions.receiptTimeout()); err == nil || !task.canResumeDraftAfter(ctx, err) {
 			t.Fatalf("transient CI verification failure must preserve the active task: %v", err)
 		}
 		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "false")
 		if _, err := os.Stat(ciFile); err != nil {
 			t.Fatalf("CI handoff was lost after a verification failure: %v", err)
 		}
-		if err := gate.verifyDraftCIResult(ctx, late, ciDir, result); err != nil {
+		if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, pendingOptions.receiptTimeout()); err != nil {
 			t.Fatalf("could not verify the same CI task after recovery: %v", err)
 		}
-		if err := gate.verifyDraftCIResult(ctx, late, filepath.Join(ciDir, "replacement"), result); err == nil {
+		if err := gate.verifyDraftCIResult(ctx, ex, late, filepath.Join(ciDir, "replacement"), result, pendingOptions.receiptTimeout()); err == nil {
 			t.Fatal("accepted a CI result from a different task directory")
 		}
+		t.Run("CI result needs the recorded agent in its pane", func(t *testing.T) {
+			defer func() { ex.ExecHook = nil }()
+			timeout := pendingOptions.receiptTimeout()
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				if strings.Join(args, " ") == identityCommand {
+					return "", true, errors.New("tmux is temporarily unreachable")
+				}
+				return "", false, nil
+			}
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); err == nil || !late.canResumeDraftAfter(ctx, err) {
+				t.Fatalf("a tmux query failure must keep the Draft handoff resumable: %v", err)
+			}
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				if strings.Join(args, " ") == identityCommand {
+					return "/tmp/tmux/socket\n$42\n999", true, nil
+				}
+				return "", false, nil
+			}
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); err == nil || late.canResumeDraftAfter(ctx, err) {
+				t.Fatalf("published a CI result into a replaced pane, or kept it resumable: %v", err)
+			}
+			ex.ExecHook = nil
+			ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||bash"
+			defer func() { ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude" }()
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); err == nil || late.canResumeDraftAfter(ctx, err) {
+				t.Fatalf("published a CI result after the agent left the foreground: %v", err)
+			}
+		})
 		// A fresh runner may have launched a different pane before it tries to
 		// replace the saved task. The old receipt is still the rollback target.
 		next.pane = "%34"

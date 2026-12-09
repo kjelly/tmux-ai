@@ -578,7 +578,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if draftGate != nil && genericTask != nil && genericTask.resumeReceipt != "" {
 					draftEvent = &genericTask.resumeDraftEvent
 					verifyResult = func(ctx context.Context, result *prDraftCIHandoff) error {
-						return draftGate.verifyDraftCIResult(ctx, genericTask, managed.draftCI.dir, result)
+						return draftGate.verifyDraftCIResult(ctx, ex, genericTask, managed.draftCI.dir, result, runOptions.receiptTimeout())
 					}
 				}
 				if beforeAccept != nil {

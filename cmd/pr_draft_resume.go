@@ -39,7 +39,7 @@ func (t *genericPRTask) canResumeDraftAfter(ctx context.Context, err error) bool
 		return false
 	}
 	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.As(err, &queryErr) || errors.Is(err, errDraftReadyUpdate) || errors.Is(err, errPRPromptDelivery)
+		errors.As(err, &queryErr) || errors.Is(err, errDraftReadyUpdate) || errors.Is(err, errPRPromptDelivery) || errors.Is(err, errDraftPaneUnverified)
 }
 
 func draftPaneIdentity(ctx context.Context, ex tmux.Executor, pane string) (string, error) {
@@ -127,7 +127,10 @@ func (g *draftReadyGate) verifyDraftTaskDelivery(ctx context.Context, ex tmux.Ex
 	return expected.guard, nil
 }
 
-func (g *draftReadyGate) verifyDraftCIResult(ctx context.Context, task *genericPRTask, ciDir string, result *prDraftCIHandoff) error {
+// verifyDraftCIResult runs just before a CI result is published. Besides the
+// Draft assignment, revision and task directory, the recorded agent must still
+// hold its pane: a result for a task whose agent was replaced has no reader.
+func (g *draftReadyGate) verifyDraftCIResult(ctx context.Context, ex tmux.Executor, task *genericPRTask, ciDir string, result *prDraftCIHandoff, timeout time.Duration) error {
 	revision, err := g.readDraftTaskAssignment(ctx, task.resumeDraftEvent)
 	if err != nil {
 		return err
@@ -143,6 +146,13 @@ func (g *draftReadyGate) verifyDraftCIResult(ctx context.Context, task *genericP
 	if json.Unmarshal(data, &receipt) != nil || receipt.Dir != task.dir || receipt.Pane != task.pane ||
 		receipt.DraftEvent != task.resumeDraftEvent || receipt.CIDir != ciDir {
 		return fmt.Errorf("PR #%d saved Draft handoff changed before publishing the CI result", g.number)
+	}
+	if err := g.verifyDraftPane(ctx, ex, receipt, timeout, true); err != nil {
+		return err
+	}
+	// Keep GitHub last: the pane check above is the slower, local one.
+	if _, err := g.readDraftTaskAssignment(ctx, task.resumeDraftEvent); err != nil {
+		return err
 	}
 	return nil
 }
@@ -348,7 +358,7 @@ func (g *draftReadyGate) verifyDraftPane(ctx context.Context, ex tmux.Executor, 
 	}
 	identity, err := draftPaneIdentity(ctx, ex, receipt.Pane)
 	if err != nil {
-		return fmt.Errorf("PR #%d could not verify Draft pane %s; retry --observe after checking tmux: %w", g.number, receipt.Pane, err)
+		return fmt.Errorf("PR #%d could not verify Draft pane %s; retry --observe after checking tmux: %w: %w", g.number, receipt.Pane, errDraftPaneUnverified, err)
 	}
 	if identity != receipt.Identity {
 		return fmt.Errorf("PR #%d Draft pane %s changed; omit --observe to send a new task", g.number, receipt.Pane)
@@ -396,6 +406,8 @@ func (g *draftReadyGate) readDraftTaskAssignment(ctx context.Context, draftEvent
 	return revision, nil
 }
 
+// errDraftPaneUnverified means tmux could not answer, not that the pane changed.
+var errDraftPaneUnverified = errors.New("Draft pane could not be queried")
 var errDraftAssignmentChanged = errors.New("has a new Draft assignment")
 var errDraftCIRevisionChanged = errors.New("HEAD or base changed before publishing CI results")
 
