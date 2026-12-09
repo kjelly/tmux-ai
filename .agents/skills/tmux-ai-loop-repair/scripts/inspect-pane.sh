@@ -47,9 +47,18 @@ descendants() {
 }
 
 section "pane"
+# 對不存在的 target，display-message 仍可能以 0 結束並輸出空值，所以檢查 pane_id。
+pane_id=$(tmux display-message -p -t "$target" '#{pane_id}' 2>&1) || pane_id=
+if [[ $pane_id != %* ]]; then
+	echo "無法讀取 tmux target：$target${pane_id:+（$pane_id）}。若在沙箱中執行，請申請存取 tmux socket 的權限後重跑。" >&2
+	exit 1
+fi
+target=$pane_id
 tmux display-message -p -t "$target" \
 	'#{pane_id} #{session_name}:#{window_index}.#{pane_index} dead=#{pane_dead} pid=#{pane_pid} cmd=#{pane_current_command} cwd=#{pane_current_path}'
 pane_pid=$(tmux display-message -p -t "$target" '#{pane_pid}')
+echo "執行者所在 pane：${TMUX_PANE:-（不在 tmux 中）}"
+[[ ${TMUX_PANE:-} != "$pane_id" ]] || echo "警告：目標 pane 就是執行者自己。"
 
 section "pane 內的 process"
 mapfile -t pids < <(echo "$pane_pid"; descendants "$pane_pid")

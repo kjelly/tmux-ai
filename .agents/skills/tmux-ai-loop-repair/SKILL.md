@@ -9,14 +9,28 @@ description: 使用者指定 tmux window 或 pane，要求修好其中失敗或�
 流程與旗標的行為以 [README](../../../README.md) 的 `pr-loop`、`issue-loop` 章節為準；
 本文件只規定修復時的判斷順序與界線，不重述規格。README 與本文件衝突時以 README 為準，並回報差異。
 
+本 skill 適用於 Claude Code、Codex、agy、pi 等 coding agent。內容放在
+`.agents/skills/tmux-ai-loop-repair/`，`.claude/skills/` 下的同名項目是指向它的 symlink；只修改前者。
+
+## 0. 執行權限
+
+這些步驟需要存取 tmux socket、其他 process 的 `/proc`，以及 GitHub（`gh`、`git push`）。
+在沙箱中執行的 agent（例如 Codex 的 `workspace-write`、agy 的受限模式）可能會讀不到 tmux
+或連不上網路，看起來像「沒有 runner」或「GitHub 查詢失敗」。遇到這類錯誤時，先依該 agent 的方式
+申請提升權限後重跑，不要把沙箱限制當成證據。
+
 ## 1. 蒐證，不要先動手
 
+在 repo 根目錄執行：
+
 ```bash
-.claude/skills/tmux-ai-loop-repair/scripts/inspect-pane.sh <target> --pr <PR-URL>
+.agents/skills/tmux-ai-loop-repair/scripts/inspect-pane.sh <target> --pr <PR-URL>
 ```
 
 script 只讀取，不送按鍵。它會列出：
 
+- 執行 skill 的 agent 本身所在的 pane。目標 pane 若就是自己，或是 runner 管理的 agent pane，
+  先向使用者確認目標。
 - pane 的 cwd、前景指令與 process tree。
 - pane 中 runner 的精確 argv、cwd、實際執行檔、建置 commit（`vcs.revision` / `vcs.modified`）
   與影響行為的環境變數（`TMPDIR`、`XDG_STATE_HOME`、`GH_REPO`、`OLLAMA_HOST` 等）。
