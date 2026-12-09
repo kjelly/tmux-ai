@@ -602,6 +602,27 @@ esac
 		if err := os.WriteFile(ciFile, []byte("saved CI handoff"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		// The pane PID is 401. A fake ps reports the foreground group from a file.
+		psDir := t.TempDir()
+		groupFile := filepath.Join(psDir, "group")
+		setForeground := func(group string) {
+			if err := os.WriteFile(groupFile, []byte(group), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		setForeground("401")
+		processFile := filepath.Join(psDir, "process")
+		setProcess := func(process string) {
+			if err := os.WriteFile(processFile, []byte(process), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		setProcess("Mon Dec 9 10:00:00 2026 claude --resume")
+		fakePS := "#!/bin/sh\ncase \"$*\" in *tpgid*) cat \"" + groupFile + "\" || exit 1;; *) cat \"" + processFile + "\" || exit 1;; esac\n"
+		if err := os.WriteFile(filepath.Join(psDir, "ps"), []byte(fakePS), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", psDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 		agents := &managedPRAgents{executor: ex, options: prLoopOptions{WaitDraftCI: true}, out: io.Discard,
 			checkout: t.TempDir(), session: "$42", panes: map[prPhase]string{prDraft: task.pane}, checkoutSequence: 3,
 			draftCI: &prDraftCI{dir: ciDir}}
@@ -825,20 +846,6 @@ esac
 		}
 		t.Cleanup(func() { next.cleanup(io.Discard) })
 		result := &prDraftCIHandoff{Head: head, Base: base}
-		// The pane PID is 401. A fake ps reports the foreground group from a file.
-		psDir := t.TempDir()
-		groupFile := filepath.Join(psDir, "group")
-		setForeground := func(group string) {
-			if err := os.WriteFile(groupFile, []byte(group), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		setForeground("401")
-		fakePS := "#!/bin/sh\ncat \"" + groupFile + "\" || exit 1\n"
-		if err := os.WriteFile(filepath.Join(psDir, "ps"), []byte(fakePS), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("PATH", psDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "true")
 		if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, pendingOptions.receiptTimeout()); err == nil || !task.canResumeDraftAfter(ctx, err) {
 			t.Fatalf("transient CI verification failure must preserve the active task: %v", err)
@@ -897,6 +904,12 @@ esac
 				t.Fatalf("a ps failure must keep the Draft handoff resumable: %v", err)
 			}
 			setForeground("401")
+			// The pane PID and foreground group survive an exec; the process does not.
+			setProcess("Mon Dec 9 10:05:00 2026 other-agent")
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); err == nil || late.canResumeDraftAfter(ctx, err) || !strings.Contains(err.Error(), "different process") {
+				t.Fatalf("published a CI result to a process that replaced the agent under the same PID: %v", err)
+			}
+			setProcess("Mon Dec 9 10:00:00 2026 claude --resume")
 			ex.ExecHook = func(args []string) (string, bool, error) {
 				if strings.Join(args, " ") == identityCommand {
 					t.Setenv("TMUXAI_GATE_HEAD", strings.Repeat("f", 40))

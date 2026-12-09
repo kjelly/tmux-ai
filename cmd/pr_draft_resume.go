@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -18,8 +19,12 @@ import (
 
 type draftTaskReceipt struct {
 	Dir, Pane, Identity, Session, Checkout, CIDir string
-	DraftEvent                                    string
-	Isolated                                      bool
+	// Process is the pane process's start time and command line when the task
+	// was saved. The pane PID survives an exec, so a launch shell that replaces
+	// the agent keeps the PID and foreground group; the command line changes.
+	Process    string
+	DraftEvent string
+	Isolated   bool
 	// CheckoutSequence keeps later isolated branches from reusing this one.
 	CheckoutSequence int
 	// Submitted is when the task was saved, just before Enter. A resume that
@@ -113,7 +118,41 @@ func (g *draftReadyGate) verifyDraftAgentOwnsPane(ctx context.Context, receipt d
 		// ps could not answer: not a confirmed replacement.
 		return fmt.Errorf("PR #%d could not verify the agent in Draft pane %s: %w: %w", g.number, receipt.Pane, errDraftPaneUnverified, err)
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	process, err := draftPaneProcess(ctx, receipt.Identity)
+	if err != nil {
+		return fmt.Errorf("PR #%d could not verify the agent in Draft pane %s: %w: %w", g.number, receipt.Pane, errDraftPaneUnverified, err)
+	}
+	if process != receipt.Process {
+		return fmt.Errorf("PR #%d Draft pane %s runs a different process than the recorded agent; omit --observe to send a new task", g.number, receipt.Pane)
+	}
+	return nil
+}
+
+// draftPaneProcess returns the start time and command line of the pane PID in
+// a draft pane identity. Both are fixed for the life of one agent process.
+func draftPaneProcess(ctx context.Context, identity string) (string, error) {
+	parts := strings.Split(strings.TrimRight(identity, "\n"), "\n")
+	pid, err := strconv.Atoi(parts[len(parts)-1])
+	if len(parts) != 3 || err != nil || pid <= 0 {
+		return "", fmt.Errorf("invalid pane process ID in %q", identity)
+	}
+	command := exec.CommandContext(ctx, "ps", "-o", "lstart=,args=", "-p", strconv.Itoa(pid))
+	command.WaitDelay = 100 * time.Millisecond
+	output, err := command.Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return "", fmt.Errorf("read process of pane PID %d: %w", pid, err)
+	}
+	process := strings.Join(strings.Fields(string(output)), " ")
+	if process == "" {
+		return "", fmt.Errorf("pane PID %d has no process", pid)
+	}
+	return process, nil
 }
 
 func (g *draftReadyGate) verifyDraftTaskDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane, action string, timeout time.Duration, ciResult *prDraftCIHandoff, expected draftTaskDelivery) (prPaneGuard, error) {
@@ -198,7 +237,11 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 	if revision.phase != prDraft {
 		return nil, nil, fmt.Errorf("PR #%d changed phase before the Draft task could be saved", g.number)
 	}
-	receipt := draftTaskReceipt{Dir: task.dir, Pane: task.pane, Identity: identity, DraftEvent: revision.draftEvent}
+	process, err := draftPaneProcess(ctx, identity)
+	if err != nil {
+		return nil, nil, fmt.Errorf("could not identify the agent in Draft pane %s: %w", task.pane, err)
+	}
+	receipt := draftTaskReceipt{Dir: task.dir, Pane: task.pane, Identity: identity, Process: process, DraftEvent: revision.draftEvent}
 	if managed != nil {
 		receipt.Session, receipt.Checkout, receipt.Isolated = managed.session, managed.checkout, managed.ownedCheckout
 		receipt.CheckoutSequence = managed.checkoutSequence
@@ -218,6 +261,9 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 		}
 		if currentIdentity != receipt.Identity {
 			return fmt.Errorf("%w: Draft pane %s changed before saving its task", errPRSubmitRejected, task.pane)
+		}
+		if currentProcess, err := draftPaneProcess(ctx, currentIdentity); err != nil || currentProcess != receipt.Process {
+			return fmt.Errorf("%w: Draft pane %s agent changed before saving its task", errPRSubmitRejected, task.pane)
 		}
 		receipt.Submitted = time.Now()
 		data, err := json.Marshal(receipt)
