@@ -299,6 +299,11 @@ func TestPollDraftCIResultUsesCurrentTaskFile(t *testing.T) {
 	if err != nil || !strings.Contains(string(content), "checks passed at HEAD "+head+" and base "+base) {
 		t.Fatalf("result = %q, err = %v", content, err)
 	}
+	// A push after the last client-side check cannot be excluded, so the result
+	// must name its revision and make the agent recheck the current one.
+	if !strings.Contains(string(content), "Recheck the current PR revision") {
+		t.Fatalf("result does not tell the agent to recheck the live revision: %q", content)
+	}
 	waiting, err = agents.pollDraftCI(ctx, 333, nil, func(context.Context, *prDraftCIHandoff) error {
 		t.Error("re-verified an already published result")
 		return nil

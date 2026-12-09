@@ -254,8 +254,12 @@ func (g *draftReadyGate) verifyDraftAgentIdentity(ctx context.Context, ex tmux.E
 // The agent is checked on both sides of the GitHub read. GitHub is slow, so a
 // replacement that appears during it is caught by the second agent check; the
 // GitHub read itself never runs between that check and the caller's publish.
-// What remains is the few milliseconds of the last local check, which no
-// client-side ordering can close: a later push makes any result stale anyway.
+// What remains is the few milliseconds after the last local check, which no
+// ordering can close: the two requirements (GitHub last, agent last) cannot
+// both hold, and a push or exec right after any check is indistinguishable from
+// one right after publication. The result therefore names its HEAD and base and
+// tells the agent to recheck the live revision (see draftCIFollowup), so a
+// result that lost that race is corrected by its reader, not trusted.
 func (g *draftReadyGate) verifyDraftCIResult(ctx context.Context, ex tmux.Executor, task *genericPRTask, ciDir string, result *prDraftCIHandoff, timeout time.Duration) error {
 	if err := g.verifyDraftAgentIdentity(ctx, ex, task, ciDir, timeout); err != nil {
 		return err
