@@ -23,6 +23,9 @@ type prDraftCI struct {
 	draftEvent  *string
 	handoff     *prDraftCIHandoff
 	queryErrors int
+	// verifyPublish runs last, right before the result file is published, so
+	// nothing slow (GitHub) can run between it and the publication.
+	verifyPublish func(context.Context, *prDraftCIHandoff) error
 }
 
 type prDraftCIFollowup struct {
@@ -179,7 +182,14 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 	if err := ctx.Err(); err != nil {
 		return true, err
 	}
-	if err := publishDraftCIResult(resultPath, response.prompt); err != nil {
+	// The result is staged unreadably and only linked into place after the last
+	// verification, so no reader can see it before that check and the check
+	// is not separated from the link by any other work.
+	var beforeLink func() error
+	if ci.verifyPublish != nil {
+		beforeLink = func() error { return ci.verifyPublish(ctx, response.result) }
+	}
+	if err := publishDraftCIResult(resultPath, response.prompt, beforeLink); err != nil {
 		return true, fmt.Errorf("publish PR #%d CI result: %w", number, err)
 	}
 	ci.handoff = nil
@@ -202,7 +212,7 @@ func sameDraftCIRequest(a, b *prDraftCIHandoff) bool {
 		a.Base == b.Base && slices.Equal(a.Checks, b.Checks)
 }
 
-func publishDraftCIResult(path, message string) error {
+func publishDraftCIResult(path, message string, beforeLink func() error) error {
 	file, err := os.CreateTemp(filepath.Dir(path), ".result-*")
 	if err != nil {
 		return err
@@ -211,6 +221,13 @@ func publishDraftCIResult(path, message string) error {
 	_, writeErr := fmt.Fprintln(file, message)
 	if err := errors.Join(writeErr, file.Close()); err != nil {
 		return err
+	}
+	// The staged file is not the result a reader polls for. Run the final
+	// verification only now, so nothing but the link follows it.
+	if beforeLink != nil {
+		if err := beforeLink(); err != nil {
+			return err
+		}
 	}
 	// Publish the complete result once, including across concurrent observers.
 	if err := os.Link(file.Name(), path); !errors.Is(err, os.ErrExist) {

@@ -292,12 +292,17 @@ func TestPollDraftCIResultUsesCurrentTaskFile(t *testing.T) {
 		t.Fatalf("current request: waiting = %t, err = %v", waiting, err)
 	}
 	result := filepath.Join(dir, "result-"+replacement+".txt")
-	if err := publishDraftCIResult(result, "duplicate observer"); err != nil {
+	if err := publishDraftCIResult(result, "duplicate observer", nil); err != nil {
 		t.Fatal(err)
 	}
 	content, err := os.ReadFile(result)
 	if err != nil || !strings.Contains(string(content), "checks passed at HEAD "+head+" and base "+base) {
 		t.Fatalf("result = %q, err = %v", content, err)
+	}
+	// A push after the last client-side check cannot be excluded, so the result
+	// must name its revision and make the agent recheck the current one.
+	if !strings.Contains(string(content), "Recheck the current PR revision") {
+		t.Fatalf("result does not tell the agent to recheck the live revision: %q", content)
 	}
 	waiting, err = agents.pollDraftCI(ctx, 333, nil, func(context.Context, *prDraftCIHandoff) error {
 		t.Error("re-verified an already published result")
@@ -305,5 +310,102 @@ func TestPollDraftCIResultUsesCurrentTaskFile(t *testing.T) {
 	})
 	if err != nil || waiting {
 		t.Fatalf("already handled request: waiting = %t, err = %v", waiting, err)
+	}
+}
+
+// The agent identity is checked after the slow GitHub work, so a replacement
+// that appears while GitHub is queried must not receive the result.
+func TestPollDraftCIChecksAgentLastBeforePublishing(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	head, base := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	page := fmt.Sprintf(`{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":%q,"baseRef":{"target":{"oid":%q}},"commits":{"nodes":[{"commit":{"oid":%q,"statusCheckRollup":{"contexts":{"nodes":[{"__typename":"StatusContext","context":"build","state":"SUCCESS"}]}}}}]}}}}}`, head, base, head)
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/sh\nprintf '%s' '"+page+"'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	request := strings.Repeat("3", 32)
+	data := fmt.Appendf(nil, `{"request":%q,"head_sha":%q,"base_sha":%q,"checks":["build"]}`, request, head, base)
+	if err := os.WriteFile(filepath.Join(dir, "handoff.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	replaced := true
+	agents := &managedPRAgents{out: io.Discard, draftCI: &prDraftCI{dir: dir, prURL: "https://github.com/owner/repo/pull/333"}}
+	agents.draftCI.verifyPublish = func(context.Context, *prDraftCIHandoff) error {
+		order = append(order, "agent")
+		if replaced {
+			return errors.New("a replacement process holds the pane")
+		}
+		return nil
+	}
+	verifyResult := func(context.Context, *prDraftCIHandoff) error {
+		order = append(order, "github")
+		return nil
+	}
+	result := filepath.Join(dir, "result-"+request+".txt")
+	if _, err := agents.pollDraftCI(ctx, 333, nil, verifyResult); err == nil {
+		t.Fatal("published a CI result although the agent was replaced after the GitHub checks")
+	}
+	if _, err := os.Stat(result); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("result file exists for a replaced agent: %v", err)
+	}
+	if strings.Join(order, ",") != "github,agent" {
+		t.Fatalf("the agent must be verified last, got %v", order)
+	}
+	replaced = false
+	if waiting, err := agents.pollDraftCI(ctx, 333, nil, verifyResult); err != nil || !waiting {
+		t.Fatalf("unchanged agent: waiting = %t, err = %v", waiting, err)
+	}
+	if _, err := os.Stat(result); err != nil {
+		t.Fatalf("result was not published for the recorded agent: %v", err)
+	}
+}
+
+// The final verification runs after the result is staged but before it is
+// linked into place, so a failing check leaves no readable result at all.
+func TestPollDraftCIVerifiesBetweenStagingAndLinking(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	head, base := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	page := fmt.Sprintf(`{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":%q,"baseRef":{"target":{"oid":%q}},"commits":{"nodes":[{"commit":{"oid":%q,"statusCheckRollup":{"contexts":{"nodes":[{"__typename":"StatusContext","context":"build","state":"SUCCESS"}]}}}}]}}}}}`, head, base, head)
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/sh\nprintf '%s' '"+page+"'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	request := strings.Repeat("4", 32)
+	data := fmt.Appendf(nil, `{"request":%q,"head_sha":%q,"base_sha":%q,"checks":["build"]}`, request, head, base)
+	if err := os.WriteFile(filepath.Join(dir, "handoff.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	result := filepath.Join(dir, "result-"+request+".txt")
+	fail := true
+	agents := &managedPRAgents{out: io.Discard, draftCI: &prDraftCI{dir: dir, prURL: "https://github.com/owner/repo/pull/333"}}
+	agents.draftCI.verifyPublish = func(context.Context, *prDraftCIHandoff) error {
+		if _, err := os.Stat(result); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("a readable result existed during the final verification: %v", err)
+		}
+		if fail {
+			return errors.New("a replacement process holds the pane")
+		}
+		return nil
+	}
+	if _, err := agents.pollDraftCI(ctx, 333, nil, nil); err == nil {
+		t.Fatal("published a CI result whose final verification failed")
+	}
+	if _, err := os.Stat(result); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a failed verification left a readable result: %v", err)
+	}
+	if agents.draftCI.handoff == nil {
+		t.Fatal("the handoff must stay pending so the next poll can publish for the right agent")
+	}
+	fail = false
+	if waiting, err := agents.pollDraftCI(ctx, 333, nil, nil); err != nil || !waiting {
+		t.Fatalf("verified agent: waiting = %t, err = %v", waiting, err)
+	}
+	if _, err := os.Stat(result); err != nil {
+		t.Fatalf("verified result was not published: %v", err)
 	}
 }

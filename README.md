@@ -1105,7 +1105,8 @@ CI，驗收通過後才轉 Ready。若 PR 提早轉 Ready，runner 會停止並�
 Runner 在 `${XDG_STATE_HOME:-~/.local/state}/tmux-ai/draft-ready` 保留已收到的審查發現
 及驗收記錄。獨立 reviewer 退回有效的 Draft 候選時，runner 會在同一輪把保存的發現
 交給 Draft agent，等待它提出新候選並再次獨立驗收。每次交接前都會核對 Draft
-指派、head 與 live base。若同一候選經修正交接後再次收到相同發現，或已達
+指派、head 與 live base；發布 CI 結果前也會確認記錄的 agent 仍在原 pane 的前景，
+tmux 暫時查不到時保留交接供 `--observe` 恢復，pane 已換手則不發布。若同一候選經修正交接後再次收到相同發現，或已達
 `--max-actions`，runner 會停止。重跑時也會附上先前的發現。
 內建提示詞也可搭配已啟動的 pane 使用。
 runner 會把完整提示詞放在本機的私有暫存檔，送給 agent 一段短指令來讀取。
@@ -1222,6 +1223,8 @@ agent 可讀取原因並決定後續處理。缺少或尚未完成的 checks 會
 需要轉 Ready 才會開始的 checks 須依專案規則處理。`--wait-draft-ci` 適用於
 `--draft-agent` / `--ready-agent` 啟動模式。若 `--observe` 遇到舊版 CI 交接檔，
 請重新派送 Draft 任務以使用結果檔。
+`--wait-draft-ci` 會用 `/proc` 記錄並比對 agent 的程序映像，以免結果送進被 exec 取代的程序，
+因此需要可讀的 Linux procfs；沒有 `/proc` 的平台請不要使用此旗標，未啟用時 Draft 任務不受影響。
 
 若要沿用已啟動的 agent，改用 `--draft-pane` 和 `--ready-pane`：
 

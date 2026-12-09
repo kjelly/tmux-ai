@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -18,8 +19,12 @@ import (
 
 type draftTaskReceipt struct {
 	Dir, Pane, Identity, Session, Checkout, CIDir string
-	DraftEvent                                    string
-	Isolated                                      bool
+	// Process is the pane process's start time and command line when the task
+	// was saved. The pane PID survives an exec, so a launch shell that replaces
+	// the agent keeps the PID and foreground group; the command line changes.
+	Process    string
+	DraftEvent string
+	Isolated   bool
 	// CheckoutSequence keeps later isolated branches from reusing this one.
 	CheckoutSequence int
 	// Submitted is when the task was saved, just before Enter. A resume that
@@ -39,7 +44,7 @@ func (t *genericPRTask) canResumeDraftAfter(ctx context.Context, err error) bool
 		return false
 	}
 	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.As(err, &queryErr) || errors.Is(err, errDraftReadyUpdate) || errors.Is(err, errPRPromptDelivery)
+		errors.As(err, &queryErr) || errors.Is(err, errDraftReadyUpdate) || errors.Is(err, errPRPromptDelivery) || errors.Is(err, errDraftPaneUnverified)
 }
 
 func draftPaneIdentity(ctx context.Context, ex tmux.Executor, pane string) (string, error) {
@@ -100,6 +105,96 @@ func verifyDirectPaneAgent(ctx context.Context, pid int) error {
 	return nil
 }
 
+func (g *draftReadyGate) verifyDraftAgentOwnsPane(ctx context.Context, receipt draftTaskReceipt, timeout time.Duration) error {
+	identity := strings.Split(strings.TrimRight(receipt.Identity, "\n"), "\n")
+	pid, err := strconv.Atoi(identity[len(identity)-1])
+	if len(identity) != 3 || err != nil || pid <= 0 {
+		return fmt.Errorf("PR #%d saved Draft pane %s has an invalid process ID", g.number, receipt.Pane)
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	err = verifyDirectPaneAgent(ctx, pid)
+	if err != nil && !errors.Is(err, errPRCIIndirectAgent) {
+		// ps could not answer: not a confirmed replacement.
+		return fmt.Errorf("PR #%d could not verify the agent in Draft pane %s: %w: %w", g.number, receipt.Pane, errDraftPaneUnverified, err)
+	}
+	if err != nil {
+		return err
+	}
+	if receipt.Process == "" {
+		return fmt.Errorf("PR #%d saved Draft task has no agent process identity for CI delivery; omit --observe to send a new task", g.number)
+	}
+	process, err := draftPaneProcess(ctx, receipt.Identity)
+	if err != nil {
+		return fmt.Errorf("PR #%d could not verify the agent in Draft pane %s: %w: %w", g.number, receipt.Pane, errDraftPaneUnverified, err)
+	}
+	if process != receipt.Process {
+		return fmt.Errorf("PR #%d Draft pane %s runs a different process than the recorded agent; omit --observe to send a new task", g.number, receipt.Pane)
+	}
+	return nil
+}
+
+// draftPaneProcess returns the start time and command line of the pane PID in
+// a draft pane identity. Both are fixed for the life of one agent process.
+func draftPaneProcess(ctx context.Context, identity string) (string, error) {
+	parts := strings.Split(strings.TrimRight(identity, "\n"), "\n")
+	pid, err := strconv.Atoi(parts[len(parts)-1])
+	if len(parts) != 3 || err != nil || pid <= 0 {
+		return "", fmt.Errorf("invalid pane process ID in %q", identity)
+	}
+	command := exec.CommandContext(ctx, "ps", "-o", "lstart=,args=", "-p", strconv.Itoa(pid))
+	command.WaitDelay = 100 * time.Millisecond
+	output, err := command.Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return "", fmt.Errorf("read process of pane PID %d: %w", pid, err)
+	}
+	process := strings.Join(strings.Fields(string(output)), " ")
+	if process == "" {
+		return "", fmt.Errorf("pane PID %d has no process", pid)
+	}
+	image, err := procExecImage(pid)
+	if err != nil {
+		return "", err
+	}
+	return process + " " + image, nil
+}
+
+// draftProcRoot is where procExecImage reads process files; tests point it at
+// a fixture.
+var draftProcRoot = "/proc"
+
+// procExecImage fingerprints the program image a PID currently runs. An exec
+// keeps the PID, process group, start time and, for a rerun of the same
+// command, the command line, but maps a new image: the kernel hands the new
+// image fresh ASLR addresses (vDSO, stack, AT_RANDOM) in its auxiliary vector
+// and stat. Without it a same-command exec cannot be told from the recorded
+// agent, so an unreadable image is an error, never an empty identity.
+func procExecImage(pid int) (string, error) {
+	auxv, err := os.ReadFile(fmt.Sprintf("%s/%d/auxv", draftProcRoot, pid))
+	if err != nil {
+		return "", fmt.Errorf("read exec image of pane PID %d: %w", pid, err)
+	}
+	stat, err := os.ReadFile(fmt.Sprintf("%s/%d/stat", draftProcRoot, pid))
+	if err != nil {
+		return "", fmt.Errorf("read exec image of pane PID %d: %w", pid, err)
+	}
+	// comm may contain spaces; the fields after its closing parenthesis are
+	// numbered from 3. Keep start stack (28) and the arg/env ranges (48-51).
+	text := string(stat)
+	end := strings.LastIndexByte(text, ')')
+	if end < 0 || len(auxv) == 0 {
+		return "", fmt.Errorf("exec image of pane PID %d is unreadable", pid)
+	}
+	fields := strings.Fields(text[end+1:])
+	if len(fields) < 49 {
+		return "", fmt.Errorf("exec image of pane PID %d is unreadable", pid)
+	}
+	return fmt.Sprintf("auxv=%x stat=%s,%s", auxv, fields[25], strings.Join(fields[45:49], ",")), nil
+}
+
 func (g *draftReadyGate) verifyDraftTaskDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane, action string, timeout time.Duration, ciResult *prDraftCIHandoff, expected draftTaskDelivery) (prPaneGuard, error) {
 	currentPane, err := g.checkDraftTaskPane(ctx, ex, task, pane, action, timeout)
 	if err != nil {
@@ -127,14 +222,10 @@ func (g *draftReadyGate) verifyDraftTaskDelivery(ctx context.Context, ex tmux.Ex
 	return expected.guard, nil
 }
 
-func (g *draftReadyGate) verifyDraftCIResult(ctx context.Context, task *genericPRTask, ciDir string, result *prDraftCIHandoff) error {
-	revision, err := g.readDraftTaskAssignment(ctx, task.resumeDraftEvent)
-	if err != nil {
-		return err
-	}
-	if result != nil && (revision.head != result.Head || revision.base != result.Base) {
-		return fmt.Errorf("%w: PR #%d %w; rerun with --observe to refresh CI", errPRPromptDelivery, g.number, errDraftCIRevisionChanged)
-	}
+// verifyDraftAgentIdentity checks that the agent recorded with the task still
+// holds its pane. It is local and fast, so pollDraftCI runs it again as the last
+// step before the result is published, after every GitHub query.
+func (g *draftReadyGate) verifyDraftAgentIdentity(ctx context.Context, ex tmux.Executor, task *genericPRTask, ciDir string, timeout time.Duration) error {
 	data, err := readGenericPRReport(task.resumeReceipt)
 	if err != nil {
 		return err
@@ -144,7 +235,45 @@ func (g *draftReadyGate) verifyDraftCIResult(ctx context.Context, task *genericP
 		receipt.DraftEvent != task.resumeDraftEvent || receipt.CIDir != ciDir {
 		return fmt.Errorf("PR #%d saved Draft handoff changed before publishing the CI result", g.number)
 	}
+	if err := g.verifyDraftPane(ctx, ex, receipt, timeout, true); err != nil {
+		return err
+	}
+	// A foreground command name is not an identity: a launch shell can run a
+	// replacement process in the same pane. Require the recorded agent to hold
+	// the pane PID itself, as automatic follow-up delivery does.
+	if err := g.verifyDraftAgentOwnsPane(ctx, receipt, timeout); err != nil {
+		return err
+	}
 	return nil
+}
+
+// verifyDraftCIResult gates publishing a CI result: the Draft assignment and
+// revision must still match, and the recorded agent must still hold its pane,
+// since a result for a replaced agent has no reader.
+//
+// The agent is checked on both sides of the GitHub read. GitHub is slow, so a
+// replacement that appears during it is caught by the second agent check; the
+// GitHub read itself never runs between that check and the caller's publish.
+// What remains is the few milliseconds after the last local check, which no
+// ordering can close: the two requirements (GitHub last, agent last) cannot
+// both hold, and a push or exec right after any check is indistinguishable from
+// one right after publication. The result therefore names its HEAD and base and
+// tells the agent to recheck the live revision (see draftCIFollowup), so a
+// result that lost that race is corrected by its reader, not trusted.
+// pollDraftCI runs this as the last step after staging the result and links it
+// into place right after, so no readable result exists before the final check.
+func (g *draftReadyGate) verifyDraftCIResult(ctx context.Context, ex tmux.Executor, task *genericPRTask, ciDir string, result *prDraftCIHandoff, timeout time.Duration) error {
+	if err := g.verifyDraftAgentIdentity(ctx, ex, task, ciDir, timeout); err != nil {
+		return err
+	}
+	revision, err := g.readDraftTaskAssignment(ctx, task.resumeDraftEvent)
+	if err != nil {
+		return err
+	}
+	if result != nil && (revision.head != result.Head || revision.base != result.Base) {
+		return fmt.Errorf("%w: PR #%d %w; rerun with --observe to refresh CI", errPRPromptDelivery, g.number, errDraftCIRevisionChanged)
+	}
+	return g.verifyDraftAgentIdentity(ctx, ex, task, ciDir, timeout)
 }
 
 // The returned rollback undoes an unsent save. It reports whether a saved
@@ -163,6 +292,16 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 		return nil, nil, fmt.Errorf("PR #%d changed phase before the Draft task could be saved", g.number)
 	}
 	receipt := draftTaskReceipt{Dir: task.dir, Pane: task.pane, Identity: identity, DraftEvent: revision.draftEvent}
+	// Only automatic CI delivery relies on the agent's process identity, which
+	// needs Linux procfs. A Draft task without a CI handoff must keep working on
+	// platforms that lack it.
+	if managed != nil && managed.draftCI != nil {
+		process, err := draftPaneProcess(ctx, identity)
+		if err != nil {
+			return nil, nil, fmt.Errorf("could not identify the agent in Draft pane %s for CI delivery (needs readable /proc on Linux; run without --wait-draft-ci elsewhere): %w", task.pane, err)
+		}
+		receipt.Process = process
+	}
 	if managed != nil {
 		receipt.Session, receipt.Checkout, receipt.Isolated = managed.session, managed.checkout, managed.ownedCheckout
 		receipt.CheckoutSequence = managed.checkoutSequence
@@ -182,6 +321,11 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 		}
 		if currentIdentity != receipt.Identity {
 			return fmt.Errorf("%w: Draft pane %s changed before saving its task", errPRSubmitRejected, task.pane)
+		}
+		if receipt.Process != "" {
+			if currentProcess, err := draftPaneProcess(ctx, currentIdentity); err != nil || currentProcess != receipt.Process {
+				return fmt.Errorf("%w: Draft pane %s agent changed before saving its task", errPRSubmitRejected, task.pane)
+			}
 		}
 		receipt.Submitted = time.Now()
 		data, err := json.Marshal(receipt)
@@ -342,13 +486,17 @@ func (g *draftReadyGate) verifyDraftPane(ctx context.Context, ex tmux.Executor, 
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if requireForeground {
-		if _, err := prForegroundAgentPane(ctx, ex, receipt.Pane); err != nil {
+		if state, err := prForegroundAgentPane(ctx, ex, receipt.Pane); err != nil {
+			if !state.Known {
+				// tmux could not answer: that is not a confirmed foreground change.
+				return fmt.Errorf("PR #%d could not verify Draft pane %s foreground; retry --observe after checking tmux: %w: %w", g.number, receipt.Pane, errDraftPaneUnverified, err)
+			}
 			return err
 		}
 	}
 	identity, err := draftPaneIdentity(ctx, ex, receipt.Pane)
 	if err != nil {
-		return fmt.Errorf("PR #%d could not verify Draft pane %s; retry --observe after checking tmux: %w", g.number, receipt.Pane, err)
+		return fmt.Errorf("PR #%d could not verify Draft pane %s; retry --observe after checking tmux: %w: %w", g.number, receipt.Pane, errDraftPaneUnverified, err)
 	}
 	if identity != receipt.Identity {
 		return fmt.Errorf("PR #%d Draft pane %s changed; omit --observe to send a new task", g.number, receipt.Pane)
@@ -396,6 +544,8 @@ func (g *draftReadyGate) readDraftTaskAssignment(ctx context.Context, draftEvent
 	return revision, nil
 }
 
+// errDraftPaneUnverified means tmux could not answer, not that the pane changed.
+var errDraftPaneUnverified = errors.New("Draft pane could not be queried")
 var errDraftAssignmentChanged = errors.New("has a new Draft assignment")
 var errDraftCIRevisionChanged = errors.New("HEAD or base changed before publishing CI results")
 

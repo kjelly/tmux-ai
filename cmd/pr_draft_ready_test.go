@@ -150,6 +150,31 @@ esac
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// Pane PID 401 is a fixture: its exec image lives under a private proc root.
+	procRoot := t.TempDir()
+	setPIDImage := func(pid, image string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(procRoot, pid), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		fields := make([]string, 50)
+		for i := range fields {
+			fields[i] = "0"
+		}
+		fields[25] = image
+		stat := pid + " (claude) S " + strings.Join(fields, " ")
+		for name, content := range map[string]string{"auxv": "auxv-" + image, "stat": stat} {
+			if err := os.WriteFile(filepath.Join(procRoot, pid, name), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	setExecImage := func(image string) { setPIDImage("401", image) }
+	setExecImage("1000")
+	setPIDImage("403", "1000")
+	previousProcRoot := draftProcRoot
+	draftProcRoot = procRoot
+	t.Cleanup(func() { draftProcRoot = previousProcRoot })
 	ctx := context.Background()
 	candidate := draftReadyCandidate{PR: 104, Head: head, Base: base}
 	seed := func(t *testing.T) (*draftReadyGate, *genericPRTask, string) {
@@ -201,6 +226,33 @@ esac
 		}
 		return gate, task, log
 	}
+	t.Run("a Draft task without CI delivery needs no procfs", func(t *testing.T) {
+		gate, task, _ := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(procRoot); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { setPIDImage("401", "1000"); setPIDImage("403", "1000") })
+		ex := tmux.NewFakeExecutor()
+		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{session_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
+		save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, &managedPRAgents{executor: ex})
+		if err != nil {
+			t.Fatalf("a task with no CI handoff was refused without procfs: %v", err)
+		}
+		if err := save(); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(task.resumeReceipt)
+		if err != nil || strings.Contains(string(data), "auxv") || !strings.Contains(string(data), `"Process":""`) {
+			t.Fatalf("receipt without CI must carry no process identity: %s, %v", data, err)
+		}
+		// Automatic CI delivery still needs the identity, so it must refuse.
+		if _, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, &managedPRAgents{executor: ex, draftCI: &prDraftCI{dir: t.TempDir()}}); err == nil {
+			t.Fatal("a CI handoff was accepted without an agent process identity")
+		}
+	})
 	t.Run("a Draft observation requires approval before dispatch", func(t *testing.T) {
 		seed(t)
 		t.Setenv("TMUXAI_GATE_STATE", "MERGED")
@@ -602,6 +654,27 @@ esac
 		if err := os.WriteFile(ciFile, []byte("saved CI handoff"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		// The pane PID is 401. A fake ps reports the foreground group from a file.
+		psDir := t.TempDir()
+		groupFile := filepath.Join(psDir, "group")
+		setForeground := func(group string) {
+			if err := os.WriteFile(groupFile, []byte(group), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		setForeground("401")
+		processFile := filepath.Join(psDir, "process")
+		setProcess := func(process string) {
+			if err := os.WriteFile(processFile, []byte(process), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		setProcess("Mon Dec 9 10:00:00 2026 claude --resume")
+		fakePS := "#!/bin/sh\ncase \"$*\" in *tpgid*) cat \"" + groupFile + "\" || exit 1;; *) cat \"" + processFile + "\" || exit 1;; esac\n"
+		if err := os.WriteFile(filepath.Join(psDir, "ps"), []byte(fakePS), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", psDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 		agents := &managedPRAgents{executor: ex, options: prLoopOptions{WaitDraftCI: true}, out: io.Discard,
 			checkout: t.TempDir(), session: "$42", panes: map[prPhase]string{prDraft: task.pane}, checkoutSequence: 3,
 			draftCI: &prDraftCI{dir: ciDir}}
@@ -826,19 +899,117 @@ esac
 		t.Cleanup(func() { next.cleanup(io.Discard) })
 		result := &prDraftCIHandoff{Head: head, Base: base}
 		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "true")
-		if err := gate.verifyDraftCIResult(ctx, late, ciDir, result); err == nil || !task.canResumeDraftAfter(ctx, err) {
+		if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, pendingOptions.receiptTimeout()); err == nil || !task.canResumeDraftAfter(ctx, err) {
 			t.Fatalf("transient CI verification failure must preserve the active task: %v", err)
 		}
 		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "false")
 		if _, err := os.Stat(ciFile); err != nil {
 			t.Fatalf("CI handoff was lost after a verification failure: %v", err)
 		}
-		if err := gate.verifyDraftCIResult(ctx, late, ciDir, result); err != nil {
+		if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, pendingOptions.receiptTimeout()); err != nil {
 			t.Fatalf("could not verify the same CI task after recovery: %v", err)
 		}
-		if err := gate.verifyDraftCIResult(ctx, late, filepath.Join(ciDir, "replacement"), result); err == nil {
+		if err := gate.verifyDraftCIResult(ctx, ex, late, filepath.Join(ciDir, "replacement"), result, pendingOptions.receiptTimeout()); err == nil {
 			t.Fatal("accepted a CI result from a different task directory")
 		}
+		t.Run("CI result needs the recorded agent in its pane", func(t *testing.T) {
+			defer func() { ex.ExecHook = nil }()
+			timeout := pendingOptions.receiptTimeout()
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				if strings.Join(args, " ") == identityCommand {
+					return "", true, errors.New("tmux is temporarily unreachable")
+				}
+				return "", false, nil
+			}
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); err == nil || !late.canResumeDraftAfter(ctx, err) {
+				t.Fatalf("a tmux query failure must keep the Draft handoff resumable: %v", err)
+			}
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				if strings.Join(args, " ") == identityCommand {
+					return "/tmp/tmux/socket\n$42\n999", true, nil
+				}
+				return "", false, nil
+			}
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); err == nil || late.canResumeDraftAfter(ctx, err) {
+				t.Fatalf("published a CI result into a replaced pane, or kept it resumable: %v", err)
+			}
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				if strings.Join(args, " ") == "display-message -p -t %33 "+paneStateFormat {
+					return "", true, errors.New("tmux is temporarily unreachable")
+				}
+				return "", false, nil
+			}
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); err == nil || !errors.Is(err, errDraftPaneUnverified) || !late.canResumeDraftAfter(ctx, err) {
+				t.Fatalf("a foreground query failure must keep the Draft handoff resumable: %v", err)
+			}
+			// A launch shell keeps the pane PID but runs a replacement process in
+			// its own foreground group; it must not receive this task's result.
+			ex.ExecHook = nil
+			setForeground("777")
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); !errors.Is(err, errPRCIIndirectAgent) || late.canResumeDraftAfter(ctx, err) {
+				t.Fatalf("published a CI result to a replacement under the launch shell, or kept it resumable: %v", err)
+			}
+			if err := os.Remove(groupFile); err != nil {
+				t.Fatal(err)
+			}
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); !errors.Is(err, errDraftPaneUnverified) || !late.canResumeDraftAfter(ctx, err) {
+				t.Fatalf("a ps failure must keep the Draft handoff resumable: %v", err)
+			}
+			setForeground("401")
+			// A replacement that appears while GitHub is being read is caught by
+			// the agent check that follows the read.
+			identityCalls := 0
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				if strings.Join(args, " ") == identityCommand {
+					// The first check passes; the replacement appears before the
+					// second one, which follows the GitHub read.
+					if identityCalls++; identityCalls == 2 {
+						setExecImage("3000")
+					}
+				}
+				return "", false, nil
+			}
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); err == nil || !strings.Contains(err.Error(), "different process") || identityCalls < 2 {
+				t.Fatalf("published a CI result to an agent replaced during the GitHub read: calls=%d, %v", identityCalls, err)
+			}
+			setExecImage("1000")
+			ex.ExecHook = nil
+			// Same PID, group, start time and arguments, but a new program image.
+			setExecImage("2000")
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); err == nil || late.canResumeDraftAfter(ctx, err) || !strings.Contains(err.Error(), "different process") {
+				t.Fatalf("published a CI result to a same-command exec replacement: %v", err)
+			}
+			// Without /proc the image cannot be checked: fail closed, stay resumable.
+			if err := os.RemoveAll(filepath.Join(procRoot, "401")); err != nil {
+				t.Fatal(err)
+			}
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); !errors.Is(err, errDraftPaneUnverified) || !late.canResumeDraftAfter(ctx, err) {
+				t.Fatalf("an unreadable exec image must not publish the CI result: %v", err)
+			}
+			setExecImage("1000")
+			// The pane PID and foreground group survive an exec; the process does not.
+			setProcess("Mon Dec 9 10:05:00 2026 other-agent")
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); err == nil || late.canResumeDraftAfter(ctx, err) || !strings.Contains(err.Error(), "different process") {
+				t.Fatalf("published a CI result to a process that replaced the agent under the same PID: %v", err)
+			}
+			setProcess("Mon Dec 9 10:00:00 2026 claude --resume")
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				if strings.Join(args, " ") == identityCommand {
+					t.Setenv("TMUXAI_GATE_HEAD", strings.Repeat("f", 40))
+				}
+				return "", false, nil
+			}
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); !errors.Is(err, errDraftCIRevisionChanged) {
+				t.Fatalf("published CI results after HEAD moved during the pane check: %v", err)
+			}
+			t.Setenv("TMUXAI_GATE_HEAD", head)
+			ex.ExecHook = nil
+			ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||bash"
+			defer func() { ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude" }()
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); err == nil || late.canResumeDraftAfter(ctx, err) {
+				t.Fatalf("published a CI result after the agent left the foreground: %v", err)
+			}
+		})
 		// A fresh runner may have launched a different pane before it tries to
 		// replace the saved task. The old receipt is still the rollback target.
 		next.pane = "%34"
