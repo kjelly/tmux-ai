@@ -1103,7 +1103,10 @@ CI，驗收通過後才轉 Ready。若 PR 提早轉 Ready，runner 會停止並�
 觀察到 PR 轉回 Draft 時會清除 Ready 核准和入列確認。
 直接以 Ready 開始、且沒有本機 Draft 驗收記錄的 PR，沿用原本的 Ready 流程。
 Runner 在 `${XDG_STATE_HOME:-~/.local/state}/tmux-ai/draft-ready` 保留已收到的審查發現
-及驗收記錄。重跑時會將先前的 findings 交給 Draft agent 與獨立 reviewer 逐項核對。
+及驗收記錄。獨立 reviewer 退回有效的 Draft 候選時，runner 會在同一輪把保存的發現
+交給 Draft agent，等待它提出新候選並再次獨立驗收。每次交接前都會核對 Draft
+指派、head 與 live base。若同一候選經修正交接後再次收到相同發現，或已達
+`--max-actions`，runner 會停止。重跑時也會附上先前的發現。
 內建提示詞也可搭配已啟動的 pane 使用。
 runner 會把完整提示詞放在本機的私有暫存檔，送給 agent 一段短指令來讀取。
 
@@ -1287,8 +1290,8 @@ Skill 名稱與完整指令都可透過上述兩個 command flags 修改；`{pr}
 
 同一支 PR 的階段交接依 GitHub PR 狀態判定。Skill 應在完成該階段工作後才改變
 PR 狀態；狀態連續確認後，runner 即可啟動下一階段，即使前一個 agent 還在收尾。
-同一階段等待期間只送出一次指令，狀態不變、畫面靜止或 head commit 更新都不會
-自動重送。看到 `merge-queue` 標籤後，runner 會開始計算該次排隊的逾時，
+同一階段的後續派工需要明確的交接事件，例如內建 Draft 候選收到獨立 reviewer 的退回結論。
+看到 `merge-queue` 標籤後，runner 會開始計算該次排隊的逾時，
 並持續查詢 GitHub。若排隊期間退回 Draft，runner 會交給 fixer。若標籤移除後仍是 Ready，
 runner 會停止並請你確認 GitHub 上的原因；已確認入列的 Draft 驗收 PR 則依前述規則繼續等待合併，直到佇列逾時。
 
