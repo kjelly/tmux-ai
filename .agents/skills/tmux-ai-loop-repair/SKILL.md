@@ -65,7 +65,7 @@ script 只讀取，不送按鍵。它會列出：
 | PR 的程式錯誤、測試或 CI 失敗、review findings、送審證據缺項 | 目標 PR。經由 tmux-ai 重新派給 Draft agent，不要自己改 PR 的程式碼 |
 | runner 的派工、收件、交接、checkout、重試或 GitHub 查詢行為與 README 不符，且輸入與環境正確 | tmux-ai，見第 4 節 |
 | `gh` 未登入或權限不足、agent 的登入或信任目錄提示、工作樹有未提交變更、分支被其他 worktree 使用、標籤不存在、網路問題 | 環境。回報需要的人工處理，不改程式碼，也不要自動 stash、reset 或強制 checkout |
-| runner 依規格刻意停止：`--max-actions`、`--max-auto-drafts`、agent 回報的阻礙、PR 關閉未合併、多支候選 PR | 人工判斷。回報原因，不要調高上限來繞過 |
+| runner 依規格刻意停止：`--max-actions`、`--max-auto-drafts`、agent 回報的阻礙、PR 關閉未合併、多支候選 PR | 人工判斷。回報原因；調高上限須先取得使用者確認（見第 5 節） |
 | 只在 GitHub 原生 Merge Queue 觸發 | 範圍外（見 [AGENTS.md](../../../AGENTS.md)）。註記後繼續驗收直接合併流程；若直接合併也會發生，提供直接合併的重現案例並照上表處理 |
 
 判斷不了時，先補證據（例如 runner 的錯誤訊息對應到哪段程式碼），不要用猜的方式先改。
@@ -85,8 +85,21 @@ script 只讀取，不送按鍵。它會列出：
 
 ## 5. 重跑或 `--observe`
 
-在原 pane 執行，前景必須是 shell，且 cwd 與原指令相同。保留原指令的所有參數、目標 repo、
-PR / Issue 編號與環境變數前綴，只把執行檔換成需要的版本。不要在其他 pane 或 repo 執行。
+在原 pane 執行，前景必須是 shell，且 cwd 與原指令相同。不要在其他 pane 或 repo 執行。
+可以把執行檔換成需要的版本，原指令的參數則依下表處理：
+
+| 類別 | 參數 | 規則 |
+|------|------|------|
+| tmux-ai 等待與監看 | `--observe`、`--poll-interval`、`--stable-polls`、`--phase-timeout`、`--task-receipt-timeout`、`--agent-start-timeout`、`--submit-delay`、`--watch-pane`、`--diagnose-idle-after`、`--system-one-model`、`--diagnose-systemone-model`（舊名）、`--host`、`--verbose`、`--dry-run`（只用來預覽） | 可以改。回報時列出改了哪些參數，以及依據的證據 |
+| 啟動 agent 與給 agent 的指令 | `--draft-agent`、`--ready-agent`、`--issue-agent`、`--review-agent`、`--review-command`、`--draft-command`、`--ready-command`、`--draft-pane`、`--ready-pane`、`--generic-prompts` | 不可改 |
+| 會改變 agent 工作環境或任務內容 | `--isolated-checkout`（改變工作目錄）、`--wait-draft-ci`（改變 Draft 提示詞與交接方式） | 不可改 |
+| 目標與成功條件 | `--repo`、PR / Issue 編號（略過已完成的除外）、`--ready-to-merge-label`、`--recommend-close-label` | 不可改 |
+| 安全上限 | `--max-actions`、`--max-auto-drafts` | 先取得使用者確認 |
+| 環境變數前綴 | `TMPDIR`、`XDG_STATE_HOME` 等 | 不可改；改了 `--observe` 會找不到已保存的任務 |
+
+- 不可改的參數若正是問題來源（例如 agent 啟動指令錯誤），回報原因與建議的改法，由使用者決定。
+- 表中未列出的參數（包括 `--model`、`--timeout`、`--max-iterations`、`--config` 等全域參數）一律視為不可改，需要時先問使用者。
+- `--system-one-model`、`--diagnose-systemone-model` 與 `--host` 會把 pane 畫面節錄送到指定的 Ollama 服務。新增或改到另一台主機前，先確認使用者同意。
 
 選擇 `--observe` 或重新派工前，先核對：
 
@@ -128,7 +141,8 @@ CI 或 merge train 尚未完成時繼續追蹤，以符合 CI 速度的間隔輪
 - 第 3 節判定為環境、人工判斷或範圍外的問題。
 
 以下動作須先取得使用者確認：中斷執行中的 runner 或 agent、在 agent pane 輸入、force-push、
-關閉或重開 PR / Issue、轉換 PR 的 Draft / Ready 狀態、刪除 state 或暫存目錄、修改 PATH 上的執行檔。
+關閉或重開 PR / Issue、轉換 PR 的 Draft / Ready 狀態、刪除 state 或暫存目錄、修改 PATH 上的執行檔、
+調高 `--max-actions` 或 `--max-auto-drafts`、更改第 5 節列為不可改或未列出的參數。
 
 回報內容：
 
