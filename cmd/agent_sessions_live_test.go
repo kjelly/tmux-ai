@@ -94,9 +94,18 @@ func liveAsk(t *testing.T, ex tmux.Executor, pane, token string) {
 		if len(reply.FindAllString(screen, -1)) > len(reply.FindAllString(livePrompt(token), -1)) && managedPRStartupReady(screen) {
 			return
 		}
-		// An agent that was still starting can drop the typed prompt.
-		if polls%15 == 14 && !strings.Contains(screen, token) {
-			send()
+		// An agent that was still starting can drop the typed prompt, or keep
+		// it in the input box and drop the Enter. Enter on an empty input box
+		// does nothing, so it is safe to repeat while the agent is idle.
+		if polls%15 == 14 {
+			switch {
+			case !strings.Contains(screen, token):
+				send()
+			case !strings.Contains(screen, "esc to interrupt"):
+				if _, err := ex.ExecContext(ctx, "send-keys", "-t", pane, "Enter"); err != nil {
+					t.Fatal(err)
+				}
+			}
 		}
 		time.Sleep(time.Second)
 	}

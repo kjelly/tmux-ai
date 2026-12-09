@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -399,10 +400,35 @@ func TestFinishPRKeepsCheckoutForPaneWithoutLaunchRecord(t *testing.T) {
 	}
 }
 
-// listenUnixSocket serves a socket the way a running tmux server does.
-// A short directory keeps the path within the socket path limit.
-func listenUnixSocket(t *testing.T) (string, *net.UnixListener) {
+// fakeTmuxSocket stands for a tmux server socket without creating one, so
+// these tests also run where Unix sockets are not allowed. listening says
+// whether a server answers on it; a socket nobody answers on is stale.
+func fakeTmuxSocket(t *testing.T, listening bool) string {
 	t.Helper()
+	path := filepath.Join(t.TempDir(), "default")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	previous := dialTmuxSocket
+	dialTmuxSocket = func(socket string) error {
+		if socket != path {
+			return previous(socket)
+		}
+		if listening {
+			return nil
+		}
+		return &net.OpError{Op: "dial", Net: "unix", Err: syscall.ECONNREFUSED}
+	}
+	t.Cleanup(func() { dialTmuxSocket = previous })
+	return path
+}
+
+// runningTmuxSocket stands for the socket of a running tmux server.
+func runningTmuxSocket(t *testing.T) string { return fakeTmuxSocket(t, true) }
+
+// tmuxServerGone tells a running server from a stale or removed socket on
+// real Unix sockets. It is skipped where they cannot be created.
+func TestTmuxServerGoneOnRealSockets(t *testing.T) {
 	dir, err := os.MkdirTemp("", "tmux-ai-sock")
 	if err != nil {
 		t.Fatal(err)
@@ -411,10 +437,25 @@ func listenUnixSocket(t *testing.T) (string, *net.UnixListener) {
 	path := filepath.Join(dir, "default")
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
+		t.Skipf("cannot create a Unix socket here: %v", err)
+	}
+	if tmuxServerGone(path) {
+		t.Fatal("a listening socket counts as gone")
+	}
+	listener.SetUnlinkOnClose(false)
+	listener.Close()
+	if !tmuxServerGone(path) {
+		t.Fatal("a stale socket counts as running")
+	}
+	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { listener.Close() })
-	return path, listener
+	if !tmuxServerGone(path) {
+		t.Fatal("a removed socket counts as running")
+	}
+	if tmuxServerGone("") {
+		t.Fatal("an unknown socket counts as gone")
+	}
 }
 
 // A retry archives without stopping the agent only when tmux shows that its
@@ -430,30 +471,26 @@ func TestRetryArchiveNeedsAKnownPaneState(t *testing.T) {
 		want     string
 		archived bool
 	}{
-		{name: "lookup error on a running server", socket: func(t *testing.T) string { s, _ := listenUnixSocket(t); return s },
+		{name: "lookup error on a running server", socket: runningTmuxSocket,
 			listErr: lookupFailed, want: "cannot check whether pane %5"},
-		{name: "retry from another server", socket: func(t *testing.T) string { s, _ := listenUnixSocket(t); return s },
+		{name: "retry from another server", socket: runningTmuxSocket,
 			list: "/tmp/other-tmux/default\tSTARTED\t%5\t\n", want: "run the retry from that server"},
-		{name: "unexpected pane list", socket: func(t *testing.T) string { s, _ := listenUnixSocket(t); return s },
+		{name: "unexpected pane list", socket: runningTmuxSocket,
 			list: "garbage\n", want: "unexpected tmux pane list"},
 		{name: "server socket removed", socket: func(t *testing.T) string { return filepath.Join(t.TempDir(), "default") },
 			listErr: lookupFailed, archived: true},
-		{name: "stale server socket", socket: func(t *testing.T) string {
-			s, l := listenUnixSocket(t)
-			l.SetUnlinkOnClose(false)
-			l.Close()
-			return s
-		}, listErr: lookupFailed, archived: true},
-		{name: "pane closed", socket: func(t *testing.T) string { s, _ := listenUnixSocket(t); return s },
+		{name: "stale server socket", socket: func(t *testing.T) string { return fakeTmuxSocket(t, false) },
+			listErr: lookupFailed, archived: true},
+		{name: "pane closed", socket: runningTmuxSocket,
 			list: "SOCKET\tSTARTED\t%7\t\n", archived: true},
 		// The same server never reuses a pane ID, so an open pane without
 		// the launch's mark may still run its agent.
-		{name: "open pane lost its launch mark", socket: func(t *testing.T) string { s, _ := listenUnixSocket(t); return s },
+		{name: "open pane lost its launch mark", socket: runningTmuxSocket,
 			list: "SOCKET\tSTARTED\t%5\t\n", want: "still open but no longer marked with the launch"},
-		{name: "open pane marked with another launch", socket: func(t *testing.T) string { s, _ := listenUnixSocket(t); return s },
+		{name: "open pane marked with another launch", socket: runningTmuxSocket,
 			list: "SOCKET\tSTARTED\t%5\t20261209T000000-00000000\n", want: "still open but marked with launch 20261209T000000-00000000"},
 		// A server started again on the same socket can reuse the pane ID.
-		{name: "pane ID reused by a restarted server", socket: func(t *testing.T) string { s, _ := listenUnixSocket(t); return s },
+		{name: "pane ID reused by a restarted server", socket: runningTmuxSocket,
 			list: "SOCKET\t1796799999\t%5\t\n", archived: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -516,7 +553,7 @@ func TestRetryArchiveNeedsAKnownPaneState(t *testing.T) {
 // unarchived and the pane open.
 func TestArchiveNeedsEvidenceThatTheAgentExited(t *testing.T) {
 	lookupFailed := errors.New("tmux: exit status 1, output: server not responding")
-	alive := func(t *testing.T) string { s, _ := listenUnixSocket(t); return s }
+	alive := runningTmuxSocket
 	for _, tc := range []struct {
 		name     string
 		socket   func(t *testing.T) string
@@ -540,7 +577,7 @@ func TestArchiveNeedsEvidenceThatTheAgentExited(t *testing.T) {
 			t.Setenv("XDG_STATE_HOME", t.TempDir())
 			home, calls := fakeCodexForArchive(t)
 			previous := agentSessionExitTimeout
-			agentSessionExitTimeout = time.Second
+			agentSessionExitTimeout = 300 * time.Millisecond
 			t.Cleanup(func() { agentSessionExitTimeout = previous })
 			work := t.TempDir()
 			ctx := context.Background()

@@ -644,12 +644,18 @@ func tmuxServerGone(socket string) bool {
 	if _, err := os.Stat(socket); errors.Is(err, os.ErrNotExist) {
 		return true
 	}
+	err := dialTmuxSocket(socket)
+	return err != nil && errors.Is(err, syscall.ECONNREFUSED)
+}
+
+// dialTmuxSocket connects to a tmux server socket. Tests replace it so that
+// they run where Unix sockets cannot be created.
+var dialTmuxSocket = func(socket string) error {
 	conn, err := net.DialTimeout("unix", socket, time.Second)
 	if err == nil {
 		conn.Close()
-		return false
 	}
-	return errors.Is(err, syscall.ECONNREFUSED)
+	return err
 }
 
 // retryAgentSessionArchive retries the archive of a launch. paneClosed is
