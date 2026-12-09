@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -81,6 +82,13 @@ func TestLiveDraftReminderPreservesUnsentComposerText(t *testing.T) {
 			if !strings.Contains(screen, tc.pending) || strings.Contains(screen, reminder) {
 				t.Fatalf("composer was altered:\n%s", screen)
 			}
+			inputOff, inputErr := ex.Exec("display-message", "-p", "-t", pane, "#{pane_input_off}")
+			if inputErr != nil {
+				t.Fatal(inputErr)
+			}
+			if strings.TrimSpace(inputOff) != "0" {
+				t.Fatalf("pane input remained disabled after refused reminder: pane_input_off=%q", strings.TrimSpace(inputOff))
+			}
 		})
 	}
 }
@@ -111,13 +119,13 @@ func livePaneStaticFooter(t *testing.T) (tmux.Executor, string) {
 	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	session := "tmuxai-live-reminder-" + strings.ReplaceAll(t.Name(), "/", "-")
+	session := fmt.Sprintf("tmuxai-live-reminder-%d-%s", os.Getpid(), strings.ReplaceAll(t.Name(), "/", "-"))
 	ex := tmux.NewExecutor()
-	_, _ = ex.Exec("kill-session", "-t", session)
+	_, _ = ex.Exec("kill-session", "-t", "="+session)
 	if _, err := ex.Exec("new-session", "-d", "-s", session, "-x", "80", "-y", "12", "python3 "+path+" submit"); err != nil {
 		t.Fatalf("new-session: %v", err)
 	}
-	t.Cleanup(func() { _, _ = ex.Exec("kill-session", "-t", session) })
+	t.Cleanup(func() { _, _ = ex.Exec("kill-session", "-t", "="+session) })
 	time.Sleep(time.Second)
 	target, err := ex.ResolveTarget(session)
 	if err != nil {
