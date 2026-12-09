@@ -292,7 +292,7 @@ func TestPollDraftCIResultUsesCurrentTaskFile(t *testing.T) {
 		t.Fatalf("current request: waiting = %t, err = %v", waiting, err)
 	}
 	result := filepath.Join(dir, "result-"+replacement+".txt")
-	if err := publishDraftCIResult(result, "duplicate observer"); err != nil {
+	if err := publishDraftCIResult(result, "duplicate observer", nil); err != nil {
 		t.Fatal(err)
 	}
 	content, err := os.ReadFile(result)
@@ -363,9 +363,9 @@ func TestPollDraftCIChecksAgentLastBeforePublishing(t *testing.T) {
 	}
 }
 
-// A result is verified once more after it is written and retracted when the
-// agent or revision changed in the gap before the file appeared.
-func TestPollDraftCIRetractsResultWhenVerificationFailsAfterPublishing(t *testing.T) {
+// The final verification runs after the result is staged but before it is
+// linked into place, so a failing check leaves no readable result at all.
+func TestPollDraftCIVerifiesBetweenStagingAndLinking(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	bin := t.TempDir()
@@ -381,25 +381,31 @@ func TestPollDraftCIRetractsResultWhenVerificationFailsAfterPublishing(t *testin
 		t.Fatal(err)
 	}
 	result := filepath.Join(dir, "result-"+request+".txt")
-	calls := 0
+	fail := true
 	agents := &managedPRAgents{out: io.Discard, draftCI: &prDraftCI{dir: dir, prURL: "https://github.com/owner/repo/pull/333"}}
 	agents.draftCI.verifyPublish = func(context.Context, *prDraftCIHandoff) error {
-		// The first call is the pre-publication check; the second follows the write.
-		if calls++; calls == 2 {
-			if _, err := os.Stat(result); err != nil {
-				t.Errorf("the post-publication check ran before the result existed: %v", err)
-			}
+		if _, err := os.Stat(result); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("a readable result existed during the final verification: %v", err)
+		}
+		if fail {
 			return errors.New("a replacement process holds the pane")
 		}
 		return nil
 	}
 	if _, err := agents.pollDraftCI(ctx, 333, nil, nil); err == nil {
-		t.Fatal("kept a CI result whose post-publication verification failed")
+		t.Fatal("published a CI result whose final verification failed")
 	}
 	if _, err := os.Stat(result); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("stale result was not retracted: %v", err)
+		t.Fatalf("a failed verification left a readable result: %v", err)
 	}
 	if agents.draftCI.handoff == nil {
 		t.Fatal("the handoff must stay pending so the next poll can publish for the right agent")
+	}
+	fail = false
+	if waiting, err := agents.pollDraftCI(ctx, 333, nil, nil); err != nil || !waiting {
+		t.Fatalf("verified agent: waiting = %t, err = %v", waiting, err)
+	}
+	if _, err := os.Stat(result); err != nil {
+		t.Fatalf("verified result was not published: %v", err)
 	}
 }

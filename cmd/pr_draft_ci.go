@@ -182,25 +182,15 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 	if err := ctx.Err(); err != nil {
 		return true, err
 	}
+	// The result is staged unreadably and only linked into place after the last
+	// verification, so no reader can see it before that check and the check
+	// is not separated from the link by any other work.
+	var beforeLink func() error
 	if ci.verifyPublish != nil {
-		if err := ci.verifyPublish(ctx, response.result); err != nil {
-			return true, err
-		}
+		beforeLink = func() error { return ci.verifyPublish(ctx, response.result) }
 	}
-	if err := publishDraftCIResult(resultPath, response.prompt); err != nil {
+	if err := publishDraftCIResult(resultPath, response.prompt, beforeLink); err != nil {
 		return true, fmt.Errorf("publish PR #%d CI result: %w", number, err)
-	}
-	// No ordering of checks before the write can close the gap between the last
-	// check and the file appearing. Verify once more after it and retract the
-	// result if the agent or revision changed meanwhile, so a stale result is
-	// withdrawn instead of left for whatever process reads the pane next.
-	if ci.verifyPublish != nil {
-		if err := ci.verifyPublish(ctx, response.result); err != nil {
-			if rmErr := os.Remove(resultPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				err = errors.Join(err, fmt.Errorf("retract PR #%d CI result: %w", number, rmErr))
-			}
-			return true, err
-		}
 	}
 	ci.handoff = nil
 	fmt.Fprintf(a.out, "PR #%d: recorded Draft CI result. %s\n", number, response.prompt)
@@ -222,7 +212,7 @@ func sameDraftCIRequest(a, b *prDraftCIHandoff) bool {
 		a.Base == b.Base && slices.Equal(a.Checks, b.Checks)
 }
 
-func publishDraftCIResult(path, message string) error {
+func publishDraftCIResult(path, message string, beforeLink func() error) error {
 	file, err := os.CreateTemp(filepath.Dir(path), ".result-*")
 	if err != nil {
 		return err
@@ -231,6 +221,13 @@ func publishDraftCIResult(path, message string) error {
 	_, writeErr := fmt.Fprintln(file, message)
 	if err := errors.Join(writeErr, file.Close()); err != nil {
 		return err
+	}
+	// The staged file is not the result a reader polls for. Run the final
+	// verification only now, so nothing but the link follows it.
+	if beforeLink != nil {
+		if err := beforeLink(); err != nil {
+			return err
+		}
 	}
 	// Publish the complete result once, including across concurrent observers.
 	if err := os.Link(file.Name(), path); !errors.Is(err, os.ErrExist) {
