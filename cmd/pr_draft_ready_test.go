@@ -860,6 +860,15 @@ esac
 			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); err == nil || late.canResumeDraftAfter(ctx, err) {
 				t.Fatalf("published a CI result into a replaced pane, or kept it resumable: %v", err)
 			}
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				if strings.Join(args, " ") == "display-message -p -t %33 "+paneStateFormat {
+					return "", true, errors.New("tmux is temporarily unreachable")
+				}
+				return "", false, nil
+			}
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); err == nil || !errors.Is(err, errDraftPaneUnverified) || !late.canResumeDraftAfter(ctx, err) {
+				t.Fatalf("a foreground query failure must keep the Draft handoff resumable: %v", err)
+			}
 			ex.ExecHook = nil
 			ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||bash"
 			defer func() { ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude" }()

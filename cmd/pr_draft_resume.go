@@ -352,7 +352,11 @@ func (g *draftReadyGate) verifyDraftPane(ctx context.Context, ex tmux.Executor, 
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if requireForeground {
-		if _, err := prForegroundAgentPane(ctx, ex, receipt.Pane); err != nil {
+		if state, err := prForegroundAgentPane(ctx, ex, receipt.Pane); err != nil {
+			if !state.Known {
+				// tmux could not answer: that is not a confirmed foreground change.
+				return fmt.Errorf("PR #%d could not verify Draft pane %s foreground; retry --observe after checking tmux: %w: %w", g.number, receipt.Pane, errDraftPaneUnverified, err)
+			}
 			return err
 		}
 	}
