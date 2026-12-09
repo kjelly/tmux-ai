@@ -286,7 +286,7 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
-	for _, mode := range []string{"native", "native-superseded-ci", "generic", "blocked", "repair", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery", "superseded-ci-head", "superseded-ci-base"} {
+	for _, mode := range []string{"native", "native-superseded-ci", "generic", "blocked", "repair", "draft-review-repair", "draft-review-repeat", "draft-review-limit", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery", "superseded-ci-head", "superseded-ci-base"} {
 		t.Run(mode, func(t *testing.T) { testLivePRLoopManagedAgents(t, mode) })
 	}
 }
@@ -313,9 +313,14 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	t.Setenv("TMUXAI_TEST_PR_STATE_NEXT", state+"-next")
 	t.Setenv("TMUXAI_TEST_PR_LOOP_MODE", mode)
 	lateReceipt := mode == "late-receipt" || strings.HasPrefix(mode, "superseded-ci")
+	draftReviewRetry := strings.HasPrefix(mode, "draft-review-")
 	firstState := `{"number":333,"state":"OPEN","isDraft":false}`
 	if mode == "recommend-close" {
 		firstState = `{"number":333,"state":"OPEN","isDraft":true}`
+	}
+	if draftReviewRetry {
+		firstState = `{"number":333,"state":"OPEN","isDraft":true,"enteredDraft":true}`
+		t.Setenv("TMPDIR", t.TempDir())
 	}
 	if lateReceipt {
 		firstState = `{"number":333,"state":"OPEN","isDraft":true,"enteredDraft":true}`
@@ -521,8 +526,19 @@ while True:
             head, base = re.findall(r"[a-f0-9]{40}", prompt)[:2]
             verdict = pathlib.Path(json.loads(prompt.split("Atomically write ", 1)[1].split(" as ", 1)[0]))
             temp = verdict.with_suffix(".tmp")
+            approved, reason = True, "verified by fake reviewer"
+            if mode.startswith("draft-review-"):
+                attempts = pathlib.Path(first + ".draft-reviews")
+                previous = int(attempts.read_text()) if attempts.exists() else 0
+                attempts.write_text(str(previous + 1))
+                if previous > 0:
+                    assert "a missing regression test" in prompt
+                approved = previous > 0 and mode != "draft-review-repeat"
+                if not approved:
+                    reason = "a missing regression test"
+                log_line("draft-review")
             temp.write_text(json.dumps({"pr": number, "head_sha": head, "base_sha": base,
-                                        "approved": True, "reason": "verified by fake reviewer", "checks": []}))
+                                        "approved": approved, "reason": reason, "checks": []}))
             temp.replace(verdict)
             continue
     if not started:
@@ -571,8 +587,10 @@ while True:
         if mode == "repair":
             assert count == 1
             assert "for repair at HEAD " + published_head + " with this finding: invalid probabilities stop the collector." in prompt
+        if mode.startswith("draft-review-") and count == 2:
+            assert "a missing regression test" in prompt
         log_line(f"/repair {number} turn {count}")
-        if mode != "repair":
+        if mode != "repair" and not mode.startswith("draft-review-"):
             handoff = pathlib.Path(json.loads(prompt.split("atomically write ", 1)[1].split(" as ", 1)[0]))
             for round_number, head in enumerate(("a", "c", "d"), 1):
                 request = f"{round_number:032x}"
@@ -640,7 +658,7 @@ while True:
             assert prompt == f"$review {number}"
         log_line(f"$review {number}")
     queued = role == "ready" and number == 334
-    merged = role == "ready" and not queued and (count == 2 or mode == "late-receipt")
+    merged = role == "ready" and not queued and (count == 2 or mode == "late-receipt" or mode.startswith("draft-review-"))
     with open(path + ".tmp", "w") as out:
         json.dump({"number": number, "state": "MERGED" if merged else "OPEN",
                    "isDraft": role == "ready" and not (queued or merged), "enteredDraft": number == 333,
@@ -683,6 +701,37 @@ while True:
 		command.SetArgs(args)
 		command.SetOut(&out)
 		return command.Execute()
+	}
+	if draftReviewRetry {
+		args = append(args[:1], args[2:]...)
+		if mode == "draft-review-limit" {
+			args = append(args, "--max-actions", "1")
+		}
+		err := run(args)
+		want := []string{"draft:start:pr-333", "draft:/repair 333 turn 1", "ready:draft-review"}
+		if mode != "draft-review-limit" {
+			want = append(want, "draft:/repair 333 turn 2", "ready:draft-review")
+		}
+		switch mode {
+		case "draft-review-repair":
+			want = append(want, "ready:start:pr-333", "ready:$review 333")
+			if err != nil || !strings.Contains(out.String(), "merged; stopped") {
+				t.Fatalf("repaired Draft did not merge: %v\n%s", err, &out)
+			}
+		case "draft-review-repeat":
+			if err == nil || !strings.Contains(err.Error(), "same finding after a repair task") {
+				t.Fatalf("unchanged rejection did not stop: %v\n%s", err, &out)
+			}
+		case "draft-review-limit":
+			if err == nil || !strings.Contains(err.Error(), "--max-actions=1") {
+				t.Fatalf("Draft follow-up ignored dispatch limit: %v\n%s", err, &out)
+			}
+		}
+		log, err := os.ReadFile(logPath)
+		if got := strings.Split(strings.TrimSpace(string(log)), "\n"); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("Draft review lifecycle = %v, want %v, err %v\n%s", got, want, err, &out)
+		}
+		return
 	}
 	if lateReceipt {
 		args = append(args[:1], args[2:]...)

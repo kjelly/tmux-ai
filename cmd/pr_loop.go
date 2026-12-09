@@ -315,6 +315,8 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		var promptURL string
 		var lastDispatch prPhase
 		var draftGate *draftReadyGate
+		var draftReviewFollowup *draftReadyRejection
+		retriedReviews := make(map[draftReadyRejection]bool)
 		reviewDraft := func(ctx context.Context, candidate draftReadyCandidate, findings string) (draftReadyReview, error) {
 			if managed == nil {
 				pane, err := paneForPhase(ctx, prReady)
@@ -345,9 +347,15 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			return runDraftReadyReview(ctx, ex, pane, candidate, promptURL, findings, runOptions, out)
 		}
 		send := func(ctx context.Context, phase prPhase, text string) (sendErr error) {
+			rejection := draftReviewFollowup
+			draftReviewFollowup = nil
 			defer func() {
 				if sendErr == nil {
 					lastDispatch = phase
+					if rejection != nil {
+						retriedReviews[*rejection] = true
+						fmt.Fprintf(out, "PR #%d: sent a fresh Draft task with the independent review finding.\n", number)
+					}
 				}
 			}()
 			var next *genericPRTask
@@ -445,6 +453,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 						return err
 					}
 					if err := next.send(ctx, ex, pane, prompt, runOptions, out, func() error {
+						if rejection != nil {
+							if err := rejection.verifyDraft(ctx, draftGate); err != nil {
+								return fmt.Errorf("verify rejected Draft assignment before retry: %w", err)
+							}
+						}
 						if saveReceipt != nil {
 							if err := saveReceipt(); err != nil {
 								return err
@@ -492,6 +505,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			pane, err := paneForPhase(ctx, phase)
 			if err != nil {
 				return err
+			}
+			if rejection != nil {
+				if err := waitForPRPanePrompt(ctx, ex, pane, runOptions, out); err != nil {
+					return err
+				}
 			}
 			return sendPreparedPRCommand(ctx, ex, pane, runOptions.Repo, number, text, deliver, out)
 		}
@@ -585,7 +603,16 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if !genericTask.readyAccepted {
 					accepted, err := draftGate.accept(ctx, genericTask, reviewDraft, out)
 					if err != nil {
-						return "", err
+						var rejection *draftReadyRejection
+						if !errors.As(err, &rejection) {
+							return "", err
+						}
+						if retriedReviews[*rejection] {
+							return "", fmt.Errorf("%w; the same Draft candidate returned with the same finding after a repair task", err)
+						}
+						fmt.Fprintln(out, rejection)
+						draftReviewFollowup = rejection
+						return "The independent reviewer rejected the last Ready candidate. Resolve or disprove its saved finding and verify the current candidate before handing it back for independent review.", nil
 					}
 					genericTask.readyAccepted = accepted
 				}

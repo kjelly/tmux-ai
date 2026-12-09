@@ -2305,9 +2305,29 @@ esac
 					t.Fatalf("unexpected Ready mutation: %v", err)
 				}
 				if tc.reject {
+					var rejection *draftReadyRejection
+					if !errors.As(err, &rejection) || rejection.draftReadyCandidate != candidate {
+						t.Fatalf("missing pinned review rejection: %v", err)
+					}
 					findings, _, err := gate.findings()
 					if err != nil || !strings.Contains(findings, "review outcome") {
 						t.Fatalf("rejected finding not saved: %q, %v", findings, err)
+					}
+					if err := rejection.verifyDraft(ctx, gate); err != nil {
+						t.Fatalf("current Draft should accept a follow-up: %v", err)
+					}
+					for _, change := range []struct{ key, value string }{
+						{"TMUXAI_GATE_HEAD", advanced},
+						{"TMUXAI_GATE_BASE", advanced},
+						{"TMUXAI_GATE_DRAFT_EVENT", "new-draft-event"},
+						{"TMUXAI_GATE_DRAFT", "false"},
+					} {
+						t.Run(change.key, func(t *testing.T) {
+							t.Setenv(change.key, change.value)
+							if err := rejection.verifyDraft(ctx, gate); err == nil {
+								t.Fatal("follow-up accepted a changed Draft")
+							}
+						})
 					}
 				}
 				return

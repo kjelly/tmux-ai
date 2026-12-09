@@ -44,6 +44,27 @@ type draftReadyReview struct {
 	CoverageChecks []string `json:"coverage_checks,omitempty"`
 }
 
+type draftReadyRejection struct {
+	draftReadyCandidate
+	draftEvent string
+	reason     string
+}
+
+func (r *draftReadyRejection) Error() string {
+	return fmt.Sprintf("PR #%d independent review rejected HEAD %.12s: %s", r.PR, r.Head, r.reason)
+}
+
+func (r *draftReadyRejection) verifyDraft(ctx context.Context, gate *draftReadyGate) error {
+	revision, err := gate.readDraftTaskAssignment(ctx, r.draftEvent)
+	if err != nil {
+		return err
+	}
+	if err := gate.verifyRevision(revision, prDraft, r.draftReadyCandidate); err != nil {
+		return fmt.Errorf("%w: %w", err, errDraftAssignmentChanged)
+	}
+	return nil
+}
+
 type draftReadyApproval struct {
 	draftReadyCandidate
 	Findings                  [32]byte `json:"findings_digest"`
@@ -643,7 +664,7 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 		if err := g.recordFinding(genericPRBlocker{PR: g.number, Head: candidate.Head, Reason: result.Reason}); err != nil {
 			return false, err
 		}
-		return false, fmt.Errorf("PR #%d independent review rejected HEAD %.12s: %s", g.number, candidate.Head, result.Reason)
+		return false, &draftReadyRejection{draftReadyCandidate: candidate, draftEvent: draftEvent, reason: result.Reason}
 	}
 	if err := verifyDraftReadyChecks(ctx, g.url, result.Checks, result.CoverageChecks); err != nil {
 		return false, fmt.Errorf("PR #%d: verify Ready checks: %w", g.number, err)
