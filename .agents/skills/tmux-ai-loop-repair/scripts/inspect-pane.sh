@@ -13,10 +13,12 @@
 # 結束碼：0 完成；1 讀不到 tmux target；2 參數錯誤；3 無法判斷 state root；
 #         4 看不到所有 process（/proc 的 hidepid、沙箱或不同的 PID namespace、讀不到的 cmdline），
 #           此時「沒有 runner」不可信，不要據此重新派工。
+#         5 runner state 的路徑無法存取（權限或沙箱），此時「沒有紀錄」不可信。
+#         同時發生時依 4、5、3 的順序取第一個。
 set -euo pipefail
 
 usage() {
-	sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' >&2
+	sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//' >&2
 	exit 2
 }
 
@@ -142,6 +144,29 @@ is_loop_runner() {
 	has_loop_token "${argv[@]:1}" || return 1
 	sub=$(tmux_ai_subcommand "$1") || { rc=$?; return "$rc"; }
 	[[ $sub == pr-loop || $sub == issue-loop ]]
+}
+
+# 判斷路徑狀態。回傳 0：存在；1：確定不存在；2：無法存取，不能判斷是否存在。
+# `[[ -e ]]` 在不存在與沒有權限時都是 false，所以往上找到最近的存在的目錄：
+# 它是可搜尋（x）的目錄時，下一層不存在才是真的不存在。
+path_state() {
+	local path=$1 parent rc
+	[[ -e $path ]] && return 0
+	parent=${path%/*}
+	parent=${parent:-/}
+	[[ $parent != "$path" ]] || return 2
+	path_state "$parent" && rc=0 || rc=$?
+	((rc == 0)) || return "$rc"
+	[[ -d $parent && ! -x $parent ]] && return 2
+	return 1
+}
+
+# 依 4（process 可見性）、5（state 無法存取）、3（無法判斷 state root）的優先順序設定結束碼。
+raise_status() {
+	local rank
+	rank() { case $1 in 4) echo 3 ;; 5) echo 2 ;; 3) echo 1 ;; *) echo 0 ;; esac; }
+	(($(rank "$1") > $(rank "$status"))) && status=$1
+	return 0
 }
 
 # 列出最多 10 個 pid。
@@ -275,7 +300,7 @@ if ((${#visibility_issues[@]})); then
 	printf '不完整：%s\n' "${visibility_issues[@]}"
 	echo "上面的 runner 列表可能有遺漏，不能據此判斷沒有 runner 或重新派工。" \
 		"請在看得到所有 process 的環境重跑（不在沙箱中、/proc 未以 hidepid 限制，或申請對應權限）。"
-	status=4
+	raise_status 4
 else
 	echo "完整"
 fi
@@ -311,35 +336,66 @@ elif ((${#root_unknown[@]})); then
 else
 	state_root_error="pane 中沒有執行中的 pr-loop / issue-loop runner"
 fi
+# 無法存取不等於沒有紀錄：回報並以 5 結束，不要讓呼叫者據此重新派工。
+inaccessible() {
+	echo "無法存取 $1（權限或沙箱限制），不能判斷 runner 是否有紀錄。" \
+		"請以 runner 的使用者、在沙箱外或申請讀取權限後重跑。" >&2
+	raise_status 5
+}
+
 for url in "${pr_urls[@]}"; do
 	section "runner state：$url"
 	if [[ -z $state_root ]]; then
 		echo "無法判斷 runner 的 state root：$state_root_error。" \
 			"請從原指令的環境變數前綴或啟動它的 shell 確認 runner 的 XDG_STATE_HOME / HOME，" \
 			"再以 --state-root 指定；不要用自己的環境代替。" >&2
-		((status == 4)) || status=3
+		raise_status 3
 		continue
 	fi
 	echo "state root：$state_root（來源：$state_root_source）"
 	dir=$state_root/tmux-ai/draft-ready/$(printf '%s' "$url" | sha256sum | cut -d' ' -f1)
-	if [[ ! -d $dir ]]; then
+	path_state "$dir" && rc=0 || rc=$?
+	if ((rc == 1)); then
 		echo "(沒有紀錄：$dir)"
 		continue
 	fi
-	echo "$dir"
-	ls -la "$dir"
-	if [[ -f $dir/active-draft.json ]]; then
-		echo "active-draft.json:"
-		cat "$dir/active-draft.json"
-		echo
-		if command -v python3 >/dev/null; then
-			task_dir=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("Dir",""))' "$dir/active-draft.json")
-			if [[ -n $task_dir ]]; then
-				[[ -d $task_dir ]] && echo "任務目錄存在：$task_dir" || echo "任務目錄不存在：$task_dir"
-				[[ -e $task_dir/received ]] && echo "已有 received 回執" || echo "尚無 received 回執"
-			fi
-		fi
+	if ((rc == 2)) || ! listing=$(ls -la "$dir" 2>&1) || [[ ! -x $dir ]]; then
+		inaccessible "$dir"
+		continue
 	fi
+	echo "$dir"
+	printf '%s\n' "$listing"
+	file=$dir/active-draft.json
+	path_state "$file" && rc=0 || rc=$?
+	((rc == 1)) && continue
+	if ((rc == 2)) || ! active=$(cat "$file" 2>/dev/null); then
+		inaccessible "$file"
+		continue
+	fi
+	echo "active-draft.json:"
+	printf '%s\n' "$active"
+	if ! command -v python3 >/dev/null; then
+		echo "(找不到 python3，無法讀取任務目錄；請自行確認 active-draft.json 的 Dir 與其中的 received)"
+		continue
+	fi
+	if ! task_dir=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("Dir",""))' "$file" 2>&1); then
+		echo "無法解析 active-draft.json：$task_dir" >&2
+		raise_status 5
+		continue
+	fi
+	[[ -n $task_dir ]] || continue
+	path_state "$task_dir" && rc=0 || rc=$?
+	case $rc in
+	0) echo "任務目錄存在：$task_dir" ;;
+	1) echo "任務目錄不存在：$task_dir"; continue ;;
+	*) inaccessible "$task_dir"; continue ;;
+	esac
+	path_state "$task_dir/received" && rc=0 || rc=$?
+	case $rc in
+	0) echo "已有 received 回執" ;;
+	1) echo "尚無 received 回執" ;;
+	*) inaccessible "$task_dir/received" ;;
+	esac
 done
 
 section "scrollback（最後 $lines 行）"

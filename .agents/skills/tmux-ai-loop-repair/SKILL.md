@@ -48,6 +48,8 @@ script 只讀取，不送按鍵。它會列出：
   runner 已結束、讀不到它的環境，或 pane 中的 runner 使用不同 root 時，script 以 3 結束並要求
   `--state-root <DIR>`：從原指令的環境變數前綴或啟動它的 shell 確認 runner 的值再指定，
   不要用自己的環境代替。
+  state 目錄、`active-draft.json`、任務目錄或回執無法存取（權限或沙箱）時，script 以 5 結束，
+  不會報成「沒有紀錄」；這時不要據此重新派工，先在讀得到 runner state 的環境重跑。
 - pane 的 scrollback。
 
 再用 `gh pr view <N> --repo <R> --json state,isDraft,headRefOid,baseRefOid,labels,statusCheckRollup,url`

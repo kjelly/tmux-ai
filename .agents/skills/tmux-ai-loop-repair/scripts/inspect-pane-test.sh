@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # inspect-pane.sh 的回歸測試：runner 與執行者的 state root 不同時，必須讀 runner 的紀錄；
-# 全域旗標出現在子命令前時，仍要認出 pr-loop / issue-loop runner；看不到所有 process 時要以 4 結束。
+# 全域旗標出現在子命令前時，仍要認出 pr-loop / issue-loop runner；看不到所有 process 時要以 4 結束；
+# runner state 無法存取時要以 5 結束，不能報成沒有紀錄。
 # 在獨立的 tmux server 中執行假的 tmux-ai runner，不會碰到使用者的 tmux 或 state 目錄。
 # 需要 tmux 與 go。用法：inspect-pane-test.sh
 set -euo pipefail
@@ -11,6 +12,7 @@ work=$(mktemp -d)
 sock=$work/tmux.sock
 cleanup() {
 	tmux -S "$sock" kill-server 2>/dev/null || true
+	chmod -R u+rwx "$work" 2>/dev/null || true
 	rm -rf "$work"
 }
 trap cleanup EXIT
@@ -207,6 +209,45 @@ else
 	make_proc "$work/proc-exe"
 	mask "$work/proc-exe" "$r6" exe
 	check_proc=$work/proc-exe absent="$r6 $work/tmux-ai-fix" check "讀不到改名建置的執行檔時以 4 結束" 4 "無法確認是不是 runner 的 process：pid $r6" t:2
+fi
+
+# runner state：不存在與無法存取要分開。各案例用獨立的 state root，pane 中沒有 runner（t:2）。
+state_case() { # $1 = 名稱；印出 state root，並建立含 active-draft.json 的紀錄，Dir 為 $2
+	local root=$work/state-$1 rec
+	rec=$root/tmux-ai/draft-ready/$key
+	mkdir -p "$rec"
+	printf '{"Dir":"%s"}\n' "$2" >"$rec/active-draft.json"
+	echo "$root"
+}
+root=$(state_case ok "$work/task-ok")
+mkdir -p "$work/task-ok"
+: >"$work/task-ok/received"
+check "紀錄與回執都可讀" 0 "已有 received 回執" t:2 --pr "$url" --state-root "$root"
+check "真的沒有紀錄時以 0 結束" 0 "(沒有紀錄：$root/tmux-ai/draft-ready/" t:2 --pr "$url/other" --state-root "$root"
+root=$(state_case missing-task "$work/task-missing")
+check "任務目錄真的不存在" 0 "任務目錄不存在：$work/task-missing" t:2 --pr "$url" --state-root "$root"
+
+if ((EUID == 0)); then
+	echo "skip state 無法存取的案例：root 不受檔案權限限制"
+else
+	root=$(state_case locked-root "")
+	chmod 000 "$root/tmux-ai/draft-ready"
+	absent="沒有紀錄" check "draft-ready 目錄無法存取時以 5 結束" 5 "無法存取 $root/tmux-ai/draft-ready/$key" t:2 --pr "$url" --state-root "$root"
+
+	root=$(state_case locked-record "")
+	chmod 000 "$root/tmux-ai/draft-ready/$key"
+	absent="沒有紀錄" check "紀錄目錄無法讀取時以 5 結束" 5 "無法存取 $root/tmux-ai/draft-ready/$key" t:2 --pr "$url" --state-root "$root"
+
+	root=$(state_case locked-active "")
+	chmod 000 "$root/tmux-ai/draft-ready/$key/active-draft.json"
+	check "active-draft.json 無法讀取時以 5 結束" 5 "無法存取 $root/tmux-ai/draft-ready/$key/active-draft.json" t:2 --pr "$url" --state-root "$root"
+
+	mkdir -p "$work/locked/task"
+	chmod 000 "$work/locked"
+	root=$(state_case locked-task "$work/locked/task")
+	absent="任務目錄不存在" check "任務目錄無法存取時以 5 結束" 5 "無法存取 $work/locked/task" t:2 --pr "$url" --state-root "$root"
+
+	check_proc=$work/proc-hidepid check "可見性與 state 都有問題時以 4 結束" 4 "無法存取 $work/locked/task" t:2 --pr "$url" --state-root "$root"
 fi
 
 echo "結果：$passed 項通過，$failed 項失敗"
