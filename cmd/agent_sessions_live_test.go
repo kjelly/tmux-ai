@@ -300,11 +300,14 @@ func liveIsolatedArchive(t *testing.T, agent, workdir, binary string) {
 	go acceptCloneTrust(ctx, ex, clone)
 	var out bytes.Buffer
 	a, pane := liveLaunch(t, agent, clone, true, 9100, &out)
-	// Claude Code's trust menu can pass for an input prompt; wait until the
-	// trust prompt is answered.
-	for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Second) {
+	// Claude Code's trust menu can pass for an input prompt, and Codex draws
+	// its input prompt about a second before its trust prompt. Wait until the
+	// prompt has stayed up without a trust prompt for a few seconds.
+	for deadline, ready := time.Now().Add(time.Minute), 0; ; time.Sleep(time.Second) {
 		screen, _ := ex.CaptureScreenClean(pane)
-		if !strings.Contains(screen, "trust") && managedPRStartupReady(screen) {
+		if strings.Contains(screen, "trust") || !managedPRStartupReady(screen) {
+			ready = 0
+		} else if ready++; ready >= 3 {
 			break
 		}
 		if time.Now().After(deadline) {
