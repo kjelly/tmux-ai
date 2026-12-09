@@ -1223,6 +1223,8 @@ agent 可讀取原因並決定後續處理。缺少或尚未完成的 checks 會
 需要轉 Ready 才會開始的 checks 須依專案規則處理。`--wait-draft-ci` 適用於
 `--draft-agent` / `--ready-agent` 啟動模式。若 `--observe` 遇到舊版 CI 交接檔，
 請重新派送 Draft 任務以使用結果檔。
+`--wait-draft-ci` 會用 `/proc` 記錄並比對 agent 的程序映像，以免結果送進被 exec 取代的程序，
+因此需要可讀的 Linux procfs；沒有 `/proc` 的平台請不要使用此旗標，未啟用時 Draft 任務不受影響。
 
 若要沿用已啟動的 agent，改用 `--draft-pane` 和 `--ready-pane`：
 
