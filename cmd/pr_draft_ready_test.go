@@ -869,6 +869,16 @@ esac
 			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); err == nil || !errors.Is(err, errDraftPaneUnverified) || !late.canResumeDraftAfter(ctx, err) {
 				t.Fatalf("a foreground query failure must keep the Draft handoff resumable: %v", err)
 			}
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				if strings.Join(args, " ") == identityCommand {
+					t.Setenv("TMUXAI_GATE_HEAD", strings.Repeat("f", 40))
+				}
+				return "", false, nil
+			}
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); !errors.Is(err, errDraftCIRevisionChanged) {
+				t.Fatalf("published CI results after HEAD moved during the pane check: %v", err)
+			}
+			t.Setenv("TMUXAI_GATE_HEAD", head)
 			ex.ExecHook = nil
 			ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||bash"
 			defer func() { ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude" }()

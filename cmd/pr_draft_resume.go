@@ -131,12 +131,18 @@ func (g *draftReadyGate) verifyDraftTaskDelivery(ctx context.Context, ex tmux.Ex
 // Draft assignment, revision and task directory, the recorded agent must still
 // hold its pane: a result for a task whose agent was replaced has no reader.
 func (g *draftReadyGate) verifyDraftCIResult(ctx context.Context, ex tmux.Executor, task *genericPRTask, ciDir string, result *prDraftCIHandoff, timeout time.Duration) error {
-	revision, err := g.readDraftTaskAssignment(ctx, task.resumeDraftEvent)
-	if err != nil {
-		return err
+	checkRevision := func() error {
+		revision, err := g.readDraftTaskAssignment(ctx, task.resumeDraftEvent)
+		if err != nil {
+			return err
+		}
+		if result != nil && (revision.head != result.Head || revision.base != result.Base) {
+			return fmt.Errorf("%w: PR #%d %w; rerun with --observe to refresh CI", errPRPromptDelivery, g.number, errDraftCIRevisionChanged)
+		}
+		return nil
 	}
-	if result != nil && (revision.head != result.Head || revision.base != result.Base) {
-		return fmt.Errorf("%w: PR #%d %w; rerun with --observe to refresh CI", errPRPromptDelivery, g.number, errDraftCIRevisionChanged)
+	if err := checkRevision(); err != nil {
+		return err
 	}
 	data, err := readGenericPRReport(task.resumeReceipt)
 	if err != nil {
@@ -150,11 +156,9 @@ func (g *draftReadyGate) verifyDraftCIResult(ctx context.Context, ex tmux.Execut
 	if err := g.verifyDraftPane(ctx, ex, receipt, timeout, true); err != nil {
 		return err
 	}
-	// Keep GitHub last: the pane check above is the slower, local one.
-	if _, err := g.readDraftTaskAssignment(ctx, task.resumeDraftEvent); err != nil {
-		return err
-	}
-	return nil
+	// Keep GitHub last: the pane check above is the slower, local one, and the
+	// revision may have moved while it ran.
+	return checkRevision()
 }
 
 // The returned rollback undoes an unsent save. It reports whether a saved
