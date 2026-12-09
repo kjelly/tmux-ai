@@ -152,7 +152,32 @@ func draftPaneProcess(ctx context.Context, identity string) (string, error) {
 	if process == "" {
 		return "", fmt.Errorf("pane PID %d has no process", pid)
 	}
-	return process, nil
+	return process + " " + procExecImage(pid), nil
+}
+
+// procExecImage fingerprints the program image a PID currently runs. An exec
+// keeps the PID, process group, start time and, for a rerun of the same
+// command, the command line, but maps a new image: the kernel hands the new
+// image fresh ASLR addresses (vDSO, stack, AT_RANDOM) in its auxiliary vector
+// and stat. It is empty where /proc is unavailable; the ps fields still apply.
+func procExecImage(pid int) string {
+	auxv, err := os.ReadFile(fmt.Sprintf("/proc/%d/auxv", pid))
+	if err != nil {
+		return ""
+	}
+	image := fmt.Sprintf("auxv=%x", auxv)
+	if stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil {
+		// comm may contain spaces; the fields after its closing parenthesis are
+		// numbered from 3. Keep start stack (28) and the arg/env ranges (48-51).
+		text := string(stat)
+		if end := strings.LastIndexByte(text, ')'); end >= 0 {
+			fields := strings.Fields(text[end+1:])
+			if len(fields) >= 49 {
+				image += " stat=" + fields[25] + "," + strings.Join(fields[45:49], ",")
+			}
+		}
+	}
+	return image
 }
 
 func (g *draftReadyGate) verifyDraftTaskDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane, action string, timeout time.Duration, ciResult *prDraftCIHandoff, expected draftTaskDelivery) (prPaneGuard, error) {
