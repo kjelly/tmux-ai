@@ -1,0 +1,234 @@
+package cmd
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// reviewRoundsFile keeps the outcome of each independent Draft review round so
+// that a later run, or a person taking over, can see which HEAD and live base
+// were reviewed, which evidence was verified and what remains to be done.
+// The record never authorizes a transition: approved.json and GitHub do.
+const reviewRoundsFile = "review-rounds.json"
+
+// maxReviewRounds bounds the saved history; the oldest rounds are dropped.
+const maxReviewRounds = 50
+
+// maxReviewRoundsSize bounds the history file read back from disk.
+const maxReviewRoundsSize = 1 << 20
+
+type reviewOutcome string
+
+const (
+	// reviewPassed: the reviewer approved and the runner verified the checks.
+	reviewPassed reviewOutcome = "passed"
+	// reviewNeedsFix: the reviewer rejected the candidate with a finding.
+	reviewNeedsFix reviewOutcome = "needs_fix"
+	// reviewRevisionChanged: the PR HEAD, live base or Draft assignment moved
+	// while the round ran, so its evidence does not apply to the live revision.
+	reviewRevisionChanged reviewOutcome = "revision_changed"
+	// reviewAborted: the round ended without a usable verdict or evidence.
+	reviewAborted reviewOutcome = "aborted"
+)
+
+type reviewRound struct {
+	Round          int           `json:"round"`
+	Time           string        `json:"time"`
+	PR             int           `json:"pr"`
+	Head           string        `json:"head_sha"`
+	Base           string        `json:"base_sha"`
+	DraftEvent     string        `json:"draft_event,omitempty"`
+	Checks         []string      `json:"checks,omitempty"`
+	CoverageChecks []string      `json:"coverage_checks,omitempty"`
+	Outcome        reviewOutcome `json:"outcome"`
+	Reason         string        `json:"reason"`
+	Missing        string        `json:"missing_evidence,omitempty"`
+	Next           string        `json:"next_action"`
+	// Repeated marks a failed round whose failure class matches the round
+	// before it. Two in a row point at the shared handoff flow first.
+	Repeated bool `json:"repeated,omitempty"`
+}
+
+// failureClass identifies rounds that failed the same way. Passed rounds have
+// no failure class.
+func (r reviewRound) failureClass() string {
+	switch r.Outcome {
+	case reviewNeedsFix:
+		return string(r.Outcome) + "\x00" + r.Reason
+	case reviewAborted:
+		return string(r.Outcome) + "\x00" + r.Missing
+	case reviewRevisionChanged:
+		return string(r.Outcome)
+	}
+	return ""
+}
+
+func (g *draftReadyGate) reviewRoundsPath() string {
+	return filepath.Join(g.dir, reviewRoundsFile)
+}
+
+func (g *draftReadyGate) reviewRounds() ([]reviewRound, error) {
+	path := g.reviewRoundsPath()
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxReviewRoundsSize {
+		return nil, fmt.Errorf("invalid review round record %q", path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var rounds []reviewRound
+	if err := json.Unmarshal(data, &rounds); err != nil {
+		return nil, fmt.Errorf("invalid review round record %q: %w", path, err)
+	}
+	return rounds, nil
+}
+
+// recordReviewRound appends one round and reports it. An aborted round is
+// reported with its version and missing evidence; a failure repeating the
+// previous round's class asks to check the shared handoff flow first.
+func (g *draftReadyGate) recordReviewRound(round reviewRound, out io.Writer) error {
+	if err := os.MkdirAll(g.dir, 0o700); err != nil {
+		return err
+	}
+	rounds, err := g.reviewRounds()
+	if err != nil {
+		return err
+	}
+	round.PR = g.number
+	round.Round = 1
+	if round.Time == "" {
+		round.Time = time.Now().UTC().Format(time.RFC3339)
+	}
+	round.Reason = singleLine(round.Reason)
+	round.Missing = singleLine(round.Missing)
+	if len(rounds) > 0 {
+		last := rounds[len(rounds)-1]
+		round.Round = last.Round + 1
+		if class := round.failureClass(); class != "" && class == last.failureClass() {
+			round.Repeated = true
+			round.Next = "Check the shared handoff flow (task receipt, pane ownership, CI handoff and GitHub revision checks) before choosing the next fix scope. Then: " + round.Next
+		}
+	}
+	rounds = append(rounds, round)
+	if len(rounds) > maxReviewRounds {
+		rounds = rounds[len(rounds)-maxReviewRounds:]
+	}
+	data, err := json.MarshalIndent(rounds, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := atomicReplaceFile(g.reviewRoundsPath(), append(data, '\n')); err != nil {
+		return err
+	}
+	// A passed round is reported by the Ready transition that follows it.
+	if out != nil && round.Outcome != reviewPassed {
+		if round.Outcome == reviewAborted {
+			fmt.Fprintf(out, "PR #%d: review round %d aborted at HEAD %.12s, base %.12s; missing evidence: %s; next: %s\n",
+				g.number, round.Round, round.Head, round.Base, round.Missing, round.Next)
+		} else {
+			fmt.Fprintf(out, "PR #%d: review round %d %s at HEAD %.12s, base %.12s; recorded in %s.\n",
+				g.number, round.Round, round.Outcome, round.Head, round.Base, g.reviewRoundsPath())
+		}
+		if round.Repeated {
+			fmt.Fprintf(out, "PR #%d: review rounds %d and %d failed the same way (%s); check the shared handoff flow before choosing the next fix scope.\n",
+				g.number, round.Round-1, round.Round, round.Outcome)
+		}
+	}
+	return nil
+}
+
+// evidenceStatus says whether a round's evidence still applies to the live
+// revision.
+func (r reviewRound) evidenceStatus(head, base string) string {
+	same := r.Head == head && r.Base == base
+	var moved []string
+	if r.Head != head {
+		moved = append(moved, fmt.Sprintf("HEAD is now %.12s", head))
+	}
+	if r.Base != base {
+		moved = append(moved, fmt.Sprintf("live base is now %.12s", base))
+	}
+	switch {
+	case !same && r.Outcome == reviewPassed:
+		return "re-verify: " + strings.Join(moved, ", ")
+	case !same:
+		return "superseded: " + strings.Join(moved, ", ")
+	case r.Outcome == reviewPassed:
+		return "reusable: same HEAD and live base"
+	case r.Outcome == reviewNeedsFix:
+		return "fix required at this HEAD"
+	case r.Outcome == reviewAborted:
+		return "reusable except the missing evidence: " + r.Missing
+	}
+	return "re-verify: the round did not finish on one revision"
+}
+
+func (r reviewRound) summary(head, base string) string {
+	checks := "none"
+	if len(r.Checks) > 0 {
+		checks = quotedCheckNames(r.Checks)
+	}
+	return fmt.Sprintf("round %d %s at HEAD %.12s, base %.12s (checks: %s): %s; next: %s [%s]",
+		r.Round, r.Outcome, r.Head, r.Base, checks, r.Reason, r.Next, r.evidenceStatus(head, base))
+}
+
+// reviewHistory describes the latest rounds against a live revision, for a
+// reviewer or a person taking over.
+func (g *draftReadyGate) reviewHistory(head, base string, limit int) (string, error) {
+	rounds, err := g.reviewRounds()
+	if err != nil || len(rounds) == 0 {
+		return "", err
+	}
+	if len(rounds) > limit {
+		rounds = rounds[len(rounds)-limit:]
+	}
+	var history strings.Builder
+	for _, round := range rounds {
+		history.WriteString("\n- ")
+		history.WriteString(round.summary(head, base))
+	}
+	return history.String(), nil
+}
+
+// showReviewHistory prints the saved rounds once per runner against the first
+// live revision it reads, so a rerun shows which evidence still applies.
+func (g *draftReadyGate) showReviewHistory(revision genericPRRevision) {
+	if g.out == nil || g.historyShown {
+		return
+	}
+	g.historyShown = true
+	history, err := g.reviewHistory(revision.head, revision.base, 5)
+	if err != nil {
+		fmt.Fprintf(g.out, "PR #%d: could not read review rounds: %v\n", g.number, err)
+		return
+	}
+	if history != "" {
+		fmt.Fprintf(g.out, "PR #%d: earlier review rounds (%s):%s\n", g.number, g.reviewRoundsPath(), history)
+	}
+}
+
+func singleLine(text string) string {
+	return strings.Join(strings.Fields(text), " ")
+}
+
+// reviewRoundFailure classifies an error that ended a review round.
+func reviewRoundFailure(err error) (reviewOutcome, string) {
+	var changed *draftRevisionChangedError
+	if errors.As(err, &changed) || errors.Is(err, errDraftAssignmentChanged) {
+		return reviewRevisionChanged, ""
+	}
+	return reviewAborted, "GitHub confirmation of the reviewed HEAD and live base"
+}

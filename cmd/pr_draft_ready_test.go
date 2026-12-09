@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -2598,6 +2599,158 @@ esac
 			}
 		})
 	}
+	// Issue #40 drill: one aborted review and one target branch change. Each
+	// round records its HEAD, live base, checks, outcome and next action, and
+	// a later run can tell which evidence still applies.
+	t.Run("review rounds hand over through an aborted review and a target branch change", func(t *testing.T) {
+		gate, task, log := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		const moved = "dddddddddddddddddddddddddddddddddddddddd"
+		verdict := func(approved bool, reason string) draftReadyReview {
+			return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: reason, Checks: []string{"CI / repo verification"}}
+		}
+		round := func(t *testing.T, review func(context.Context, draftReadyCandidate, string) (draftReadyReview, error)) (string, error) {
+			t.Helper()
+			var out bytes.Buffer
+			ok, err := gate.accept(ctx, task, review, &out)
+			if ok {
+				t.Fatal("the drill round was accepted")
+			}
+			return out.String(), err
+		}
+		// Round 1: the reviewer asks for a fix.
+		if _, err := round(t, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			return verdict(false, "handoff drops the saved receipt"), nil
+		}); err == nil {
+			t.Fatal("rejection not reported")
+		}
+		// Rounds 2 and 3: the review is interrupted twice the same way.
+		interrupted := errors.New("independent reviewer in pane %40 returned without a verdict")
+		out, err := round(t, func(_ context.Context, _ draftReadyCandidate, findings string) (draftReadyReview, error) {
+			if !strings.Contains(findings, "Earlier review rounds") || !strings.Contains(findings, "round 1 needs_fix") ||
+				!strings.Contains(findings, "fix required at this HEAD") {
+				t.Fatalf("reviewer did not receive the earlier rounds: %q", findings)
+			}
+			return draftReadyReview{}, interrupted
+		})
+		if !errors.Is(err, interrupted) || !strings.Contains(out, "review round 2 aborted at HEAD eeeeeeeeeeee, base bbbbbbbbbbbb") ||
+			!strings.Contains(out, "missing evidence: the independent review verdict") || strings.Contains(out, "same way") {
+			t.Fatalf("aborted round not reported at once: %v\n%s", err, out)
+		}
+		out, err = round(t, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			return draftReadyReview{}, interrupted
+		})
+		if !errors.Is(err, interrupted) || !strings.Contains(out, "review rounds 2 and 3 failed the same way (aborted); check the shared handoff flow") {
+			t.Fatalf("repeated failure not reported: %v\n%s", err, out)
+		}
+		// Round 4: the target branch moves while the reviewer works.
+		out, err = round(t, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			t.Setenv("TMUXAI_GATE_BASE", advanced)
+			return verdict(true, "verified"), nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") || !strings.Contains(out, "review round 4 revision_changed") {
+			t.Fatalf("base change not recorded: %v\n%s", err, out)
+		}
+		rounds, err := gate.reviewRounds()
+		if err != nil || len(rounds) != 4 {
+			t.Fatalf("rounds = %+v, %v", rounds, err)
+		}
+		for i, want := range []struct {
+			outcome  reviewOutcome
+			missing  string
+			repeated bool
+		}{
+			{outcome: reviewNeedsFix},
+			{outcome: reviewAborted, missing: "the independent review verdict"},
+			{outcome: reviewAborted, missing: "the independent review verdict", repeated: true},
+			{outcome: reviewRevisionChanged},
+		} {
+			got := rounds[i]
+			if got.Round != i+1 || got.PR != 104 || got.Head != head || got.Base != base || got.Outcome != want.outcome ||
+				got.Missing != want.missing || got.Repeated != want.repeated || got.Next == "" || got.Reason == "" || got.Time == "" {
+				t.Fatalf("round %d = %+v", i+1, got)
+			}
+		}
+		if !slices.Equal(rounds[0].Checks, []string{"CI / repo verification"}) || rounds[1].Checks != nil {
+			t.Fatalf("checks run were not recorded per round: %+v", rounds)
+		}
+		if !strings.Contains(rounds[2].Next, "shared handoff flow") {
+			t.Fatalf("repeated round lacks the handoff check: %q", rounds[2].Next)
+		}
+		// Round 5: the Draft agent resubmits for the new base and it passes.
+		if err := os.WriteFile(filepath.Join(task.dir, readyCandidateFile),
+			[]byte(fmt.Sprintf(`{"pr":104,"head_sha":%q,"base_sha":%q}`, head, advanced)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		current := draftReadyCandidate{PR: 104, Head: head, Base: advanced}
+		ok, err := gate.accept(ctx, task, func(_ context.Context, _ draftReadyCandidate, findings string) (draftReadyReview, error) {
+			if !strings.Contains(findings, "round 4 revision_changed") || !strings.Contains(findings, "superseded: live base is now cccccccccccc") {
+				t.Fatalf("reviewer cannot tell superseded evidence: %q", findings)
+			}
+			approved := true
+			return draftReadyReview{draftReadyCandidate: current, Approved: &approved, Reason: "verified at the new base", Checks: []string{"CI / repo verification"}}, nil
+		}, io.Discard)
+		if !ok || err != nil {
+			t.Fatalf("accept = %v, %v", ok, err)
+		}
+		if _, err := os.Stat(log); err != nil {
+			t.Fatalf("Ready mutation: %v", err)
+		}
+		// A later run reads the record against the live revision.
+		t.Setenv("TMUXAI_GATE_DRAFT", "false")
+		restarted, err := newDraftReadyGate(prURL, 104)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var report bytes.Buffer
+		restarted.out = &report
+		if phase, err := restarted.poll(ctx, false); phase != prReady || err != nil {
+			t.Fatalf("poll = %s, %v", phase, err)
+		}
+		if text := report.String(); !strings.Contains(text, "round 5 passed at HEAD eeeeeeeeeeee, base cccccccccccc") ||
+			!strings.Contains(text, "reusable: same HEAD and live base") || !strings.Contains(text, "round 1 needs_fix") ||
+			!strings.Contains(text, "superseded: live base is now cccccccccccc") {
+			t.Fatalf("handoff report = %q", text)
+		}
+		if _, err := restarted.poll(ctx, false); err != nil || strings.Count(report.String(), "earlier review rounds") != 1 {
+			t.Fatalf("history repeated on every poll: %v\n%s", err, &report)
+		}
+		// The target branch moves after Ready: the passed round needs re-verification.
+		t.Setenv("TMUXAI_GATE_BASE", moved)
+		moving, err := newDraftReadyGate(prURL, 104)
+		if err != nil {
+			t.Fatal(err)
+		}
+		report.Reset()
+		moving.out = &report
+		if _, err := moving.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
+			t.Fatalf("moved base kept the approval: %v", err)
+		}
+		if text := report.String(); !strings.Contains(text, "round 5 passed") || !strings.Contains(text, "re-verify: live base is now dddddddddddd") {
+			t.Fatalf("handoff report after the base moved = %q", text)
+		}
+	})
+	t.Run("review rounds keep a bounded history", func(t *testing.T) {
+		gate, _, _ := seed(t)
+		for i := 0; i < maxReviewRounds+3; i++ {
+			if err := gate.recordReviewRound(reviewRound{Head: head, Base: base, Outcome: reviewNeedsFix, Reason: fmt.Sprintf("finding %d", i), Next: "fix"}, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rounds, err := gate.reviewRounds()
+		if err != nil || len(rounds) != maxReviewRounds || rounds[0].Round != 4 || rounds[len(rounds)-1].Round != maxReviewRounds+3 {
+			t.Fatalf("rounds = %d, %v", len(rounds), err)
+		}
+		if rounds[len(rounds)-1].Repeated {
+			t.Fatal("different findings were reported as the same failure")
+		}
+		info, err := os.Stat(gate.reviewRoundsPath())
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("record mode = %v, %v", info, err)
+		}
+	})
 }
 
 func TestDraftReadyVerdictJSON(t *testing.T) {
