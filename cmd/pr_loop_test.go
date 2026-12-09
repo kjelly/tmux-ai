@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -931,12 +932,32 @@ done
 	t.Setenv("TMUXAI_TEST_REAL_PS", realPS)
 	t.Setenv("TMUXAI_TEST_PANE", pane)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	err = submitNativePRCommand(ctx, ex, pane, "read the saved Draft task", 0, nil, func() error { return nil })
+	task := filepath.Join(dir, "task")
+	if err := os.Mkdir(task, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	options := testPRLoopOptions()
+	options.SubmitDelay = 0
+	err = sendAgentTask(ctx, ex, pane, task, "generic PR", "secret Draft task body", options, io.Discard, func() error { return nil }, true)
 	if !errors.Is(err, errPRSubmitForegroundChanged) || errors.Is(err, errPRSubmitRejected) {
 		t.Fatalf("replacement that read Enter was not reported: %v", err)
 	}
 	if count, _ := os.ReadFile(filepath.Join(dir, "count")); strings.TrimSpace(string(count)) != "3" {
 		t.Fatalf("foreground group samples = %q, want 3", count)
+	}
+	// tmux cannot keep the replacement from reading the pasted pointer and
+	// Enter, but the task it points to was never published.
+	for {
+		if data, _ := os.ReadFile(output); strings.Contains(string(data), filepath.Join(task, "prompt.txt")) {
+			break
+		}
+		if err := waitPRPoll(ctx, 20*time.Millisecond); err != nil {
+			t.Fatalf("replacement did not read the pasted pointer: %v", err)
+		}
+	}
+	entries, err := os.ReadDir(task)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("task reachable by the replacement: %v, %v", entries, err)
 	}
 	if replacementPID := run("display-message", "-p", "-t", pane, "#{pane_pid}"); replacementPID != strconv.Itoa(pid) {
 		t.Fatalf("pane PID unexpectedly changed to %s", replacementPID)

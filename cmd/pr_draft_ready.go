@@ -954,7 +954,7 @@ func runDraftReadyReview(ctx context.Context, ex tmux.Executor, pane string, can
 		"If the base has a code coverage rule, include a coverage_checks array listing the exact GitHub required check contexts for every expected coverage upload. Verify that the coverage reports for this PR are present. "+
 		"Reject when a finding is still open or evidence is incomplete. Return to your prompt after reporting. Saved findings:%s",
 		prURL, candidate.Head, candidate.Base, path, candidate.PR, candidate.Head, candidate.Base, findings)
-	if err := sendAgentTask(ctx, ex, pane, dir, "Draft acceptance review", prompt, options, out, nil); err != nil {
+	if err := sendAgentTask(ctx, ex, pane, dir, "Draft acceptance review", prompt, options, out, nil, false); err != nil {
 		return result, err
 	}
 	fmt.Fprintf(out, "PR #%d: pane %s confirmed receipt; waiting for the independent Draft review verdict.\n", candidate.PR, pane)

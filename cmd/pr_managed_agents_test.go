@@ -505,6 +505,10 @@ while True:
     if not native:
         assert len(prompt) < 500
         task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0]))
+        # A recorded Draft task appears only after the runner confirms Enter
+        # reached this agent.
+        while not task.exists():
+            time.sleep(0.01)
         prompt = task.read_text()
         receipt = pathlib.Path(json.loads(prompt.split("create the empty directory ", 1)[1].split(" to confirm receipt", 1)[0]))
         if (mode == "late-receipt" or mode.startswith("superseded-ci")) and role == "draft" and count == 0:

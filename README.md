@@ -1393,6 +1393,10 @@ tmux 無法在送出 Enter 的同一步驟核對前景 process group，因此 ru
 可能送到替換的 process，並移除這份任務及其交接，不會再提供給 `--observe`；請檢查 pane 後重新派工。
 若取樣時 agent 已結束（pane process 已退出或回到 shell），無法確認讀到 Enter 的是原 agent，
 Draft 任務會以同樣方式回報並移除，即使已出現回執也不採用；Ready 任務只在已建立回執時視為送達。
+終端機輸入一旦寫入 pane，就會由之後讀取它的 process 收到，因此替換的 process 仍可能讀到貼上的指示和 Enter。
+為此，Draft 任務送出的只是指向任務檔的短指示：任務內容先寫在暫存檔，Enter 後的取樣仍是原 agent 時才發布到
+指示中的路徑；取樣發現前景改變或 tmux 拒絕送出時，暫存檔會被刪除，替換的 process 只會讀到不存在的路徑。
+若 runner 在 Enter 後、發布前停止，`--observe` 會回報任務從未發布並移除這份交接；請檢查 pane 後重新派工。
 恢復時請使用同一個 tmux server 和暫存根目錄。
 若需要重新執行該階段，則省略此旗標。重新啟動前先查看 pane，處理可能尚未送出的輸入。
 若中斷發生在上一支合併後、`/new` 完成前，重啟前先在兩個 pane 完成 `/new`。

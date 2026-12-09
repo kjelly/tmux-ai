@@ -320,7 +320,7 @@ esac
 		t.Helper()
 		t.Setenv("TMUXAI_TEST_AFTER_ENTER_GROUP", afterEnter)
 		t.Setenv("TMUXAI_TEST_CREATE_RECEIPT", fmt.Sprint(acknowledge))
-		for _, name := range []string{"ps-count", "submitted", "received"} {
+		for _, name := range []string{"ps-count", "submitted", "received", "prompt.txt", draftTaskStagedPrompt} {
 			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
 				t.Fatal(err)
 			}
@@ -341,16 +341,47 @@ esac
 		}
 		return err
 	}
+	// published reports whether the task file is readable at its pointer, and
+	// fails if a staged Draft task outlived submission.
+	published := func() bool {
+		t.Helper()
+		if _, err := os.Lstat(filepath.Join(dir, draftTaskStagedPrompt)); !os.IsNotExist(err) {
+			t.Fatalf("staged Draft task left after submission: %v", err)
+		}
+		_, err := os.Lstat(filepath.Join(dir, "prompt.txt"))
+		return err == nil
+	}
 	if err := submit("200", "", false); err != nil {
 		t.Fatalf("original foreground group rejected a delivered task: %v", err)
 	}
-	if err := submit("123", prDraft, false); !errors.Is(err, errTaskAgentExited) || !errors.Is(err, errPRSubmitForegroundChanged) {
-		t.Fatalf("return to the pane shell without a receipt confirmed delivery: %v", err)
+	if err := submit("200", prDraft, true); err != nil || !published() {
+		t.Fatalf("Draft task delivered to the recorded agent was not published: %v", err)
 	}
-	if err := submit("123", prDraft, true); !errors.Is(err, errPRSubmitForegroundChanged) {
-		t.Fatalf("a receipt from a changed foreground process was accepted for Draft: %v", err)
+	if err := submit("123", prDraft, false); !errors.Is(err, errTaskAgentExited) || !errors.Is(err, errPRSubmitForegroundChanged) || published() {
+		t.Fatalf("return to the pane shell without a receipt confirmed or published delivery: %v", err)
 	}
-	if err := submit("123", prReady, true); err != nil {
+	if err := submit("123", prDraft, true); !errors.Is(err, errPRSubmitForegroundChanged) || published() {
+		t.Fatalf("a receipt from a changed foreground process was accepted or the task published for Draft: %v", err)
+	}
+	if err := submit("300", prDraft, false); !errors.Is(err, errPRSubmitForegroundChanged) || published() {
+		t.Fatalf("a Draft task that may have reached a replacement was published: %v", err)
+	}
+	for _, name := range []string{"ps-count", "submitted", "prompt.txt"} {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	saveErr := errors.New("save failed")
+	options := testPRLoopOptions()
+	options.SubmitDelay = 0
+	if err := sendAgentTask(context.Background(), tmux.NewExecutor(), "%1", dir, "generic PR", "review PR 33", options, io.Discard,
+		func() error { return saveErr }, true); !errors.Is(err, saveErr) || published() {
+		t.Fatalf("a Draft task that failed before Enter was published: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "submitted")); !os.IsNotExist(err) {
+		t.Fatalf("Enter was sent after the task could not be saved: %v", err)
+	}
+	if err := submit("123", prReady, true); err != nil || !published() {
 		t.Fatalf("a short-lived Ready agent's written receipt was ignored: %v", err)
 	}
 	err := submit("300", "", false)

@@ -283,6 +283,7 @@ exec sleep 3
 				if err := save(); err != nil {
 					t.Fatal(err)
 				}
+				publishTestDraftTask(t, task)
 				bin := t.TempDir()
 				t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 				t.Setenv("TMUXAI_TEST_PHASE", phase)
@@ -390,6 +391,7 @@ esac
 		if err := save(); err != nil {
 			t.Fatal(err)
 		}
+		publishTestDraftTask(t, previous)
 		next := newDraftTask()
 		save, rollback, err := gate.prepareDraftTaskReceipt(ctx, ex, next, nil)
 		if err != nil {
@@ -442,6 +444,7 @@ esac
 		if err := save(); err != nil {
 			t.Fatal(err)
 		}
+		publishTestDraftTask(t, previous)
 		if err := os.Mkdir(filepath.Join(previous.dir, "received"), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -499,6 +502,7 @@ esac
 		if err := save(); err != nil {
 			t.Fatal(err)
 		}
+		publishTestDraftTask(t, task)
 		options := testPRLoopOptions()
 		options.PollInterval = time.Millisecond
 		options.TaskReceiptTimeout = 20 * time.Millisecond
@@ -525,6 +529,46 @@ esac
 		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
 		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, observed, options, io.Discard); err == nil || !strings.Contains(err.Error(), "no resumable Draft task") {
 			t.Fatalf("observe waited on a task the restarted agent never received: %v", err)
+		}
+	})
+	t.Run("observe retires a pending Draft task that was never published", func(t *testing.T) {
+		gate, _, _ := seed(t)
+		t.Setenv("TMPDIR", t.TempDir())
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		task, err := newGenericPRTask(gate.number, prDraft, prURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task.pane = "%33"
+		ex := tmux.NewFakeExecutor()
+		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{session_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
+		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
+		save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := save(); err != nil {
+			t.Fatal(err)
+		}
+		// The runner stopped after Enter but before the foreground sample that
+		// publishes the task, so only the staged task exists.
+		if err := os.WriteFile(filepath.Join(task.dir, draftTaskStagedPrompt), []byte("Draft task\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		observed := &managedPRAgents{}
+		if _, err := gate.resumeDraftTask(ctx, ex, task.pane, observed, testPRLoopOptions(), io.Discard); err == nil ||
+			!strings.Contains(err.Error(), "never published") {
+			t.Fatalf("observe waited for an unpublished task: %v", err)
+		}
+		if observed.activePane != "" {
+			t.Fatal("observe adopted the managed state of an unpublished task")
+		}
+		for _, path := range []string{filepath.Join(gate.dir, "active-draft.json"), task.dir} {
+			if _, err := os.Lstat(path); !os.IsNotExist(err) {
+				t.Fatalf("unpublished Draft task left %s: %v", path, err)
+			}
 		}
 	})
 	t.Run("observe resumes the delivered Draft handoff from its saved pane", func(t *testing.T) {
@@ -569,6 +613,7 @@ esac
 		if err := saveReceipt(); err != nil {
 			t.Fatal(err)
 		}
+		publishTestDraftTask(t, task)
 		t.Run("acknowledgment survives a slower GitHub revision check", func(t *testing.T) {
 			receiptPath := filepath.Join(task.dir, "received")
 			if err := os.Mkdir(receiptPath, 0o700); err != nil {
@@ -630,6 +675,7 @@ esac
 		if err := saveReceipt(); err != nil {
 			t.Fatal(err)
 		}
+		publishTestDraftTask(t, task)
 		// A runner stopped while the agent had not yet read the task. --observe
 		// keeps waiting on the original pane instead of resending it.
 		pendingOptions := testPRLoopOptions()
@@ -810,6 +856,7 @@ esac
 		if err := saveReplacement(); err != nil {
 			t.Fatal(err)
 		}
+		publishTestDraftTask(t, next)
 		if restored, err := restorePrevious(nil); err != nil || !restored {
 			t.Fatalf("restore previous handoff: restored=%v, err=%v", restored, err)
 		}
@@ -2291,5 +2338,14 @@ func TestDraftReadyVerdictJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"pr":104,"head_sha":"head","base_sha":"base","approved":true,"reason":"line","checks":[]}`), &verdict); err != nil ||
 		verdict.PR != 104 || verdict.Head != "head" || verdict.Base != "base" || verdict.Approved == nil || !*verdict.Approved || verdict.Checks == nil {
 		t.Fatalf("verdict = %+v, err = %v", verdict, err)
+	}
+}
+
+// publishTestDraftTask models the runner publishing a saved Draft task after
+// Enter reached the recorded agent.
+func publishTestDraftTask(t *testing.T, task *genericPRTask) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(task.dir, "prompt.txt"), []byte("Draft task\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }

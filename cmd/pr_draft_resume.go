@@ -33,7 +33,8 @@ func (t *genericPRTask) canResumeDraftAfter(ctx context.Context, err error) bool
 	var queryErr *prQueryError
 	// A task that may have reached a replacement process is not tied to the
 	// recorded agent, so --observe must not wait for it.
-	if errors.Is(err, errTaskAgentExited) || errors.Is(err, errDraftAssignmentChanged) || errors.Is(err, errPRSubmitForegroundChanged) {
+	if errors.Is(err, errTaskAgentExited) || errors.Is(err, errDraftAssignmentChanged) || errors.Is(err, errPRSubmitForegroundChanged) ||
+		errors.Is(err, errTaskUnpublished) {
 		return false
 	}
 	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
@@ -166,6 +167,17 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 	pending := os.IsNotExist(err)
 	if !pending && (err != nil || !received.IsDir()) {
 		return nil, fmt.Errorf("PR #%d saved Draft task has an invalid receipt; inspect pane %s before retrying", g.number, receipt.Pane)
+	}
+	if pending {
+		// The runner publishes the task file only after it sees the recorded
+		// agent still in the foreground after Enter. A runner stopped before
+		// that left a task no agent could read, so there is nothing to wait for.
+		if _, err := os.Lstat(filepath.Join(receipt.Dir, "prompt.txt")); os.IsNotExist(err) {
+			if retireErr := g.retireDraftTask(path, data, receipt, out); retireErr != nil {
+				return nil, retireErr
+			}
+			return nil, fmt.Errorf("PR #%d saved Draft task was never published and its handoff was retired; inspect pane %s, then omit --observe to send a new task", g.number, receipt.Pane)
+		}
 	}
 	if err := g.verifyDraftPane(ctx, ex, receipt, options.receiptTimeout(), !pending); err != nil {
 		return nil, err

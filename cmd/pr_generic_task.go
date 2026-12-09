@@ -101,7 +101,7 @@ func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt
 	if t.phase == prReady && options.ReadyToMergeLabel != "" {
 		prompt += t.readyToMergeInstructions()
 	}
-	err := sendAgentTask(ctx, ex, pane, t.dir, "generic PR", prompt, options, out, beforeEnter)
+	err := sendAgentTask(ctx, ex, pane, t.dir, "generic PR", prompt, options, out, beforeEnter, t.phase == prDraft && beforeEnter != nil)
 	if t.phase == prReady && errors.Is(err, errTaskAgentExited) {
 		// A Ready agent can acknowledge and exit after queuing the PR. Draft
 		// tasks must stay associated with the process that received them.
@@ -151,23 +151,67 @@ const (
 
 var errTaskAgentExited = errors.New("agent exited before confirming task receipt")
 
-func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, prompt string, options prLoopOptions, out io.Writer, beforeEnter func() error) error {
+// draftTaskStagedPrompt holds a recorded Draft task until Enter is known to
+// have reached the recorded agent. --observe never waits for a task left here.
+const draftTaskStagedPrompt = "prompt.pending"
+
+var errTaskUnpublished = errors.New("submitted task file could not be published")
+
+// sendAgentTask writes the task to dir and submits a short pointer to it.
+// With publishAfterEnter, the task file appears only after the foreground
+// sample following Enter still shows the recorded agent. tmux cannot keep a
+// replacement process from reading the pasted pointer and Enter, so a
+// replacement detected after Enter finds no task to carry out.
+func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, prompt string, options prLoopOptions, out io.Writer, beforeEnter func() error, publishAfterEnter bool) error {
 	path := filepath.Join(dir, "prompt.txt")
+	staged := path
+	if publishAfterEnter {
+		staged = filepath.Join(dir, draftTaskStagedPrompt)
+	}
 	receipt := filepath.Join(dir, "received")
 	instructions := "\n\nAfter reading this entire task and before carrying it out, create the empty directory " +
 		strconv.Quote(receipt) + " to confirm receipt. Then carry out the task.\n"
 	started := time.Now()
-	if err := os.WriteFile(path, []byte(prompt+instructions), 0o600); err != nil {
+	if err := os.WriteFile(staged, []byte(prompt+instructions), 0o600); err != nil {
 		return fmt.Errorf("write %s task: %w", kind, err)
 	}
 	// Keep the pasted text short so the agent can read the full task from disk.
 	promptKind := strings.TrimPrefix(kind, "generic ")
-	if err := submitNativePRCommand(ctx, ex, pane, "Read the entire tmux-ai "+promptKind+" task at "+strconv.Quote(path)+" and follow its instructions.", options.SubmitDelay, nil, beforeEnter); err != nil {
+	pointer := "Read the entire tmux-ai " + promptKind + " task at " + strconv.Quote(path) + " and follow its instructions."
+	if publishAfterEnter {
+		pointer += " If the file does not exist yet, wait up to one minute for it; if it never appears, do nothing and return to the input prompt."
+	}
+	guard, reachedEnter := beforeEnter, false
+	if publishAfterEnter {
+		guard = func() error {
+			if err := beforeEnter(); err != nil {
+				return err
+			}
+			reachedEnter = true
+			return nil
+		}
+	}
+	err := submitNativePRCommand(ctx, ex, pane, pointer, options.SubmitDelay, nil, guard)
+	if publishAfterEnter {
+		if err == nil || reachedEnter && !errors.Is(err, errPRSubmitForegroundChanged) && !errors.Is(err, errPRSubmitRejected) {
+			// Enter reached the recorded agent, or the outcome is ambiguous and
+			// --observe may still wait for the recorded agent's receipt. A
+			// failure before Enter leaves nothing to publish.
+			if publishErr := os.Rename(staged, path); publishErr != nil {
+				err = errors.Join(err, fmt.Errorf("%w: %w", errTaskUnpublished, publishErr))
+			}
+		} else if removeErr := os.Remove(staged); removeErr != nil && !os.IsNotExist(removeErr) {
+			fmt.Fprintf(out, "Could not remove unpublished %s task %q: %v\n", kind, staged, removeErr)
+		}
+	}
+	if err != nil {
 		status := "submission failed"
 		if errors.Is(err, errPRSubmitRejected) {
 			status = "submission was rejected by tmux"
 		} else if errors.Is(err, errPRSubmitForegroundChanged) {
 			status = "submission may have reached a replacement process"
+		} else if errors.Is(err, errTaskUnpublished) {
+			status = "task file could not be published"
 		}
 		return fmt.Errorf("%s task %s in pane %s after %s; inspect the pane before retrying: %w", kind, status, pane, receiptElapsed(started), err)
 	}
