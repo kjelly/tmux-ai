@@ -36,6 +36,9 @@ type managedPRAgents struct {
 	// pendingArchives holds launches whose session archive failed; their
 	// panes and checkout are kept for a retry.
 	pendingArchives []string
+	// unrecordedPanes holds panes kept because they have no launch record;
+	// nothing can archive them, so their checkout is kept as well.
+	unrecordedPanes []string
 }
 
 var errPRAgentStartup = errors.New("agent startup failed; PR prompt was not sent")
@@ -598,6 +601,10 @@ func (a *managedPRAgents) cleanupCheckout(ctx context.Context) {
 	}
 	if pending := pendingAgentSessionArchives(a.pendingArchives); len(pending) > 0 {
 		fmt.Fprintf(a.out, "Retained managed checkout at %s: session archive pending for launch %s\n", a.checkout, strings.Join(pending, ", "))
+		return
+	}
+	if len(a.unrecordedPanes) > 0 {
+		fmt.Fprintf(a.out, "Retained managed checkout at %s: kept pane %s has no launch record; close it before removing the checkout\n", a.checkout, strings.Join(a.unrecordedPanes, ", "))
 		return
 	}
 	if err := a.checkCheckoutCleanup(ctx); err != nil {

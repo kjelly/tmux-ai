@@ -369,6 +369,9 @@ Agent 在同一 pane 內用 `/clear` 開新對話時會一併封存；改用 `/r
 也可用 `--cd` 指定。一次啟動有多個封存的對話時，以 `--session` 選擇。
 
 `archive` 用於封存失敗後重試：已完成的封存會沿用，不會重複封存，也不會重新派工。
+原 pane 仍開著時會先結束其中的 agent 再封存。重試以紀錄中的 tmux socket 核對 pane；
+只有 tmux 顯示 pane 已關閉，或該 tmux server 已結束時，才直接封存。tmux 查詢失敗、
+或在其他 tmux server 執行重試時會拒絕封存，以免複製仍在寫入的對話。
 成功後若原 pane 仍屬於這次啟動就關閉它；runner 已結束且沒有其他待封存的紀錄時，
 會依一般清理規則移除保留的專用 clone。Runner 仍在執行時，clone 由 runner 結束時處理。
 
@@ -1280,7 +1283,8 @@ PR 或 Issue 實作任務成功完成後，runner 會在關閉 pane 前封存由
 
 封存失敗、逾時（兩分鐘）、agent 仍在工作、找不到可驗證的 session ID，或 agent 沒有
 轉接器時，runner 會印出原因與 `tmux-ai agent-sessions archive LAUNCH` 重試指令，
-保留該 pane 和專用 clone。封存結果與 PR 任務結果分開回報：PR 已合併時不會因封存失敗
+保留該 pane 和專用 clone。pane 沒有啟動紀錄（例如並非由本次 runner 啟動）時無法重試封存，
+runner 同樣保留 pane 與專用 clone，請自行關閉 pane 後再移除 clone。封存結果與 PR 任務結果分開回報：PR 已合併時不會因封存失敗
 而停止或重新派工，runner 會繼續下一支 PR。目前支援 Claude Code 與 Codex，轉接器說明見
 [`agent-sessions`](#agent-sessions--查閱與恢復受管理-agent-的原生對話)。
 獨立審查與 `--review-agent` 啟動的 reviewer 不封存，審查結束後照常關閉。

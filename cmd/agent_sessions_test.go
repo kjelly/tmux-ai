@@ -3,7 +3,9 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,12 +75,15 @@ func ownedCheckoutFixture(t *testing.T) string {
 	return resolved
 }
 
+// testTmuxSocket names the fake tmux server that agentPaneExecutor serves.
+const testTmuxSocket = "/nonexistent/tmux-ai-test/default"
+
 // agentPaneExecutor serves a pane whose agent sits at its prompt until the
 // runner submits a command, after which the pane is dead.
 func agentPaneExecutor(pane string, launch *string) (*tmux.FakeExecutor, *bool) {
 	ex := tmux.NewFakeExecutor()
 	ex.Captures[pane] = "OpenAI Codex\n› Ask Codex to do anything\n──────────────────"
-	exited := false
+	exited, closed := false, false
 	ex.ExecHook = func(args []string) (string, bool, error) {
 		switch {
 		case len(args) == 5 && args[0] == "display-message" && args[3] == pane && args[4] == paneStateFormat:
@@ -88,8 +93,18 @@ func agentPaneExecutor(pane string, launch *string) (*tmux.FakeExecutor, *bool) 
 			return "0|0||codex", true, nil
 		case len(args) == 5 && args[0] == "display-message" && args[4] == "#{"+agentSessionPaneOption+"}":
 			return *launch + "\n", true, nil
+		case len(args) == 5 && args[0] == "display-message" && args[4] == "#{socket_path}":
+			return testTmuxSocket + "\n", true, nil
+		case len(args) == 4 && args[0] == "list-panes" && args[3] == launchPanesFormat:
+			list := testTmuxSocket + "\t%0\t\n"
+			if !closed {
+				list += testTmuxSocket + "\t" + pane + "\t" + *launch + "\n"
+			}
+			return list, true, nil
 		case len(args) == 4 && args[0] == "send-keys" && args[3] == "Enter":
 			exited = true
+		case len(args) == 3 && args[0] == "kill-pane" && args[2] == pane:
+			closed = true
 		}
 		return "", false, nil
 	}
@@ -236,8 +251,11 @@ func TestFinishPRArchivesBeforeClosingPane(t *testing.T) {
 	if err := agents.bindAgentSession(ctx, rec, "tmux-ai-pr-7-1", "%3"); err != nil {
 		t.Fatal(err)
 	}
-	if want := "set-option -p -t %3 " + agentSessionPaneOption + " " + rec.ID; len(ex.ExecCalls) != 1 || strings.Join(ex.ExecCalls[0], " ") != want {
+	if want := "set-option -p -t %3 " + agentSessionPaneOption + " " + rec.ID; len(ex.ExecCalls) != 2 || strings.Join(ex.ExecCalls[1], " ") != want {
 		t.Fatalf("pane was not marked with its launch: %v", ex.ExecCalls)
+	}
+	if saved, err := agentsession.Load(rec.ID); err != nil || saved.TmuxSocket != testTmuxSocket || saved.Pane != "%3" {
+		t.Fatalf("record does not locate the pane: %+v, %v", saved, err)
 	}
 	const thread = "019b0000-0000-7000-8000-000000000007"
 	writeCodexRollout(t, home, thread, work, time.Now())
@@ -349,5 +367,133 @@ func TestObservedDraftPaneKeepsItsLaunchRecord(t *testing.T) {
 	}
 	if err := retryAgentSessionArchive(ctx, tmux.NewFakeExecutor(), &bytes.Buffer{}, rec.ID); err == nil || !strings.Contains(err.Error(), "still managed by runner") {
 		t.Fatalf("retry while the runner manages the launch = %v", err)
+	}
+}
+
+// A pane kept because it has no launch record cannot be archived by a retry,
+// so its dedicated checkout stays until the pane is closed by hand.
+func TestFinishPRKeepsCheckoutForPaneWithoutLaunchRecord(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	checkout := ownedCheckoutFixture(t)
+	ex := tmux.NewFakeExecutor()
+	var out bytes.Buffer
+	options := testPRLoopOptions()
+	options.ArchiveSessions = true
+	agents := &managedPRAgents{executor: ex, options: options, out: &out, checkout: checkout, ownedCheckout: true,
+		panes: map[prPhase]string{prDraft: "%6"}}
+	ctx := context.Background()
+	if err := agents.finishPR(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if countCalls(ex, "kill-pane", "%6") != 0 || !strings.Contains(out.String(), "no launch record; kept the pane and its checkout") {
+		t.Fatalf("kill-pane calls %d, output:\n%s", countCalls(ex, "kill-pane", "%6"), out.String())
+	}
+	agents.cleanupCheckout(ctx)
+	if _, err := os.Stat(checkout); err != nil || !strings.Contains(out.String(), "kept pane %6 has no launch record") {
+		t.Fatalf("checkout not retained (%v):\n%s", err, out.String())
+	}
+}
+
+// listenUnixSocket serves a socket the way a running tmux server does.
+// A short directory keeps the path within the socket path limit.
+func listenUnixSocket(t *testing.T) (string, *net.UnixListener) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "tmux-ai-sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	path := filepath.Join(dir, "default")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	return path, listener
+}
+
+// A retry archives without stopping the agent only when tmux shows that its
+// pane is gone. When tmux cannot tell, the agent may still be writing the
+// session, so the retry refuses and leaves everything as it was.
+func TestRetryArchiveNeedsAKnownPaneState(t *testing.T) {
+	lookupFailed := errors.New("tmux list-panes: exit status 1, output: lost server")
+	for _, tc := range []struct {
+		name     string
+		socket   func(t *testing.T) string
+		list     string
+		listErr  error
+		want     string
+		archived bool
+	}{
+		{name: "lookup error on a running server", socket: func(t *testing.T) string { s, _ := listenUnixSocket(t); return s },
+			listErr: lookupFailed, want: "cannot check whether pane %5"},
+		{name: "retry from another server", socket: func(t *testing.T) string { s, _ := listenUnixSocket(t); return s },
+			list: "/tmp/other-tmux/default\t%5\t\n", want: "run the retry from that server"},
+		{name: "unexpected pane list", socket: func(t *testing.T) string { s, _ := listenUnixSocket(t); return s },
+			list: "garbage\n", want: "unexpected tmux pane list"},
+		{name: "server socket removed", socket: func(t *testing.T) string { return filepath.Join(t.TempDir(), "default") },
+			listErr: lookupFailed, archived: true},
+		{name: "stale server socket", socket: func(t *testing.T) string {
+			s, l := listenUnixSocket(t)
+			l.SetUnlinkOnClose(false)
+			l.Close()
+			return s
+		}, listErr: lookupFailed, archived: true},
+		{name: "pane closed", socket: func(t *testing.T) string { s, _ := listenUnixSocket(t); return s },
+			list: "SOCKET\t%7\t\n", archived: true},
+		{name: "pane reused by another launch", socket: func(t *testing.T) string { s, _ := listenUnixSocket(t); return s },
+			list: "SOCKET\t%5\t20261209T000000-00000000\n", archived: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			home, calls := fakeCodexForArchive(t)
+			work := t.TempDir()
+			ctx := context.Background()
+			rec, _, err := prepareAgentSession(ctx, "codex", work, false, "PR #11 draft agent")
+			if err != nil {
+				t.Fatal(err)
+			}
+			socket := tc.socket(t)
+			rec.Pane, rec.TmuxSocket, rec.RunnerPID = "%5", socket, deadPID(t)
+			if err := rec.Save(); err != nil {
+				t.Fatal(err)
+			}
+			const thread = "019b0000-0000-7000-8000-000000000011"
+			writeCodexRollout(t, home, thread, work, time.Now())
+			if err := agentsession.RecordEvent(rec.BindingPath(), []byte(`{"thread-id":"`+thread+`"}`)); err != nil {
+				t.Fatal(err)
+			}
+			ex := tmux.NewFakeExecutor()
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				if args[0] == "list-panes" {
+					return strings.ReplaceAll(tc.list, "SOCKET", socket), true, tc.listErr
+				}
+				return "", false, nil
+			}
+			var out bytes.Buffer
+			err = retryAgentSessionArchive(ctx, ex, &out, rec.ID)
+			data, _ := os.ReadFile(calls)
+			saved, loadErr := agentsession.Load(rec.ID)
+			if loadErr != nil {
+				t.Fatal(loadErr)
+			}
+			for _, call := range ex.ExecCalls {
+				if call[0] == "send-keys" || call[0] == "kill-pane" {
+					t.Fatalf("retry touched a pane it does not own: %v", ex.ExecCalls)
+				}
+			}
+			if !tc.archived {
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("retry = %v, want %q", err, tc.want)
+				}
+				if len(data) != 0 || saved.Status != agentsession.StatusRunning {
+					t.Fatalf("retry archived while the pane state was unknown: calls %q, status %s", data, saved.Status)
+				}
+				return
+			}
+			if err != nil || saved.Status != agentsession.StatusArchived || !strings.Contains(string(data), "archive "+thread) {
+				t.Fatalf("retry = %v, status %s, calls %q\n%s", err, saved.Status, data, out.String())
+			}
+		})
 	}
 }

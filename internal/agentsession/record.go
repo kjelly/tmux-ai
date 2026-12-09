@@ -66,6 +66,7 @@ type Record struct {
 	OwnedCheckout bool      `json:"owned_checkout,omitempty"`
 	Task          string    `json:"task"`
 	TmuxSession   string    `json:"tmux_session,omitempty"`
+	TmuxSocket    string    `json:"tmux_socket,omitempty"`
 	Pane          string    `json:"pane,omitempty"`
 	RunnerPID     int       `json:"runner_pid,omitempty"`
 	StartedAt     time.Time `json:"started_at"`

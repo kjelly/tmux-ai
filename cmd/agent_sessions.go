@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -65,6 +67,11 @@ func prepareAgentSession(ctx context.Context, program, workdir string, owned boo
 
 func (a *managedPRAgents) bindAgentSession(ctx context.Context, rec *agentsession.Record, session, pane string) error {
 	rec.TmuxSession, rec.Pane = session, pane
+	// The socket names the tmux server, so a retry can tell a closed pane
+	// from one it cannot see.
+	if socket, err := a.executor.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{socket_path}"); err == nil {
+		rec.TmuxSocket = strings.TrimSpace(socket)
+	}
 	if err := rec.Save(); err != nil {
 		return fmt.Errorf("save session record for pane %s: %w", pane, err)
 	}
@@ -104,7 +111,8 @@ func (a *managedPRAgents) adoptAgentSession(ctx context.Context, pane string) {
 func (a *managedPRAgents) archiveAgentSession(ctx context.Context, pane string) bool {
 	rec := a.launches[pane]
 	if rec == nil {
-		fmt.Fprintf(a.out, "Session archive skipped for pane %s: no launch record; kept the pane.\n", pane)
+		a.unrecordedPanes = append(a.unrecordedPanes, pane)
+		fmt.Fprintf(a.out, "Session archive skipped for pane %s: no launch record; kept the pane and its checkout.\n", pane)
 		return false
 	}
 	if err := archiveLaunch(ctx, a.executor, rec, pane); err != nil {
@@ -410,16 +418,60 @@ func shellJoin(argv []string) string {
 	return strings.Join(parts, " ")
 }
 
-// launchPane returns the recorded pane while it still belongs to the launch.
-func launchPane(ctx context.Context, ex tmux.Executor, rec *agentsession.Record) string {
+// launchPanesFormat lists each pane with its server and owning launch.
+const launchPanesFormat = "#{socket_path}\t#{pane_id}\t#{" + agentSessionPaneOption + "}"
+
+// launchPane returns the recorded pane while it still belongs to the launch,
+// or "" once tmux shows that it is gone. When tmux cannot tell, it returns an
+// error: archiving then could copy a session its agent is still writing.
+func launchPane(ctx context.Context, ex tmux.Executor, rec *agentsession.Record) (string, error) {
 	if rec.Pane == "" {
-		return ""
+		return "", nil
 	}
-	owner, err := ex.ExecContext(ctx, "display-message", "-p", "-t", rec.Pane, "#{"+agentSessionPaneOption+"}")
-	if err != nil || strings.TrimSpace(owner) != rec.ID {
-		return ""
+	out, err := ex.ExecContext(ctx, "list-panes", "-a", "-F", launchPanesFormat)
+	if err != nil {
+		if tmuxServerGone(rec.TmuxSocket) {
+			return "", nil
+		}
+		return "", fmt.Errorf("cannot check whether pane %s of launch %s is still open: %w", rec.Pane, rec.ID, err)
 	}
-	return rec.Pane
+	socket, found := "", false
+	// A pane without the option ends its line with a tab, so trim only newlines.
+	for _, line := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
+		fields := strings.Split(strings.TrimSuffix(line, "\r"), "\t")
+		if len(fields) != 3 {
+			return "", fmt.Errorf("cannot check whether pane %s of launch %s is still open: unexpected tmux pane list %q", rec.Pane, rec.ID, line)
+		}
+		socket = fields[0]
+		found = found || fields[1] == rec.Pane && fields[2] == rec.ID
+	}
+	if rec.TmuxSocket != "" && socket != rec.TmuxSocket {
+		if tmuxServerGone(rec.TmuxSocket) {
+			return "", nil
+		}
+		return "", fmt.Errorf("pane %s of launch %s is on tmux server %s, not %s; run the retry from that server", rec.Pane, rec.ID, rec.TmuxSocket, socket)
+	}
+	if found {
+		return rec.Pane, nil
+	}
+	return "", nil
+}
+
+// tmuxServerGone reports whether the tmux server at socket has exited: its
+// socket is removed, or nothing listens on it anymore.
+func tmuxServerGone(socket string) bool {
+	if socket == "" {
+		return false
+	}
+	if _, err := os.Stat(socket); errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	conn, err := net.DialTimeout("unix", socket, time.Second)
+	if err == nil {
+		conn.Close()
+		return false
+	}
+	return errors.Is(err, syscall.ECONNREFUSED)
 }
 
 func retryAgentSessionArchive(ctx context.Context, ex tmux.Executor, out io.Writer, id string) error {
@@ -430,7 +482,10 @@ func retryAgentSessionArchive(ctx context.Context, ex tmux.Executor, out io.Writ
 	if rec.Status == agentsession.StatusRunning && runnerAlive(rec) {
 		return fmt.Errorf("launch %s is still managed by runner PID %d; it archives the session when the task finishes", rec.ID, rec.RunnerPID)
 	}
-	pane := launchPane(ctx, ex, rec)
+	pane, err := launchPane(ctx, ex, rec)
+	if err != nil {
+		return fmt.Errorf("archive %s: %w", rec.Label(), err)
+	}
 	reused := rec.Status == agentsession.StatusArchived
 	if err := archiveLaunch(ctx, ex, rec, pane); err != nil {
 		if pane != "" {
