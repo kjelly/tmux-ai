@@ -20,7 +20,8 @@
 | --- | --- |
 | `round`、`time`、`pr` | 輪次、UTC 時間與 PR 編號 |
 | `head_sha`、`base_sha`、`draft_event` | 受審的 HEAD、live base 與 Draft 指派 |
-| `checks`、`coverage_checks` | reviewer 列出、runner 核對的 checks |
+| `reported_checks`、`reported_coverage_checks` | reviewer 列出的 checks，僅為其說法，未經 runner 核實 |
+| `verified_checks`、`verified_coverage_checks` | 只在 `passed` 輪次寫入：runner 已在 GitHub 核實在受審版本通過的 checks |
 | `outcome` | `passed`、`needs_fix`、`revision_changed`、`aborted` |
 | `reason`、`missing_evidence` | 結論或錯誤，以及中止時缺少的證據 |
 | `next_action` | 接手所需的下一個具體動作 |
@@ -37,11 +38,13 @@ Runner 啟動後第一次讀到 GitHub 版本時，會列出最近五輪並依 l
 | --- | --- | --- |
 | `reusable: same HEAD and live base` | `passed`，版本相同 | 沿用 |
 | `re-verify: ...` | `passed`，HEAD 或 base 已改變 | 重新獨立審查並核對 checks |
-| `reusable except the missing evidence: ...` | `aborted`，版本相同 | 只補上缺少的證據 |
+| `not verified: review this HEAD again; missing evidence: ...` | `aborted`，版本相同 | 沒有可沿用的證據；補上缺少的證據並重新獨立審查 |
 | `fix required at this HEAD` | `needs_fix`，版本相同 | 先處理發現 |
 | `superseded: ...` | 未通過的輪次，版本已改變 | 對新版本重新審查 |
 
-這份紀錄只供接手判斷，轉 Ready 仍以 `approved.json` 與 GitHub 的即時核對為準。
+每輪摘要列出 `verified checks`，並將 reviewer 列出但 runner 未核實的 checks 標為
+`reported but not verified`。只有 `reusable` 的輪次含已核實的證據。這份紀錄只供接手判斷，轉 Ready 仍以
+`approved.json` 與 GitHub 的即時核對為準。
 
 ## 演練
 
@@ -53,8 +56,13 @@ Runner 啟動後第一次讀到 GitHub 版本時，會列出最近五輪並依 l
    HEAD 與 base，第 3 輪標上 `repeated` 並提示檢查共用交接流程。第 2 輪的 reviewer 收到第 1 輪摘要。
 3. 第 4 輪審查期間目標分支前進 → `revision_changed`。
 4. Draft 依新 base 重送候選，第 5 輪的 reviewer 看到前 4 輪標為 `superseded`，通過後轉 Ready。
-5. 重新啟動的 runner 列出第 5 輪為 `reusable`；目標分支再次前進後，同一輪改標 `re-verify`，
+5. 重新啟動的 runner 列出第 5 輪為 `reusable`，附上已核實的 checks；目標分支再次前進後，同一輪改標 `re-verify`，
    runner 也拒絕沿用該核准。
+
+測試 `TestDraftReadyGate/review_rounds_do_not_reuse_checks_the_runner_could_not_verify`：reviewer 核准，
+但必要 check 仍為 pending → `aborted`，`verified_checks` 為空，`reported_checks` 保留 reviewer 的名稱。下一輪
+reviewer 收到的摘要標為 `not verified`，並把該 check 列為 `reported but not verified`，不含任何 `reusable` 標示。
+check 通過後，下一輪通過並寫入 `verified_checks`。
 
 ## 測試版本
 
@@ -64,5 +72,5 @@ Runner 啟動後第一次讀到 GitHub 版本時，會列出最近五輪並依 l
 
   | 指令 | 結果 |
   | --- | --- |
-  | `go test ./...` | 894 項通過 |
+  | `go test ./...` | 895 項通過 |
   | `TMUXAI_LIVE_TMUX=1 go test ./cmd/ -run TestLivePRLoop` | 19 項通過 |

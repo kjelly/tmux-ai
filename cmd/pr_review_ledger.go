@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -38,18 +39,25 @@ const (
 )
 
 type reviewRound struct {
-	Round          int           `json:"round"`
-	Time           string        `json:"time"`
-	PR             int           `json:"pr"`
-	Head           string        `json:"head_sha"`
-	Base           string        `json:"base_sha"`
-	DraftEvent     string        `json:"draft_event,omitempty"`
-	Checks         []string      `json:"checks,omitempty"`
-	CoverageChecks []string      `json:"coverage_checks,omitempty"`
-	Outcome        reviewOutcome `json:"outcome"`
-	Reason         string        `json:"reason"`
-	Missing        string        `json:"missing_evidence,omitempty"`
-	Next           string        `json:"next_action"`
+	Round      int    `json:"round"`
+	Time       string `json:"time"`
+	PR         int    `json:"pr"`
+	Head       string `json:"head_sha"`
+	Base       string `json:"base_sha"`
+	DraftEvent string `json:"draft_event,omitempty"`
+	// ReportedChecks and ReportedCoverageChecks are the checks the reviewer
+	// listed. They are the reviewer's claim, not evidence the runner verified.
+	ReportedChecks         []string `json:"reported_checks,omitempty"`
+	ReportedCoverageChecks []string `json:"reported_coverage_checks,omitempty"`
+	// VerifiedChecks and VerifiedCoverageChecks are set only when the runner
+	// confirmed their passing results in GitHub for this HEAD and live base
+	// and the round passed.
+	VerifiedChecks         []string      `json:"verified_checks,omitempty"`
+	VerifiedCoverageChecks []string      `json:"verified_coverage_checks,omitempty"`
+	Outcome                reviewOutcome `json:"outcome"`
+	Reason                 string        `json:"reason"`
+	Missing                string        `json:"missing_evidence,omitempty"`
+	Next                   string        `json:"next_action"`
 	// Repeated marks a failed round whose failure class matches the round
 	// before it. Two in a row point at the shared handoff flow first.
 	Repeated bool `json:"repeated,omitempty"`
@@ -151,7 +159,8 @@ func (g *draftReadyGate) recordReviewRound(round reviewRound, out io.Writer) err
 }
 
 // evidenceStatus says whether a round's evidence still applies to the live
-// revision.
+// revision. Only a passed round on the same HEAD and live base carries evidence
+// the runner verified; nothing else is labeled reusable.
 func (r reviewRound) evidenceStatus(head, base string) string {
 	same := r.Head == head && r.Base == base
 	var moved []string
@@ -171,18 +180,34 @@ func (r reviewRound) evidenceStatus(head, base string) string {
 	case r.Outcome == reviewNeedsFix:
 		return "fix required at this HEAD"
 	case r.Outcome == reviewAborted:
-		return "reusable except the missing evidence: " + r.Missing
+		return "not verified: review this HEAD again; missing evidence: " + r.Missing
 	}
 	return "re-verify: the round did not finish on one revision"
 }
 
-func (r reviewRound) summary(head, base string) string {
-	checks := "none"
-	if len(r.Checks) > 0 {
-		checks = quotedCheckNames(r.Checks)
+// checkEvidence separates the checks the runner verified from those the
+// reviewer only reported.
+func (r reviewRound) checkEvidence() string {
+	verified := append(append([]string(nil), r.VerifiedChecks...), r.VerifiedCoverageChecks...)
+	var unverified []string
+	for _, name := range append(append([]string(nil), r.ReportedChecks...), r.ReportedCoverageChecks...) {
+		if !slices.Contains(verified, name) && !slices.Contains(unverified, name) {
+			unverified = append(unverified, name)
+		}
 	}
-	return fmt.Sprintf("round %d %s at HEAD %.12s, base %.12s (checks: %s): %s; next: %s [%s]",
-		r.Round, r.Outcome, r.Head, r.Base, checks, r.Reason, r.Next, r.evidenceStatus(head, base))
+	text := "verified checks: none"
+	if len(verified) > 0 {
+		text = "verified checks: " + quotedCheckNames(verified)
+	}
+	if len(unverified) > 0 {
+		text += "; reported but not verified: " + quotedCheckNames(unverified)
+	}
+	return text
+}
+
+func (r reviewRound) summary(head, base string) string {
+	return fmt.Sprintf("round %d %s at HEAD %.12s, base %.12s (%s): %s; next: %s [%s]",
+		r.Round, r.Outcome, r.Head, r.Base, r.checkEvidence(), r.Reason, r.Next, r.evidenceStatus(head, base))
 }
 
 // reviewHistory describes the latest rounds against a live revision, for a

@@ -2673,7 +2673,7 @@ esac
 				t.Fatalf("round %d = %+v", i+1, got)
 			}
 		}
-		if !slices.Equal(rounds[0].Checks, []string{"CI / repo verification"}) || rounds[1].Checks != nil {
+		if !slices.Equal(rounds[0].ReportedChecks, []string{"CI / repo verification"}) || rounds[0].VerifiedChecks != nil || rounds[1].ReportedChecks != nil {
 			t.Fatalf("checks run were not recorded per round: %+v", rounds)
 		}
 		if !strings.Contains(rounds[2].Next, "shared handoff flow") {
@@ -2698,6 +2698,10 @@ esac
 		if _, err := os.Stat(log); err != nil {
 			t.Fatalf("Ready mutation: %v", err)
 		}
+		if rounds, err := gate.reviewRounds(); err != nil || len(rounds) != 5 ||
+			!slices.Equal(rounds[4].VerifiedChecks, []string{"CI / repo verification"}) {
+			t.Fatalf("passed round lacks its verified checks: %+v, %v", rounds, err)
+		}
 		// A later run reads the record against the live revision.
 		t.Setenv("TMUXAI_GATE_DRAFT", "false")
 		restarted, err := newDraftReadyGate(prURL, 104)
@@ -2710,6 +2714,7 @@ esac
 			t.Fatalf("poll = %s, %v", phase, err)
 		}
 		if text := report.String(); !strings.Contains(text, "round 5 passed at HEAD eeeeeeeeeeee, base cccccccccccc") ||
+			!strings.Contains(text, `verified checks: "CI / repo verification"`) ||
 			!strings.Contains(text, "reusable: same HEAD and live base") || !strings.Contains(text, "round 1 needs_fix") ||
 			!strings.Contains(text, "superseded: live base is now cccccccccccc") {
 			t.Fatalf("handoff report = %q", text)
@@ -2730,6 +2735,41 @@ esac
 		}
 		if text := report.String(); !strings.Contains(text, "round 5 passed") || !strings.Contains(text, "re-verify: live base is now dddddddddddd") {
 			t.Fatalf("handoff report after the base moved = %q", text)
+		}
+	})
+	// A reviewer approval whose required checks did not pass is no verified
+	// evidence: the next reviewer must not see those checks as reusable.
+	t.Run("review rounds do not reuse checks the runner could not verify", func(t *testing.T) {
+		gate, task, _ := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		approve := func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			approved := true
+			return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: "looks good", Checks: []string{"CI / repo verification"}}, nil
+		}
+		t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"test","Bucket":"pending"}]`)
+		var out bytes.Buffer
+		if ok, err := gate.accept(ctx, task, approve, &out); ok || err == nil || !strings.Contains(err.Error(), "verify Ready checks") {
+			t.Fatalf("accept = %v, %v", ok, err)
+		}
+		rounds, err := gate.reviewRounds()
+		if err != nil || len(rounds) != 1 || rounds[0].Outcome != reviewAborted || rounds[0].VerifiedChecks != nil ||
+			!slices.Equal(rounds[0].ReportedChecks, []string{"CI / repo verification"}) {
+			t.Fatalf("rounds = %+v, %v", rounds, err)
+		}
+		t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"test","Bucket":"pass"}]`)
+		ok, err := gate.accept(ctx, task, func(ctx context.Context, seen draftReadyCandidate, findings string) (draftReadyReview, error) {
+			history := findings[strings.Index(findings, "Earlier review rounds"):]
+			if !strings.Contains(history, "round 1 aborted") || !strings.Contains(history, `verified checks: none; reported but not verified: "CI / repo verification"`) ||
+				!strings.Contains(history, "not verified: review this HEAD again; missing evidence: passing results for the required checks") ||
+				strings.Contains(history, "reusable:") || strings.Contains(history, "reusable except") {
+				t.Fatalf("unverified checks offered as reusable: %q", history)
+			}
+			return approve(ctx, seen, findings)
+		}, io.Discard)
+		if !ok || err != nil {
+			t.Fatalf("accept = %v, %v", ok, err)
 		}
 	})
 	t.Run("review rounds keep a bounded history", func(t *testing.T) {
