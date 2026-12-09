@@ -36,9 +36,9 @@ type managedPRAgents struct {
 	// pendingArchives holds launches whose session archive failed; their
 	// panes and checkout are kept for a retry.
 	pendingArchives []string
-	// retryCleanup marks the cleanup of an agent-sessions retry. Only a
-	// runner releases a checkout it keeps; a retry never does.
-	retryCleanup bool
+	// adoptedCheckout marks a dedicated checkout taken over from an earlier
+	// runner; it is never removed automatically (see #55).
+	adoptedCheckout bool
 	// unrecordedPanes holds panes kept because they have no launch record;
 	// nothing can archive them, so their checkout is kept as well.
 	unrecordedPanes []string
@@ -243,7 +243,7 @@ func (a *managedPRAgents) cloneRepository(ctx context.Context, baseURL, kind str
 	if err != nil {
 		return err
 	}
-	a.ownedCheckout = true
+	a.ownedCheckout, a.adoptedCheckout = true, false
 	fmt.Fprintf(a.out, "Managed %s checkout: %s\n", kind, a.checkout)
 	if _, err := runOwnedCheckoutCommand(ctx, "", "gh", "repo", "clone", baseURL, a.checkout); err != nil {
 		return err
@@ -598,27 +598,31 @@ func (a *managedPRAgents) finishPR(ctx context.Context) error {
 	return nil
 }
 
+// cleanupCheckout removes a dedicated checkout only when this runner is sure
+// that nothing uses it. Whenever anything is uncertain, it keeps the
+// checkout and tells how to remove it by hand. Automatic cleanup that is safe
+// across runner restarts is tracked in #55.
 func (a *managedPRAgents) cleanupCheckout(ctx context.Context) {
 	if a.checkout == "" || !a.ownedCheckout {
 		return
 	}
-	// A kept checkout is released for a later retry, which removes it once
-	// the reasons saved below are gone.
 	retain := func(format string, args ...any) {
 		fmt.Fprintf(a.out, "Retained managed checkout at %s: %s\n", a.checkout, fmt.Sprintf(format, args...))
-		if a.retryCleanup {
-			return
-		}
-		if err := os.WriteFile(checkoutReleasePath(a.checkout), []byte(fmt.Sprintf("runner %d\n", os.Getpid())), 0o600); err != nil {
-			fmt.Fprintf(a.out, "  It could not be released for removal by a retry (%v); remove it by hand once no pane uses it.\n", err)
-		}
+		fmt.Fprintf(a.out, "  Once no pane uses it, remove it by hand: rm -rf %s\n", shellQuote(a.checkout))
 	}
-	if pending := pendingAgentSessionArchives(a.pendingArchives); len(pending) > 0 {
-		retain("session archive pending for launch %s", strings.Join(pending, ", "))
+	if a.adoptedCheckout {
+		retain("it was taken over from an earlier runner, which may have kept panes in it (automatic cleanup across restarts: #55)")
 		return
 	}
-	// Launches of an earlier runner, such as one this runner resumed with
-	// --observe, are known only from their saved records.
+	if pending := pendingAgentSessionArchives(a.pendingArchives); len(pending) > 0 {
+		retain("session archive pending for launch %s; retry with tmux-ai agent-sessions archive LAUNCH", strings.Join(pending, ", "))
+		return
+	}
+	if len(a.unrecordedPanes) > 0 {
+		retain("kept pane %s has no launch record", strings.Join(a.unrecordedPanes, ", "))
+		return
+	}
+	// Launches this runner did not see are known only from saved records.
 	if pending, err := launchesNeedingCheckout(a.checkout); err != nil || len(pending) > 0 {
 		if err != nil {
 			retain("%v; a launch may still need it", err)
@@ -627,25 +631,11 @@ func (a *managedPRAgents) cleanupCheckout(ctx context.Context) {
 		}
 		return
 	}
-	if len(a.unrecordedPanes) > 0 {
-		retain("kept pane %s has no launch record; close it before removing the checkout", strings.Join(a.unrecordedPanes, ", "))
-		return
-	}
-	// Panes kept by an earlier runner are listed in the checkout itself.
-	if open, err := openKeptPanes(ctx, a.executor, a.checkout); err != nil || len(open) > 0 {
-		if err != nil {
-			retain("%v", err)
-		} else {
-			retain("kept pane %s has no launch record and may still use it; close it before removing the checkout", strings.Join(open, ", "))
-		}
-		return
-	}
-	// Also keep it while any pane works in it.
 	if panes, err := panesInCheckout(ctx, a.executor, a.checkout); err != nil || len(panes) > 0 {
 		if err != nil {
 			retain("cannot check for panes using it: %v", err)
 		} else {
-			retain("pane %s is working in it; close it before removing the checkout", strings.Join(panes, ", "))
+			retain("pane %s is working in it", strings.Join(panes, ", "))
 		}
 		return
 	}

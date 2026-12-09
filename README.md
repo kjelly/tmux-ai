@@ -373,14 +373,10 @@ Agent 在同一 pane 內用 `/clear` 開新對話時會一併封存；改用 `/r
 核對 pane；只有 tmux 顯示 pane 已關閉，或該 tmux server 已結束（含在同一 socket 重新啟動）時，
 才直接封存。tmux 查詢失敗、在其他 tmux server 執行重試，或 pane 仍開著但已沒有這次啟動的
 標記時會拒絕封存，以免複製仍在寫入的對話；請先關閉該 pane 再重試。
-成功後若原 pane 仍屬於這次啟動就關閉它；runner 已結束且沒有其他待封存的紀錄時，
-會依一般清理規則移除保留的專用 clone。Runner 仍在執行時，clone 由 runner 結束時處理。
-重試只會移除 runner 已釋放的 clone：runner 結束時記下所有保留原因後，會在 clone 的 `.git`
-留下 `tmux-ai-released`。runner 中途停止或無法寫入時沒有這個標記，clone 會保留，請在沒有 pane
-使用後自行移除。任何啟動紀錄無法讀取（損毀或仍在建立）時，重試也會保留 clone，並列出該紀錄。
-`--observe` 重啟的 runner 接手已釋放的 clone 時會先撤銷釋放，撤銷失敗就不接手；重試本身不會釋放 clone。
-Runner 自己清理 clone 前也會讀取所有啟動紀錄：同一 clone 內有尚未封存的啟動（例如 `--observe`
-重啟前的 runner 留下的），或任何紀錄無法讀取時，都會保留 clone。
+成功後若原 pane 仍屬於這次啟動就關閉它。重試不會移除保留的專用 clone，只會印出 clone 位置與
+手動移除指令（`rm -rf <clone>`），請確認沒有 pane 使用後自行移除；跨 runner 重啟的安全自動清理見 #55。
+啟動紀錄沒有記下 pane（例如 agent 已啟動，但取得 tmux server 或寫入紀錄失敗）時，重試無法確認
+agent 是否已結束，會拒絕封存；請先關閉該 agent 的 pane，再以 `--pane-closed` 重試。
 
 ---
 
@@ -1293,11 +1289,12 @@ PR 或 Issue 實作任務成功完成後，runner 會在關閉 pane 前封存由
 封存失敗、逾時（兩分鐘）、agent 仍在工作、找不到可驗證的 session ID，或 agent 沒有
 轉接器時，runner 會印出原因與 `tmux-ai agent-sessions archive LAUNCH` 重試指令，
 保留該 pane 和專用 clone。pane 沒有啟動紀錄（例如並非由本次 runner 啟動）時無法重試封存，
-runner 同樣保留 pane 與專用 clone，並把 pane 與所屬 tmux server 記在 clone 的 `.git` 目錄；
-runner 結束後的 `archive` 重試在 tmux 確認該 pane 已關閉前也不會移除 clone。無法寫入這份紀錄時，
-runner 會放棄這個 clone：後續任務改用新的 clone，也不釋放它，因此不會被自動移除。
-不論是否有紀錄，移除專用 clone 前都會列出 tmux pane：仍有 pane 的目前目錄在 clone 內，
-或 tmux 無法回答（沒有 tmux server 除外）時，會保留 clone。
+runner 同樣保留 pane 與專用 clone。
+Runner 只在確定沒有任何東西使用專用 clone 時才自動移除它；狀態有任何不確定時一律保留 clone，
+並印出原因與手動移除指令。保留的情況包括：有待重試的封存、有沒有啟動紀錄的 pane、
+同一 clone 內有尚未封存的已保存啟動紀錄或任何啟動紀錄無法讀取、仍有 pane 的目前目錄在 clone 內、
+tmux 無法列出 pane（沒有 tmux server 除外），以及以 `--observe` 接手前一個 runner 的 clone
+（前一個 runner 保留的 pane 無法得知）。跨 runner 重啟的安全自動清理見 #55。
 啟動 agent 時若無法取得 pane 所屬的 tmux server，啟動會失敗，以免日後無法判斷 pane 是否已關閉。封存結果與 PR 任務結果分開回報：PR 已合併時不會因封存失敗
 而停止或重新派工，runner 會繼續下一支 PR。目前支援 Claude Code 與 Codex，轉接器說明見
 [`agent-sessions`](#agent-sessions--查閱與恢復受管理-agent-的原生對話)。

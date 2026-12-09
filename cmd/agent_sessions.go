@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -117,7 +116,7 @@ func (a *managedPRAgents) adoptAgentSession(ctx context.Context, pane string) {
 func (a *managedPRAgents) archiveAgentSession(ctx context.Context, pane string) bool {
 	rec := a.launches[pane]
 	if rec == nil {
-		a.keepUnrecordedPane(ctx, pane)
+		a.keepUnrecordedPane(pane)
 		fmt.Fprintf(a.out, "Session archive skipped for pane %s: no launch record; kept the pane and its checkout.\n", pane)
 		return false
 	}
@@ -133,63 +132,17 @@ func (a *managedPRAgents) archiveAgentSession(ctx context.Context, pane string) 
 }
 
 // keepUnrecordedPane keeps the checkout of a pane that has no launch record.
-// The pane is also listed in the checkout's git directory, so that a later
-// cleanup still keeps the checkout while the pane is open. When the pane
-// cannot be listed there, the runner gives the checkout up: it uses a new
-// one for later tasks and never releases this one, so that nothing removes
-// it automatically.
-func (a *managedPRAgents) keepUnrecordedPane(ctx context.Context, pane string) {
+// Only this runner knows the pane, so the runner keeps the checkout.
+func (a *managedPRAgents) keepUnrecordedPane(pane string) {
 	a.unrecordedPanes = append(a.unrecordedPanes, pane)
-	if a.checkout == "" || !a.ownedCheckout {
-		return
-	}
-	entry := keptPane{Pane: pane}
-	// A kept pane without its server identity can never be shown closed, so
-	// the checkout then stays until it is removed by hand.
-	if server, err := paneServer(ctx, a.executor, pane); err == nil {
-		entry.Socket, entry.Started = server.socket, server.started
-	}
-	panes, err := readKeptPanes(a.checkout)
-	if err == nil {
-		err = writeKeptPanes(a.checkout, append(panes, entry))
-	}
-	if err != nil {
-		fmt.Fprintf(a.out, "Could not record kept pane %s in checkout %s: %v\n", pane, a.checkout, err)
-		fmt.Fprintf(a.out, "  The checkout is left in place and will not be removed automatically; remove it by hand once pane %s is closed.\n", pane)
-		if err := unreleaseCheckout(a.checkout); err != nil {
-			fmt.Fprintf(a.out, "  Could not withdraw its release for removal by a retry: %v\n", err)
-		}
-		a.checkout, a.ownedCheckout, a.checkedOutPR, a.checkoutSequence = "", false, 0, 0
-	}
 }
 
-// adoptCheckout takes over the checkout of a resumed task. An earlier runner
-// may have released a dedicated checkout for removal by a retry; this runner
-// withdraws that release first, and does not take the checkout over when it
-// cannot, since a retry could otherwise remove it while this runner uses it.
-func (a *managedPRAgents) adoptCheckout(checkout string, owned bool, pr, sequence int) error {
-	if owned {
-		if err := unreleaseCheckout(checkout); err != nil {
-			return fmt.Errorf("take over managed checkout %s: %w", checkout, err)
-		}
-	}
+// adoptCheckout takes over the checkout of a task that an earlier runner
+// started. This runner cannot know every pane the earlier one kept, so it
+// never removes an adopted checkout; see #55.
+func (a *managedPRAgents) adoptCheckout(checkout string, owned bool, pr, sequence int) {
 	a.checkout, a.ownedCheckout, a.checkedOutPR, a.checkoutSequence = checkout, owned, pr, sequence
-	return nil
-}
-
-// unreleaseCheckout withdraws a runner's release of a checkout.
-func unreleaseCheckout(checkout string) error {
-	if err := os.Remove(checkoutReleasePath(checkout)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("withdraw release %s: %w", checkoutReleasePath(checkout), err)
-	}
-	return nil
-}
-
-// checkoutReleasePath marks a managed checkout that its runner released:
-// the runner knew every reason to keep it and saved them, so a retry may
-// remove it once those reasons are gone.
-func checkoutReleasePath(checkout string) string {
-	return filepath.Join(checkout, ".git", "tmux-ai-released")
+	a.adoptedCheckout = owned
 }
 
 // checkoutPanesFormat lists each pane with its current directory.
@@ -234,81 +187,6 @@ func panesInCheckout(ctx context.Context, ex tmux.Executor, dir string) ([]strin
 		}
 	}
 	return panes, nil
-}
-
-// keptPane is a pane kept without a launch record, with its tmux server.
-type keptPane struct {
-	Pane    string `json:"pane"`
-	Socket  string `json:"socket,omitempty"`
-	Started string `json:"started,omitempty"`
-}
-
-func keptPanesPath(checkout string) string {
-	return filepath.Join(checkout, ".git", "tmux-ai-kept-panes.json")
-}
-
-func readKeptPanes(checkout string) ([]keptPane, error) {
-	data, err := os.ReadFile(keptPanesPath(checkout))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var panes []keptPane
-	if err := json.Unmarshal(data, &panes); err != nil {
-		return nil, fmt.Errorf("read %s: %w", keptPanesPath(checkout), err)
-	}
-	return panes, nil
-}
-
-func writeKeptPanes(checkout string, panes []keptPane) error {
-	path := keptPanesPath(checkout)
-	if len(panes) == 0 {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		return nil
-	}
-	data, err := json.Marshal(panes)
-	if err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
-}
-
-// openKeptPanes returns the kept panes of a checkout that may still be open,
-// and forgets those that tmux shows closed. A pane whose server or state
-// cannot be confirmed counts as open.
-func openKeptPanes(ctx context.Context, ex tmux.Executor, checkout string) ([]string, error) {
-	panes, err := readKeptPanes(checkout)
-	if err != nil || len(panes) == 0 {
-		return nil, err
-	}
-	var open []keptPane
-	for _, kept := range panes {
-		if ex == nil || kept.Socket == "" || kept.Started == "" {
-			open = append(open, kept)
-			continue
-		}
-		if gone, err := paneGone(ctx, ex, kept.Pane, tmuxServer{socket: kept.Socket, started: kept.Started}); err != nil || !gone {
-			open = append(open, kept)
-		}
-	}
-	if len(open) < len(panes) {
-		if err := writeKeptPanes(checkout, open); err != nil {
-			return nil, err
-		}
-	}
-	names := make([]string, len(open))
-	for i, kept := range open {
-		names[i] = kept.Pane
-	}
-	return names, nil
 }
 
 // paneServer identifies the tmux server instance of a pane.
@@ -529,19 +407,22 @@ storage, or in a native export next to the index.`,
 	}
 	show.Flags().BoolVar(&lastTurn, "last-turn", false, "Also print the last prompt and reply of each archived session")
 	command.AddCommand(show)
-	command.AddCommand(&cobra.Command{
+	var paneClosed bool
+	archive := &cobra.Command{
 		Use:   "archive LAUNCH",
 		Short: "Retry the archive of a launch, then close its kept pane",
 		Long: `Retry the archive of a launch whose archive failed. Sessions archived by an
 earlier attempt are reused. After a successful archive the kept pane is closed
-when it still belongs to the launch, and a managed checkout is removed when no
-runner or pending archive still uses it.`,
+when it still belongs to the launch. A kept managed checkout is never removed
+here; the command prints how to remove it by hand (see #55).`,
 		Args:        cobra.ExactArgs(1),
 		Annotations: map[string]string{noLLMAnnotation: "true"},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return retryAgentSessionArchive(cmd.Context(), tmux.NewExecutor(), cmd.OutOrStdout(), args[0])
+			return retryAgentSessionArchive(cmd.Context(), tmux.NewExecutor(), cmd.OutOrStdout(), args[0], paneClosed)
 		},
-	})
+	}
+	archive.Flags().BoolVar(&paneClosed, "pane-closed", false, "Confirm that the agent's pane is closed, for a launch that did not record its pane")
+	command.AddCommand(archive)
 	var resumeDir, resumeSession string
 	resume := &cobra.Command{
 		Use:         "resume LAUNCH",
@@ -783,13 +664,22 @@ func tmuxServerGone(socket string) bool {
 	return errors.Is(err, syscall.ECONNREFUSED)
 }
 
-func retryAgentSessionArchive(ctx context.Context, ex tmux.Executor, out io.Writer, id string) error {
+// retryAgentSessionArchive retries the archive of a launch. paneClosed is
+// the user's word that the launch's pane is closed, for a launch that never
+// recorded its pane.
+func retryAgentSessionArchive(ctx context.Context, ex tmux.Executor, out io.Writer, id string, paneClosed bool) error {
 	rec, err := agentsession.Load(id)
 	if err != nil {
 		return err
 	}
 	if rec.Status == agentsession.StatusRunning && runnerAlive(rec) {
 		return fmt.Errorf("launch %s is still managed by runner PID %d; it archives the session when the task finishes", rec.ID, rec.RunnerPID)
+	}
+	// A launch can fail after tmux started its agent but before the record
+	// saved the pane. Its agent may still run, so only the user can say that
+	// it stopped.
+	if rec.Pane == "" && rec.Status != agentsession.StatusArchived && !paneClosed {
+		return fmt.Errorf("launch %s did not record its tmux pane, so its agent may still be running; close the agent's pane, then run tmux-ai agent-sessions archive %s --pane-closed", rec.ID, rec.ID)
 	}
 	pane, err := launchPane(ctx, ex, rec)
 	if err != nil {
@@ -812,54 +702,22 @@ func retryAgentSessionArchive(ctx context.Context, ex tmux.Executor, out io.Writ
 		}
 		fmt.Fprintf(out, "Closed pane %s.\n", pane)
 	}
-	releaseAgentSessionCheckout(ctx, ex, out, rec)
+	reportKeptCheckout(out, rec)
 	return nil
 }
 
-// releaseAgentSessionCheckout removes a managed checkout kept for a failed
-// archive once nothing else needs it. Archived sessions resume elsewhere.
-func releaseAgentSessionCheckout(ctx context.Context, ex tmux.Executor, out io.Writer, rec *agentsession.Record) {
+// reportKeptCheckout tells how to remove a dedicated checkout that a runner
+// kept for this launch. A retry runs after the runner, which cannot be sure
+// what still uses the checkout, so it never removes one; see #55.
+func reportKeptCheckout(out io.Writer, rec *agentsession.Record) {
 	if !rec.OwnedCheckout {
 		return
 	}
 	if _, err := os.Stat(rec.WorkDir); err != nil {
 		return
 	}
-	// Any launch may share the checkout, so one whose record cannot be read
-	// keeps it.
-	records, err := agentsession.ListAll()
-	if err != nil {
-		fmt.Fprintf(out, "Retained managed checkout at %s: %v; another launch may still need it\n", rec.WorkDir, err)
-		return
-	}
-	for _, other := range records {
-		if other.ID == rec.ID || other.WorkDir != rec.WorkDir {
-			continue
-		}
-		if runnerAlive(other) {
-			fmt.Fprintf(out, "Retained managed checkout at %s: runner PID %d still uses it and removes it when it finishes\n", rec.WorkDir, other.RunnerPID)
-			return
-		}
-		if other.Status != agentsession.StatusArchived {
-			fmt.Fprintf(out, "Retained managed checkout at %s: launch %s still needs an archive\n", rec.WorkDir, other.ID)
-			return
-		}
-	}
-	if runnerAlive(rec) {
-		fmt.Fprintf(out, "Retained managed checkout at %s: runner PID %d still uses it and removes it when it finishes\n", rec.WorkDir, rec.RunnerPID)
-		return
-	}
-	// Only a runner that saved every reason to keep the checkout releases it.
-	// A runner that stopped early, or could not record a kept pane, did not.
-	if _, err := os.Stat(checkoutReleasePath(rec.WorkDir)); err != nil {
-		fmt.Fprintf(out, "Retained managed checkout at %s: its runner did not release it for removal; remove it by hand once no pane uses it\n", rec.WorkDir)
-		return
-	}
-	agents := managedPRAgents{executor: ex, checkout: rec.WorkDir, ownedCheckout: true, out: out, retryCleanup: true}
-	agents.cleanupCheckout(ctx)
-	if _, err := os.Stat(rec.WorkDir); errors.Is(err, os.ErrNotExist) {
-		fmt.Fprintf(out, "Removed managed checkout %s.\n", rec.WorkDir)
-	}
+	fmt.Fprintf(out, "Kept managed checkout %s: archive retries do not remove checkouts (see #55).\n", rec.WorkDir)
+	fmt.Fprintf(out, "  Once no pane uses it, remove it by hand: rm -rf %s\n", shellQuote(rec.WorkDir))
 }
 
 func resumeAgentSession(ctx context.Context, id, sessionID, dir string) error {
