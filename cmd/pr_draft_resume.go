@@ -260,6 +260,8 @@ func (g *draftReadyGate) verifyDraftAgentIdentity(ctx context.Context, ex tmux.E
 // one right after publication. The result therefore names its HEAD and base and
 // tells the agent to recheck the live revision (see draftCIFollowup), so a
 // result that lost that race is corrected by its reader, not trusted.
+// pollDraftCI also verifies again after writing the file and retracts it on
+// failure, which withdraws a stale result instead of leaving it in place.
 func (g *draftReadyGate) verifyDraftCIResult(ctx context.Context, ex tmux.Executor, task *genericPRTask, ciDir string, result *prDraftCIHandoff, timeout time.Duration) error {
 	if err := g.verifyDraftAgentIdentity(ctx, ex, task, ciDir, timeout); err != nil {
 		return err

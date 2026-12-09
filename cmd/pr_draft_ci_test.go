@@ -362,3 +362,44 @@ func TestPollDraftCIChecksAgentLastBeforePublishing(t *testing.T) {
 		t.Fatalf("result was not published for the recorded agent: %v", err)
 	}
 }
+
+// A result is verified once more after it is written and retracted when the
+// agent or revision changed in the gap before the file appeared.
+func TestPollDraftCIRetractsResultWhenVerificationFailsAfterPublishing(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	head, base := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	page := fmt.Sprintf(`{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":%q,"baseRef":{"target":{"oid":%q}},"commits":{"nodes":[{"commit":{"oid":%q,"statusCheckRollup":{"contexts":{"nodes":[{"__typename":"StatusContext","context":"build","state":"SUCCESS"}]}}}}]}}}}}`, head, base, head)
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/sh\nprintf '%s' '"+page+"'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	request := strings.Repeat("4", 32)
+	data := fmt.Appendf(nil, `{"request":%q,"head_sha":%q,"base_sha":%q,"checks":["build"]}`, request, head, base)
+	if err := os.WriteFile(filepath.Join(dir, "handoff.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	result := filepath.Join(dir, "result-"+request+".txt")
+	calls := 0
+	agents := &managedPRAgents{out: io.Discard, draftCI: &prDraftCI{dir: dir, prURL: "https://github.com/owner/repo/pull/333"}}
+	agents.draftCI.verifyPublish = func(context.Context, *prDraftCIHandoff) error {
+		// The first call is the pre-publication check; the second follows the write.
+		if calls++; calls == 2 {
+			if _, err := os.Stat(result); err != nil {
+				t.Errorf("the post-publication check ran before the result existed: %v", err)
+			}
+			return errors.New("a replacement process holds the pane")
+		}
+		return nil
+	}
+	if _, err := agents.pollDraftCI(ctx, 333, nil, nil); err == nil {
+		t.Fatal("kept a CI result whose post-publication verification failed")
+	}
+	if _, err := os.Stat(result); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale result was not retracted: %v", err)
+	}
+	if agents.draftCI.handoff == nil {
+		t.Fatal("the handoff must stay pending so the next poll can publish for the right agent")
+	}
+}

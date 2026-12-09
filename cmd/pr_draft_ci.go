@@ -190,6 +190,18 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 	if err := publishDraftCIResult(resultPath, response.prompt); err != nil {
 		return true, fmt.Errorf("publish PR #%d CI result: %w", number, err)
 	}
+	// No ordering of checks before the write can close the gap between the last
+	// check and the file appearing. Verify once more after it and retract the
+	// result if the agent or revision changed meanwhile, so a stale result is
+	// withdrawn instead of left for whatever process reads the pane next.
+	if ci.verifyPublish != nil {
+		if err := ci.verifyPublish(ctx, response.result); err != nil {
+			if rmErr := os.Remove(resultPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				err = errors.Join(err, fmt.Errorf("retract PR #%d CI result: %w", number, rmErr))
+			}
+			return true, err
+		}
+	}
 	ci.handoff = nil
 	fmt.Fprintf(a.out, "PR #%d: recorded Draft CI result. %s\n", number, response.prompt)
 	return true, nil
