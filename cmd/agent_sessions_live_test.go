@@ -368,7 +368,7 @@ func liveIsolatedArchive(t *testing.T, agent, workdir, binary string) {
 		time.Sleep(time.Second)
 	}
 	// Close the resumed agent and archive the session again.
-	if err := stopManagedAgent(context.Background(), ex, resumePane, "", "/exit"); err != nil {
+	if err := stopManagedAgent(context.Background(), ex, resumePane, tmuxServer{}, "/exit"); err != nil {
 		t.Fatal(err)
 	}
 	if agent == "codex" {

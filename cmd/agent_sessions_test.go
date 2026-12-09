@@ -78,6 +78,9 @@ func ownedCheckoutFixture(t *testing.T) string {
 // testTmuxSocket names the fake tmux server that agentPaneExecutor serves.
 const testTmuxSocket = "/nonexistent/tmux-ai-test/default"
 
+// testTmuxStarted is the start time of the fake tmux server.
+const testTmuxStarted = "1796700000"
+
 // agentPaneExecutor serves a pane whose agent sits at its prompt until the
 // runner submits a command, after which the pane is dead.
 func agentPaneExecutor(pane string, launch *string) (*tmux.FakeExecutor, *bool) {
@@ -93,12 +96,12 @@ func agentPaneExecutor(pane string, launch *string) (*tmux.FakeExecutor, *bool) 
 			return "0|0||codex", true, nil
 		case len(args) == 5 && args[0] == "display-message" && args[4] == "#{"+agentSessionPaneOption+"}":
 			return *launch + "\n", true, nil
-		case len(args) == 5 && args[0] == "display-message" && args[4] == "#{socket_path}":
-			return testTmuxSocket + "\n", true, nil
+		case len(args) == 5 && args[0] == "display-message" && args[4] == tmuxServerFormat:
+			return testTmuxSocket + "\t" + testTmuxStarted + "\n", true, nil
 		case len(args) == 4 && args[0] == "list-panes" && args[3] == launchPanesFormat:
-			list := testTmuxSocket + "\t%0\t\n"
+			list := testTmuxSocket + "\t" + testTmuxStarted + "\t%0\t\n"
 			if !closed {
-				list += testTmuxSocket + "\t" + pane + "\t" + *launch + "\n"
+				list += testTmuxSocket + "\t" + testTmuxStarted + "\t" + pane + "\t" + *launch + "\n"
 			}
 			return list, true, nil
 		case len(args) == 4 && args[0] == "send-keys" && args[3] == "Enter":
@@ -254,7 +257,7 @@ func TestFinishPRArchivesBeforeClosingPane(t *testing.T) {
 	if want := "set-option -p -t %3 " + agentSessionPaneOption + " " + rec.ID; len(ex.ExecCalls) != 2 || strings.Join(ex.ExecCalls[1], " ") != want {
 		t.Fatalf("pane was not marked with its launch: %v", ex.ExecCalls)
 	}
-	if saved, err := agentsession.Load(rec.ID); err != nil || saved.TmuxSocket != testTmuxSocket || saved.Pane != "%3" {
+	if saved, err := agentsession.Load(rec.ID); err != nil || saved.TmuxSocket != testTmuxSocket || saved.TmuxStarted != testTmuxStarted || saved.Pane != "%3" {
 		t.Fatalf("record does not locate the pane: %+v, %v", saved, err)
 	}
 	const thread = "019b0000-0000-7000-8000-000000000007"
@@ -428,7 +431,7 @@ func TestRetryArchiveNeedsAKnownPaneState(t *testing.T) {
 		{name: "lookup error on a running server", socket: func(t *testing.T) string { s, _ := listenUnixSocket(t); return s },
 			listErr: lookupFailed, want: "cannot check whether pane %5"},
 		{name: "retry from another server", socket: func(t *testing.T) string { s, _ := listenUnixSocket(t); return s },
-			list: "/tmp/other-tmux/default\t%5\t\n", want: "run the retry from that server"},
+			list: "/tmp/other-tmux/default\tSTARTED\t%5\t\n", want: "run the retry from that server"},
 		{name: "unexpected pane list", socket: func(t *testing.T) string { s, _ := listenUnixSocket(t); return s },
 			list: "garbage\n", want: "unexpected tmux pane list"},
 		{name: "server socket removed", socket: func(t *testing.T) string { return filepath.Join(t.TempDir(), "default") },
@@ -440,9 +443,16 @@ func TestRetryArchiveNeedsAKnownPaneState(t *testing.T) {
 			return s
 		}, listErr: lookupFailed, archived: true},
 		{name: "pane closed", socket: func(t *testing.T) string { s, _ := listenUnixSocket(t); return s },
-			list: "SOCKET\t%7\t\n", archived: true},
-		{name: "pane reused by another launch", socket: func(t *testing.T) string { s, _ := listenUnixSocket(t); return s },
-			list: "SOCKET\t%5\t20261209T000000-00000000\n", archived: true},
+			list: "SOCKET\tSTARTED\t%7\t\n", archived: true},
+		// The same server never reuses a pane ID, so an open pane without
+		// the launch's mark may still run its agent.
+		{name: "open pane lost its launch mark", socket: func(t *testing.T) string { s, _ := listenUnixSocket(t); return s },
+			list: "SOCKET\tSTARTED\t%5\t\n", want: "still open but no longer marked with the launch"},
+		{name: "open pane marked with another launch", socket: func(t *testing.T) string { s, _ := listenUnixSocket(t); return s },
+			list: "SOCKET\tSTARTED\t%5\t20261209T000000-00000000\n", want: "still open but marked with launch 20261209T000000-00000000"},
+		// A server started again on the same socket can reuse the pane ID.
+		{name: "pane ID reused by a restarted server", socket: func(t *testing.T) string { s, _ := listenUnixSocket(t); return s },
+			list: "SOCKET\t1796799999\t%5\t\n", archived: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("XDG_STATE_HOME", t.TempDir())
@@ -454,7 +464,7 @@ func TestRetryArchiveNeedsAKnownPaneState(t *testing.T) {
 				t.Fatal(err)
 			}
 			socket := tc.socket(t)
-			rec.Pane, rec.TmuxSocket, rec.RunnerPID = "%5", socket, deadPID(t)
+			rec.Pane, rec.TmuxSocket, rec.TmuxStarted, rec.RunnerPID = "%5", socket, testTmuxStarted, deadPID(t)
 			if err := rec.Save(); err != nil {
 				t.Fatal(err)
 			}
@@ -466,7 +476,7 @@ func TestRetryArchiveNeedsAKnownPaneState(t *testing.T) {
 			ex := tmux.NewFakeExecutor()
 			ex.ExecHook = func(args []string) (string, bool, error) {
 				if args[0] == "list-panes" {
-					return strings.ReplaceAll(tc.list, "SOCKET", socket), true, tc.listErr
+					return strings.NewReplacer("SOCKET", socket, "STARTED", testTmuxStarted).Replace(tc.list), true, tc.listErr
 				}
 				return "", false, nil
 			}
@@ -514,13 +524,14 @@ func TestArchiveNeedsEvidenceThatTheAgentExited(t *testing.T) {
 		archived bool
 	}{
 		{name: "state and pane list unreadable", socket: alive, want: "did not show that it exited"},
-		{name: "pane listed but state unreadable", socket: alive, list: "SOCKET\t%3\tLAUNCH\n", want: "lists pane %3 but cannot read its state"},
-		{name: "empty fields for a listed pane", socket: alive, state: "|||", list: "SOCKET\t%3\tLAUNCH\n", want: "lists pane %3 but cannot read its state"},
-		{name: "empty fields for a closed pane", socket: alive, state: "|||", list: "SOCKET\t%0\t\n", archived: true},
-		{name: "agent still in the foreground", socket: alive, state: "0|0||codex", list: "SOCKET\t%3\tLAUNCH\n", want: "did not exit after /exit"},
+		{name: "pane listed but state unreadable", socket: alive, list: "SOCKET\tSTARTED\t%3\tLAUNCH\n", want: "lists pane %3 but cannot read its state"},
+		{name: "empty fields for a listed pane", socket: alive, state: "|||", list: "SOCKET\tSTARTED\t%3\tLAUNCH\n", want: "lists pane %3 but cannot read its state"},
+		{name: "empty fields for a closed pane", socket: alive, state: "|||", list: "SOCKET\tSTARTED\t%0\t\n", archived: true},
+		{name: "agent still in the foreground", socket: alive, state: "0|0||codex", list: "SOCKET\tSTARTED\t%3\tLAUNCH\n", want: "did not exit after /exit"},
+		{name: "server restarted with the pane ID", socket: alive, state: "|||", list: "SOCKET\t1796799999\t%3\t\n", archived: true},
 		{name: "pane dead", socket: alive, state: "0|1||codex", archived: true},
 		{name: "shell in the foreground", socket: alive, state: "0|0||zsh", archived: true},
-		{name: "pane missing from its server", socket: alive, list: "SOCKET\t%0\t\n", archived: true},
+		{name: "pane missing from its server", socket: alive, list: "SOCKET\tSTARTED\t%0\t\n", archived: true},
 		{name: "server exited", socket: func(t *testing.T) string { return filepath.Join(t.TempDir(), "default") }, archived: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -541,8 +552,8 @@ func TestArchiveNeedsEvidenceThatTheAgentExited(t *testing.T) {
 			exited := false
 			ex.ExecHook = func(args []string) (string, bool, error) {
 				switch {
-				case args[0] == "display-message" && args[4] == "#{socket_path}":
-					return socket + "\n", true, nil
+				case args[0] == "display-message" && args[4] == tmuxServerFormat:
+					return socket + "\t" + testTmuxStarted + "\n", true, nil
 				case args[0] == "display-message" && args[4] == paneStateFormat:
 					if !exited {
 						return "0|0||codex", true, nil
@@ -555,7 +566,7 @@ func TestArchiveNeedsEvidenceThatTheAgentExited(t *testing.T) {
 					if tc.list == "" {
 						return "", true, lookupFailed
 					}
-					return strings.NewReplacer("SOCKET", socket, "LAUNCH", rec.ID).Replace(tc.list), true, nil
+					return strings.NewReplacer("SOCKET", socket, "STARTED", testTmuxStarted, "LAUNCH", rec.ID).Replace(tc.list), true, nil
 				case args[0] == "send-keys" && args[len(args)-1] == "Enter":
 					exited = true
 				}

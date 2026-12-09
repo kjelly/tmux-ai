@@ -369,9 +369,10 @@ Agent 在同一 pane 內用 `/clear` 開新對話時會一併封存；改用 `/r
 也可用 `--cd` 指定。一次啟動有多個封存的對話時，以 `--session` 選擇。
 
 `archive` 用於封存失敗後重試：已完成的封存會沿用，不會重複封存，也不會重新派工。
-原 pane 仍開著時會先結束其中的 agent 再封存。重試以紀錄中的 tmux socket 核對 pane；
-只有 tmux 顯示 pane 已關閉，或該 tmux server 已結束時，才直接封存。tmux 查詢失敗、
-或在其他 tmux server 執行重試時會拒絕封存，以免複製仍在寫入的對話。
+原 pane 仍開著時會先結束其中的 agent 再封存。重試以紀錄中的 tmux socket 與 server 啟動時間
+核對 pane；只有 tmux 顯示 pane 已關閉，或該 tmux server 已結束（含在同一 socket 重新啟動）時，
+才直接封存。tmux 查詢失敗、在其他 tmux server 執行重試，或 pane 仍開著但已沒有這次啟動的
+標記時會拒絕封存，以免複製仍在寫入的對話；請先關閉該 pane 再重試。
 成功後若原 pane 仍屬於這次啟動就關閉它；runner 已結束且沒有其他待封存的紀錄時，
 會依一般清理規則移除保留的專用 clone。Runner 仍在執行時，clone 由 runner 結束時處理。
 

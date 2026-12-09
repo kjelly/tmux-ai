@@ -67,6 +67,7 @@ type Record struct {
 	Task          string    `json:"task"`
 	TmuxSession   string    `json:"tmux_session,omitempty"`
 	TmuxSocket    string    `json:"tmux_socket,omitempty"`
+	TmuxStarted   string    `json:"tmux_started,omitempty"`
 	Pane          string    `json:"pane,omitempty"`
 	RunnerPID     int       `json:"runner_pid,omitempty"`
 	StartedAt     time.Time `json:"started_at"`
