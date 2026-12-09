@@ -1152,7 +1152,12 @@ pane 與已等待的時間供檢查。
 Draft agent 會繼續修正可在該 PR 內處理的問題。Draft 或 Ready agent 遇到無法排除的
 阻礙時會回報原因。runner 向 GitHub 核對 PR 階段及 head 後會顯示原因，停止整批並保留
 pane。若 Draft agent 回到輸入提示後持續閒置，且 PR 仍是 Draft、沒有交接或有效的阻礙
-回報，runner 也會停止並指出要檢查的 pane。
+回報，runner 會先核對 Draft 指派及 agent 是否直接擁有原 pane。只在無人連線、未共用且
+輸入區沒有待送出文字時，才會提醒 agent 繼續任務，並在前景等待自己啟動的背景工作。Claude
+與 Codex 以淡色顯示的 placeholder 或建議視為空白。提醒派送期間會短暫隔離 pane 輸入，
+貼上後再確認內容，並由 tmux 送出 Enter 和恢復輸入。runner 中斷時，tmux 會在期限到達後
+恢復輸入。同一次 runner 執行中，每個 Draft 任務最多提醒兩次，之後仍閒置
+才停止。若 runner 出錯且無法確認 agent 已停止，會保留任務及 CI 交接目錄並印出路徑。
 
 若問題可由 Draft 階段修正，Ready agent 會改寫 repair 交接檔，記錄審查的 head SHA 和原因，
 再把 PR 轉回 Draft。GitHub 可能稍後才顯示 Draft，runner 會在最多五分鐘內持續確認同一支 PR

@@ -264,6 +264,12 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			fmt.Fprintf(out, "PR #%d: saved Draft handoff; rerun with --observe to resume.\n", genericTask.number)
 			return
 		}
+		if genericTask.keepForLiveAgent(ctx, ex, runErr, out) {
+			if managed != nil && managed.draftCI != nil {
+				fmt.Fprintf(out, "PR #%d: kept CI handoff directory %q.\n", genericTask.number, managed.draftCI.dir)
+			}
+			return
+		}
 		genericTask.cleanup(out)
 		if managed != nil {
 			managed.clearDraftCI()
@@ -450,9 +456,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					if err != nil {
 						return err
 					}
-					var ciDelivery draftCIDelivery
+					var ciDelivery draftTaskDelivery
 					if continuingDraftCI {
-						ciDelivery, err = draftGate.checkDraftCIPane(ctx, ex, previous, pane, runOptions.receiptTimeout())
+						ciDelivery, err = draftGate.checkDraftTaskPane(ctx, ex, previous, pane, "CI follow-up", runOptions.receiptTimeout())
 						if err != nil {
 							return err
 						}
@@ -460,7 +466,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					if err := next.send(ctx, ex, pane, prompt, runOptions, out, func() (prPaneGuard, error) {
 						var paneGuard prPaneGuard
 						if continuingDraftCI {
-							guard, err := draftGate.verifyDraftCIDelivery(ctx, ex, previous, pane, runOptions.receiptTimeout(), ciResult, ciDelivery)
+							guard, err := draftGate.verifyDraftTaskDelivery(ctx, ex, previous, pane, "CI follow-up", runOptions.receiptTimeout(), ciResult, ciDelivery)
 							if err != nil {
 								return prPaneGuard{}, err
 							}
@@ -599,7 +605,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					return "", nil
 				}
 			}
-			if err := genericTask.checkDraftProgress(ctx, ex, phase, time.Now()); err != nil {
+			if err := genericTask.checkDraftProgress(ctx, ex, phase, time.Now(), draftGate, runOptions, out); err != nil {
 				return "", err
 			}
 			if managed != nil {
@@ -1338,7 +1344,7 @@ func submitPRPaneEnter(ctx context.Context, ex tmux.Executor, pane string, guard
 	paneID, ok := strings.CutPrefix(pane, "%")
 	id, err := strconv.ParseUint(paneID, 10, 64)
 	if !ok || err != nil {
-		return fmt.Errorf("%w: invalid CI follow-up pane %q", errPRSubmitRejected, pane)
+		return fmt.Errorf("%w: invalid pane for guarded submission %q", errPRSubmitRejected, pane)
 	}
 	const rejected = "tmux-ai: pane changed before submit"
 	submit := fmt.Sprintf("send-keys -t %%%d Enter", id)
@@ -1346,7 +1352,7 @@ func submitPRPaneEnter(ctx context.Context, ex tmux.Executor, pane string, guard
 	reject := "display-message -p " + strconv.Quote(rejected)
 	out, err := ex.ExecContext(ctx, "if-shell", "-F", "-t", pane, condition, submit, reject)
 	if err == nil && strings.TrimSpace(out) == rejected {
-		return fmt.Errorf("%w: pane %s changed after CI verification", errPRSubmitRejected, pane)
+		return fmt.Errorf("%w: pane %s changed after verification", errPRSubmitRejected, pane)
 	}
 	return err
 }

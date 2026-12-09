@@ -44,38 +44,38 @@ func draftPaneIdentity(ctx context.Context, ex tmux.Executor, pane string) (stri
 	return ex.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{socket_path}\n#{session_id}\n#{pane_pid}")
 }
 
-type draftCIDelivery struct {
+type draftTaskDelivery struct {
 	guard prPaneGuard
 	saved []byte
 }
 
-func (g *draftReadyGate) checkDraftCIPane(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane string, timeout time.Duration) (draftCIDelivery, error) {
+func (g *draftReadyGate) checkDraftTaskPane(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane, action string, timeout time.Duration) (draftTaskDelivery, error) {
 	data, err := readGenericPRReport(task.resumeReceipt)
 	if err != nil {
-		return draftCIDelivery{}, err
+		return draftTaskDelivery{}, err
 	}
 	var receipt draftTaskReceipt
 	if json.Unmarshal(data, &receipt) != nil || receipt.Dir != task.dir || receipt.Pane != pane || receipt.DraftEvent != task.resumeDraftEvent {
-		return draftCIDelivery{}, fmt.Errorf("PR #%d saved Draft handoff changed before the CI follow-up; rerun with --observe to check the current task", g.number)
+		return draftTaskDelivery{}, fmt.Errorf("PR #%d saved Draft handoff changed before the %s; rerun with --observe to check the current task", g.number, action)
 	}
 	identity := strings.Split(strings.TrimRight(receipt.Identity, "\n"), "\n")
 	pid, err := strconv.Atoi(identity[len(identity)-1])
 	if len(identity) != 3 || err != nil || pid <= 0 {
-		return draftCIDelivery{}, fmt.Errorf("PR #%d saved Draft pane %s has an invalid process ID", g.number, pane)
+		return draftTaskDelivery{}, fmt.Errorf("PR #%d saved Draft pane %s has an invalid process ID", g.number, pane)
 	}
 	paneCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	paneState, err := nativePRPaneStateContext(paneCtx, ex, pane)
 	if err != nil {
-		return draftCIDelivery{}, err
+		return draftTaskDelivery{}, err
 	}
 	if err := g.verifyDraftPane(paneCtx, ex, receipt, timeout, false); err != nil {
-		return draftCIDelivery{}, err
+		return draftTaskDelivery{}, err
 	}
 	if err := verifyDirectPaneAgent(paneCtx, pid); err != nil {
-		return draftCIDelivery{}, err
+		return draftTaskDelivery{}, err
 	}
-	return draftCIDelivery{guard: prPaneGuard{pid: pid, command: paneState.Command}, saved: data}, nil
+	return draftTaskDelivery{guard: prPaneGuard{pid: pid, command: paneState.Command}, saved: data}, nil
 }
 
 func paneForegroundGroup(ctx context.Context, pid int) (int, error) {
@@ -110,7 +110,7 @@ func verifyDirectPaneAgent(ctx context.Context, pid int) error {
 		return err
 	}
 	if pid != group {
-		return fmt.Errorf("%w; use exec in the launch command for automatic CI follow-ups", errPRCIIndirectAgent)
+		return fmt.Errorf("%w; use exec in the launch command for automatic follow-ups", errPRCIIndirectAgent)
 	}
 	return nil
 }
@@ -130,8 +130,8 @@ func verifyDirectPRPane(ctx context.Context, ex tmux.Executor, pane string) erro
 	return verifyDirectPaneAgent(ctx, pid)
 }
 
-func (g *draftReadyGate) verifyDraftCIDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane string, timeout time.Duration, ciResult *prDraftCIHandoff, expected draftCIDelivery) (prPaneGuard, error) {
-	currentPane, err := g.checkDraftCIPane(ctx, ex, task, pane, timeout)
+func (g *draftReadyGate) verifyDraftTaskDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane, action string, timeout time.Duration, ciResult *prDraftCIHandoff, expected draftTaskDelivery) (prPaneGuard, error) {
+	currentPane, err := g.checkDraftTaskPane(ctx, ex, task, pane, action, timeout)
 	if err != nil {
 		return prPaneGuard{}, err
 	}
@@ -152,7 +152,7 @@ func (g *draftReadyGate) verifyDraftCIDelivery(ctx context.Context, ex tmux.Exec
 		return prPaneGuard{}, err
 	}
 	if !bytes.Equal(current, expected.saved) {
-		return prPaneGuard{}, fmt.Errorf("PR #%d saved Draft handoff changed before the CI follow-up; rerun with --observe to check the current task", g.number)
+		return prPaneGuard{}, fmt.Errorf("PR #%d saved Draft handoff changed before the %s; rerun with --observe to check the current task", g.number, action)
 	}
 	return expected.guard, nil
 }

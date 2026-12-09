@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -250,7 +251,7 @@ printf '0|0||claude\n'
 			managed := &managedPRAgents{executor: ex, options: options, out: io.Discard, activePane: task.pane, panes: map[prPhase]string{prDraft: task.pane}, draftCI: &prDraftCI{dir: ciDir}}
 			for _, probe := range []func(context.Context, time.Time) error{
 				func(ctx context.Context, now time.Time) error {
-					return task.checkDraftProgress(ctx, ex, prDraft, now)
+					return task.checkDraftProgress(ctx, ex, prDraft, now, nil, options, io.Discard)
 				},
 				func(ctx context.Context, now time.Time) error {
 					return watch.poll(ctx, prDraft, task.pane, now)
@@ -351,9 +352,12 @@ func TestPRTaskReceiptTimeoutKeepsPaneStatusFromInterruptedProbe(t *testing.T) {
 func TestPRLoopChecksDraftAgentThatReturnsToItsPrompt(t *testing.T) {
 	dir := t.TempDir()
 	const gh = `#!/bin/sh
-printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMergeQueue":false,"headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}' "$TMUXAI_TEST_DRAFT_IDLE_STATE"
+printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMergeQueue":false,"headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"draftTransitions":{"nodes":[{"id":"%s"}]}}}}' "$TMUXAI_TEST_DRAFT_IDLE_STATE" "$TMUXAI_TEST_DRAFT_IDLE_EVENT"
 `
 	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(gh), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ps"), []byte("#!/bin/sh\nprintf '12345\n'\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -361,30 +365,142 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 	const footer = "\n~/repo (draft)\n0.0%/272k (auto)"
 	const idle = border + "\n\n" + border + footer
 	const working = "── ⠋ Working ────────\n\n" + border + footer
+	// Styled captures from Claude and Codex: placeholders are faint, typed text is not.
+	const claudeRule = "\x1b[38;5;244m────────────────────────────────"
+	const claudeFooter = "\x1b[0m" + claudeRule + "\n\x1b[39m  Opus | effort:high\n  ⏵⏵ auto mode on"
+	const claudePlaceholder = claudeRule + "\n\x1b[39m❯ \x1b[2mTry \"create a util logging.py that…\"\n" + claudeFooter
+	const claudeCursorPlaceholder = claudeRule + "\n\x1b[39m❯\u00a0\x1b[7mT\x1b[27;2mry \"fix typecheck errors\"\n" + claudeFooter
+	const claudeTyped = claudeRule + "\n\x1b[39m❯ fix the bug\n" + claudeFooter
+	claudeMultiline := border + "\n❯\n  existing second line\n" + border + "\n  Opus | effort:high\n  ⏵⏵ auto mode on"
+	const codexRule = "\x1b[38;2;128;128;128m────────────────────────────────"
+	const codexFooter = "\n" + codexRule + "\n\x1b[39m  \x1b[38;5;3mGPT medium\x1b[39m · Context 0% used\n  \x1b[1m?\x1b[0m for shortcuts"
+	const codexPlaceholder = codexRule + "\n\x1b[1m\x1b[39m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m      " + codexFooter
+	const openCodeDraft = "      ┃\n      ┃  Ask anything… and send this change\n      ┃\n" +
+		"      ┃  Build · Model\n      ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n      tab agents  ctrl+p commands"
+	const codexTyped = codexRule + "\n\x1b[1m\x1b[39m›\x1b[0m fix the bug      " + codexFooter
 
 	for _, tc := range []struct {
-		name, liveDraft string
-		screens         []string
-		wantError       bool
+		name, liveDraft  string
+		screens          []string
+		wantError        string
+		wantNudges       int
+		changeAfterPaste string
 	}{
-		{"abandoned Draft", "true", []string{working, idle, idle}, true},
-		{"working resets the idle timer", "true", []string{idle, working, idle}, false},
-		{"agy composer stays visible while working", "true", []string{agyRunningFixture, agyWaitingForSubagentFixture, agyWaitingForTimerFixture}, false},
-		{"Ready appears before the stop", "false", []string{idle, idle}, false},
+		{"abandoned Draft after reminders", "true", []string{working, idle, idle, idle, idle, idle, idle}, "after 2 reminders", 2, ""},
+		{"reminded agent resumes", "true", []string{working, idle, idle, working}, "", 1, ""},
+		{"working resets the idle timer", "true", []string{idle, working, idle}, "", 0, ""},
+		{"agy composer stays visible while working", "true", []string{agyRunningFixture, agyWaitingForSubagentFixture, agyWaitingForTimerFixture}, "", 0, ""},
+		{"Ready appears before the reminder", "false", []string{idle, idle}, "", 0, ""},
+		{"client is attached", "true", []string{idle, idle}, "is attached, linked, or not accepting input", 0, "attached"},
+		{"assignment changes after paste", "true", []string{idle, idle}, "new Draft assignment", 0, "assignment"},
+		{"user text appears before the reminder echo", "true", []string{idle, idle}, "does not contain just the reminder", 0, "text"},
+		{"OpenCode input starts with a placeholder prefix", "true", []string{openCodeDraft, openCodeDraft}, "unsent text in its composer", 0, ""},
+		{"pane changes after paste", "true", []string{idle, idle}, "Draft pane %7 changed", 0, "pane"},
+		{"pane changes after GitHub verification", "true", []string{idle, idle}, "changed after verification", 0, "submit"},
+		{"Claude placeholder", "true", []string{claudePlaceholder, claudePlaceholder}, "", 1, ""},
+		{"Claude cursor on placeholder", "true", []string{claudeCursorPlaceholder, claudeCursorPlaceholder}, "", 1, ""},
+		{"Codex placeholder", "true", []string{codexPlaceholder, codexPlaceholder}, "", 1, ""},
+		{"Claude composer holds typed text", "true", []string{claudeTyped, claudeTyped}, "unsent text in its composer", 0, ""},
+		{"Claude composer holds a second line", "true", []string{claudeMultiline, claudeMultiline}, "unsent text in its composer", 0, ""},
+		{"Codex composer holds typed text", "true", []string{codexTyped, codexTyped}, "unsent text in its composer", 0, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("TMUXAI_TEST_DRAFT_IDLE_STATE", tc.liveDraft)
+			t.Setenv("TMUXAI_TEST_DRAFT_IDLE_EVENT", "original")
 			options := testPRLoopOptions()
 			options.GenericPrompts = true
 			options.StablePolls = 1
 			options.PollInterval = 10 * time.Second
+			options.SubmitDelay = 0
 			now := time.Unix(0, 0)
-			task := &genericPRTask{number: options.Number, phase: prDraft, pane: "%7", url: "https://github.com/owner/repo/pull/333"}
+			task := &genericPRTask{dir: t.TempDir(), number: options.Number, phase: prDraft, pane: "%7", url: "https://github.com/owner/repo/pull/333"}
+			gate := &draftReadyGate{dir: t.TempDir(), number: task.number, url: task.url}
+			const identity = "/tmp/test-tmux\n$1\n12345"
+			task.resumeDraftEvent = "original"
+			task.resumeReceipt = filepath.Join(gate.dir, "active-draft.json")
+			receipt, err := json.Marshal(draftTaskReceipt{Dir: task.dir, Pane: task.pane, Identity: identity, DraftEvent: task.resumeDraftEvent})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(task.resumeReceipt, receipt, 0o600); err != nil {
+				t.Fatal(err)
+			}
 			ex := tmux.NewFakeExecutor()
+			const identityQuery = "display-message -p -t %7 #{socket_path}\n#{session_id}\n#{pane_pid}"
+			ex.ExecResult[identityQuery] = identity
 			ex.ExecResult["display-message -p -t %7 "+paneStateFormat] = "0|0||pi"
+			const inputQuery = "display-message -p -t %7 #{session_attached}|#{window_linked}|#{pane_input_off}"
+			ex.ExecResult[inputQuery] = "0|0|0"
+			if tc.changeAfterPaste == "attached" {
+				ex.ExecResult[inputQuery] = "1|0|0"
+			}
+			pastes := 0
+			afterPaste := func(text string) {
+				pastes++
+				if tc.changeAfterPaste == "text" {
+					text = "unsent user draft " + text
+				}
+				ex.Captures["%7"] = border + "\n" + text + "\n" + border + footer
+				switch tc.changeAfterPaste {
+				case "assignment":
+					t.Setenv("TMUXAI_TEST_DRAFT_IDLE_EVENT", "changed")
+				case "pane":
+					ex.ExecResult[identityQuery] = "/tmp/test-tmux\n$1\n12346"
+				}
+			}
+			guarded, enters, watchdogs := 0, 0, 0
+			styled, pending := "", ""
+			locked := false
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				if strings.Join(args, " ") == "capture-pane -p -e -J -t %7" {
+					return styled, true, nil
+				}
+				switch args[0] {
+				case "set-buffer":
+					pending = args[3]
+				case "run-shell":
+					watchdogs++
+					restore := args[len(args)-1]
+					if !strings.Contains(restore, "##{==:##{"+draftReminderLeaseOption+"}") ||
+						!strings.Contains(restore, "select-pane -e") {
+						t.Errorf("watchdog cannot restore pane input: %v", args)
+					}
+				case "send-keys":
+					t.Error("reminder sent Enter outside of a guarded tmux command")
+				case "if-shell":
+					switch action := args[5]; {
+					case strings.Contains(action, "paste-buffer"):
+						if !locked || !strings.Contains(action, "select-pane -d -t %7") {
+							t.Errorf("paste did not preserve input isolation: %v", args)
+						}
+						afterPaste(pending)
+					case strings.Contains(action, "send-keys"):
+						guarded++
+						if !locked || !strings.Contains(args[4], "#{pane_pid},12345") ||
+							!strings.Contains(args[4], "#{pane_current_command},pi") ||
+							!strings.Contains(args[4], "#{session_attached},0") ||
+							!strings.Contains(args[4], "#{window_linked},0") ||
+							!strings.Contains(args[4], "#{pane_input_off},1") ||
+							!strings.Contains(args[4], draftReminderLeaseOption) {
+							t.Errorf("unexpected guarded submission: %v", args)
+						}
+						if tc.changeAfterPaste == "submit" {
+							return "tmux-ai: Draft reminder guard rejected", true, nil
+						}
+						locked = false
+						enters++
+					case strings.Contains(action, "select-pane -d"):
+						locked = true
+					case strings.Contains(action, "select-pane -e"):
+						locked = false
+					}
+					return "", true, nil
+				}
+				return "", false, nil
+			}
 			polls, sends := 0, 0
 			var out bytes.Buffer
-			err := runPRLoop(context.Background(), options,
+			err = runPRLoop(context.Background(), options,
 				func(context.Context, string, int) (prPhase, error) {
 					if polls == len(tc.screens) {
 						return prMerged, nil
@@ -393,21 +509,63 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 				},
 				func(context.Context, prPhase, string) error { sends++; return nil }, nil,
 				func(ctx context.Context, phase prPhase) (string, error) {
-					ex.Captures["%7"] = tc.screens[polls]
+					styled = tc.screens[polls]
+					ex.Captures["%7"] = plainPRCapture(styled)
 					polls++
-					return "", task.checkDraftProgress(ctx, ex, phase, now)
+					return "", task.checkDraftProgress(ctx, ex, phase, now, gate, options, &out)
 				}, nil, nil,
 				func(_ context.Context, delay time.Duration) error { now = now.Add(delay); return nil },
 				func() time.Time { return now }, &out)
-			if tc.wantError {
-				if err == nil || !strings.Contains(err.Error(), "pane %7 returned to its input prompt without a handoff or blocker report") {
-					t.Fatalf("expected a Draft completion error, got %v", err)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("expected %q, got %v", tc.wantError, err)
 				}
 			} else if err != nil || !strings.Contains(out.String(), "merged; stopped") {
 				t.Fatalf("expected continued polling, got %v, output = %q", err, out.String())
 			}
-			if sends != 1 || polls != len(tc.screens) {
-				t.Fatalf("sends = %d, pane polls = %d", sends, polls)
+			if sends != 1 || polls != len(tc.screens) || enters != tc.wantNudges || task.draftNudges != tc.wantNudges {
+				t.Fatalf("sends = %d, polls = %d, Enter keys = %d, reminders = %d", sends, polls, enters, task.draftNudges)
+			}
+			wantGuarded, wantPastes := tc.wantNudges, tc.wantNudges
+			if tc.changeAfterPaste == "submit" {
+				wantGuarded++
+			}
+			if tc.changeAfterPaste != "" && tc.changeAfterPaste != "attached" {
+				wantPastes++
+			}
+			if locked {
+				t.Error("reminder did not release pane input")
+			}
+			if guarded != wantGuarded || pastes != wantPastes || watchdogs != wantPastes {
+				t.Fatalf("guarded submissions = %d, want %d; pastes = %d and watchdogs = %d, want %d each", guarded, wantGuarded, pastes, watchdogs, wantPastes)
+			}
+		})
+	}
+}
+
+func TestGenericPRTaskKeepsDirectoryForLiveAgentAfterError(t *testing.T) {
+	for _, tc := range []struct {
+		name, state string
+		runErr      error
+		want        bool
+	}{
+		{"live agent", "0|0||agy", errors.New("boom"), true},
+		{"live agent in copy mode", "1|0|copy-mode|agy", errors.New("boom"), true},
+		{"unknown pane state", "", errors.New("boom"), true},
+		{"dead pane", "0|1||agy", errors.New("boom"), false},
+		{"agent exited to a shell", "0|0||zsh", errors.New("boom"), false},
+		{"successful run", "0|0||agy", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &genericPRTask{dir: t.TempDir(), number: 91, pane: "%7"}
+			ex := tmux.NewFakeExecutor()
+			ex.ExecResult["display-message -p -t %7 "+paneStateFormat] = tc.state
+			var out bytes.Buffer
+			if got := task.keepForLiveAgent(context.Background(), ex, tc.runErr, &out); got != tc.want {
+				t.Fatalf("keep task directory = %v, want %v; output = %q", got, tc.want, out.String())
+			}
+			if tc.want != strings.Contains(out.String(), "kept task directory") {
+				t.Fatalf("unexpected retention notice: %q", out.String())
 			}
 		})
 	}
