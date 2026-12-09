@@ -772,9 +772,11 @@ func releaseAgentSessionCheckout(ctx context.Context, ex tmux.Executor, out io.W
 	if _, err := os.Stat(rec.WorkDir); err != nil {
 		return
 	}
-	records, err := agentsession.List()
+	// Any launch may share the checkout, so one whose record cannot be read
+	// keeps it.
+	records, err := agentsession.ListAll()
 	if err != nil {
-		fmt.Fprintf(out, "Retained managed checkout at %s: %v\n", rec.WorkDir, err)
+		fmt.Fprintf(out, "Retained managed checkout at %s: %v; another launch may still need it\n", rec.WorkDir, err)
 		return
 	}
 	for _, other := range records {

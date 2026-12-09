@@ -372,3 +372,43 @@ func TestRecordsListNewestFirst(t *testing.T) {
 		t.Fatal("Load accepted a path")
 	}
 }
+
+// List skips launch directories without a readable record; ListAll reports
+// them, so a caller deciding for every launch never misses one.
+func TestListAllReportsUnreadableRecords(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		damage func(t *testing.T, dir string)
+	}{
+		{name: "damaged record", damage: func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, "record.json"), []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "record not written yet", damage: func(t *testing.T, dir string) {
+			if err := os.Remove(filepath.Join(dir, "record.json")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			good, err := Create("codex", t.TempDir(), "PR #1 draft agent")
+			if err != nil {
+				t.Fatal(err)
+			}
+			bad, err := Create("codex", t.TempDir(), "PR #2 draft agent")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.damage(t, bad.Dir())
+			records, err := List()
+			if err != nil || len(records) != 1 || records[0].ID != good.ID {
+				t.Fatalf("List = %v, %v", records, err)
+			}
+			if records, err := ListAll(); err == nil || !strings.Contains(err.Error(), bad.ID) {
+				t.Fatalf("ListAll = %v, %v", records, err)
+			}
+		})
+	}
+}

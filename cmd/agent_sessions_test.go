@@ -924,3 +924,43 @@ func TestCheckoutCleanupNeedsThePaneList(t *testing.T) {
 		})
 	}
 }
+
+// Any launch may share a released checkout, so a launch record that cannot
+// be read keeps it until the record is readable or removed.
+func TestRetryKeepsCheckoutWhileALaunchRecordIsUnreadable(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	checkout := ownedCheckoutFixture(t)
+	ctx := context.Background()
+	rec, _, err := prepareAgentSession(ctx, "agy", checkout, true, "PR #17 draft agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Status, rec.RunnerPID = agentsession.StatusArchived, deadPID(t)
+	if err := rec.Save(); err != nil {
+		t.Fatal(err)
+	}
+	// Another launch in the same checkout, whose record is damaged.
+	other, _, err := prepareAgentSession(ctx, "codex", checkout, true, "PR #18 draft agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(other.Dir(), "record.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(checkoutReleasePath(checkout), []byte("runner 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	releaseAgentSessionCheckout(ctx, tmux.NewFakeExecutor(), &out, rec)
+	if _, err := os.Stat(checkout); err != nil || !strings.Contains(out.String(), "cannot read launch record "+other.ID) {
+		t.Fatalf("checkout not retained (%v):\n%s", err, out.String())
+	}
+	if err := os.RemoveAll(other.Dir()); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	releaseAgentSessionCheckout(ctx, tmux.NewFakeExecutor(), &out, rec)
+	if _, err := os.Stat(checkout); !os.IsNotExist(err) {
+		t.Fatalf("checkout kept once every record was readable (%v):\n%s", err, out.String())
+	}
+}

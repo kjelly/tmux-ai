@@ -377,7 +377,7 @@ Agent 在同一 pane 內用 `/clear` 開新對話時會一併封存；改用 `/r
 會依一般清理規則移除保留的專用 clone。Runner 仍在執行時，clone 由 runner 結束時處理。
 重試只會移除 runner 已釋放的 clone：runner 結束時記下所有保留原因後，會在 clone 的 `.git`
 留下 `tmux-ai-released`。runner 中途停止或無法寫入時沒有這個標記，clone 會保留，請在沒有 pane
-使用後自行移除。
+使用後自行移除。任何啟動紀錄無法讀取（損毀或仍在建立）時，重試也會保留 clone，並列出該紀錄。
 
 ---
 

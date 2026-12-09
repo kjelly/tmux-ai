@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -148,30 +149,56 @@ func load(dir string) (*Record, error) {
 	return &rec, nil
 }
 
-// List returns every readable record, newest first.
+// List returns every readable record, newest first. Launch directories
+// without a readable record are skipped; use ListAll to account for them.
 func List() ([]*Record, error) {
-	root, err := Root()
+	records, _, err := scan()
+	return records, err
+}
+
+// ListAll returns every record, newest first. It fails when a launch
+// directory has no readable record, for example one that is damaged or still
+// being created, so that a caller deciding for every launch misses none.
+func ListAll() ([]*Record, error) {
+	records, unreadable, err := scan()
 	if err != nil {
 		return nil, err
+	}
+	if len(unreadable) > 0 {
+		return nil, fmt.Errorf("cannot read launch record %s", strings.Join(unreadable, "; "))
+	}
+	return records, nil
+}
+
+func scan() (records []*Record, unreadable []string, err error) {
+	root, err := Root()
+	if err != nil {
+		return nil, nil, err
 	}
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var records []*Record
 	for _, entry := range entries {
-		if !entry.IsDir() || !recordID.MatchString(entry.Name()) {
+		if !recordID.MatchString(entry.Name()) {
 			continue
 		}
-		if rec, err := load(filepath.Join(root, entry.Name())); err == nil {
-			records = append(records, rec)
+		if !entry.IsDir() {
+			unreadable = append(unreadable, fmt.Sprintf("%s: not a directory", entry.Name()))
+			continue
 		}
+		rec, err := load(filepath.Join(root, entry.Name()))
+		if err != nil {
+			unreadable = append(unreadable, fmt.Sprintf("%s: %v", entry.Name(), err))
+			continue
+		}
+		records = append(records, rec)
 	}
 	sort.Slice(records, func(i, j int) bool { return records[i].ID > records[j].ID })
-	return records, nil
+	return records, unreadable, nil
 }
 
 // Dir is the record's private directory.
