@@ -1,0 +1,353 @@
+package cmd
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/llmore/tmux-ai/internal/agentsession"
+	"github.com/llmore/tmux-ai/internal/tmux"
+)
+
+// fakeCodexForArchive installs a codex executable that archives like Codex,
+// by moving the rollout into archived_sessions. FAKE_CODEX_FAIL makes it fail
+// and FAKE_CODEX_SLEEP makes it stall.
+func fakeCodexForArchive(t *testing.T) (home, calls string) {
+	t.Helper()
+	home = t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	calls = filepath.Join(t.TempDir(), "calls")
+	if err := os.MkdirAll(filepath.Join(home, "archived_sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	script := fmt.Sprintf(`#!/bin/sh
+[ "$1" = --version ] && { echo "codex-cli 0.0.0-test"; exit 0; }
+echo "$*" >> %q
+[ -n "$FAKE_CODEX_SLEEP" ] && exec sleep "$FAKE_CODEX_SLEEP"
+[ -n "$FAKE_CODEX_FAIL" ] && { echo "$FAKE_CODEX_FAIL" >&2; exit 1; }
+for f in %q/sessions/*/*/*/rollout-*-"$2".jsonl; do mv "$f" %q/archived_sessions/; done
+`, calls, home, home)
+	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_CODEX_FAIL", "")
+	t.Setenv("FAKE_CODEX_SLEEP", "")
+	return home, calls
+}
+
+func writeCodexRollout(t *testing.T, home, id, cwd string, created time.Time) {
+	t.Helper()
+	dir := filepath.Join(home, "sessions", "2026", "12", "09")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	meta := fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"timestamp":%q,"cwd":%q}}`+"\n", id, created.UTC().Format(time.RFC3339Nano), cwd)
+	if err := os.WriteFile(filepath.Join(dir, "rollout-2026-12-09T00-00-00-"+id+".jsonl"), []byte(meta), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ownedCheckoutFixture makes a dedicated clone whose work is all pushed, so
+// that checkout cleanup would remove it.
+func ownedCheckoutFixture(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	bare := filepath.Join(root, "origin.git")
+	checkoutGit(t, root, "init", "-q", "--bare", "-b", "main", bare)
+	work := initPRCheckoutRepository(t, filepath.Join(root, "work"))
+	checkoutGit(t, work, "branch", "-D", "pr-333")
+	checkoutGit(t, work, "remote", "add", "origin", bare)
+	checkoutGit(t, work, "push", "-q", "-u", "origin", "main")
+	resolved, err := filepath.EvalSymlinks(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
+
+// agentPaneExecutor serves a pane whose agent sits at its prompt until the
+// runner submits a command, after which the pane is dead.
+func agentPaneExecutor(pane string, launch *string) (*tmux.FakeExecutor, *bool) {
+	ex := tmux.NewFakeExecutor()
+	ex.Captures[pane] = "OpenAI Codex\n› Ask Codex to do anything\n──────────────────"
+	exited := false
+	ex.ExecHook = func(args []string) (string, bool, error) {
+		switch {
+		case len(args) == 5 && args[0] == "display-message" && args[3] == pane && args[4] == paneStateFormat:
+			if exited {
+				return "0|1||codex", true, nil
+			}
+			return "0|0||codex", true, nil
+		case len(args) == 5 && args[0] == "display-message" && args[4] == "#{"+agentSessionPaneOption+"}":
+			return *launch + "\n", true, nil
+		case len(args) == 4 && args[0] == "send-keys" && args[3] == "Enter":
+			exited = true
+		}
+		return "", false, nil
+	}
+	return ex, &exited
+}
+
+func countCalls(ex *tmux.FakeExecutor, name, target string) int {
+	count := 0
+	for _, call := range ex.ExecCalls {
+		if len(call) >= 3 && call[0] == name && call[2] == target {
+			count++
+		}
+	}
+	return count
+}
+
+func deadPID(t *testing.T) int {
+	t.Helper()
+	command := exec.Command("true")
+	if err := command.Run(); err != nil {
+		t.Fatal(err)
+	}
+	return command.Process.Pid
+}
+
+func TestFinishPRKeepsPaneAndCheckoutUntilArchiveRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name, fail, sleep, want string
+	}{
+		{name: "archive failure", fail: "failed to archive session", want: "failed to archive session"},
+		{name: "archive timeout", sleep: "5", want: "timed out after"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			home, calls := fakeCodexForArchive(t)
+			checkout := ownedCheckoutFixture(t)
+			previous := agentSessionArchiveTimeout
+			agentSessionArchiveTimeout = time.Second
+			t.Cleanup(func() { agentSessionArchiveTimeout = previous })
+
+			ctx := context.Background()
+			rec, args, err := prepareAgentSession(ctx, "codex --yolo", checkout, true, "Issue #41 issue agent")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rec.Agent != "codex" || rec.AgentVersion != "codex-cli 0.0.0-test" || len(args) != 2 || !strings.HasPrefix(args[1], "notify=[") {
+				t.Fatalf("record %+v, args %q", rec, args)
+			}
+			command, err := managedAgentCommand("codex --yolo", args...)
+			if err != nil || command != "codex --yolo '-c' "+shellQuote(args[1]) {
+				t.Fatalf("command = %q, %v", command, err)
+			}
+			launch := rec.ID
+			ex, exited := agentPaneExecutor("%5", &launch)
+			var out bytes.Buffer
+			options := testPRLoopOptions()
+			options.ArchiveSessions = true
+			agents := &managedPRAgents{executor: ex, options: options, out: &out, checkout: checkout, ownedCheckout: true,
+				panes: map[prPhase]string{issueImplementation: "%5"}}
+			if err := agents.bindAgentSession(ctx, rec, "tmux-ai-issue-41-1", "%5"); err != nil {
+				t.Fatal(err)
+			}
+			const thread = "019b0000-0000-7000-8000-000000000041"
+			writeCodexRollout(t, home, thread, checkout, time.Now())
+			if err := agentsession.RecordEvent(rec.BindingPath(), []byte(`{"type":"agent-turn-complete","thread-id":"`+thread+`"}`)); err != nil {
+				t.Fatal(err)
+			}
+
+			t.Setenv("FAKE_CODEX_FAIL", tc.fail)
+			t.Setenv("FAKE_CODEX_SLEEP", tc.sleep)
+			// The task finished; an archive failure is reported separately.
+			if err := agents.finishPR(ctx); err != nil {
+				t.Fatalf("finishPR = %v", err)
+			}
+			if !*exited || countCalls(ex, "kill-pane", "%5") != 0 {
+				t.Fatalf("agent exited %t, kill-pane calls %d", *exited, countCalls(ex, "kill-pane", "%5"))
+			}
+			for _, want := range []string{"Session archive failed for Issue #41 issue agent, codex", tc.want, "Kept pane %5", "Retry: tmux-ai agent-sessions archive " + rec.ID} {
+				if !strings.Contains(out.String(), want) {
+					t.Fatalf("output lacks %q:\n%s", want, out.String())
+				}
+			}
+			agents.cleanupCheckout(ctx)
+			if _, err := os.Stat(checkout); err != nil || !strings.Contains(out.String(), "session archive pending for launch "+rec.ID) {
+				t.Fatalf("checkout not retained (%v):\n%s", err, out.String())
+			}
+			saved, err := agentsession.Load(rec.ID)
+			if err != nil || saved.Status != agentsession.StatusFailed || !strings.Contains(saved.Error, tc.want) {
+				t.Fatalf("saved record %+v, %v", saved, err)
+			}
+
+			// After a runner restart, the retry archives once, closes the kept
+			// pane and removes the checkout.
+			saved.RunnerPID = deadPID(t)
+			if err := saved.Save(); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("FAKE_CODEX_FAIL", "")
+			t.Setenv("FAKE_CODEX_SLEEP", "")
+			out.Reset()
+			if err := retryAgentSessionArchive(ctx, ex, &out, rec.ID); err != nil {
+				t.Fatalf("retry = %v\n%s", err, out.String())
+			}
+			if countCalls(ex, "kill-pane", "%5") != 1 {
+				t.Fatalf("kill-pane calls = %d", countCalls(ex, "kill-pane", "%5"))
+			}
+			if _, err := os.Stat(checkout); !os.IsNotExist(err) {
+				t.Fatalf("checkout kept after retry (%v):\n%s", err, out.String())
+			}
+			for _, want := range []string{"Archived Issue #41 issue agent, codex", "native archive", "Resume: tmux-ai agent-sessions resume " + rec.ID, "Closed pane %5", "Removed managed checkout"} {
+				if !strings.Contains(out.String(), want) {
+					t.Fatalf("retry output lacks %q:\n%s", want, out.String())
+				}
+			}
+			data, _ := os.ReadFile(calls)
+			archives := strings.Count(string(data), "archive "+thread)
+			out.Reset()
+			if err := retryAgentSessionArchive(ctx, ex, &out, rec.ID); err != nil || !strings.Contains(out.String(), "already archived") {
+				t.Fatalf("second retry = %v\n%s", err, out.String())
+			}
+			data, _ = os.ReadFile(calls)
+			if strings.Count(string(data), "archive "+thread) != archives {
+				t.Fatalf("second retry archived again:\n%s", data)
+			}
+		})
+	}
+}
+
+func TestFinishPRArchivesBeforeClosingPane(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	home, _ := fakeCodexForArchive(t)
+	work := t.TempDir()
+	ctx := context.Background()
+	rec, _, err := prepareAgentSession(ctx, "codex", work, false, "PR #7 draft agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	launch := rec.ID
+	ex, exited := agentPaneExecutor("%3", &launch)
+	var out bytes.Buffer
+	options := testPRLoopOptions()
+	options.ArchiveSessions = true
+	agents := &managedPRAgents{executor: ex, options: options, out: &out, checkout: work, panes: map[prPhase]string{prDraft: "%3"}}
+	if err := agents.bindAgentSession(ctx, rec, "tmux-ai-pr-7-1", "%3"); err != nil {
+		t.Fatal(err)
+	}
+	if want := "set-option -p -t %3 " + agentSessionPaneOption + " " + rec.ID; len(ex.ExecCalls) != 1 || strings.Join(ex.ExecCalls[0], " ") != want {
+		t.Fatalf("pane was not marked with its launch: %v", ex.ExecCalls)
+	}
+	const thread = "019b0000-0000-7000-8000-000000000007"
+	writeCodexRollout(t, home, thread, work, time.Now())
+	if err := agentsession.RecordEvent(rec.BindingPath(), []byte(`{"thread-id":"`+thread+`"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := agents.finishPR(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !*exited || countCalls(ex, "kill-pane", "%3") != 1 {
+		t.Fatalf("exited %t, kill-pane calls %d", *exited, countCalls(ex, "kill-pane", "%3"))
+	}
+	var typed []string
+	for _, call := range ex.ExecCalls {
+		if call[0] == "send-keys" {
+			typed = append(typed, call[len(call)-1])
+		}
+	}
+	if strings.Join(typed, ",") != "/exit,Enter" {
+		t.Fatalf("typed %q", typed)
+	}
+	if !strings.Contains(out.String(), "Archived PR #7 draft agent, codex") || !strings.Contains(out.String(), "View: tmux-ai agent-sessions show "+rec.ID) {
+		t.Fatalf("output:\n%s", out.String())
+	}
+	saved, err := agentsession.Load(rec.ID)
+	if err != nil || saved.Status != agentsession.StatusArchived || len(saved.Sessions) != 1 || saved.Sessions[0].ID != thread {
+		t.Fatalf("saved %+v, %v", saved, err)
+	}
+}
+
+func TestFinishPRKeepsBusyOrUnsupportedAgentPane(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	fakeCodexForArchive(t)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, program, screen, want string
+	}{
+		{name: "unsupported agent", program: "agy --dangerously-skip-permissions", want: `no session adapter for "agy"`},
+		{name: "busy agent", program: "codex", screen: "• Working (3s • esc to interrupt)\n", want: "not at its input prompt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work := t.TempDir()
+			rec, args, err := prepareAgentSession(ctx, tc.program, work, false, "PR #8 ready agent")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.program != "codex" && (args != nil || rec.Unsupported == "") {
+				t.Fatalf("unsupported agent got args %q, record %+v", args, rec)
+			}
+			launch := rec.ID
+			ex, exited := agentPaneExecutor("%4", &launch)
+			if tc.screen != "" {
+				ex.Captures["%4"] = tc.screen
+			}
+			var out bytes.Buffer
+			options := testPRLoopOptions()
+			options.ArchiveSessions = true
+			agents := &managedPRAgents{executor: ex, options: options, out: &out, checkout: work, panes: map[prPhase]string{prReady: "%4"}}
+			if err := agents.bindAgentSession(ctx, rec, "s", "%4"); err != nil {
+				t.Fatal(err)
+			}
+			if err := agents.finishPR(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if *exited || countCalls(ex, "kill-pane", "%4") != 0 || !strings.Contains(out.String(), tc.want) {
+				t.Fatalf("exited %t, kill-pane %d, output:\n%s", *exited, countCalls(ex, "kill-pane", "%4"), out.String())
+			}
+		})
+	}
+}
+
+func TestFinishPRWithoutArchiveClosesPanes(t *testing.T) {
+	ex := tmux.NewFakeExecutor()
+	agents := &managedPRAgents{executor: ex, options: testPRLoopOptions(), out: &bytes.Buffer{}, panes: map[prPhase]string{prDraft: "%1"}}
+	if err := agents.finishPR(context.Background()); err != nil || countCalls(ex, "kill-pane", "%1") != 1 {
+		t.Fatalf("finishPR = %v, calls %v", err, ex.ExecCalls)
+	}
+}
+
+// A runner restarted with --observe resumes the Draft pane; its launch record
+// comes along so the pane is still archived, and the record names the new
+// runner so a retry does not run while the runner still manages it.
+func TestObservedDraftPaneKeepsItsLaunchRecord(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	ctx := context.Background()
+	rec, _, err := prepareAgentSession(ctx, "agy", t.TempDir(), false, "PR #9 draft agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Pane, rec.RunnerPID = "%9", deadPID(t)
+	if err := rec.Save(); err != nil {
+		t.Fatal(err)
+	}
+	launch := rec.ID
+	for _, tc := range []struct {
+		pane    string
+		adopted bool
+	}{{pane: "%9", adopted: true}, {pane: "%10"}} {
+		ex, _ := agentPaneExecutor(tc.pane, &launch)
+		agents := &managedPRAgents{executor: ex, options: testPRLoopOptions(), out: &bytes.Buffer{}}
+		agents.adoptAgentSession(ctx, tc.pane)
+		if got := agents.launches[tc.pane] != nil; got != tc.adopted {
+			t.Fatalf("pane %s adopted = %t, want %t", tc.pane, got, tc.adopted)
+		}
+	}
+	saved, err := agentsession.Load(rec.ID)
+	if err != nil || saved.RunnerPID != os.Getpid() {
+		t.Fatalf("saved runner PID = %+v, %v", saved, err)
+	}
+	if err := retryAgentSessionArchive(ctx, tmux.NewFakeExecutor(), &bytes.Buffer{}, rec.ID); err == nil || !strings.Contains(err.Error(), "still managed by runner") {
+		t.Fatalf("retry while the runner manages the launch = %v", err)
+	}
+}

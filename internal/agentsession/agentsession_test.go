@@ -1,0 +1,374 @@
+package agentsession
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func setupState(t *testing.T) {
+	t.Helper()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+}
+
+func writeExecutable(t *testing.T, dir, name, script string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestDetect(t *testing.T) {
+	bin := t.TempDir()
+	codexPath := writeExecutable(t, bin, "codex", "exit 0\n")
+	writeExecutable(t, bin, "claude", "exit 0\n")
+	writeExecutable(t, bin, "agy", "exit 0\n")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, tc := range []struct {
+		program, agent, executable string
+		reason                     string
+	}{
+		{program: "claude", agent: "claude", executable: filepath.Join(bin, "claude")},
+		{program: "claude --dangerously-skip-permissions", agent: "claude", executable: "claude"},
+		{program: "FOO=1 env codex --yolo", agent: "codex", executable: "codex"},
+		{program: codexPath, agent: "codex", executable: codexPath},
+		{program: "agy --dangerously-skip-permissions", reason: `no session adapter for "agy"`},
+		{program: "claude; echo done", reason: "shell syntax"},
+		{program: "codex --model \"$MODEL\"", reason: "shell syntax"},
+	} {
+		adapter, executable, reason := Detect(tc.program)
+		if tc.reason != "" {
+			if adapter != nil || !strings.Contains(reason, tc.reason) {
+				t.Errorf("Detect(%q) = %v, %q; want reason %q", tc.program, adapter, reason, tc.reason)
+			}
+			continue
+		}
+		if adapter == nil || adapter.Name() != tc.agent || executable != tc.executable {
+			t.Errorf("Detect(%q) = %v, %q, %q; want %s, %q", tc.program, adapter, executable, reason, tc.agent, tc.executable)
+		}
+	}
+}
+
+func TestRecordEventKeepsOnlyIdentifiers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "binding.jsonl")
+	if err := RecordEvent(path, []byte(`{"thread-id":"x"}`)); err == nil {
+		t.Fatal("RecordEvent created a binding file the runner did not make")
+	}
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	notify := `{"type":"agent-turn-complete","thread-id":"t1","cwd":"/w","input-messages":["secret prompt"],"last-assistant-message":"secret reply"}`
+	hook := `{"session_id":"s1","transcript_path":"/p/s1.jsonl","cwd":"/w","hook_event_name":"SessionStart","source":"startup"}` + "\n"
+	for _, payload := range []string{notify, hook} {
+		if err := RecordEvent(path, []byte(payload)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := RecordEvent(path, []byte(`{"type":"x"}`)); err == nil {
+		t.Fatal("RecordEvent accepted a payload without a session ID")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "secret") {
+		t.Fatalf("binding file kept conversation content: %s", data)
+	}
+	events, err := ReadEvents(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 || events[0].SessionID != "t1" || events[0].Event != "agent-turn-complete" ||
+		events[1].SessionID != "s1" || events[1].Source != "startup" || events[1].Transcript != "/p/s1.jsonl" {
+		t.Fatalf("events = %+v", events)
+	}
+}
+
+func newRecord(t *testing.T, workdir string) *Record {
+	t.Helper()
+	rec, err := Create("agent", workdir, "Issue #1 issue agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rec.BindingPath(), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return rec
+}
+
+func hook(t *testing.T, rec *Record, payload map[string]string) {
+	t.Helper()
+	data, _ := json.Marshal(payload)
+	if err := RecordEvent(rec.BindingPath(), data); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeClaudeTranscript(t *testing.T, config, id string, prompt, reply string) string {
+	t.Helper()
+	dir := filepath.Join(config, "projects", "-work")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, id+".jsonl")
+	lines := []string{
+		fmt.Sprintf(`{"type":"mode","sessionId":%q}`, id),
+		fmt.Sprintf(`{"type":"user","sessionId":%q,"message":{"role":"user","content":%q}}`, id, prompt),
+		fmt.Sprintf(`{"type":"assistant","sessionId":%q,"message":{"content":[{"type":"text","text":%q},{"type":"tool_use","name":"x"}]}}`, id, reply),
+		fmt.Sprintf(`{"type":"user","sessionId":%q,"message":{"content":"<command-name>/exit</command-name>"}}`, id),
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestClaudeArchivesOnlySessionsCreatedByTheLaunch(t *testing.T) {
+	setupState(t)
+	config := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", config)
+	rec := newRecord(t, "/work")
+	rec.Agent = "claude"
+	args, err := claudeAdapter{}.LaunchArgs(rec, []string{"/bin/tmux-ai", "agent-sessions", "record", rec.BindingPath()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(args) != 4 || args[0] != "--session-id" || args[1] != rec.ExpectedID || args[2] != "--settings" {
+		t.Fatalf("args = %q", args)
+	}
+	var settings struct {
+		Hooks map[string][]struct {
+			Hooks []struct{ Type, Command string }
+		}
+	}
+	if err := json.Unmarshal([]byte(args[3]), &settings); err != nil || len(settings.Hooks["SessionStart"]) != 1 ||
+		!strings.Contains(settings.Hooks["SessionStart"][0].Hooks[0].Command, "'agent-sessions' 'record'") {
+		t.Fatalf("settings = %s (%v)", args[3], err)
+	}
+
+	main := writeClaudeTranscript(t, config, rec.ExpectedID, "first", "done")
+	cleared := writeClaudeTranscript(t, config, "22222222-2222-4222-8222-222222222222", "second", "ok")
+	hook(t, rec, map[string]string{"session_id": rec.ExpectedID, "transcript_path": main, "source": "startup"})
+	hook(t, rec, map[string]string{"session_id": "22222222-2222-4222-8222-222222222222", "transcript_path": cleared, "source": "clear"})
+	hook(t, rec, map[string]string{"session_id": rec.ExpectedID, "transcript_path": main, "source": "compact"})
+	if err := rec.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ArchiveAll(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Status != StatusArchived || len(rec.Sessions) != 2 {
+		t.Fatalf("record = %+v", rec)
+	}
+	for _, s := range rec.Sessions {
+		if s.Archive == nil || s.Archive.Kind != KindExport || filepath.Dir(s.Archive.Location) != filepath.Join(rec.Dir(), "claude") {
+			t.Fatalf("session = %+v", s)
+		}
+	}
+	turn, err := LastTurn("claude", rec.Sessions[0].Archive.Location)
+	if err != nil || turn.User != "first" || turn.Assistant != "done" {
+		t.Fatalf("LastTurn = %+v, %v", turn, err)
+	}
+	resume := claudeAdapter{}.Resume(rec, rec.Sessions[0], "/elsewhere")
+	if len(resume) != 1 || strings.Join(resume[0], " ") != "agent --resume "+rec.Sessions[0].Archive.Location && strings.Join(resume[0], " ") != "claude --resume "+rec.Sessions[0].Archive.Location {
+		t.Fatalf("resume = %q", resume)
+	}
+
+	// A conversation opened with /resume was not created by the launch.
+	hook(t, rec, map[string]string{"session_id": "33333333-3333-4333-8333-333333333333", "source": "resume"})
+	if _, err := (claudeAdapter{}).Sessions(context.Background(), rec); err == nil || !strings.Contains(err.Error(), "did not create") {
+		t.Fatalf("Sessions after /resume = %v", err)
+	}
+}
+
+func TestClaudeFindsTranscriptWithoutHook(t *testing.T) {
+	setupState(t)
+	config := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", config)
+	rec := newRecord(t, "/work")
+	rec.Agent, rec.ExpectedID = "claude", "44444444-4444-4444-8444-444444444444"
+	if _, err := (claudeAdapter{}).Sessions(context.Background(), rec); err == nil {
+		t.Fatal("Sessions succeeded without a transcript")
+	}
+	writeClaudeTranscript(t, config, rec.ExpectedID, "p", "r")
+	sessions, err := claudeAdapter{}.Sessions(context.Background(), rec)
+	if err != nil || len(sessions) != 1 || sessions[0].ID != rec.ExpectedID {
+		t.Fatalf("Sessions = %+v, %v", sessions, err)
+	}
+	// A transcript that names another session is not copied.
+	if err := os.WriteFile(sessions[0].Source, []byte(`{"sessionId":"other"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (claudeAdapter{}).Archive(context.Background(), rec, sessions[0]); err == nil {
+		t.Fatal("Archive copied a transcript of another session")
+	}
+}
+
+type fakeCodex struct {
+	home, calls string
+	path        string
+}
+
+// newFakeCodex installs a codex executable that archives like Codex does, by
+// moving the rollout into archived_sessions, and logs each call.
+func newFakeCodex(t *testing.T) fakeCodex {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	calls := filepath.Join(t.TempDir(), "calls")
+	if err := os.MkdirAll(filepath.Join(home, "archived_sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := writeExecutable(t, t.TempDir(), "codex", fmt.Sprintf(`echo "$*" >> %q
+[ -n "$FAKE_CODEX_FAIL" ] && { echo "$FAKE_CODEX_FAIL" >&2; exit 1; }
+for f in %q/sessions/*/*/*/rollout-*-"$2".jsonl; do mv "$f" %q/archived_sessions/; done
+`, calls, home, home))
+	return fakeCodex{home: home, calls: calls, path: path}
+}
+
+func (f fakeCodex) rollout(t *testing.T, id, cwd string, created time.Time, prompt string) {
+	t.Helper()
+	dir := filepath.Join(f.home, "sessions", "2026", "12", "09")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lines := []string{
+		fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"timestamp":%q,"cwd":%q}}`, id, created.UTC().Format(time.RFC3339Nano), cwd),
+		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>x</environment_context>"}]}}`,
+		fmt.Sprintf(`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]}}`, prompt),
+		`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"PONG"}]}}`,
+	}
+	name := fmt.Sprintf("rollout-2026-12-09T11-17-50-%s.jsonl", id)
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f fakeCodex) callCount(t *testing.T) int {
+	data, err := os.ReadFile(f.calls)
+	if os.IsNotExist(err) {
+		return 0
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Count(string(data), "\n")
+}
+
+func TestCodexArchivesBoundThreadsOnce(t *testing.T) {
+	setupState(t)
+	codex := newFakeCodex(t)
+	work := t.TempDir()
+	rec := newRecord(t, work)
+	rec.Agent, rec.Executable = "codex", codex.path
+	args, err := codexAdapter{}.LaunchArgs(rec, []string{"/bin/tmux ai", "record", `a"b\c`})
+	if err != nil || len(args) != 2 || args[0] != "-c" || args[1] != `notify=["/bin/tmux ai","record","a\"b\\c"]` {
+		t.Fatalf("LaunchArgs = %q, %v", args, err)
+	}
+
+	own := "019b0000-0000-7000-8000-000000000001"
+	user := "019b0000-0000-7000-8000-000000000002"
+	codex.rollout(t, own, work, rec.StartedAt.Add(time.Second), "task")
+	// A session the user opened in the same directory is never reported by
+	// this launch's notifier, so it is left alone.
+	codex.rollout(t, user, work, rec.StartedAt.Add(time.Second), "mine")
+	hook(t, rec, map[string]string{"thread-id": own, "type": "agent-turn-complete"})
+	// Title generation threads are reported but never saved.
+	hook(t, rec, map[string]string{"thread-id": "019b0000-0000-7000-8000-00000000000f", "type": "agent-turn-complete"})
+	hook(t, rec, map[string]string{"thread-id": own, "type": "agent-turn-complete"})
+
+	t.Setenv("FAKE_CODEX_FAIL", "failed to archive session")
+	if err := ArchiveAll(context.Background(), rec); err == nil || !strings.Contains(err.Error(), "failed to archive session") {
+		t.Fatalf("ArchiveAll with failing codex = %v", err)
+	}
+	t.Setenv("FAKE_CODEX_FAIL", "")
+	if err := ArchiveAll(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Status != StatusArchived || len(rec.Sessions) != 1 || rec.Sessions[0].ID != own || rec.Sessions[0].Archive.Kind != KindNative {
+		t.Fatalf("record = %+v", rec)
+	}
+	if active, archived, _ := codexRollouts(user); active == "" || archived != "" {
+		t.Fatalf("user session moved: active %q archived %q", active, archived)
+	}
+	calls := codex.callCount(t)
+	if err := ArchiveAll(context.Background(), rec); err != nil || codex.callCount(t) != calls {
+		t.Fatalf("second ArchiveAll = %v, calls %d -> %d", err, calls, codex.callCount(t))
+	}
+
+	// A retry after the archive succeeded but before the record was saved
+	// reuses the native archive instead of archiving again.
+	reloaded, err := Load(rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded.Sessions, reloaded.Status = nil, StatusFailed
+	if err := ArchiveAll(context.Background(), reloaded); err != nil || codex.callCount(t) != calls || reloaded.Sessions[0].Archive == nil {
+		t.Fatalf("ArchiveAll after lost save = %v, calls %d -> %d", err, calls, codex.callCount(t))
+	}
+
+	turn, err := LastTurn("codex", rec.Sessions[0].Archive.Location)
+	if err != nil || turn.User != "task" || turn.Assistant != "PONG" {
+		t.Fatalf("LastTurn = %+v, %v", turn, err)
+	}
+	resume := codexAdapter{}.Resume(rec, rec.Sessions[0], "/elsewhere")
+	if len(resume) != 2 || resume[0][1] != "unarchive" || strings.Join(resume[1][1:], " ") != "resume "+own+" -C /elsewhere" {
+		t.Fatalf("resume = %q", resume)
+	}
+}
+
+func TestCodexRejectsThreadsCreatedElsewhere(t *testing.T) {
+	setupState(t)
+	codex := newFakeCodex(t)
+	work := t.TempDir()
+	for _, tc := range []struct {
+		name    string
+		cwd     string
+		created time.Duration
+		want    string
+	}{
+		{name: "resumed older thread", cwd: work, created: -time.Hour, want: "before this launch"},
+		{name: "other directory", cwd: t.TempDir(), created: time.Second, want: "not in the launch directory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := newRecord(t, work)
+			rec.Agent, rec.Executable = "codex", codex.path
+			id := fmt.Sprintf("019b0000-0000-7000-8000-%012d", len(tc.name))
+			codex.rollout(t, id, tc.cwd, rec.StartedAt.Add(tc.created), "p")
+			hook(t, rec, map[string]string{"thread-id": id})
+			err := ArchiveAll(context.Background(), rec)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ArchiveAll = %v, want %q", err, tc.want)
+			}
+			if codex.callCount(t) != 0 {
+				t.Fatal("codex archive ran for a thread the launch did not create")
+			}
+		})
+	}
+	rec := newRecord(t, work)
+	rec.Agent = "codex"
+	if err := ArchiveAll(context.Background(), rec); err == nil || !strings.Contains(err.Error(), "no saved session") {
+		t.Fatalf("ArchiveAll without a reported thread = %v", err)
+	}
+}
+
+func TestRecordsListNewestFirst(t *testing.T) {
+	setupState(t)
+	first := newRecord(t, "/a")
+	time.Sleep(1100 * time.Millisecond)
+	second := newRecord(t, "/b")
+	records, err := List()
+	if err != nil || len(records) != 2 || records[0].ID != second.ID || records[1].ID != first.ID {
+		t.Fatalf("List = %v, %v", records, err)
+	}
+	if _, err := Load("../x"); err == nil {
+		t.Fatal("Load accepted a path")
+	}
+}

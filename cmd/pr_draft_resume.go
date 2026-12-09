@@ -476,6 +476,9 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 		managed.checkoutSequence = receipt.CheckoutSequence
 		managed.session, managed.activePane = receipt.Session, receipt.Pane
 		managed.panes = map[prPhase]string{prDraft: receipt.Pane}
+		if managed.options.ArchiveSessions {
+			managed.adoptAgentSession(ctx, receipt.Pane)
+		}
 	}
 	fmt.Fprintf(out, "PR #%d: resumed Draft handoff from pane %s.\n", g.number, receipt.Pane)
 	return &genericPRTask{dir: receipt.Dir, pane: receipt.Pane, number: g.number, phase: prDraft, url: g.url,
