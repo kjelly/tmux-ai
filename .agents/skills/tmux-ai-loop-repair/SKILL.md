@@ -34,11 +34,12 @@ script 只讀取，不送按鍵。它會列出：
 - pane 的 cwd、前景指令與 process tree。
 - pane 中 runner 的精確 argv、cwd、實際執行檔、建置 commit（`vcs.revision` / `vcs.modified`）
   與影響行為的環境變數（`TMPDIR`、`XDG_STATE_HOME`、`GH_REPO`、`OLLAMA_HOST` 等）。
-- 整台機器上所有 pr-loop / issue-loop runner。
+- 整台機器上所有 pr-loop / issue-loop runner。script 依 argv 解析子命令，子命令前有全域旗標
+  （例如 `tmux-ai --verbose pr-loop 42`）也認得出來；不要只用 `pgrep -f 'tmux-ai pr-loop'` 判斷有沒有 runner。
 - PATH 上的 `tmux-ai` 實際指向哪個 checkout，以及它的建置 commit。
 - 該 PR 在 runner 的 `<state root>/tmux-ai/draft-ready/<sha256(PR URL)>` 的紀錄：
   `active-draft.json`、`approved.json`、findings，以及任務目錄是否有 `received` 回執。
-  state root 取自 pane 中 runner 的環境（絕對路徑的 `XDG_STATE_HOME`，否則為 runner 的
+  state root 取自 pane 中 pr-loop / issue-loop runner 的環境（絕對路徑的 `XDG_STATE_HOME`，否則為 runner 的
   `$HOME/.local/state`），不是執行 skill 的 agent 自己的環境；兩者不同時用錯會誤報「沒有紀錄」。
   runner 已結束、讀不到它的環境，或 pane 中的 runner 使用不同 root 時，script 以 3 結束並要求
   `--state-root <DIR>`：從原指令的環境變數前綴或啟動它的 shell 確認 runner 的值再指定，

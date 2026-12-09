@@ -68,6 +68,41 @@ runner_state_root() {
 	fi
 }
 
+# 判斷 pid 是不是 tmux-ai，是的話印出它的子命令（無子命令時印空字串）；不是則回傳 1。
+# 子命令可能出現在 root 的全域旗標之後（例如 `tmux-ai --verbose pr-loop 42`），所以依 cobra
+# 的規則略過旗標：cmd/root.go 中需要值的全域旗標以 `--flag value` 形式出現時，也略過它的值。
+tmux_ai_subcommand() {
+	local exe argv arg i
+	exe=$(readlink "/proc/$1/exe" 2>/dev/null) || exe=
+	{ mapfile -d '' argv <"/proc/$1/cmdline"; } 2>/dev/null || return 1
+	((${#argv[@]})) || return 1
+	# 讀不到 exe（例如其他使用者的 process）時改看 argv[0]。
+	exe=${exe% (deleted)}
+	[[ ${exe:-${argv[0]}} == tmux-ai || ${exe:-${argv[0]}} == */tmux-ai ]] || return 1
+	for ((i = 1; i < ${#argv[@]}; i++)); do
+		arg=${argv[i]}
+		case $arg in
+		--) echo "${argv[i + 1]:-}"; return 0 ;;
+		--config | --model | --host | --max-iterations | --timeout) ((i++)) || true ;;
+		-*) ;;
+		*) echo "$arg"; return 0 ;;
+		esac
+	done
+	echo
+}
+
+is_loop_runner() {
+	local sub argv arg hit=0
+	# 先只用 builtin 篩掉 argv 不含 pr-loop / issue-loop 的 process，避免掃描整台機器時大量 fork。
+	{ mapfile -d '' argv <"/proc/$1/cmdline"; } 2>/dev/null || return 1
+	for arg in "${argv[@]}"; do
+		[[ $arg == pr-loop || $arg == issue-loop ]] && { hit=1; break; }
+	done
+	((hit)) || return 1
+	sub=$(tmux_ai_subcommand "$1") || return 1
+	[[ $sub == pr-loop || $sub == issue-loop ]]
+}
+
 descendants() {
 	local child
 	for child in $(pgrep -P "$1" || true); do
@@ -99,11 +134,11 @@ found=0
 runner_roots=() # pane 中各 runner 的 state root（去除重複）
 root_unknown=() # 讀不到 state root 的 runner pid
 for pid in "${pids[@]}"; do
-	exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
-	[[ $(basename "${exe% (deleted)}") == tmux-ai ]] || continue
+	sub=$(tmux_ai_subcommand "$pid") || continue
 	found=1
+	exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
 	mapfile -d '' argv <"/proc/$pid/cmdline"
-	echo "pid $pid"
+	echo "pid $pid（子命令：${sub:-無}）"
 	printf '  argv: '
 	printf '%q ' "${argv[@]}"
 	echo
@@ -113,6 +148,8 @@ for pid in "${pids[@]}"; do
 	# 只列出影響 repo 判斷與任務恢復的變數，避免印出憑證。
 	tr '\0' '\n' <"/proc/$pid/environ" | grep -E '^(GH_REPO|GH_HOST|XDG_STATE_HOME|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TMUX|TMUX_AI_CONFIG|OLLAMA_HOST|OLLAMA_MODEL)=' |
 		sed 's/^/  env: /' || true
+	# 只有 pr-loop / issue-loop 會寫 draft-ready state，其他 tmux-ai 指令不參與 state root 判斷。
+	[[ $sub == pr-loop || $sub == issue-loop ]] || continue
 	if root=$(runner_state_root "$pid"); then
 		echo "  state root: $root"
 		[[ " ${runner_roots[*]} " == *" $root "* ]] || runner_roots+=("$root")
@@ -124,7 +161,18 @@ done
 ((found)) || echo "(沒有執行中的 tmux-ai；原指令請從下方 scrollback 取得)"
 
 section "這台機器上所有 pr-loop / issue-loop runner"
-pgrep -a -f '(^|/)tmux-ai (pr-loop|issue-loop)( |$)' || echo "(無)"
+# 不用 pgrep 比對指令字串：全域旗標可能出現在子命令前，旗標的值也可能剛好是 pr-loop。
+any=0
+for dir in /proc/[0-9]*; do
+	pid=${dir#/proc/}
+	is_loop_runner "$pid" || continue
+	any=1
+	{ mapfile -d '' argv <"$dir/cmdline"; } 2>/dev/null || continue
+	printf '%s ' "$pid"
+	printf '%q ' "${argv[@]}"
+	echo
+done
+((any)) || echo "(無)"
 
 section "PATH 上的 tmux-ai"
 if bin=$(command -v tmux-ai); then
@@ -154,7 +202,7 @@ elif ((${#runner_roots[@]} > 1)); then
 elif ((${#root_unknown[@]})); then
 	state_root_error="讀不到 runner（pid ${root_unknown[*]}）的環境"
 else
-	state_root_error="pane 中沒有執行中的 tmux-ai runner"
+	state_root_error="pane 中沒有執行中的 pr-loop / issue-loop runner"
 fi
 for url in "${pr_urls[@]}"; do
 	section "runner state：$url"
