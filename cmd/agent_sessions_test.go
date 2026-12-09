@@ -51,7 +51,8 @@ func writeCodexRollout(t *testing.T, home, id, cwd string, created time.Time) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	meta := fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"timestamp":%q,"cwd":%q}}`+"\n", id, created.UTC().Format(time.RFC3339Nano), cwd)
+	meta := fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"timestamp":%q,"cwd":%q}}`+"\n", id, created.UTC().Format(time.RFC3339Nano), cwd) +
+		fmt.Sprintf(`{"type":"event_msg","payload":{"type":"task_started","turn_id":%q}}`+"\n", "turn-"+id)
 	if err := os.WriteFile(filepath.Join(dir, "rollout-2026-12-09T00-00-00-"+id+".jsonl"), []byte(meta), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +173,7 @@ func TestFinishPRKeepsPaneAndCheckoutUntilArchiveRetry(t *testing.T) {
 			}
 			const thread = "019b0000-0000-7000-8000-000000000041"
 			writeCodexRollout(t, home, thread, checkout, time.Now())
-			if err := agentsession.RecordEvent(rec.BindingPath(), []byte(`{"type":"agent-turn-complete","thread-id":"`+thread+`"}`)); err != nil {
+			if err := agentsession.RecordEvent(rec.BindingPath(), []byte(`{"type":"agent-turn-complete","thread-id":"`+thread+`","turn-id":"turn-`+thread+`"}`)); err != nil {
 				t.Fatal(err)
 			}
 
@@ -263,7 +264,7 @@ func TestFinishPRArchivesBeforeClosingPane(t *testing.T) {
 	}
 	const thread = "019b0000-0000-7000-8000-000000000007"
 	writeCodexRollout(t, home, thread, work, time.Now())
-	if err := agentsession.RecordEvent(rec.BindingPath(), []byte(`{"thread-id":"`+thread+`"}`)); err != nil {
+	if err := agentsession.RecordEvent(rec.BindingPath(), []byte(`{"thread-id":"`+thread+`","turn-id":"turn-`+thread+`"}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := agents.finishPR(ctx); err != nil {
@@ -471,7 +472,7 @@ func TestRetryArchiveNeedsAKnownPaneState(t *testing.T) {
 			}
 			const thread = "019b0000-0000-7000-8000-000000000011"
 			writeCodexRollout(t, home, thread, work, time.Now())
-			if err := agentsession.RecordEvent(rec.BindingPath(), []byte(`{"thread-id":"`+thread+`"}`)); err != nil {
+			if err := agentsession.RecordEvent(rec.BindingPath(), []byte(`{"thread-id":"`+thread+`","turn-id":"turn-`+thread+`"}`)); err != nil {
 				t.Fatal(err)
 			}
 			ex := tmux.NewFakeExecutor()
@@ -582,7 +583,7 @@ func TestArchiveNeedsEvidenceThatTheAgentExited(t *testing.T) {
 			}
 			const thread = "019b0000-0000-7000-8000-000000000012"
 			writeCodexRollout(t, home, thread, work, time.Now())
-			if err := agentsession.RecordEvent(rec.BindingPath(), []byte(`{"thread-id":"`+thread+`"}`)); err != nil {
+			if err := agentsession.RecordEvent(rec.BindingPath(), []byte(`{"thread-id":"`+thread+`","turn-id":"turn-`+thread+`"}`)); err != nil {
 				t.Fatal(err)
 			}
 			if err := agents.finishPR(ctx); err != nil {

@@ -17,6 +17,7 @@ type Event struct {
 	Event      string    `json:"event,omitempty"`
 	Source     string    `json:"source,omitempty"`
 	SessionID  string    `json:"session_id"`
+	TurnID     string    `json:"turn_id,omitempty"`
 	Transcript string    `json:"transcript_path,omitempty"`
 	Cwd        string    `json:"cwd,omitempty"`
 }
@@ -35,6 +36,7 @@ func RecordEvent(path string, payload []byte) error {
 		Source     string `json:"source"`
 		SessionID  string `json:"session_id"`
 		ThreadID   string `json:"thread-id"`
+		TurnID     string `json:"turn-id"`
 		Transcript string `json:"transcript_path"`
 		Cwd        string `json:"cwd"`
 	}
@@ -42,7 +44,7 @@ func RecordEvent(path string, payload []byte) error {
 		return fmt.Errorf("read session event: %w", err)
 	}
 	event := Event{Time: time.Now().UTC(), Event: raw.HookEvent, Source: raw.Source,
-		SessionID: raw.SessionID, Transcript: raw.Transcript, Cwd: raw.Cwd}
+		SessionID: raw.SessionID, TurnID: raw.TurnID, Transcript: raw.Transcript, Cwd: raw.Cwd}
 	if event.Event == "" {
 		event.Event = raw.Type
 	}

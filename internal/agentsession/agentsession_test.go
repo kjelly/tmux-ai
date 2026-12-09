@@ -64,7 +64,7 @@ func TestRecordEventKeepsOnlyIdentifiers(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	notify := `{"type":"agent-turn-complete","thread-id":"t1","cwd":"/w","input-messages":["secret prompt"],"last-assistant-message":"secret reply"}`
+	notify := `{"type":"agent-turn-complete","thread-id":"t1","turn-id":"u1","cwd":"/w","input-messages":["secret prompt"],"last-assistant-message":"secret reply"}`
 	hook := `{"session_id":"s1","transcript_path":"/p/s1.jsonl","cwd":"/w","hook_event_name":"SessionStart","source":"startup"}` + "\n"
 	for _, payload := range []string{notify, hook} {
 		if err := RecordEvent(path, []byte(payload)); err != nil {
@@ -85,7 +85,7 @@ func TestRecordEventKeepsOnlyIdentifiers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 2 || events[0].SessionID != "t1" || events[0].Event != "agent-turn-complete" ||
+	if len(events) != 2 || events[0].SessionID != "t1" || events[0].TurnID != "u1" || events[0].Event != "agent-turn-complete" ||
 		events[1].SessionID != "s1" || events[1].Source != "startup" || events[1].Transcript != "/p/s1.jsonl" {
 		t.Fatalf("events = %+v", events)
 	}
@@ -241,6 +241,7 @@ func (f fakeCodex) rollout(t *testing.T, id, cwd string, created time.Time, prom
 	}
 	lines := []string{
 		fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"timestamp":%q,"cwd":%q}}`, id, created.UTC().Format(time.RFC3339Nano), cwd),
+		fmt.Sprintf(`{"type":"event_msg","payload":{"type":"task_started","turn_id":%q}}`, "turn-"+id),
 		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>x</environment_context>"}]}}`,
 		fmt.Sprintf(`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]}}`, prompt),
 		`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"PONG"}]}}`,
@@ -279,10 +280,10 @@ func TestCodexArchivesBoundThreadsOnce(t *testing.T) {
 	// A session the user opened in the same directory is never reported by
 	// this launch's notifier, so it is left alone.
 	codex.rollout(t, user, work, rec.StartedAt.Add(time.Second), "mine")
-	hook(t, rec, map[string]string{"thread-id": own, "type": "agent-turn-complete"})
+	hook(t, rec, map[string]string{"thread-id": own, "turn-id": "turn-" + own, "type": "agent-turn-complete"})
 	// Title generation threads are reported but never saved.
 	hook(t, rec, map[string]string{"thread-id": "019b0000-0000-7000-8000-00000000000f", "type": "agent-turn-complete"})
-	hook(t, rec, map[string]string{"thread-id": own, "type": "agent-turn-complete"})
+	hook(t, rec, map[string]string{"thread-id": own, "turn-id": "turn-" + own, "type": "agent-turn-complete"})
 
 	t.Setenv("FAKE_CODEX_FAIL", "failed to archive session")
 	if err := ArchiveAll(context.Background(), rec); err == nil || !strings.Contains(err.Error(), "failed to archive session") {
@@ -342,7 +343,7 @@ func TestCodexRejectsThreadsCreatedElsewhere(t *testing.T) {
 			rec.Agent, rec.Executable = "codex", codex.path
 			id := fmt.Sprintf("019b0000-0000-7000-8000-%012d", len(tc.name))
 			codex.rollout(t, id, tc.cwd, rec.StartedAt.Add(tc.created), "p")
-			hook(t, rec, map[string]string{"thread-id": id})
+			hook(t, rec, map[string]string{"thread-id": id, "turn-id": "turn-" + id})
 			err := ArchiveAll(context.Background(), rec)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("ArchiveAll = %v, want %q", err, tc.want)
@@ -352,7 +353,29 @@ func TestCodexRejectsThreadsCreatedElsewhere(t *testing.T) {
 			}
 		})
 	}
+	// The user opens another Codex session in the same directory after the
+	// launch, and the agent resumes it. The launch reports only its own turn
+	// in that thread, so the thread is left to the user.
 	rec := newRecord(t, work)
+	rec.Agent, rec.Executable = "codex", codex.path
+	user := "019b0000-0000-7000-8000-0000000000aa"
+	codex.rollout(t, user, work, rec.StartedAt.Add(time.Second), "mine")
+	hook(t, rec, map[string]string{"thread-id": user, "turn-id": "turn-resumed-here", "type": "agent-turn-complete"})
+	if err := ArchiveAll(context.Background(), rec); err == nil || !strings.Contains(err.Error(), "first turn was not run by this launch") {
+		t.Fatalf("ArchiveAll of a resumed user thread = %v", err)
+	}
+	if codex.callCount(t) != 0 {
+		t.Fatal("codex archive ran for the user's thread")
+	}
+	// A notifier that reports no turn IDs cannot show ownership either.
+	rec = newRecord(t, work)
+	rec.Agent, rec.Executable = "codex", codex.path
+	hook(t, rec, map[string]string{"thread-id": user, "type": "agent-turn-complete"})
+	if err := ArchiveAll(context.Background(), rec); err == nil || !strings.Contains(err.Error(), "first turn was not run by this launch") {
+		t.Fatalf("ArchiveAll without turn IDs = %v", err)
+	}
+
+	rec = newRecord(t, work)
 	rec.Agent = "codex"
 	if err := ArchiveAll(context.Background(), rec); err == nil || !strings.Contains(err.Error(), "no saved session") {
 		t.Fatalf("ArchiveAll without a reported thread = %v", err)

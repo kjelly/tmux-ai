@@ -357,13 +357,13 @@ agent 類型與版本、原生 session ID、工作目錄、tmux pane、任務名
 | Agent | 綁定方式 | 封存 | 恢復 |
 |------|------|------|------|
 | Claude Code | 以 `--session-id` 指定新 UUID，並由 `--settings` 加入的 SessionStart hook 回報 `transcript_path` | 匯出備份：核對 session ID 後複製原生 JSONL | `claude --resume <封存檔>`，可在任何目錄開啟 |
-| Codex | 以 `-c notify=[...]` 讓本次啟動回報 thread ID；只接受本次啟動後、在同一工作目錄建立的 rollout | 原生封存：`codex archive <id>` | `codex unarchive <id>` 後 `codex resume <id> -C <目錄>` |
+| Codex | 以 `-c notify=[...]` 讓本次啟動回報 thread 與 turn ID；只接受本次啟動後、在同一工作目錄建立，且第一個 turn 由本次啟動回報的 rollout | 原生封存：`codex archive <id>` | `codex unarchive <id>` 後 `codex resume <id> -C <目錄>` |
 
 Runner 從啟動指令的執行檔名稱選擇轉接器，例如 `claude --dangerously-skip-permissions`
 或 Codex 執行檔的完整路徑。使用 shell 語法（引號、管線、`$VAR` 等）的啟動指令無法安全
 附加參數，會視為沒有轉接器。Codex 轉接器會取代該次啟動的 `notify` 設定。
 Agent 在同一 pane 內用 `/clear` 開新對話時會一併封存；改用 `/resume` 開啟其他對話，
-或 Codex 回報了本次啟動之前、或其他目錄建立的 thread 時，runner 會拒絕封存並保留 pane。
+或 Codex 回報了本次啟動之前、其他目錄建立，或第一個 turn 不是由本次啟動執行的 thread（例如在 pane 內恢復使用者稍後在同一目錄開啟的 session）時，runner 會拒絕封存並保留 pane。
 
 `resume` 預設在原工作目錄執行；原目錄已移除時（例如隔離 checkout 已清理）改用目前目錄，
 也可用 `--cd` 指定。一次啟動有多個封存的對話時，以 `--session` 選擇。

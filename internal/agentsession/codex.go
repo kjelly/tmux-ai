@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,8 +15,9 @@ import (
 )
 
 // codexAdapter configures the launched Codex TUI's notifier, which reports
-// the thread ID after each turn. A reported thread belongs to the launch only
-// when its rollout was created after the launch, in the launch directory.
+// the thread and turn IDs after each turn. A reported thread belongs to the
+// launch only when its rollout was created after the launch, in the launch
+// directory, and its first turn ran in the launch.
 // Codex archives threads natively with `codex archive`.
 type codexAdapter struct{}
 
@@ -115,8 +117,43 @@ func samePath(a, b string) bool {
 	return filepath.Clean(a) == filepath.Clean(b)
 }
 
-// verifyCodexOwner checks that a rollout was created by this launch.
-func verifyCodexOwner(rec *Record, id, path string) error {
+// codexFirstTurn returns the ID of the first turn saved in a rollout.
+func codexFirstTurn(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	reader := bufio.NewReaderSize(f, 1<<20)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			var entry struct {
+				Type    string `json:"type"`
+				Payload struct {
+					Type   string `json:"type"`
+					TurnID string `json:"turn_id"`
+				} `json:"payload"`
+			}
+			if json.Unmarshal(line, &entry) == nil && entry.Payload.TurnID != "" &&
+				(entry.Type == "turn_context" || entry.Type == "event_msg" && entry.Payload.Type == "task_started") {
+				return entry.Payload.TurnID, nil
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return "", nil
+		}
+		if err != nil {
+			return "", fmt.Errorf("read %s: %w", path, err)
+		}
+	}
+}
+
+// verifyCodexOwner checks that a rollout was created by this launch. turns
+// holds the turns the launch reported for the thread. Another Codex session
+// created in the same directory after the launch passes the time and
+// directory checks; when the agent resumes it, its first turn ran elsewhere.
+func verifyCodexOwner(rec *Record, id, path string, turns map[string]bool) error {
 	meta, err := readCodexSessionMeta(path)
 	if err != nil {
 		return err
@@ -132,6 +169,13 @@ func verifyCodexOwner(rec *Record, id, path string) error {
 	if !samePath(meta.Cwd, rec.WorkDir) {
 		return fmt.Errorf("Codex thread %s runs in %q, not in the launch directory %q", id, meta.Cwd, rec.WorkDir)
 	}
+	first, err := codexFirstTurn(path)
+	if err != nil {
+		return err
+	}
+	if first == "" || !turns[first] {
+		return fmt.Errorf("the agent opened Codex thread %s, whose first turn was not run by this launch; archive or close it yourself", id)
+	}
 	return nil
 }
 
@@ -139,6 +183,15 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 	events, err := ReadEvents(rec.BindingPath())
 	if err != nil {
 		return nil, err
+	}
+	turns := map[string]map[string]bool{}
+	for _, event := range events {
+		if turns[event.SessionID] == nil {
+			turns[event.SessionID] = map[string]bool{}
+		}
+		if event.TurnID != "" {
+			turns[event.SessionID][event.TurnID] = true
+		}
 	}
 	seen := map[string]bool{}
 	var sessions []Session
@@ -154,7 +207,7 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 		}
 		switch {
 		case active != "":
-			if err := verifyCodexOwner(rec, id, active); err != nil {
+			if err := verifyCodexOwner(rec, id, active, turns[id]); err != nil {
 				return nil, err
 			}
 			sessions = append(sessions, Session{ID: id, Source: active})
@@ -167,7 +220,7 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 			if strings.HasSuffix(archived, ".zst") {
 				return nil, fmt.Errorf("Codex thread %s is already archived at %s and was not archived by this launch", id, archived)
 			}
-			if err := verifyCodexOwner(rec, id, archived); err != nil {
+			if err := verifyCodexOwner(rec, id, archived, turns[id]); err != nil {
 				return nil, err
 			}
 			sessions = append(sessions, Session{ID: id, Source: archived})
