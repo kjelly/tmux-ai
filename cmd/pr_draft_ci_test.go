@@ -248,3 +248,62 @@ func TestReadPRDraftCIHandoff(t *testing.T) {
 		}
 	}
 }
+
+func TestPollDraftCIResultUsesCurrentTaskFile(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	head, base := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	page := fmt.Sprintf(`{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":%q,"baseRef":{"target":{"oid":%q}},"commits":{"nodes":[{"commit":{"oid":%q,"statusCheckRollup":{"contexts":{"nodes":[{"__typename":"StatusContext","context":"build","state":"SUCCESS"}]}}}}]}}}}}`, head, base, head)
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/sh\nprintf '%s' '"+page+"'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	handoffPath := filepath.Join(dir, "handoff.json")
+	writeRequest := func(request string) {
+		t.Helper()
+		data := fmt.Appendf(nil, `{"request":%q,"head_sha":%q,"base_sha":%q,"checks":["build"]}`, request, head, base)
+		if err := os.WriteFile(handoffPath, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original, replacement := strings.Repeat("1", 32), strings.Repeat("2", 32)
+	writeRequest(original)
+	// No tmux executor is installed. Publishing CI must be independent of
+	// whichever process is reading the pane when the request completes.
+	agents := &managedPRAgents{
+		draftCI: &prDraftCI{dir: dir, prURL: "https://github.com/owner/repo/pull/333"},
+		out:     io.Discard,
+	}
+	waiting, err := agents.pollDraftCI(ctx, 333, nil, func(context.Context, *prDraftCIHandoff) error {
+		writeRequest(replacement)
+		return nil
+	})
+	if err != nil || !waiting {
+		t.Fatalf("superseded request: waiting = %t, err = %v", waiting, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "result-"+original+".txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("published superseded request: %v", err)
+	}
+
+	waiting, err = agents.pollDraftCI(ctx, 333, nil, nil)
+	if err != nil || !waiting {
+		t.Fatalf("current request: waiting = %t, err = %v", waiting, err)
+	}
+	result := filepath.Join(dir, "result-"+replacement+".txt")
+	if err := publishDraftCIResult(result, "duplicate observer"); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(result)
+	if err != nil || !strings.Contains(string(content), "checks passed at HEAD "+head+" and base "+base) {
+		t.Fatalf("result = %q, err = %v", content, err)
+	}
+	waiting, err = agents.pollDraftCI(ctx, 333, nil, func(context.Context, *prDraftCIHandoff) error {
+		t.Error("re-verified an already published result")
+		return nil
+	})
+	if err != nil || waiting {
+		t.Fatalf("already handled request: waiting = %t, err = %v", waiting, err)
+	}
+}

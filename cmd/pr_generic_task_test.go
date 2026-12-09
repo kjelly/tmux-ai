@@ -241,24 +241,15 @@ printf '0|0||claude\n'
 			ex := tmux.NewExecutor()
 			task := &genericPRTask{number: 33, phase: prDraft, pane: "%1", resumeReceipt: "saved"}
 			watch := &prPaneWatch{executor: ex, number: 33, out: io.Discard}
-			ciDir := t.TempDir()
-			handoff := `{"head_sha":"` + strings.Repeat("a", 40) + `","base_sha":"` + strings.Repeat("b", 40) + `","checks":["ci / test"]}`
-			if err := os.WriteFile(filepath.Join(ciDir, "handoff.json"), []byte(handoff), 0o600); err != nil {
-				t.Fatal(err)
-			}
 			options := testPRLoopOptions()
 			options.Number = 33
-			managed := &managedPRAgents{executor: ex, options: options, out: io.Discard, activePane: task.pane, panes: map[prPhase]string{prDraft: task.pane}, draftCI: &prDraftCI{dir: ciDir}}
+			managed := &managedPRAgents{executor: ex, options: options, out: io.Discard, activePane: task.pane, panes: map[prPhase]string{prDraft: task.pane}}
 			for _, probe := range []func(context.Context, time.Time) error{
 				func(ctx context.Context, now time.Time) error {
 					return task.checkDraftProgress(ctx, ex, prDraft, now, nil, options, io.Discard)
 				},
 				func(ctx context.Context, now time.Time) error {
 					return watch.poll(ctx, prDraft, task.pane, now)
-				},
-				func(ctx context.Context, now time.Time) error {
-					_, _, err := managed.pollDraftCI(ctx, 33, nil)
-					return err
 				},
 				func(ctx context.Context, now time.Time) error {
 					_, err := waitForPRPaneIdle(ctx, ex, task.pane, options, io.Discard)
@@ -287,8 +278,126 @@ printf '0|0||claude\n'
 	}
 }
 
+func fakePRPaneForegroundGroup(t *testing.T) {
+	t.Helper()
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "ps"), []byte("#!/bin/sh\nprintf '%s\n' \"$4\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestPRPromptSubmissionReportsForegroundChangeDuringEnter(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMUXAI_TEST_SHIM_DIR", dir)
+	// The first two samples see the original group. A replacement takes the
+	// terminal after the last check before Enter, so the sample after Enter
+	// sees a new group.
+	const ps = `#!/bin/sh
+count=$(cat "$TMUXAI_TEST_SHIM_DIR/ps-count" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" > "$TMUXAI_TEST_SHIM_DIR/ps-count"
+if [ "$count" -le 2 ]; then echo 200; else echo "$TMUXAI_TEST_AFTER_ENTER_GROUP"; fi
+`
+	const shim = `#!/bin/sh
+if [ "$1" = display-message ] && [ "$5" = "$(printf '#{socket_path}\n#{session_id}\n#{pane_pid}')" ]; then
+  printf '/tmp/fake-socket\n$1\n123\n'
+  exit 0
+fi
+case "$1" in
+  display-message) printf '0|0||codex\n' ;;
+  if-shell)
+    : > "$TMUXAI_TEST_SHIM_DIR/submitted"
+    if [ "$TMUXAI_TEST_CREATE_RECEIPT" = true ]; then mkdir "$TMUXAI_TEST_SHIM_DIR/received"; fi ;;
+esac
+`
+	for name, script := range map[string]string{"ps": ps, "tmux": shim} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	submit := func(afterEnter string, phase prPhase, acknowledge bool) error {
+		t.Helper()
+		t.Setenv("TMUXAI_TEST_AFTER_ENTER_GROUP", afterEnter)
+		t.Setenv("TMUXAI_TEST_CREATE_RECEIPT", fmt.Sprint(acknowledge))
+		for _, name := range []string{"ps-count", "submitted", "received", "prompt.txt", draftTaskStagedPrompt} {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+		}
+		ctx, ex := context.Background(), tmux.NewExecutor()
+		record := func() error { return nil }
+		var err error
+		if phase != "" {
+			task := &genericPRTask{dir: dir, number: 33, phase: phase}
+			options := testPRLoopOptions()
+			options.SubmitDelay = 0
+			err = task.send(ctx, ex, "%1", "review PR 33", options, io.Discard, record)
+		} else {
+			err = submitNativePRCommand(ctx, ex, "%1", "review PR 33", 0, nil, record)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, "submitted")); statErr != nil {
+			t.Fatalf("test did not reach Enter: %v", statErr)
+		}
+		return err
+	}
+	// published reports whether the task file is readable at its pointer, and
+	// fails if a staged Draft task outlived submission.
+	published := func() bool {
+		t.Helper()
+		if _, err := os.Lstat(filepath.Join(dir, draftTaskStagedPrompt)); !os.IsNotExist(err) {
+			t.Fatalf("staged Draft task left after submission: %v", err)
+		}
+		_, err := os.Lstat(filepath.Join(dir, "prompt.txt"))
+		return err == nil
+	}
+	if err := submit("200", "", false); err != nil {
+		t.Fatalf("original foreground group rejected a delivered task: %v", err)
+	}
+	if err := submit("200", prDraft, true); err != nil || !published() {
+		t.Fatalf("Draft task delivered to the recorded agent was not published: %v", err)
+	}
+	if err := submit("123", prDraft, false); !errors.Is(err, errTaskAgentExited) || !errors.Is(err, errPRSubmitForegroundChanged) || published() {
+		t.Fatalf("return to the pane shell without a receipt confirmed or published delivery: %v", err)
+	}
+	if err := submit("123", prDraft, true); !errors.Is(err, errPRSubmitForegroundChanged) || published() {
+		t.Fatalf("a receipt from a changed foreground process was accepted or the task published for Draft: %v", err)
+	}
+	if err := submit("300", prDraft, false); !errors.Is(err, errPRSubmitForegroundChanged) || published() {
+		t.Fatalf("a Draft task that may have reached a replacement was published: %v", err)
+	}
+	for _, name := range []string{"ps-count", "submitted", "prompt.txt"} {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	saveErr := errors.New("save failed")
+	options := testPRLoopOptions()
+	options.SubmitDelay = 0
+	if err := sendAgentTask(context.Background(), tmux.NewExecutor(), "%1", dir, "generic PR", "review PR 33", options, io.Discard,
+		func() error { return saveErr }, true); !errors.Is(err, saveErr) || published() {
+		t.Fatalf("a Draft task that failed before Enter was published: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "submitted")); !os.IsNotExist(err) {
+		t.Fatalf("Enter was sent after the task could not be saved: %v", err)
+	}
+	if err := submit("123", prReady, true); err != nil || !published() {
+		t.Fatalf("a short-lived Ready agent's written receipt was ignored: %v", err)
+	}
+	err := submit("300", "", false)
+	if !errors.Is(err, errPRSubmitForegroundChanged) || errors.Is(err, errPRSubmitRejected) {
+		t.Fatalf("foreground change during Enter was not reported: %v", err)
+	}
+	task := &genericPRTask{number: 33, phase: prDraft, pane: "%1", resumeReceipt: "saved"}
+	if task.canResumeDraftAfter(context.Background(), fmt.Errorf("%w: %w", errPRPromptDelivery, err)) {
+		t.Fatal("--observe would wait for a task that may have reached a replacement process")
+	}
+}
+
 func TestPRPromptSubmissionRespectsCallerDeadline(t *testing.T) {
-	for _, command := range []string{"initial-state", "load-buffer", "paste-buffer", "final-state", "send-keys"} {
+	fakePRPaneForegroundGroup(t)
+	for _, command := range []string{"initial-state", "load-buffer", "paste-buffer", "final-state", "if-shell"} {
 		t.Run(command, func(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -296,6 +405,10 @@ func TestPRPromptSubmissionRespectsCallerDeadline(t *testing.T) {
 			t.Setenv("TMUXAI_TEST_STALL", command)
 			t.Setenv("TMUXAI_TEST_SHIM_DIR", dir)
 			const shim = `#!/bin/sh
+if [ "$1" = display-message ] && [ "$5" = "$(printf '#{socket_path}\n#{session_id}\n#{pane_pid}')" ]; then
+  printf '/tmp/fake-socket\n$1\n123\n'
+  exit 0
+fi
 step="$1"
 if [ "$step" = display-message ]; then
   step=initial-state
@@ -308,7 +421,7 @@ if [ "$step" = "$TMUXAI_TEST_STALL" ]; then
 fi
 case "$1" in
   display-message) printf '0|0||codex\n' ;;
-  send-keys) : > "$TMUXAI_TEST_SHIM_DIR/submitted" ;;
+  if-shell) : > "$TMUXAI_TEST_SHIM_DIR/submitted" ;;
 esac
 `
 			if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(shim), 0o700); err != nil {
@@ -317,7 +430,7 @@ esac
 			ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 			defer cancel()
 			started := time.Now()
-			err := submitNativePRCommand(ctx, tmux.NewExecutor(), "%1", "review PR 33", 0, nil, func() (prPaneGuard, error) { return prPaneGuard{}, nil })
+			err := submitNativePRCommand(ctx, tmux.NewExecutor(), "%1", "review PR 33", 0, nil, func() error { return nil })
 			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errPRSubmitRejected) || time.Since(started) > time.Second {
 				t.Fatalf("%s: unexpected submission result after %s: %v", command, time.Since(started), err)
 			}

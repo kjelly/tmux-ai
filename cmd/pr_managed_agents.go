@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
@@ -49,9 +48,6 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 			return fmt.Errorf("%w: wait for active pane: %w", errPRPromptDelivery, err)
 		}
 	}
-	// A CI continuation can ask this same agent to refresh a changed PR head.
-	// Keep its checkout intact so it can reconcile that change.
-	resumingDraft := phase == prDraft && a.draftCI != nil && a.draftCI.resume
 	readyHandoff := !a.options.IsolatedCheckout && phase == prReady && a.checkedOutPR == number &&
 		a.activePane != "" && a.activePane == a.panes[prDraft]
 	var target prCheckoutTarget
@@ -62,13 +58,13 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 		if err != nil {
 			return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
 		}
-	} else if !resumingDraft && a.options.IsolatedCheckout {
+	} else if a.options.IsolatedCheckout {
 		var err error
 		target, head, err = a.prepareIsolatedCheckout(ctx, number)
 		if err != nil {
 			return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
 		}
-	} else if !resumingDraft {
+	} else {
 		if err := a.prepareCheckout(ctx, number); err != nil {
 			return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
 		}
@@ -88,30 +84,37 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 			return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
 		}
 	}
-	if a.options.IsolatedCheckout && !resumingDraft {
+	if a.options.IsolatedCheckout {
 		if err := a.verifyIsolatedCheckout(ctx, target, head); err != nil {
 			return fmt.Errorf("%w: %w", errPRBranchPreparation, err)
 		}
 	}
 	var nextCI *prDraftCI
-	waitDraftCI := phase == prDraft && a.options.WaitDraftCI
-	if waitDraftCI && a.options.GenericPrompts {
-		verifyCtx, cancel := context.WithTimeout(ctx, a.options.receiptTimeout())
-		err := verifyDirectPRPane(verifyCtx, a.executor, pane)
-		cancel()
-		if errors.Is(err, errPRCIIndirectAgent) && !resumingDraft {
-			fmt.Fprintf(a.out, "PR #%d: the Draft agent will monitor CI because its launch shell owns pane %s.\n", number, pane)
-			waitDraftCI = false
-		} else if err != nil {
-			return fmt.Errorf("verify pane %s for CI follow-ups: %w", pane, err)
+	if phase == prDraft && a.options.WaitDraftCI {
+		nextCI = &prDraftCI{}
+		if !a.options.GenericPrompts {
+			// Custom prompts have no generic task receipt to pin the assignment.
+			if target.URL == "" {
+				var err error
+				target, err = queryPRCheckoutTarget(ctx, a.options.Repo, number)
+				if err != nil {
+					return fmt.Errorf("%w: prepare CI handoff: %w", errPRPromptPreparation, err)
+				}
+			}
+			revision, err := readGenericPRRevision(ctx, target.URL, number)
+			if err != nil {
+				return fmt.Errorf("%w: prepare CI handoff: %w", errPRPromptPreparation, err)
+			}
+			if err := validateCIDraftAssignment(revision, number, nil); err != nil {
+				return fmt.Errorf("%w: %w", errPRPromptPreparation, err)
+			}
+			nextCI.prURL, nextCI.draftEvent = target.URL, &revision.draftEvent
 		}
-	}
-	if waitDraftCI {
 		dir, err := os.MkdirTemp("", "tmux-ai-pr-ci-")
 		if err != nil {
 			return err
 		}
-		nextCI = &prDraftCI{dir: dir}
+		nextCI.dir = dir
 		prompt += nextCI.prompt()
 	}
 	previousCI := a.draftCI
@@ -368,8 +371,6 @@ func (a *managedPRAgents) startAgent(ctx context.Context, number int, phase prPh
 	return a.launchAgent(ctx, number, phase, program)
 }
 
-var shellAssignmentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-
 func managedAgentCommand(program string) (string, error) {
 	// Preserve literal executable paths, including paths containing spaces.
 	if path, err := exec.LookPath(program); err == nil {
@@ -379,17 +380,7 @@ func managedAgentCommand(program string) (string, error) {
 		}
 		return "exec " + shellQuote(path), nil
 	}
-	// Make plain executable commands replace the launch shell. Compound
-	// commands keep their original shell behavior.
-	words := strings.Fields(program)
-	if len(words) != 0 && !strings.ContainsAny(program, ";&|<>()$"+"`"+"\\\n\r") {
-		if name, _, ok := strings.Cut(words[0], "="); ok && shellAssignmentName.MatchString(name) {
-			return "exec env " + program, nil
-		}
-		if _, err := exec.LookPath(words[0]); err == nil {
-			return "exec " + program, nil
-		}
-	}
+
 	return program, nil
 }
 

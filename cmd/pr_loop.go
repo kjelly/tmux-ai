@@ -403,12 +403,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					return fmt.Errorf("prepare generic PR task: %w", err)
 				}
 				previous := genericTask
-				continuingDraftCI := phase == prDraft && draftGate != nil && managed != nil && managed.draftCI != nil &&
-					managed.draftCI.resume && previous != nil && previous.resumeReceipt != ""
-				var ciResult *prDraftCIHandoff
-				if continuingDraftCI {
-					ciResult = managed.draftCI.result
-				}
 				defer func() {
 					if genericTask == next {
 						previous.cleanup(out)
@@ -420,12 +414,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					next.recordFinding = draftGate.recordFinding
 				}
 				deliver = func(ctx context.Context, pane, prompt string) error {
-					if continuingDraftCI {
-						prompt += fmt.Sprintf("\nBefore acting on the CI result, verify the PR is still Draft and its latest ConvertToDraftEvent matches %q. An empty ID means no such event exists. Discard this CI result if the assignment changed.", previous.resumeDraftEvent)
-						if ciResult != nil {
-							prompt += fmt.Sprintf(" Only use these CI results while the live HEAD is %s and the live base is %s.", ciResult.Head, ciResult.Base)
-						}
-					}
 					if phase == prDraft {
 						finding, err := previous.repairPrompt(ctx, number, out)
 						if err != nil {
@@ -456,29 +444,14 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					if err != nil {
 						return err
 					}
-					var ciDelivery draftTaskDelivery
-					if continuingDraftCI {
-						ciDelivery, err = draftGate.checkDraftTaskPane(ctx, ex, previous, pane, "CI follow-up", runOptions.receiptTimeout())
-						if err != nil {
-							return err
-						}
-					}
-					if err := next.send(ctx, ex, pane, prompt, runOptions, out, func() (prPaneGuard, error) {
-						var paneGuard prPaneGuard
-						if continuingDraftCI {
-							guard, err := draftGate.verifyDraftTaskDelivery(ctx, ex, previous, pane, "CI follow-up", runOptions.receiptTimeout(), ciResult, ciDelivery)
-							if err != nil {
-								return prPaneGuard{}, err
-							}
-							paneGuard = guard
-						}
+					if err := next.send(ctx, ex, pane, prompt, runOptions, out, func() error {
 						if saveReceipt != nil {
 							if err := saveReceipt(); err != nil {
-								return prPaneGuard{}, err
+								return err
 							}
 						}
 						genericTask = next
-						return paneGuard, nil
+						return nil
 					}); err != nil {
 						if errors.Is(err, errPRSubmitRejected) && rollbackReceipt != nil {
 							genericTask = previous
@@ -583,13 +556,29 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			if managed != nil && phase == prDraft && managed.draftCI != nil {
 				var draftEvent *string
-				if genericTask != nil && genericTask.resumeReceipt != "" {
+				var verifyResult func(context.Context, *prDraftCIHandoff) error
+				if draftGate != nil && genericTask != nil && genericTask.resumeReceipt != "" {
 					draftEvent = &genericTask.resumeDraftEvent
+					verifyResult = func(ctx context.Context, result *prDraftCIHandoff) error {
+						return draftGate.verifyDraftCIResult(ctx, genericTask, managed.draftCI.dir, result)
+					}
 				}
-				followup, waiting, err := managed.pollDraftCI(ctx, number, draftEvent)
+				if beforeAccept != nil {
+					verifyDraft := verifyResult
+					verifyResult = func(ctx context.Context, result *prDraftCIHandoff) error {
+						if err := beforeAccept(ctx); err != nil {
+							return fmt.Errorf("%w: %w", errIssuePRHandoff, err)
+						}
+						if verifyDraft != nil {
+							return verifyDraft(ctx, result)
+						}
+						return nil
+					}
+				}
+				waiting, err := managed.pollDraftCI(ctx, number, draftEvent, verifyResult)
 				if waiting || err != nil {
 					watch.resetSystemOne()
-					return followup, err
+					return "", err
 				}
 			}
 			if draftGate != nil && phase == prDraft && genericTask != nil && genericTask.phase == prDraft {
@@ -1286,9 +1275,29 @@ func sendNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text strin
 
 var errPRSubmitRejected = errors.New("tmux rejected prompt submission")
 
-func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text string, delay time.Duration, confirmPaste func() error, beforeEnter prBeforeEnter) error {
+// errPRSubmitForegroundChanged means Enter was sent, but the pane's foreground
+// process changed around it, so a replacement may have read the task.
+var errPRSubmitForegroundChanged = errors.New("pane foreground process changed during prompt submission")
+
+func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text string, delay time.Duration, confirmPaste, beforeEnter func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	var pid, foreground int
+	if beforeEnter != nil {
+		identity, err := draftPaneIdentity(ctx, ex, pane)
+		if err != nil {
+			return fmt.Errorf("identify pane %s before recording its task: %w", pane, err)
+		}
+		parts := strings.Split(strings.TrimSpace(identity), "\n")
+		pid, err = strconv.Atoi(parts[len(parts)-1])
+		if err != nil || len(parts) != 3 || pid <= 0 {
+			return fmt.Errorf("identify pane %s before recording its task: invalid pane process ID", pane)
+		}
+		foreground, err = paneForegroundGroup(ctx, pid)
+		if err != nil {
+			return err
+		}
 	}
 	state, err := nativePRPaneStateContext(ctx, ex, pane)
 	if err != nil {
@@ -1317,42 +1326,80 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 	if !after.Known || after.Dead || after.InMode || after.Command != state.Command {
 		return fmt.Errorf("pane %s changed during delivery; Enter was not sent", pane)
 	}
-	var guard prPaneGuard
-	if beforeEnter != nil {
-		guard, err = beforeEnter()
-		if err != nil {
-			return err
-		}
-		// The guard must name the agent that received the paste. A command
-		// read after it exited would let tmux press Enter in the shell.
-		if guard.pid != 0 && guard.command != state.Command {
-			return fmt.Errorf("%w: pane %s foreground command changed from %q to %q before submit", errPRSubmitRejected, pane, state.Command, guard.command)
-		}
-	}
-	err = submitPRPaneEnter(ctx, ex, pane, guard)
-	if beforeEnter != nil && tmuxSubmitRejected(err) {
-		return fmt.Errorf("%w: %w", errPRSubmitRejected, err)
-	}
-	return err
-}
-
-func submitPRPaneEnter(ctx context.Context, ex tmux.Executor, pane string, guard prPaneGuard) error {
-	if guard.pid == 0 {
-		_, err := ex.ExecContext(ctx, "send-keys", "-t", pane, "Enter")
+	if beforeEnter == nil {
+		_, err = ex.ExecContext(ctx, "send-keys", "-t", pane, "Enter")
 		return err
 	}
-	paneID, ok := strings.CutPrefix(pane, "%")
-	id, err := strconv.ParseUint(paneID, 10, 64)
-	if !ok || err != nil {
-		return fmt.Errorf("%w: invalid pane for guarded submission %q", errPRSubmitRejected, pane)
+	if err := beforeEnter(); err != nil {
+		return err
 	}
-	const rejected = "tmux-ai: pane changed before submit"
+	currentForeground, err := paneForegroundGroup(ctx, pid)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errPRSubmitRejected, err)
+	}
+	if currentForeground != foreground {
+		return fmt.Errorf("%w: pane %s foreground process changed before Enter", errPRSubmitRejected, pane)
+	}
+	if err := submitRecordedPRPrompt(ctx, ex, pane, pid, state.Command); err != nil {
+		return err
+	}
+	// tmux cannot compare the foreground group in the same step as send-keys,
+	// so a replacement started after the check above can still read Enter.
+	// Sample the group again and never report that submission as delivered.
+	afterForeground, err := paneForegroundGroup(ctx, pid)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if err != nil {
+		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			return fmt.Errorf("%w: %w", errPRSubmitForegroundChanged, errTaskAgentExited)
+		}
+		return fmt.Errorf("%w: %w", errPRSubmitForegroundChanged, err)
+	}
+	if afterForeground == foreground {
+		return nil
+	}
+	if afterForeground == pid {
+		return fmt.Errorf("%w: %w", errPRSubmitForegroundChanged, errTaskAgentExited)
+	}
+	return fmt.Errorf("%w: pane %s foreground process changed during Enter", errPRSubmitForegroundChanged, pane)
+}
+
+func paneForegroundGroup(ctx context.Context, panePID int) (int, error) {
+	command := exec.CommandContext(ctx, "ps", "-o", "tpgid=", "-p", strconv.Itoa(panePID))
+	command.WaitDelay = 100 * time.Millisecond
+	output, err := command.Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return 0, fmt.Errorf("read foreground group for pane PID %d: %w", panePID, err)
+	}
+	group, err := strconv.Atoi(strings.TrimSpace(string(output)))
+	if err != nil || group <= 0 {
+		return 0, fmt.Errorf("invalid foreground group for pane PID %d: %q", panePID, output)
+	}
+	return group, nil
+}
+
+func submitRecordedPRPrompt(ctx context.Context, ex tmux.Executor, pane string, pid int, command string) error {
+	rawID, ok := strings.CutPrefix(pane, "%")
+	id, err := strconv.ParseUint(rawID, 10, 64)
+	if !ok || err != nil {
+		return fmt.Errorf("%w: invalid pane ID %q", errPRSubmitRejected, pane)
+	}
+	// Have tmux check input mode in its own command queue so copy mode cannot
+	// consume Enter between the last client-side check and submission.
+	escaped := strings.NewReplacer("#", "##", ",", "#,", "}", "#}").Replace(command)
+	condition := fmt.Sprintf("#{&&:#{==:#{pane_pid},%d},#{&&:#{==:#{pane_current_command},%s},#{&&:#{==:#{pane_in_mode},0},#{==:#{pane_dead},0}}}}", pid, escaped)
+	const rejected = "tmux-ai: pane cannot receive the recorded prompt"
 	submit := fmt.Sprintf("send-keys -t %%%d Enter", id)
-	condition := guard.condition()
-	reject := "display-message -p " + strconv.Quote(rejected)
-	out, err := ex.ExecContext(ctx, "if-shell", "-F", "-t", pane, condition, submit, reject)
-	if err == nil && strings.TrimSpace(out) == rejected {
-		return fmt.Errorf("%w: pane %s changed after verification", errPRSubmitRejected, pane)
+	result, err := ex.ExecContext(ctx, "if-shell", "-F", "-t", pane, condition, submit, "display-message -p "+strconv.Quote(rejected))
+	if tmuxSubmitRejected(err) {
+		return fmt.Errorf("%w: %w", errPRSubmitRejected, err)
+	}
+	if err == nil && strings.TrimSpace(result) == rejected {
+		return fmt.Errorf("%w: pane %s changed before Enter", errPRSubmitRejected, pane)
 	}
 	return err
 }

@@ -44,6 +44,7 @@ esac
 		finish                 bool
 		linkLost               bool
 		assignmentChanged      bool
+		linkCheckChangesDraft  bool
 	}{
 		{name: "verified recommendation without labeling", pr: 333, reportHead: head, reportBase: base, liveState: "OPEN", draft: true,
 			replacement: "https://github.com/owner/repo/pull/332", want: "replacement PR: https://github.com/owner/repo/pull/332", finish: true},
@@ -55,6 +56,10 @@ esac
 			liveState: "OPEN", draft: true, label: "recommended-close", linkLost: true},
 		{name: "changed Draft assignment prevents labeling", pr: 333, reportHead: head, reportBase: base,
 			liveState: "OPEN", draft: true, label: "recommended-close", assignmentChanged: true},
+		{name: "Draft changes while verifying the issue link", pr: 333, reportHead: head, reportBase: base,
+			liveState: "OPEN", draft: true, label: "recommended-close", assignmentChanged: true, linkCheckChangesDraft: true},
+		{name: "stale recommendation skips issue lookup", pr: 333, reportHead: stale, reportBase: base,
+			liveState: "OPEN", draft: true, label: "recommended-close", linkLost: true, want: "older head or base"},
 		{name: "stale head", pr: 333, reportHead: stale, reportBase: base, liveState: "OPEN", draft: true, want: "older head or base"},
 		{name: "stale live base", pr: 333, reportHead: head, reportBase: stale, liveState: "OPEN", draft: true, want: "older head or base"},
 		{name: "wrong PR", pr: 334, reportHead: head, reportBase: base, liveState: "OPEN", draft: true, want: "invalid or mismatched close recommendation"},
@@ -77,7 +82,18 @@ esac
 			if tc.assignmentChanged {
 				task.resumeReceipt = filepath.Join(task.dir, "active-draft.json")
 				task.resumeDraftEvent = "original-draft"
-				t.Setenv("TMUXAI_CLOSE_PR_STATE", fmt.Sprintf(`{"data":{"resource":{"id":"pr","number":333,"state":"OPEN","isDraft":true,"isInMergeQueue":false,"headRefOid":%q,"baseRef":{"target":{"oid":%q}},"draftTransitions":{"nodes":[{"id":"new-draft"}]},"repository":{"label":{"id":"label"}}}}}`, head, base))
+				closeState := func(event string) string {
+					return fmt.Sprintf(`{"data":{"resource":{"id":"pr","number":333,"state":"OPEN","isDraft":true,"isInMergeQueue":false,"headRefOid":%q,"baseRef":{"target":{"oid":%q}},"draftTransitions":{"nodes":[{"id":%q}]},"repository":{"label":{"id":"label"}}}}}`, head, base, event)
+				}
+				if tc.linkCheckChangesDraft {
+					t.Setenv("TMUXAI_CLOSE_PR_STATE", closeState(task.resumeDraftEvent))
+					verifyLink = func(context.Context) error {
+						t.Setenv("TMUXAI_CLOSE_PR_STATE", closeState("new-draft"))
+						return nil
+					}
+				} else {
+					t.Setenv("TMUXAI_CLOSE_PR_STATE", closeState("new-draft"))
+				}
 			}
 			writeReport := func(reportHead, reportBase string) {
 				t.Helper()
@@ -94,7 +110,7 @@ esac
 			writeReport(tc.reportHead, tc.reportBase)
 			var out bytes.Buffer
 			err := task.checkCloseRecommendation(context.Background(), 333, prDraft, tc.label, verifyLink, &out)
-			if tc.linkLost {
+			if tc.linkLost && tc.reportHead == head && tc.reportBase == base {
 				if !errors.Is(err, linkLost) || out.Len() != 0 {
 					t.Fatalf("recommendation accepted after link loss: error = %v, output = %q", err, &out)
 				}

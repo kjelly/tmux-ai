@@ -5,13 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -745,167 +745,222 @@ func TestLivePRLoopNativeCommands(t *testing.T) {
 			}
 		}
 	}
-	const stalePrompt = "stale CI follow-up"
-	err := submitNativePRCommand(ctx, ex, target, stalePrompt, 0, nil, func() (prPaneGuard, error) { return prPaneGuard{pid: 1, command: "python3"}, nil })
-	if !errors.Is(err, errPRSubmitRejected) {
-		t.Fatalf("PID guard should reject the wrong process: %v", err)
-	}
-	screen, err := ex.CaptureScreenClean(target)
-	if err != nil || strings.Contains(screen, "user: "+stalePrompt) {
-		t.Fatalf("stale prompt was submitted: screen = %q, err = %v", screen, err)
-	}
 }
 
-func TestLivePRSubmissionRejectsForegroundReplacement(t *testing.T) {
+func TestLiveRecordedPRPromptRejectsChangedPane(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
-	// The CI verification may read the foreground command before or after the
-	// agent exits. Either way tmux must refuse Enter for the returning shell.
-	for _, tc := range []struct {
-		name, verified string
-		restart        bool
-	}{
-		{name: "verified before exit", verified: "tail"},
-		{name: "verified after exit", verified: "bash"},
-		{name: "same command in a new foreground group", verified: "tail", restart: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			testLivePRSubmissionRejectsForegroundReplacement(t, tc.verified, tc.restart)
+	for _, change := range []string{"copy-mode", "respawn"} {
+		t.Run(change, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			ex := tmux.NewExecutor()
+			session := fmt.Sprintf("tmux-ai-recorded-prompt-%d", os.Getpid())
+			output, err := ex.ExecContext(ctx, "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", session, "exec cat")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _, _ = ex.Exec("kill-session", "-t", "="+session) })
+			pane := strings.TrimSpace(output)
+			waitCat := func() {
+				t.Helper()
+				for readPaneStateContext(ctx, ex, pane).Command != "cat" {
+					if err := waitPRPoll(ctx, 20*time.Millisecond); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			waitCat()
+
+			err = submitNativePRCommand(ctx, ex, pane, "read the saved Draft task", 0, nil, func() error {
+				// Change the pane after the client's final probe, as it records the task.
+				if change == "copy-mode" {
+					_, err := ex.ExecContext(ctx, "copy-mode", "-t", pane)
+					return err
+				}
+				if _, err := ex.ExecContext(ctx, "respawn-pane", "-k", "-t", pane, "exec cat"); err != nil {
+					return err
+				}
+				waitCat()
+				return nil
+			})
+			if !errors.Is(err, errPRSubmitRejected) {
+				t.Fatalf("%s did not reject Enter and let the caller roll back: %v", change, err)
+			}
+			if change == "copy-mode" {
+				if state := readPaneStateContext(ctx, ex, pane); !state.InMode {
+					t.Fatalf("guarded Enter changed copy mode: %+v", state)
+				}
+			}
 		})
 	}
 }
 
-func testLivePRSubmissionRejectsForegroundReplacement(t *testing.T, verified string, restart bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	ex := tmux.NewExecutor()
-	session := fmt.Sprintf("tmux-ai-submit-shell-%d-%s", os.Getpid(), verified)
-	dir := t.TempDir()
-	shellInput := filepath.Join(dir, "shell-input")
-	agentPIDFile := filepath.Join(dir, "agent-pid")
-	// The foreground stand-in records its PID so the test can end it without
-	// SIGINT: Bash may exit on an interrupted foreground job, but it continues
-	// after a child ends from SIGTERM and keeps the same pane PID.
-	const script = `sh -c 'echo $$ > "$1"; exec tail -f /dev/null' sh "$2"
-if [ "$3" = true ]; then tail -f /dev/null; fi
-IFS= read -r line; printf '%s' "$line" > "$1"`
-	output, err := ex.ExecContext(ctx, "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", session,
-		"--", "bash", "--norc", "-ic", script, "bash", shellInput, agentPIDFile, strconv.FormatBool(restart))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _, _ = ex.Exec("kill-session", "-t", "="+session) })
-	pane := strings.TrimSpace(output)
-	waitForCommand := func(command string) error {
-		for {
-			if readPaneStateContext(ctx, ex, pane).Command == command {
-				return nil
-			}
-			if err := waitPRPoll(ctx, 20*time.Millisecond); err != nil {
-				return fmt.Errorf("wait for foreground command %s: %w", command, err)
-			}
-		}
-	}
-	if err := waitForCommand("tail"); err != nil {
-		t.Fatal(err)
-	}
-	readPID := func() (string, error) {
-		value, err := ex.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{pane_pid}")
-		return strings.TrimSpace(value), err
-	}
-	oldPID, err := readPID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	pid, err := strconv.Atoi(oldPID)
-	if err != nil || pid <= 0 {
-		t.Fatalf("could not read tmux pane PID %q: %v", oldPID, err)
-	}
-	oldGroup, err := paneForegroundGroup(ctx, pid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = submitNativePRCommand(ctx, ex, pane, "managed CI follow-up", 0, nil, func() (prPaneGuard, error) {
-		data, err := os.ReadFile(agentPIDFile)
-		if err != nil {
-			return prPaneGuard{}, err
-		}
-		agentPID, err := strconv.Atoi(strings.TrimSpace(string(data)))
-		if err != nil || agentPID <= 0 {
-			return prPaneGuard{}, fmt.Errorf("invalid foreground PID %q: %w", data, err)
-		}
-		if err := syscall.Kill(agentPID, syscall.SIGTERM); err != nil {
-			return prPaneGuard{}, err
-		}
-		if restart {
-			for {
-				newGroup, err := paneForegroundGroup(ctx, pid)
-				if err == nil && newGroup != oldGroup && readPaneStateContext(ctx, ex, pane).Command == "tail" {
-					break
-				}
-				if err := waitPRPoll(ctx, 20*time.Millisecond); err != nil {
-					return prPaneGuard{}, fmt.Errorf("wait for replacement process group: %w", err)
-				}
-			}
-		} else if err := waitForCommand("bash"); err != nil {
-			return prPaneGuard{}, err
-		}
-		newPID, err := readPID()
-		if err != nil || newPID != oldPID {
-			return prPaneGuard{}, fmt.Errorf("shell should keep pane PID %q, got %q: %w", oldPID, newPID, err)
-		}
-		if restart {
-			return prPaneGuard{}, verifyDirectPaneAgent(ctx, pid)
-		}
-		return prPaneGuard{pid: pid, command: verified}, nil
-	})
-	wantErr := errPRSubmitRejected
-	if restart {
-		wantErr = errPRCIIndirectAgent
-	}
-	if !errors.Is(err, wantErr) {
-		t.Fatalf("tmux should reject Enter after the foreground process changed: %v", err)
-	}
-	if _, err := os.Stat(shellInput); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("the parent shell should still be waiting for input: %v", err)
-	}
-}
-
-// ps truncates Linux process names to 15 bytes and prints the executable path
-// on macOS, while tmux names the pane from argv[0]. An agent that holds the
-// pane PID must still qualify for automatic CI follow-ups.
-func TestLiveDirectPRPaneAcceptsLongAgentName(t *testing.T) {
+func TestLiveRecordedPRPromptRejectsChangedForegroundGroup(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	bash, err := exec.LookPath("bash")
-	if err != nil {
-		t.Skip("bash is required")
-	}
-	const name = "tmux-ai-long-agent-name"
-	agent := filepath.Join(t.TempDir(), name)
-	if err := os.Symlink(bash, agent); err != nil {
-		t.Fatal(err)
-	}
 	ex := tmux.NewExecutor()
-	session := fmt.Sprintf("tmux-ai-direct-long-%d", os.Getpid())
-	output, err := ex.ExecContext(ctx, "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", session,
-		"--", agent, "--norc", "--noprofile", "-c", "IFS= read -r line")
+	run := func(args ...string) string {
+		t.Helper()
+		value, err := ex.ExecContext(ctx, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(value)
+	}
+	session := fmt.Sprintf("tmux-ai-recorded-foreground-%d", os.Getpid())
+	pane := run("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", session, "bash --noprofile --norc -i")
+	t.Cleanup(func() { _, _ = ex.Exec("kill-session", "-t", "="+session) })
+	pid, err := strconv.Atoi(run("display-message", "-p", "-t", pane, "#{pane_pid}"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = ex.Exec("kill-session", "-t", "="+session) })
-	pane := strings.TrimSpace(output)
-	for readPaneStateContext(ctx, ex, pane).Command != name {
-		if err := waitPRPoll(ctx, 20*time.Millisecond); err != nil {
-			t.Fatalf("wait for agent %s: %v; state=%+v", name, err, readPaneStateContext(ctx, ex, pane))
+	output := filepath.Join(t.TempDir(), "replacement")
+	run("send-keys", "-l", "-t", pane, "cat >/dev/null; cat >"+shellQuote(output))
+	run("send-keys", "-t", pane, "Enter")
+	waitForCat := func(previousGroup int) int {
+		t.Helper()
+		for {
+			group, err := paneForegroundGroup(ctx, pid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if group != previousGroup && readPaneStateContext(ctx, ex, pane).Command == "cat" {
+				return group
+			}
+			if err := waitPRPoll(ctx, 20*time.Millisecond); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
-	if err := verifyDirectPRPane(ctx, ex, pane); err != nil {
-		t.Fatalf("an agent holding its pane PID should qualify for CI follow-ups: %v", err)
+	original := waitForCat(pid)
+	err = submitNativePRCommand(ctx, ex, pane, "read the saved Draft task", 0, nil, func() error {
+		process, err := os.FindProcess(original)
+		if err != nil {
+			return err
+		}
+		if err := process.Kill(); err != nil {
+			return err
+		}
+		waitForCat(original)
+		return nil
+	})
+	if !errors.Is(err, errPRSubmitRejected) {
+		t.Fatalf("replacement foreground group did not reject Enter: %v", err)
+	}
+	if replacementPID := run("display-message", "-p", "-t", pane, "#{pane_pid}"); replacementPID != strconv.Itoa(pid) {
+		t.Fatalf("pane PID unexpectedly changed to %s", replacementPID)
+	}
+	if data, err := os.ReadFile(output); err != nil || len(data) != 0 {
+		t.Fatalf("replacement process input = %q, err = %v", data, err)
+	}
+}
+
+// tmux cannot check the foreground group atomically with send-keys. A
+// replacement after the last check can read Enter, so the submission must
+// report it instead of succeeding.
+func TestLiveRecordedPRPromptReportsForegroundChangeDuringEnter(t *testing.T) {
+	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
+		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
+	}
+	realPS, err := exec.LookPath("ps")
+	if err != nil {
+		t.Skip("ps is required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ex := tmux.NewExecutor()
+	run := func(args ...string) string {
+		t.Helper()
+		value, err := ex.ExecContext(ctx, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(value)
+	}
+	session := fmt.Sprintf("tmux-ai-recorded-enter-race-%d", os.Getpid())
+	pane := run("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", session, "bash --noprofile --norc -i")
+	t.Cleanup(func() { _, _ = ex.Exec("kill-session", "-t", "="+session) })
+	pid, err := strconv.Atoi(run("display-message", "-p", "-t", pane, "#{pane_pid}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	output := filepath.Join(dir, "replacement")
+	run("send-keys", "-l", "-t", pane, "cat >/dev/null; cat >"+shellQuote(output))
+	run("send-keys", "-t", pane, "Enter")
+	for {
+		group, err := paneForegroundGroup(ctx, pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if group != pid && readPaneStateContext(ctx, ex, pane).Command == "cat" {
+			break
+		}
+		if err := waitPRPoll(ctx, 20*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The second sample is the last check before Enter. Replace the
+	// foreground cat right after it, keeping the command name and pane PID.
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := `#!/bin/sh
+count=$(cat "$TMUXAI_TEST_PS_DIR/count" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "$count" > "$TMUXAI_TEST_PS_DIR/count"
+group=$("$TMUXAI_TEST_REAL_PS" "$@" | tr -d ' ')
+echo "$group"
+[ "$count" -eq 2 ] || exit 0
+kill -9 "$group"
+while :; do
+  current=$("$TMUXAI_TEST_REAL_PS" -o tpgid= -p "$4" | tr -d ' ')
+  if [ "$current" != "$group" ] && [ "$current" != "$4" ] && [ "$(tmux display-message -p -t "$TMUXAI_TEST_PANE" '#{pane_current_command}')" = cat ]; then exit 0; fi
+  sleep 0.02
+done
+`
+	if err := os.WriteFile(filepath.Join(bin, "ps"), []byte(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMUXAI_TEST_PS_DIR", dir)
+	t.Setenv("TMUXAI_TEST_REAL_PS", realPS)
+	t.Setenv("TMUXAI_TEST_PANE", pane)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	task := filepath.Join(dir, "task")
+	if err := os.Mkdir(task, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	options := testPRLoopOptions()
+	options.SubmitDelay = 0
+	err = sendAgentTask(ctx, ex, pane, task, "generic PR", "secret Draft task body", options, io.Discard, func() error { return nil }, true)
+	if !errors.Is(err, errPRSubmitForegroundChanged) || errors.Is(err, errPRSubmitRejected) {
+		t.Fatalf("replacement that read Enter was not reported: %v", err)
+	}
+	if count, _ := os.ReadFile(filepath.Join(dir, "count")); strings.TrimSpace(string(count)) != "3" {
+		t.Fatalf("foreground group samples = %q, want 3", count)
+	}
+	// tmux cannot keep the replacement from reading the pasted pointer and
+	// Enter, but the task it points to was never published.
+	for {
+		if data, _ := os.ReadFile(output); strings.Contains(string(data), filepath.Join(task, "prompt.txt")) {
+			break
+		}
+		if err := waitPRPoll(ctx, 20*time.Millisecond); err != nil {
+			t.Fatalf("replacement did not read the pasted pointer: %v", err)
+		}
+	}
+	entries, err := os.ReadDir(task)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("task reachable by the replacement: %v, %v", entries, err)
+	}
+	if replacementPID := run("display-message", "-p", "-t", pane, "#{pane_pid}"); replacementPID != strconv.Itoa(pid) {
+		t.Fatalf("pane PID unexpectedly changed to %s", replacementPID)
 	}
 }
 

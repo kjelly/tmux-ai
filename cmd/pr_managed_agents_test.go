@@ -18,6 +18,18 @@ import (
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
 
+func TestManagedAgentCommandPreservesShellLaunch(t *testing.T) {
+	const launch = `MODE=review exec /bin/sh -c 'printf "%s" "$MODE"'`
+	command, err := managedAgentCommand(launch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("/bin/sh", "-c", command).CombinedOutput()
+	if err != nil || string(out) != "review" {
+		t.Fatalf("managed agent launch output = %q, error = %v", out, err)
+	}
+}
+
 func TestPRLoopManagedDryRun(t *testing.T) {
 	dir := fakePRGH(t)
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
@@ -274,7 +286,7 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
-	for _, mode := range []string{"native", "generic", "blocked", "repair", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery", "superseded-ci-during-pane-check", "superseded-ci-head", "superseded-ci-base"} {
+	for _, mode := range []string{"native", "native-superseded-ci", "generic", "blocked", "repair", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery", "superseded-ci-head", "superseded-ci-base"} {
 		t.Run(mode, func(t *testing.T) { testLivePRLoopManagedAgents(t, mode) })
 	}
 }
@@ -301,25 +313,6 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	t.Setenv("TMUXAI_TEST_PR_STATE_NEXT", state+"-next")
 	t.Setenv("TMUXAI_TEST_PR_LOOP_MODE", mode)
 	lateReceipt := mode == "late-receipt" || strings.HasPrefix(mode, "superseded-ci")
-	if mode == "superseded-ci-during-pane-check" {
-		tmuxPath, err := exec.LookPath("tmux")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("TMUXAI_TEST_REAL_TMUX", tmuxPath)
-		const shim = `#!/bin/sh
-case "$1 $5" in
-  display-message*'#{pane_pid}'*)
-    if [ -f "$TMUXAI_TEST_PR_STATE.ci-task-prepared" ]; then
-      : > "$TMUXAI_TEST_PR_STATE.ci-pane-checked"
-    fi ;;
-esac
-exec "$TMUXAI_TEST_REAL_TMUX" "$@"
-`
-		if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(shim), 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
 	firstState := `{"number":333,"state":"OPEN","isDraft":false}`
 	if mode == "recommend-close" {
 		firstState = `{"number":333,"state":"OPEN","isDraft":true}`
@@ -452,21 +445,16 @@ view.update(isInMergeQueue=False, headRefOid=os.environ["TMUXAI_TEST_PR_HEAD"],
 ci_head = path.with_suffix(".ci-result-head")
 if ci_head.exists():
     view["headRefOid"] = ci_head.read_text()
-# The receipt is prepared against the original assignment. Only the next
-# request, after delivery has started, sees the replacement assignment.
+# The CI query still reports the old assignment or revision. The last
+# GitHub verification before writing the result sees the replacement.
 if path.with_suffix(".ci-followup").exists():
-    prepared = path.with_suffix(".ci-task-prepared")
-    pane_checked = path.with_suffix(".ci-pane-checked")
-    if prepared.exists() and (os.environ["TMUXAI_TEST_PR_LOOP_MODE"] != "superseded-ci-during-pane-check" or pane_checked.exists()):
-        case = os.environ["TMUXAI_TEST_PR_LOOP_MODE"]
-        if case == "superseded-ci-head":
-            view["headRefOid"] = "e" * 40
-        elif case == "superseded-ci-base":
-            view["baseRef"]["target"]["oid"] = "e" * 40
-        else:
-            view["draftTransitions"]["nodes"] = [{"id": "new-draft-assignment"}]
+    case = os.environ["TMUXAI_TEST_PR_LOOP_MODE"]
+    if case == "superseded-ci-head":
+        view["headRefOid"] = "e" * 40
+    elif case == "superseded-ci-base":
+        view["baseRef"]["target"]["oid"] = "e" * 40
     else:
-        prepared.touch()
+        view["draftTransitions"]["nodes"] = [{"id": "new-draft-assignment"}]
 print(json.dumps({"data": {"resource": view}}))
 # GitHub reports the Ready agent's Draft conversion on a later poll.
 repair = path.with_suffix(".repair")
@@ -496,6 +484,7 @@ fi
 	agentPath := filepath.Join(dir, "fake agent.py")
 	const agent = `import json, os, pathlib, re, subprocess, sys, time
 flag, role, first, log, repo, mode = sys.argv[1:]
+native = mode.startswith("native")
 assert flag == "--dangerously-skip-permissions"
 if role == "draft":
     assert os.environ["TMUXAI_TEST_AGENT_MODE"] == "draft mode"
@@ -513,9 +502,13 @@ started = False
 count = 0
 while True:
     prompt = input("❯\u00a0Try \"fix typecheck errors\" " if role == "draft" else "> ")
-    if mode != "native":
+    if not native:
         assert len(prompt) < 500
         task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0]))
+        # A recorded Draft task appears only after the runner confirms Enter
+        # reached this agent.
+        while not task.exists():
+            time.sleep(0.01)
         prompt = task.read_text()
         receipt = pathlib.Path(json.loads(prompt.split("create the empty directory ", 1)[1].split(" to confirm receipt", 1)[0]))
         if (mode == "late-receipt" or mode.startswith("superseded-ci")) and role == "draft" and count == 0:
@@ -535,7 +528,7 @@ while True:
     if not started:
         log_line(f"start:{branch}")
         started = True
-    if mode != "native":
+    if not native:
         if mode == "manual-merge":
             assert role == "ready"
             assert prompt.startswith(f"Review Ready PR #{number}")
@@ -570,7 +563,7 @@ while True:
     count += 1
     url = f"https://github.com/owner/repo/pull/{number}"
     if role == "draft":
-        if mode != "native":
+        if not native:
             assert prompt.startswith(f"Handle Draft PR #{number} at {url} ")
             assert "Only the runner may mark it Ready" in prompt
         else:
@@ -578,34 +571,43 @@ while True:
         if mode == "repair":
             assert count == 1
             assert "for repair at HEAD " + published_head + " with this finding: invalid probabilities stop the collector." in prompt
-        if count == 2:
-            assert '"CI / ci-success" (FAILURE)' in prompt
-            pathlib.Path(first + ".ci-result-head").unlink(missing_ok=True)
-        if count == 3:
-            assert "CI handoff expired" in prompt
-        if count == 4:
-            assert "CI checks passed at HEAD " + "d" * 40 in prompt
-            assert "all repository Ready requirements" in prompt
-            pathlib.Path(first + ".ci-result-head").unlink(missing_ok=True)
         log_line(f"/repair {number} turn {count}")
-        if count < 4 and mode != "repair":
+        if mode != "repair":
             handoff = pathlib.Path(json.loads(prompt.split("atomically write ", 1)[1].split(" as ", 1)[0]))
-            tmp_handoff = handoff.with_suffix(".tmp")
-            tmp_handoff.write_text(json.dumps({
-                "head_sha": ("a", "c", "d")[count - 1] * 40,
-                "base_sha": "b" * 40,
-                "checks": ["CI / ci-success"],
-            }))
-            os.replace(tmp_handoff, handoff)
-            continue
-        if mode != "native":
+            for round_number, head in enumerate(("a", "c", "d"), 1):
+                request = f"{round_number:032x}"
+                tmp_handoff = handoff.with_suffix(".tmp")
+                tmp_handoff.write_text(json.dumps({
+                    "request": request,
+                    "head_sha": head * 40,
+                    "base_sha": "b" * 40,
+                    "checks": ["CI / ci-success"],
+                }))
+                os.replace(tmp_handoff, handoff)
+                result = handoff.with_name(f"result-{request}.txt")
+                deadline = time.monotonic() + 25
+                while handoff.parent.exists() and not result.exists():
+                    assert time.monotonic() < deadline
+                    time.sleep(0.02)
+                assert result.exists()
+                message = result.read_text()
+                if round_number == 1:
+                    assert '"CI / ci-success" (FAILURE)' in message
+                if round_number == 2:
+                    assert "CI handoff expired" in message
+                if round_number == 3:
+                    assert "CI checks passed at HEAD " + "d" * 40 in message
+                    assert "all repository Ready requirements" in message
+                pathlib.Path(first + ".ci-result-head").unlink(missing_ok=True)
+                log_line(f"/repair {number} turn {round_number + 1}")
+        if not native:
             report = task.with_name("ready.json")
             temp = report.with_suffix(".tmp")
             temp.write_text(json.dumps({"pr": number, "head_sha": published_head, "base_sha": "b" * 40}))
             temp.replace(report)
             continue
     else:
-        if mode != "native":
+        if not native:
             assert prompt.startswith(f"Review Ready PR #{number} at {url} ")
             assert "--match-head-commit" in prompt
             if mode == "blocked":
@@ -652,7 +654,7 @@ while True:
 	}
 	agentCommand := "python3 " + shellQuote(agentPath) + " --dangerously-skip-permissions "
 	promptArgs := []string{"--draft-command", "/repair {pr}", "--ready-command", "$review {pr}"}
-	if mode != "native" {
+	if !strings.HasPrefix(mode, "native") {
 		promptArgs = []string{"--generic-prompts"}
 	}
 	if mode == "recommend-close" {
@@ -772,6 +774,18 @@ while True:
 			if !strings.Contains(out.String(), want) {
 				t.Fatalf("late receipt output is missing %q:\n%s", want, &out)
 			}
+		}
+		return
+	}
+	if mode == "native-superseded-ci" {
+		t.Setenv("TMUXAI_TEST_CI_DRAFT_CHANGED", "true")
+		err := run(args)
+		if !errors.Is(err, errDraftAssignmentChanged) || strings.Contains(out.String(), "recorded Draft CI result") {
+			t.Fatalf("custom Draft task received a result after its assignment changed: %v\n%s", err, &out)
+		}
+		data, err := os.ReadFile(logPath)
+		if want := "ready:start:pr-333\nready:$review 333\ndraft:start:pr-333\ndraft:/repair 333 turn 1\n"; err != nil || string(data) != want {
+			t.Fatalf("custom Draft lifecycle = %q, want %q, err = %v", data, want, err)
 		}
 		return
 	}
