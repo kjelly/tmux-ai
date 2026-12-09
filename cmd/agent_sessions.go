@@ -133,8 +133,11 @@ func (a *managedPRAgents) archiveAgentSession(ctx context.Context, pane string) 
 }
 
 // keepUnrecordedPane keeps the checkout of a pane that has no launch record.
-// The pane is also listed in the checkout's git directory, so that a retry
-// run after this runner exits still keeps the checkout while the pane is open.
+// The pane is also listed in the checkout's git directory, so that a later
+// cleanup still keeps the checkout while the pane is open. When the pane
+// cannot be listed there, the runner gives the checkout up: it uses a new
+// one for later tasks and never releases this one, so that nothing removes
+// it automatically.
 func (a *managedPRAgents) keepUnrecordedPane(ctx context.Context, pane string) {
 	a.unrecordedPanes = append(a.unrecordedPanes, pane)
 	if a.checkout == "" || !a.ownedCheckout {
@@ -151,9 +154,17 @@ func (a *managedPRAgents) keepUnrecordedPane(ctx context.Context, pane string) {
 		err = writeKeptPanes(a.checkout, append(panes, entry))
 	}
 	if err != nil {
-		// Cleanup still keeps the checkout while any tmux pane works in it.
 		fmt.Fprintf(a.out, "Could not record kept pane %s in checkout %s: %v\n", pane, a.checkout, err)
+		fmt.Fprintf(a.out, "  The checkout is left in place and will not be removed automatically; remove it by hand once pane %s is closed.\n", pane)
+		a.checkout, a.ownedCheckout, a.checkedOutPR, a.checkoutSequence = "", false, 0, 0
 	}
+}
+
+// checkoutReleasePath marks a managed checkout that its runner released:
+// the runner knew every reason to keep it and saved them, so a retry may
+// remove it once those reasons are gone.
+func checkoutReleasePath(checkout string) string {
+	return filepath.Join(checkout, ".git", "tmux-ai-released")
 }
 
 // checkoutPanesFormat lists each pane with its current directory.
@@ -781,6 +792,12 @@ func releaseAgentSessionCheckout(ctx context.Context, ex tmux.Executor, out io.W
 	}
 	if runnerAlive(rec) {
 		fmt.Fprintf(out, "Retained managed checkout at %s: runner PID %d still uses it and removes it when it finishes\n", rec.WorkDir, rec.RunnerPID)
+		return
+	}
+	// Only a runner that saved every reason to keep the checkout releases it.
+	// A runner that stopped early, or could not record a kept pane, did not.
+	if _, err := os.Stat(checkoutReleasePath(rec.WorkDir)); err != nil {
+		fmt.Fprintf(out, "Retained managed checkout at %s: its runner did not release it for removal; remove it by hand once no pane uses it\n", rec.WorkDir)
 		return
 	}
 	agents := managedPRAgents{executor: ex, checkout: rec.WorkDir, ownedCheckout: true, out: out}

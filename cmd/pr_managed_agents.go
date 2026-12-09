@@ -599,35 +599,42 @@ func (a *managedPRAgents) cleanupCheckout(ctx context.Context) {
 	if a.checkout == "" || !a.ownedCheckout {
 		return
 	}
+	// A kept checkout is released for a later retry, which removes it once
+	// the reasons saved below are gone.
+	retain := func(format string, args ...any) {
+		fmt.Fprintf(a.out, "Retained managed checkout at %s: %s\n", a.checkout, fmt.Sprintf(format, args...))
+		if err := os.WriteFile(checkoutReleasePath(a.checkout), []byte(fmt.Sprintf("runner %d\n", os.Getpid())), 0o600); err != nil {
+			fmt.Fprintf(a.out, "  It could not be released for removal by a retry (%v); remove it by hand once no pane uses it.\n", err)
+		}
+	}
 	if pending := pendingAgentSessionArchives(a.pendingArchives); len(pending) > 0 {
-		fmt.Fprintf(a.out, "Retained managed checkout at %s: session archive pending for launch %s\n", a.checkout, strings.Join(pending, ", "))
+		retain("session archive pending for launch %s", strings.Join(pending, ", "))
 		return
 	}
 	if len(a.unrecordedPanes) > 0 {
-		fmt.Fprintf(a.out, "Retained managed checkout at %s: kept pane %s has no launch record; close it before removing the checkout\n", a.checkout, strings.Join(a.unrecordedPanes, ", "))
+		retain("kept pane %s has no launch record; close it before removing the checkout", strings.Join(a.unrecordedPanes, ", "))
 		return
 	}
 	// Panes kept by an earlier runner are listed in the checkout itself.
 	if open, err := openKeptPanes(ctx, a.executor, a.checkout); err != nil || len(open) > 0 {
 		if err != nil {
-			fmt.Fprintf(a.out, "Retained managed checkout at %s: %v\n", a.checkout, err)
+			retain("%v", err)
 		} else {
-			fmt.Fprintf(a.out, "Retained managed checkout at %s: kept pane %s has no launch record and may still use it; close it before removing the checkout\n", a.checkout, strings.Join(open, ", "))
+			retain("kept pane %s has no launch record and may still use it; close it before removing the checkout", strings.Join(open, ", "))
 		}
 		return
 	}
-	// A kept pane may not be recorded anywhere, for example when the record
-	// could not be written; a pane still working in the checkout keeps it.
+	// Also keep it while any pane works in it.
 	if panes, err := panesInCheckout(ctx, a.executor, a.checkout); err != nil || len(panes) > 0 {
 		if err != nil {
-			fmt.Fprintf(a.out, "Retained managed checkout at %s: cannot check for panes using it: %v\n", a.checkout, err)
+			retain("cannot check for panes using it: %v", err)
 		} else {
-			fmt.Fprintf(a.out, "Retained managed checkout at %s: pane %s is working in it; close it before removing the checkout\n", a.checkout, strings.Join(panes, ", "))
+			retain("pane %s is working in it; close it before removing the checkout", strings.Join(panes, ", "))
 		}
 		return
 	}
 	if err := a.checkCheckoutCleanup(ctx); err != nil {
-		fmt.Fprintf(a.out, "Retained managed checkout at %s: %v\n", a.checkout, err)
+		retain("%v", err)
 		return
 	}
 	if err := os.RemoveAll(a.checkout); err != nil {
