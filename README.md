@@ -16,6 +16,7 @@
   - [popup](#popup--tmux-快捷鍵彈出視窗)
   - [list](#list--查看目前-tmux-狀態)
   - [sessions](#sessions--查看-loop-session-清理候選)
+  - [agent-sessions](#agent-sessions--查閱與恢復受管理-agent-的原生對話)
   - [alias](#alias--pane-別名管理)
   - [watch](#watch--監控-pane-觸發動作)
   - [relay](#relay--將-pane-輸出轉送給-agent)
@@ -333,6 +334,49 @@ tmux-ai sessions
 runner PID 已不存在。有活 pane、仍有 client、PID 仍存在或無法確認狀態時，會標示 `KEEP` 並顯示原因。
 
 這個指令只讀取當下狀態。關閉前請重新查看清單，再用 `tmux choose-tree -s` 選取要清理的 session。
+
+---
+
+### `agent-sessions` — 查閱與恢復受管理 agent 的原生對話
+
+```bash
+tmux-ai agent-sessions                         # 列出啟動紀錄，最新的在前
+tmux-ai agent-sessions show LAUNCH --last-turn # 封存位置、恢復指令與最後一輪對話
+tmux-ai agent-sessions resume LAUNCH [--cd DIR]
+tmux-ai agent-sessions archive LAUNCH          # 重試失敗的封存
+```
+
+`pr-loop` 和 `issue-loop` 啟動 Draft、Ready 或 Issue 實作 agent 時，會在
+`${XDG_STATE_HOME:-~/.local/state}/tmux-ai/agent-sessions/LAUNCH/` 寫入啟動紀錄。紀錄只保存
+agent 類型與版本、原生 session ID、工作目錄、tmux pane、任務名稱與封存位置，
+對話內容留在 agent 的原生儲存，或以原生格式匯出到同一目錄。一般 CLI 輸出只顯示
+封存狀態與入口，需要查看內容時再用 `show --last-turn`。
+
+各 agent 由轉接器負責綁定、封存與恢復：
+
+| Agent | 綁定方式 | 封存 | 恢復 |
+|------|------|------|------|
+| Claude Code | 以 `--session-id` 指定新 UUID，並由 `--settings` 加入的 SessionStart hook 回報 `transcript_path` | 匯出備份：核對 session ID 後複製原生 JSONL | `claude --resume <封存檔>`，可在任何目錄開啟 |
+| Codex | 以 `-c notify=[...]` 讓本次啟動回報 thread 與 turn ID；只接受本次啟動後、在同一工作目錄建立，且第一個 turn 由本次啟動回報的 rollout | 原生封存：`codex archive <id>` | `codex unarchive <id>` 後 `codex resume <id> -C <目錄>` |
+
+Runner 從啟動指令的執行檔名稱選擇轉接器，例如 `claude --dangerously-skip-permissions`
+或 Codex 執行檔的完整路徑。使用 shell 語法（引號、管線、`$VAR` 等）的啟動指令無法安全
+附加參數，會視為沒有轉接器。Codex 轉接器會取代該次啟動的 `notify` 設定。
+Agent 在同一 pane 內用 `/clear` 開新對話時會一併封存；改用 `/resume` 開啟其他對話，
+或 Codex 回報了本次啟動之前、其他目錄建立，或第一個 turn 不是由本次啟動執行的 thread（例如在 pane 內恢復使用者稍後在同一目錄開啟的 session）時，runner 會拒絕封存並保留 pane。
+
+`resume` 預設在原工作目錄執行；原目錄已移除時（例如隔離 checkout 已清理）改用目前目錄，
+也可用 `--cd` 指定。一次啟動有多個封存的對話時，以 `--session` 選擇。
+
+`archive` 用於封存失敗後重試：已完成的封存會沿用，不會重複封存，也不會重新派工。
+原 pane 仍開著時會先結束其中的 agent 再封存。重試以紀錄中的 tmux socket 與 server 啟動時間
+核對 pane；只有 tmux 顯示 pane 已關閉，或該 tmux server 已結束（含在同一 socket 重新啟動）時，
+才直接封存。tmux 查詢失敗、在其他 tmux server 執行重試，或 pane 仍開著但已沒有這次啟動的
+標記時會拒絕封存，以免複製仍在寫入的對話；請先關閉該 pane 再重試。
+成功後若原 pane 仍屬於這次啟動就關閉它。重試不會移除保留的專用 clone，只會印出 clone 位置與
+手動移除指令（`rm -rf <clone>`），請確認沒有 pane 使用後自行移除；跨 runner 重啟的安全自動清理見 #55。
+啟動紀錄沒有記下 pane（例如 agent 已啟動，但取得 tmux server 或寫入紀錄失敗）時，重試無法確認
+agent 是否已結束，會拒絕封存；請先關閉該 agent 的 pane，再以 `--pane-closed` 重試。
 
 ---
 
@@ -1230,6 +1274,33 @@ session 處理。 `--agent-start-timeout` 預設為一分鐘，可延長啟動�
 中斷時會保留 pane 和 clone。成功後只有在確認沒有未提交變更、未發佈的 commit 或
 stash 時才會移除 clone。
 
+#### 任務完成後封存 agent 對話
+
+PR 或 Issue 實作任務成功完成後，runner 會在關閉 pane 前封存由它啟動的 Draft、Ready
+與 Issue 實作 agent 的原生對話。流程如下：
+
+1. 等 agent 回到輸入提示，再輸入 `/exit` 結束它，確保對話不再寫入。只有 tmux 顯示 pane 已結束
+   （pane 標為 dead、前景回到 shell），或該 tmux server 的 pane 清單已沒有這個 pane 時才繼續；
+   tmux 查詢失敗時繼續等待，逾時則視為封存失敗。
+2. 由轉接器確認哪些對話是這次啟動建立的，再逐一封存，並核對封存內容對應同一份對話。
+3. 封存與查閱、恢復資訊都寫入啟動紀錄後才關閉 pane，並印出封存位置與
+   `tmux-ai agent-sessions show/resume LAUNCH` 入口。
+
+封存失敗、逾時（兩分鐘）、agent 仍在工作、找不到可驗證的 session ID，或 agent 沒有
+轉接器時，runner 會印出原因與 `tmux-ai agent-sessions archive LAUNCH` 重試指令，
+保留該 pane 和專用 clone。pane 沒有啟動紀錄（例如並非由本次 runner 啟動）時無法重試封存，
+runner 同樣保留 pane 與專用 clone。
+Runner 只在確定沒有任何東西使用專用 clone 時才自動移除它；狀態有任何不確定時一律保留 clone，
+並印出原因與手動移除指令。保留的情況包括：這個 runner 封存失敗過的啟動（之後即使重試已完成封存也一樣，因為重試先標記封存、才關閉 pane）、有沒有啟動紀錄的 pane、
+同一 clone 內有尚未封存的已保存啟動紀錄或任何啟動紀錄無法讀取、仍有 pane 的目前目錄在 clone 內、
+tmux 無法列出 pane（沒有 tmux server 除外），以及以 `--observe` 接手前一個 runner 的 clone
+（前一個 runner 保留的 pane 無法得知）。跨 runner 重啟的安全自動清理見 #55。
+啟動 agent 時若無法取得 pane 所屬的 tmux server，啟動會失敗，以免日後無法判斷 pane 是否已關閉。封存結果與 PR 任務結果分開回報：PR 已合併時不會因封存失敗
+而停止或重新派工，runner 會繼續下一支 PR。目前支援 Claude Code 與 Codex，轉接器說明見
+[`agent-sessions`](#agent-sessions--查閱與恢復受管理-agent-的原生對話)。
+獨立審查與 `--review-agent` 啟動的 reviewer 不封存，審查結束後照常關閉。
+加上 `--archive-sessions=false` 可停用封存，恢復任務完成後直接關閉 pane 的行為。
+
 加上 `--wait-draft-ci` 可讓 runner 接手等待 Draft PR 的 CI。派送 draft 指令時，runner
 會附上交接檔路徑和格式。draft agent 完成送審前的修正、push、審查和本機驗證後，
 會將本輪交接 ID、已驗證的 head SHA、base SHA 和需要等的 checks 寫進交接檔，
@@ -1339,6 +1410,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--review-agent` | 空 | 將審查結果發佈到 PR 的互動 coding agent 啟動指令，可重複指定 |
 | `--wait-draft-ci` | `false` | draft agent 交接已驗證的候選版本後，由 runner 等待 CI |
 | `--isolated-checkout` | `false` | 為 PR agent 建立專用 clone |
+| `--archive-sessions` | `true` | 任務完成後先封存啟動的 agent 原生對話再關閉 pane；沒有轉接器或封存失敗時保留 pane |
 | `--generic-prompts` | 未指定自訂指令時啟用 | 明確選擇內建 Draft／Ready 提示詞 |
 | `--ready-to-merge-label` | 空 | 審查通過後貼上既有的 GitHub 標籤，供手動合併。啟用內建提示詞，與自訂階段指令擇一 |
 | `--recommend-close-label` | 空 | 對已核實的關閉建議加上既有的 GitHub 標籤，適用於內建提示詞 |
@@ -1475,6 +1547,8 @@ Issue 和後續編號重跑。Runner 會先查 GitHub，以接回已建立的 PR
 此指令需要受管理的 `--draft-agent` 與 `--ready-agent`。需要建立 PR 時，實作 agent
 也需要 repo 的 push 與建立 PR 權限。Draft／Ready 階段也預設使用目前工作目錄。
 加上 `--isolated-checkout` 可讓 Issue 實作與 Draft／Ready 分別使用專用 clone。
+Issue 實作 agent 在 Draft PR 經核實後即完成任務，runner 會先封存它的對話再關閉 pane，
+規則與 `pr-loop` 相同，`--archive-sessions=false` 可停用。
 加上 `--dry-run` 可查詢現有關聯並預覽動作，期間只會讀取 GitHub。
 
 ---
@@ -2231,7 +2305,16 @@ go test ./...
 
 # 對真實 tmux server 與會重繪的 TUI 驗證 prompt 交付；需要 tmux 與 python3
 TMUXAI_LIVE_TMUX=1 go test ./cmd/ -run TestLiveDelivery
+
+# 以真實 agent 驗證任務完成後的對話封存；會用掉幾次簡短的模型回合
+TMUX_AI_LIVE_AGENTS=claude,codex TMUX_AI_LIVE_WORKDIR=$PWD \
+  go test ./cmd/ -run TestLiveAgentSessionArchive -v -timeout 30m
 ```
+
+session 封存的 live 測試同樣是 opt-in。每個 agent 跑兩個情境：在 agent 已信任的
+`TMUX_AI_LIVE_WORKDIR` 平行啟動兩個受管理任務，外加一個使用者自行開啟的 session，
+確認只封存各任務綁定的對話；以及在暫時的專用 clone 啟動 agent，清除 clone 後仍能
+`show --last-turn` 並以原 agent 恢復。後者會替這個暫時 clone 回答 agent 的信任目錄提示。
 
 live tmux delivery 測試是 opt-in：它會建立真實 tmux session 與一個假的 agent TUI，
 約需一分鐘，用來確認「貼上後 prompt 確實出現」「按 Enter 後畫面確實變動」等假設在

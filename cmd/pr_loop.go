@@ -50,6 +50,7 @@ type prLoopOptions struct {
 	Observe, DryRun, WatchPane       bool
 	WaitDraftCI                      bool
 	GenericPrompts, IsolatedCheckout bool
+	ArchiveSessions                  bool
 }
 
 func init() { rootCmd.AddCommand(newPRLoopCommand(), newIssueLoopCommand()) }
@@ -199,6 +200,7 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 		checkoutHelp = "Use dedicated clones for Issue implementation and PR stages"
 	}
 	flags.BoolVar(&options.IsolatedCheckout, "isolated-checkout", false, checkoutHelp)
+	flags.BoolVar(&options.ArchiveSessions, "archive-sessions", true, "Archive each launched agent's native session before closing its pane; agents without a session adapter keep their pane")
 	flags.BoolVar(&options.GenericPrompts, "generic-prompts", false, "Explicitly select the built-in prompts, also used without custom commands")
 	flags.StringVar(&options.CloseRecommendationLabel, "recommend-close-label", "", "Apply this existing GitHub label to a verified generic close recommendation")
 	flags.DurationVar(&options.AgentStartTimeout, "agent-start-timeout", time.Minute, "Maximum wait for a launched agent to accept input")

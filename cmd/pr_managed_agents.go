@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/llmore/tmux-ai/internal/agentsession"
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
 
@@ -30,6 +31,18 @@ type managedPRAgents struct {
 	panes            map[prPhase]string
 	activePane       string
 	draftCI          *prDraftCI
+	// launches maps each managed pane to its native session record.
+	launches map[string]*agentsession.Record
+	// pendingArchives holds launches whose session archive failed; their
+	// panes and checkout are kept for a retry. The checkout stays even after
+	// a retry archives them (see #55).
+	pendingArchives []string
+	// adoptedCheckout marks a dedicated checkout taken over from an earlier
+	// runner; it is never removed automatically (see #55).
+	adoptedCheckout bool
+	// unrecordedPanes holds panes kept because they have no launch record;
+	// nothing can archive them, so their checkout is kept as well.
+	unrecordedPanes []string
 }
 
 var errPRAgentStartup = errors.New("agent startup failed; PR prompt was not sent")
@@ -231,7 +244,7 @@ func (a *managedPRAgents) cloneRepository(ctx context.Context, baseURL, kind str
 	if err != nil {
 		return err
 	}
-	a.ownedCheckout = true
+	a.ownedCheckout, a.adoptedCheckout = true, false
 	fmt.Fprintf(a.out, "Managed %s checkout: %s\n", kind, a.checkout)
 	if _, err := runOwnedCheckoutCommand(ctx, "", "gh", "repo", "clone", baseURL, a.checkout); err != nil {
 		return err
@@ -371,24 +384,44 @@ func (a *managedPRAgents) startAgent(ctx context.Context, number int, phase prPh
 	return a.launchAgent(ctx, number, phase, program)
 }
 
-func managedAgentCommand(program string) (string, error) {
+func managedAgentCommand(program string, extra ...string) (string, error) {
+	var args string
+	for _, arg := range extra {
+		args += " " + shellQuote(arg)
+	}
 	// Preserve literal executable paths, including paths containing spaces.
 	if path, err := exec.LookPath(program); err == nil {
 		path, err = filepath.Abs(path)
 		if err != nil {
 			return "", err
 		}
-		return "exec " + shellQuote(path), nil
+		return "exec " + shellQuote(path) + args, nil
 	}
 
-	return program, nil
+	return program + args, nil
 }
 
 func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prPhase, program string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	command, err := managedAgentCommand(program)
+	kind := "PR"
+	switch phase {
+	case issueImplementation:
+		kind = "Issue"
+	case prSupplementalReview:
+		kind = "Review"
+	}
+	var record *agentsession.Record
+	var extra []string
+	if a.options.ArchiveSessions && phase != prSupplementalReview {
+		var err error
+		record, extra, err = prepareAgentSession(ctx, program, a.checkout, a.ownedCheckout, fmt.Sprintf("%s #%d %s agent", kind, number, phase))
+		if err != nil {
+			return "", fmt.Errorf("prepare %s agent session record: %w", phase, err)
+		}
+	}
+	command, err := managedAgentCommand(program, extra...)
 	if err != nil {
 		return "", err
 	}
@@ -403,13 +436,6 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 		return "", fmt.Errorf("identify %s agent launch: %w", phase, err)
 	}
 	launchWindow := fmt.Sprintf("tmux-ai-launch-%x", launchID)
-	kind := "PR"
-	switch phase {
-	case issueImplementation:
-		kind = "Issue"
-	case prSupplementalReview:
-		kind = "Review"
-	}
 	name := fmt.Sprintf("tmux-ai-%s-%d-%d", strings.ToLower(kind), number, os.Getpid())
 	var response string
 	if a.session == "" {
@@ -446,6 +472,11 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	}
 	if _, err := a.executor.ExecContext(ctx, "set-option", "-w", "-t", pane, "remain-on-exit", "on"); err != nil {
 		return "", fmt.Errorf("preserve agent pane %s: %w", pane, err)
+	}
+	if record != nil {
+		if err := a.bindAgentSession(ctx, record, name, pane); err != nil {
+			return "", err
+		}
 	}
 	if err := a.waitForStartup(ctx, pane); err != nil {
 		return "", err
@@ -555,22 +586,65 @@ func (a *managedPRAgents) finishPR(ctx context.Context) error {
 	}
 	for _, phase := range []prPhase{prDraft, prReady, issueImplementation} {
 		if pane := a.panes[phase]; pane != "" {
+			if a.options.ArchiveSessions && !a.archiveAgentSession(ctx, pane) {
+				continue // kept for a retry; reported separately from the task
+			}
 			if err := killPRPane(ctx, a.executor, pane); err != nil {
 				return fmt.Errorf("close managed %s agent pane %s: %w", phase, pane, err)
 			}
 		}
 	}
-	a.session, a.activePane, a.panes = "", "", nil
+	a.session, a.activePane, a.panes, a.launches = "", "", nil, nil
 	a.clearDraftCI()
 	return nil
 }
 
+// cleanupCheckout removes a dedicated checkout only when this runner is sure
+// that nothing uses it. Whenever anything is uncertain, it keeps the
+// checkout and tells how to remove it by hand. Automatic cleanup that is safe
+// across runner restarts is tracked in #55.
 func (a *managedPRAgents) cleanupCheckout(ctx context.Context) {
 	if a.checkout == "" || !a.ownedCheckout {
 		return
 	}
+	retain := func(format string, args ...any) {
+		fmt.Fprintf(a.out, "Retained managed checkout at %s: %s\n", a.checkout, fmt.Sprintf(format, args...))
+		fmt.Fprintf(a.out, "  Once no pane uses it, remove it by hand: rm -rf %s\n", shellQuote(a.checkout))
+	}
+	if a.adoptedCheckout {
+		retain("it was taken over from an earlier runner, which may have kept panes in it (automatic cleanup across restarts: #55)")
+		return
+	}
+	// A retry may archive one of these launches while this runner runs, and
+	// closes its pane only afterwards, so an archived status does not show
+	// that the pane is gone. The runner keeps the checkout either way.
+	if len(a.pendingArchives) > 0 {
+		retain("session archive failed for launch %s, whose pane may still use it; retry with tmux-ai agent-sessions archive LAUNCH", strings.Join(a.pendingArchives, ", "))
+		return
+	}
+	if len(a.unrecordedPanes) > 0 {
+		retain("kept pane %s has no launch record", strings.Join(a.unrecordedPanes, ", "))
+		return
+	}
+	// Launches this runner did not see are known only from saved records.
+	if pending, err := launchesNeedingCheckout(a.checkout); err != nil || len(pending) > 0 {
+		if err != nil {
+			retain("%v; a launch may still need it", err)
+		} else {
+			retain("launch %s has not archived its session; retry with tmux-ai agent-sessions archive LAUNCH", strings.Join(pending, ", "))
+		}
+		return
+	}
+	if panes, err := panesInCheckout(ctx, a.executor, a.checkout); err != nil || len(panes) > 0 {
+		if err != nil {
+			retain("cannot check for panes using it: %v", err)
+		} else {
+			retain("pane %s is working in it", strings.Join(panes, ", "))
+		}
+		return
+	}
 	if err := a.checkCheckoutCleanup(ctx); err != nil {
-		fmt.Fprintf(a.out, "Retained managed checkout at %s: %v\n", a.checkout, err)
+		retain("%v", err)
 		return
 	}
 	if err := os.RemoveAll(a.checkout); err != nil {
