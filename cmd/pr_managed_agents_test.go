@@ -694,8 +694,11 @@ while True:
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
+	// The python stand-ins have no session adapter, so archiving would keep
+	// their panes and clone by design. TestLiveAgentSessionArchive covers it.
 	args := append([]string{"333", "334", "--repo", "owner/repo", "--draft-agent", draftAgent,
-		"--ready-agent", readyAgent, "--isolated-checkout", "--wait-draft-ci", "--stable-polls", "1", "--poll-interval", "40ms", "--submit-delay", "30ms"},
+		"--ready-agent", readyAgent, "--isolated-checkout", "--wait-draft-ci", "--stable-polls", "1", "--poll-interval", "40ms", "--submit-delay", "30ms",
+		"--archive-sessions=false"},
 		promptArgs...)
 	var out bytes.Buffer
 	run := func(args []string) error {
