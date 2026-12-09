@@ -825,6 +825,20 @@ esac
 		}
 		t.Cleanup(func() { next.cleanup(io.Discard) })
 		result := &prDraftCIHandoff{Head: head, Base: base}
+		// The pane PID is 401. A fake ps reports the foreground group from a file.
+		psDir := t.TempDir()
+		groupFile := filepath.Join(psDir, "group")
+		setForeground := func(group string) {
+			if err := os.WriteFile(groupFile, []byte(group), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		setForeground("401")
+		fakePS := "#!/bin/sh\ncat \"" + groupFile + "\" || exit 1\n"
+		if err := os.WriteFile(filepath.Join(psDir, "ps"), []byte(fakePS), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", psDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 		t.Setenv("TMUXAI_GATE_QUERY_FAIL", "true")
 		if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, pendingOptions.receiptTimeout()); err == nil || !task.canResumeDraftAfter(ctx, err) {
 			t.Fatalf("transient CI verification failure must preserve the active task: %v", err)
@@ -869,6 +883,20 @@ esac
 			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); err == nil || !errors.Is(err, errDraftPaneUnverified) || !late.canResumeDraftAfter(ctx, err) {
 				t.Fatalf("a foreground query failure must keep the Draft handoff resumable: %v", err)
 			}
+			// A launch shell keeps the pane PID but runs a replacement process in
+			// its own foreground group; it must not receive this task's result.
+			ex.ExecHook = nil
+			setForeground("777")
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); !errors.Is(err, errPRCIIndirectAgent) || late.canResumeDraftAfter(ctx, err) {
+				t.Fatalf("published a CI result to a replacement under the launch shell, or kept it resumable: %v", err)
+			}
+			if err := os.Remove(groupFile); err != nil {
+				t.Fatal(err)
+			}
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); !errors.Is(err, errDraftPaneUnverified) || !late.canResumeDraftAfter(ctx, err) {
+				t.Fatalf("a ps failure must keep the Draft handoff resumable: %v", err)
+			}
+			setForeground("401")
 			ex.ExecHook = func(args []string) (string, bool, error) {
 				if strings.Join(args, " ") == identityCommand {
 					t.Setenv("TMUXAI_GATE_HEAD", strings.Repeat("f", 40))

@@ -100,6 +100,22 @@ func verifyDirectPaneAgent(ctx context.Context, pid int) error {
 	return nil
 }
 
+func (g *draftReadyGate) verifyDraftAgentOwnsPane(ctx context.Context, receipt draftTaskReceipt, timeout time.Duration) error {
+	identity := strings.Split(strings.TrimRight(receipt.Identity, "\n"), "\n")
+	pid, err := strconv.Atoi(identity[len(identity)-1])
+	if len(identity) != 3 || err != nil || pid <= 0 {
+		return fmt.Errorf("PR #%d saved Draft pane %s has an invalid process ID", g.number, receipt.Pane)
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	err = verifyDirectPaneAgent(ctx, pid)
+	if err != nil && !errors.Is(err, errPRCIIndirectAgent) {
+		// ps could not answer: not a confirmed replacement.
+		return fmt.Errorf("PR #%d could not verify the agent in Draft pane %s: %w: %w", g.number, receipt.Pane, errDraftPaneUnverified, err)
+	}
+	return err
+}
+
 func (g *draftReadyGate) verifyDraftTaskDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane, action string, timeout time.Duration, ciResult *prDraftCIHandoff, expected draftTaskDelivery) (prPaneGuard, error) {
 	currentPane, err := g.checkDraftTaskPane(ctx, ex, task, pane, action, timeout)
 	if err != nil {
@@ -154,6 +170,12 @@ func (g *draftReadyGate) verifyDraftCIResult(ctx context.Context, ex tmux.Execut
 		return fmt.Errorf("PR #%d saved Draft handoff changed before publishing the CI result", g.number)
 	}
 	if err := g.verifyDraftPane(ctx, ex, receipt, timeout, true); err != nil {
+		return err
+	}
+	// A foreground command name is not an identity: a launch shell can run a
+	// replacement process in the same pane. Require the recorded agent to hold
+	// the pane PID itself, as automatic follow-up delivery does.
+	if err := g.verifyDraftAgentOwnsPane(ctx, receipt, timeout); err != nil {
 		return err
 	}
 	// Keep GitHub last: the pane check above is the slower, local one, and the
