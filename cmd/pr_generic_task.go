@@ -239,18 +239,11 @@ func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, promp
 		staged = filepath.Join(dir, draftTaskStagedPrompt)
 	}
 	receipt := filepath.Join(dir, "received")
-	instructions := "\n\nAfter reading this entire task and before carrying it out, create the empty directory " +
-		strconv.Quote(receipt) + " to confirm receipt. Then carry out the task.\n"
 	started := time.Now()
-	if err := os.WriteFile(staged, []byte(prompt+instructions), 0o600); err != nil {
+	if err := os.WriteFile(staged, []byte(agentTaskDocument(prompt, receipt)), 0o600); err != nil {
 		return fmt.Errorf("write %s task: %w", kind, err)
 	}
-	// Keep the pasted text short so the agent can read the full task from disk.
-	promptKind := strings.TrimPrefix(kind, "generic ")
-	pointer := "Read the entire tmux-ai " + promptKind + " task at " + strconv.Quote(path) + " and follow its instructions."
-	if publishAfterEnter {
-		pointer += " If the file does not exist yet, wait up to one minute for it; if it never appears, do nothing and return to the input prompt."
-	}
+	pointer := agentTaskPointer(kind, path, publishAfterEnter)
 	guard, reachedEnter := beforeEnter, false
 	if publishAfterEnter {
 		guard = func() error {
@@ -286,6 +279,29 @@ func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, promp
 		return fmt.Errorf("%s task %s in pane %s after %s; inspect the pane before retrying: %w", kind, status, pane, receiptElapsed(started), err)
 	}
 	return waitForTaskReceipt(ctx, ex, pane, dir, kind, options, time.Now(), out)
+}
+
+// agentTaskDocument puts the receipt step first, where a long task such as a
+// review follow-up cannot bury it, and repeats it at the end for an agent that
+// started working without it. A late receipt still beats a timeout.
+func agentTaskDocument(prompt, receipt string) string {
+	quoted := strconv.Quote(receipt)
+	return "Receipt first: after reading this entire task and before running any other command or editing any file, " +
+		"create the empty directory " + quoted + " to confirm receipt. Then carry out the task.\n\n" +
+		prompt +
+		"\n\nReminder: if the directory " + quoted + " does not exist yet, create it now, before continuing.\n"
+}
+
+// agentTaskPointer is the short text pasted into the pane. It names the
+// receipt step so an agent that skims the file still confirms receipt first.
+func agentTaskPointer(kind, path string, publishAfterEnter bool) string {
+	promptKind := strings.TrimPrefix(kind, "generic ")
+	pointer := "Read the entire tmux-ai " + promptKind + " task at " + strconv.Quote(path) +
+		" and follow its instructions; confirm receipt as its first step says before any other work."
+	if publishAfterEnter {
+		pointer += " If the file does not exist yet, wait up to one minute for it; if it never appears, do nothing and return to the input prompt."
+	}
+	return pointer
 }
 
 // waitForTaskReceipt continues to require an on-disk receipt, including when

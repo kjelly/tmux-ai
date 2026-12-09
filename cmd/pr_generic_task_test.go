@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -765,5 +766,37 @@ esac
 				}
 			}
 		})
+	}
+}
+
+// Issue #48: a Draft agent skipped a receipt step that sat on the last line,
+// after a long review follow-up. The step now leads the task, is repeated at
+// the end, and is named in the pasted pointer.
+func TestAgentTaskPutsReceiptFirst(t *testing.T) {
+	receipt := "/tmp/task/received"
+	body := strings.Repeat("Reviewed HEAD abc: long finding.\n", 50)
+	document := agentTaskDocument(body, receipt)
+	step := "create the empty directory " + strconv.Quote(receipt) + " to confirm receipt"
+	first := strings.Index(document, step)
+	if first < 0 || first > strings.Index(document, body) {
+		t.Fatalf("receipt step does not precede the task:\n%s", document[:200])
+	}
+	if !strings.HasPrefix(document, "Receipt first:") {
+		t.Fatalf("task does not open with the receipt step: %q", document[:40])
+	}
+	if !strings.Contains(document[strings.Index(document, body)+len(body):], strconv.Quote(receipt)) {
+		t.Fatal("task does not repeat the receipt step after the body")
+	}
+	for _, publish := range []bool{false, true} {
+		pointer := agentTaskPointer("generic PR", "/tmp/task/prompt.txt", publish)
+		if !strings.Contains(pointer, `"/tmp/task/prompt.txt"`) || !strings.Contains(pointer, "confirm receipt") {
+			t.Fatalf("pointer does not name the task and its receipt step: %q", pointer)
+		}
+		if strings.Contains(pointer, "wait up to one minute") != publish {
+			t.Fatalf("pointer publish wait = %v, want %v: %q", !publish, publish, pointer)
+		}
+		if strings.HasPrefix(pointer, "Read the entire tmux-ai generic") {
+			t.Fatalf("pointer kept the generic prefix: %q", pointer)
+		}
 	}
 }
