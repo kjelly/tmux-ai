@@ -76,9 +76,13 @@ tmux_ai_subcommand() {
 	exe=$(readlink "/proc/$1/exe" 2>/dev/null) || exe=
 	{ mapfile -d '' argv <"/proc/$1/cmdline"; } 2>/dev/null || return 1
 	((${#argv[@]})) || return 1
-	# 讀不到 exe（例如其他使用者的 process）時改看 argv[0]。
 	exe=${exe% (deleted)}
-	[[ ${exe:-${argv[0]}} == tmux-ai || ${exe:-${argv[0]}} == */tmux-ai ]] || return 1
+	# exe 與 argv[0] 都要看：經由名為 tmux-ai 的 symlink 執行另一個名稱的建置時，只有 argv[0] 是
+	# tmux-ai；讀不到 exe（例如其他使用者的 process）時也只能看 argv[0]。兩者都不是 tmux-ai 時
+	# （例如修復時建置成其他檔名的執行檔），argv 含 loop 子命令才以 Go build info 確認。
+	if [[ ${exe##*/} != tmux-ai && ${argv[0]##*/} != tmux-ai ]]; then
+		has_loop_token "${argv[@]:1}" && is_tmux_ai_build "/proc/$1/exe" || return 1
+	fi
 	for ((i = 1; i < ${#argv[@]}; i++)); do
 		arg=${argv[i]}
 		case $arg in
@@ -91,14 +95,31 @@ tmux_ai_subcommand() {
 	echo
 }
 
-is_loop_runner() {
-	local sub argv arg hit=0
-	# 先只用 builtin 篩掉 argv 不含 pr-loop / issue-loop 的 process，避免掃描整台機器時大量 fork。
-	{ mapfile -d '' argv <"/proc/$1/cmdline"; } 2>/dev/null || return 1
-	for arg in "${argv[@]}"; do
-		[[ $arg == pr-loop || $arg == issue-loop ]] && { hit=1; break; }
+# 參數中是否有 pr-loop / issue-loop。只用 builtin，掃描整台機器時不會 fork。
+has_loop_token() {
+	local arg
+	for arg; do
+		[[ $arg == pr-loop || $arg == issue-loop ]] && return 0
 	done
-	((hit)) || return 1
+	return 1
+}
+
+# 執行檔的 Go build info 的 main module 是否為 tmux-ai（go.mod 的 module path）。
+is_tmux_ai_build() {
+	if command -v go >/dev/null; then
+		# 不用 pipe 到 grep -q：pipefail 下 grep 提早結束可能讓 go 收到 SIGPIPE 而誤判。
+		local info
+		info=$(go version -m "$1" 2>/dev/null) || return 1
+		[[ $info$'\n' == *$'\n\tpath\tgithub.com/llmore/tmux-ai\n'* ]]
+	else
+		grep -aqE $'path\tgithub\\.com/llmore/tmux-ai$' "$1" 2>/dev/null
+	fi
+}
+
+is_loop_runner() {
+	local sub argv
+	{ mapfile -d '' argv <"/proc/$1/cmdline"; } 2>/dev/null || return 1
+	has_loop_token "${argv[@]:1}" || return 1
 	sub=$(tmux_ai_subcommand "$1") || return 1
 	[[ $sub == pr-loop || $sub == issue-loop ]]
 }
