@@ -37,6 +37,9 @@ script 只讀取，不送按鍵。它會列出：
 - 整台機器上所有 pr-loop / issue-loop runner。script 依 argv 解析子命令，子命令前有全域旗標
   （例如 `tmux-ai --verbose pr-loop 42`）、經由 `tmux-ai` symlink 執行的其他名稱建置，以及改名過的建置
   （以 Go build info 的 module path 判斷）也認得出來；不要只用 `pgrep -f 'tmux-ai pr-loop'` 判斷有沒有 runner。
+  看不到所有 process 時（`/proc` 以 hidepid 掛載、沙箱或不同的 PID namespace、讀不到的 cmdline 或執行檔），
+  script 在「process 可見性」列出原因並以 4 結束。這時「沒有 runner」不可信：不要重新派工，
+  先在看得到所有 process 的環境重跑。
 - PATH 上的 `tmux-ai` 實際指向哪個 checkout，以及它的建置 commit。
 - 該 PR 在 runner 的 `<state root>/tmux-ai/draft-ready/<sha256(PR URL)>` 的紀錄：
   `active-draft.json`、`approved.json`、findings，以及任務目錄是否有 `received` 回執。

@@ -9,12 +9,19 @@
 #   --state-root DIR  runner 使用的 state root（runner 的 XDG_STATE_HOME，未設定時為它的
 #                     $HOME/.local/state），須為絕對路徑。預設從 pane 中 runner 的環境取得；
 #                     pane 中沒有 runner 或無法判斷時，--pr 必須搭配此參數，否則以 3 結束。
+#
+# 結束碼：0 完成；1 讀不到 tmux target；2 參數錯誤；3 無法判斷 state root；
+#         4 看不到所有 process（/proc 的 hidepid、沙箱或不同的 PID namespace、讀不到的 cmdline），
+#           此時「沒有 runner」不可信，不要據此重新派工。
 set -euo pipefail
 
 usage() {
-	sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' >&2
+	sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' >&2
 	exit 2
 }
+
+# 只供測試替換 /proc，以模擬看不到部分 process 的環境。
+proc=${INSPECT_PANE_PROC:-/proc}
 
 (($# >= 1)) || usage
 target=$1
@@ -57,7 +64,7 @@ runner_state_root() {
 			XDG_STATE_HOME=*) xdg=${entry#*=} ;;
 			HOME=*) home=${entry#*=} ;;
 			esac
-		done <"/proc/$1/environ"
+		done <"$proc/$1/environ"
 	} 2>/dev/null || return 1
 	if [[ $xdg == /* ]]; then
 		echo "$xdg"
@@ -68,20 +75,30 @@ runner_state_root() {
 	fi
 }
 
-# 判斷 pid 是不是 tmux-ai，是的話印出它的子命令（無子命令時印空字串）；不是則回傳 1。
+# 讀取 pid 的 cmdline 到全域陣列 argv。回傳 0：成功；1：process 已結束；2：process 還在但讀不到。
+read_argv() {
+	argv=()
+	{ mapfile -d '' argv <"$proc/$1/cmdline"; } 2>/dev/null && return 0
+	[[ -e $proc/$1 ]] && return 2
+	return 1
+}
+
+# 判斷 pid 是不是 tmux-ai，是的話印出它的子命令（無子命令時印空字串）。
+# 回傳 1：不是 tmux-ai 或已結束；2：讀不到 cmdline 或執行檔，無法確認。
 # 子命令可能出現在 root 的全域旗標之後（例如 `tmux-ai --verbose pr-loop 42`），所以依 cobra
 # 的規則略過旗標：cmd/root.go 中需要值的全域旗標以 `--flag value` 形式出現時，也略過它的值。
 tmux_ai_subcommand() {
-	local exe argv arg i
-	exe=$(readlink "/proc/$1/exe" 2>/dev/null) || exe=
-	{ mapfile -d '' argv <"/proc/$1/cmdline"; } 2>/dev/null || return 1
-	((${#argv[@]})) || return 1
+	local exe arg i rc
+	read_argv "$1" || { rc=$?; return "$rc"; }
+	((${#argv[@]})) || return 1 # kernel thread 或 zombie
+	exe=$(readlink "$proc/$1/exe" 2>/dev/null) || exe=
 	exe=${exe% (deleted)}
 	# exe 與 argv[0] 都要看：經由名為 tmux-ai 的 symlink 執行另一個名稱的建置時，只有 argv[0] 是
 	# tmux-ai；讀不到 exe（例如其他使用者的 process）時也只能看 argv[0]。兩者都不是 tmux-ai 時
 	# （例如修復時建置成其他檔名的執行檔），argv 含 loop 子命令才以 Go build info 確認。
 	if [[ ${exe##*/} != tmux-ai && ${argv[0]##*/} != tmux-ai ]]; then
-		has_loop_token "${argv[@]:1}" && is_tmux_ai_build "/proc/$1/exe" || return 1
+		has_loop_token "${argv[@]:1}" || return 1
+		is_tmux_ai_build "$proc/$1/exe" || { rc=$?; return "$rc"; }
 	fi
 	for ((i = 1; i < ${#argv[@]}; i++)); do
 		arg=${argv[i]}
@@ -105,7 +122,9 @@ has_loop_token() {
 }
 
 # 執行檔的 Go build info 的 main module 是否為 tmux-ai（go.mod 的 module path）。
+# 回傳 1：不是；2：讀不到執行檔（例如其他使用者的 process），無法確認。
 is_tmux_ai_build() {
+	{ : <"$1"; } 2>/dev/null || return 2
 	if command -v go >/dev/null; then
 		# 不用 pipe 到 grep -q：pipefail 下 grep 提早結束可能讓 go 收到 SIGPIPE 而誤判。
 		local info
@@ -116,12 +135,48 @@ is_tmux_ai_build() {
 	fi
 }
 
+# 回傳 0：是 pr-loop / issue-loop runner（argv 留在全域陣列）；1：不是；2：無法確認。
 is_loop_runner() {
-	local sub argv
-	{ mapfile -d '' argv <"/proc/$1/cmdline"; } 2>/dev/null || return 1
+	local sub rc
+	read_argv "$1" || { rc=$?; return "$rc"; }
 	has_loop_token "${argv[@]:1}" || return 1
-	sub=$(tmux_ai_subcommand "$1") || return 1
+	sub=$(tmux_ai_subcommand "$1") || { rc=$?; return "$rc"; }
 	[[ $sub == pr-loop || $sub == issue-loop ]]
+}
+
+# 列出最多 10 個 pid。
+pid_list() {
+	local more=
+	(($# > 10)) && more=" 等 $# 個"
+	echo "${*:1:10}$more"
+}
+
+# 檢查這個環境是否看得到所有 process，把問題加到 visibility_issues。
+check_proc_visibility() {
+	local opts gid server_pid comm self_ns server_ns
+	# /proc 以 hidepid 掛載時，看不到（或讀不到）其他使用者的 process；root 與 gid= 指定的群組例外。
+	opts=$(awk '$2 == "/proc" && $3 == "proc" { o = $4 } END { print o }' "$proc/mounts" 2>/dev/null) || opts=
+	if [[ ,$opts, =~ ,hidepid=(1|2|noaccess|invisible), ]] && ((EUID != 0)); then
+		gid=
+		[[ ,$opts, =~ ,gid=([0-9]+), ]] && gid=${BASH_REMATCH[1]}
+		if [[ -z $gid || " $(id -G) " != *" $gid "* ]]; then
+			visibility_issues+=("/proc 以 hidepid 掛載（$opts），看不到其他使用者的 process")
+		fi
+	fi
+	# 在沙箱或不同的 PID namespace 中，看不到 tmux server 或 pane 的 process。
+	server_pid=$(tmux display-message -p -t "$target" '#{pid}' 2>/dev/null) || server_pid=
+	comm=
+	[[ -n $server_pid ]] && comm=$(cat "$proc/$server_pid/comm" 2>/dev/null) || true
+	if [[ $comm != tmux* ]]; then
+		visibility_issues+=("看不到 tmux server process（pid ${server_pid:-?}），可能在沙箱或不同的 PID namespace 中")
+	else
+		self_ns=$(readlink "$proc/self/ns/pid" 2>/dev/null) || self_ns=
+		server_ns=$(readlink "$proc/$server_pid/ns/pid" 2>/dev/null) || server_ns=
+		[[ -z $self_ns || -z $server_ns || $self_ns == "$server_ns" ]] ||
+			visibility_issues+=("與 tmux server 不在同一個 PID namespace（$self_ns / $server_ns）")
+	fi
+	[[ -e $proc/$pane_pid ]] ||
+		visibility_issues+=("看不到 pane 的 process（pid $pane_pid）")
 }
 
 descendants() {
@@ -154,20 +209,28 @@ section "pane 內的 tmux-ai runner"
 found=0
 runner_roots=() # pane 中各 runner 的 state root（去除重複）
 root_unknown=() # 讀不到 state root 的 runner pid
+pane_unknown=() # pane 中無法確認是不是 tmux-ai 的 pid
+visibility_issues=()
 for pid in "${pids[@]}"; do
-	sub=$(tmux_ai_subcommand "$pid") || continue
+	sub=$(tmux_ai_subcommand "$pid") && rc=0 || rc=$?
+	if ((rc == 2)); then
+		echo "pid $pid：讀不到 cmdline 或執行檔，無法確認是不是 tmux-ai"
+		pane_unknown+=("$pid")
+		continue
+	fi
+	((rc == 0)) || continue
+	read_argv "$pid" || continue
 	found=1
-	exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
-	mapfile -d '' argv <"/proc/$pid/cmdline"
+	exe=$(readlink "$proc/$pid/exe" 2>/dev/null || true)
 	echo "pid $pid（子命令：${sub:-無}）"
 	printf '  argv: '
 	printf '%q ' "${argv[@]}"
 	echo
-	echo "  cwd: $(readlink "/proc/$pid/cwd")"
+	echo "  cwd: $(readlink "$proc/$pid/cwd")"
 	echo "  exe: $exe"
-	build_info "/proc/$pid/exe"
+	build_info "$proc/$pid/exe"
 	# 只列出影響 repo 判斷與任務恢復的變數，避免印出憑證。
-	tr '\0' '\n' <"/proc/$pid/environ" | grep -E '^(GH_REPO|GH_HOST|XDG_STATE_HOME|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TMUX|TMUX_AI_CONFIG|OLLAMA_HOST|OLLAMA_MODEL)=' |
+	tr '\0' '\n' <"$proc/$pid/environ" | grep -E '^(GH_REPO|GH_HOST|XDG_STATE_HOME|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TMUX|TMUX_AI_CONFIG|OLLAMA_HOST|OLLAMA_MODEL)=' |
 		sed 's/^/  env: /' || true
 	# 只有 pr-loop / issue-loop 會寫 draft-ready state，其他 tmux-ai 指令不參與 state root 判斷。
 	[[ $sub == pr-loop || $sub == issue-loop ]] || continue
@@ -180,20 +243,42 @@ for pid in "${pids[@]}"; do
 	fi
 done
 ((found)) || echo "(沒有執行中的 tmux-ai；原指令請從下方 scrollback 取得)"
+((${#pane_unknown[@]} == 0)) ||
+	visibility_issues+=("pane 中有無法確認的 process：pid $(pid_list "${pane_unknown[@]}")")
 
 section "這台機器上所有 pr-loop / issue-loop runner"
 # 不用 pgrep 比對指令字串：全域旗標可能出現在子命令前，旗標的值也可能剛好是 pr-loop。
+# 讀不到的 process 不能當成「不是 runner」略過，要記下來回報可見性不完整。
 any=0
-for dir in /proc/[0-9]*; do
-	pid=${dir#/proc/}
-	is_loop_runner "$pid" || continue
+unknown=()
+for dir in "$proc"/[0-9]*; do
+	pid=${dir##*/}
+	is_loop_runner "$pid" && rc=0 || rc=$?
+	if ((rc == 2)); then
+		unknown+=("$pid")
+		continue
+	fi
+	((rc == 0)) || continue
 	any=1
-	{ mapfile -d '' argv <"$dir/cmdline"; } 2>/dev/null || continue
 	printf '%s ' "$pid"
 	printf '%q ' "${argv[@]}"
 	echo
 done
 ((any)) || echo "(無)"
+((${#unknown[@]} == 0)) ||
+	visibility_issues+=("讀不到 cmdline 或執行檔、無法確認是不是 runner 的 process：pid $(pid_list "${unknown[@]}")")
+
+section "process 可見性"
+check_proc_visibility
+status=0
+if ((${#visibility_issues[@]})); then
+	printf '不完整：%s\n' "${visibility_issues[@]}"
+	echo "上面的 runner 列表可能有遺漏，不能據此判斷沒有 runner 或重新派工。" \
+		"請在看得到所有 process 的環境重跑（不在沙箱中、/proc 未以 hidepid 限制，或申請對應權限）。"
+	status=4
+else
+	echo "完整"
+fi
 
 section "PATH 上的 tmux-ai"
 if bin=$(command -v tmux-ai); then
@@ -205,7 +290,6 @@ fi
 
 # state 目錄屬於目標 runner，不能用執行這個 script 的環境推算：兩者的 XDG_STATE_HOME 或
 # HOME 可能不同，用錯 root 會誤報「沒有紀錄」。
-status=0
 state_root=
 state_root_error=
 if [[ -n $state_root_arg ]]; then
@@ -215,6 +299,8 @@ if [[ -n $state_root_arg ]]; then
 		[[ $root == "$state_root" ]] ||
 			echo "警告：--state-root $state_root 與 pane 中 runner 的 state root $root 不同。" >&2
 	done
+elif ((${#pane_unknown[@]})); then
+	state_root_error="pane 中有無法確認的 process（pid $(pid_list "${pane_unknown[@]}")）"
 elif ((${#runner_roots[@]} == 1 && ${#root_unknown[@]} == 0)); then
 	state_root=${runner_roots[0]}
 	state_root_source="pane 中 runner 的環境"
@@ -231,7 +317,7 @@ for url in "${pr_urls[@]}"; do
 		echo "無法判斷 runner 的 state root：$state_root_error。" \
 			"請從原指令的環境變數前綴或啟動它的 shell 確認 runner 的 XDG_STATE_HOME / HOME，" \
 			"再以 --state-root 指定；不要用自己的環境代替。" >&2
-		status=3
+		((status == 4)) || status=3
 		continue
 	fi
 	echo "state root：$state_root（來源：$state_root_source）"

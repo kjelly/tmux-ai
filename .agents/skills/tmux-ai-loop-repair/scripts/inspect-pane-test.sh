@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # inspect-pane.sh 的回歸測試：runner 與執行者的 state root 不同時，必須讀 runner 的紀錄；
-# 全域旗標出現在子命令前時，仍要認出 pr-loop / issue-loop runner。
+# 全域旗標出現在子命令前時，仍要認出 pr-loop / issue-loop runner；看不到所有 process 時要以 4 結束。
 # 在獨立的 tmux server 中執行假的 tmux-ai runner，不會碰到使用者的 tmux 或 state 目錄。
 # 需要 tmux 與 go。用法：inspect-pane-test.sh
 set -euo pipefail
@@ -114,7 +114,7 @@ check() {
 	local name=$1 want=$2 needle=$3 out got=0
 	shift 3
 	local absent=${absent:-} path=${check_path:-$PATH}
-	out=$(env -u TMUX_PANE PATH="$work/path:$path" HOME="$work/caller-home" XDG_STATE_HOME="$caller_root" \
+	out=$(env -u TMUX_PANE ${check_proc:+"INSPECT_PANE_PROC=$check_proc"} PATH="$work/path:$path" HOME="$work/caller-home" XDG_STATE_HOME="$caller_root" \
 		"$inspect" "$@" 2>&1) || got=$?
 	if ((got != want)) || [[ $out != *"$needle"* ]] || { [[ -n $absent ]] && [[ $out == *"$absent"* ]]; }; then
 		echo "FAIL $name：結束碼 $got（預期 $want），輸出應包含「$needle」${absent:+、不應包含「$absent」}" >&2
@@ -150,6 +150,64 @@ absent="$work/other-tool pr-loop 71" check "其他程式的 pr-loop 參數不算
 check "其他程式不提供 state root" 3 "pane 中沒有執行中的 pr-loop / issue-loop runner" t:7 --pr "$url"
 check_path=$nogo_path check "沒有 go 時列出改名過的建置" 0 "$work/tmux-ai-fix --verbose pr-loop 61" t:2
 check_path=$nogo_path absent="$work/other-tool pr-loop 71" check "沒有 go 時其他程式不算 runner" 0 "這台機器上所有" t:2
+
+# 以 INSPECT_PANE_PROC 換成指向真實 /proc 的目錄，再移除或遮住部分項目，模擬看不到部分 process 的環境。
+make_proc() { # $1 = 目錄
+	local p
+	mkdir -p "$1"
+	for p in /proc/[0-9]*; do
+		ln -s "$p" "$1/"
+	done
+	ln -s /proc/self "$1/self"
+	cat /proc/mounts >"$1/mounts"
+}
+mask() { # $1 = proc 目錄，$2 = pid，$3 = 讀不到的項目（cmdline 或 exe）；process 仍在
+	local f
+	rm "$1/$2"
+	mkdir "$1/$2"
+	for f in cmdline exe environ cwd comm ns; do
+		[[ $f == "$3" ]] || ln -s "/proc/$2/$f" "$1/$2/$f"
+	done
+	: >"$1/$2/$3"
+	chmod 000 "$1/$2/$3"
+}
+pid_of() { pgrep -fx "$1" | head -1; }
+r0=$(pid_of "$work/tmux-ai --verbose pr-loop 42")
+r6=$(pid_of "$work/tmux-ai-fix --verbose pr-loop 61")
+server=$(tmux -S "$sock" display-message -p -t t:0 '#{pid}')
+sleeper=$(tmux -S "$sock" display-message -p -t t:2 '#{pane_pid}')
+
+make_proc "$work/proc-full"
+check_proc=$work/proc-full check "proc 完整時可見性完整" 0 $'== process 可見性 ==\n完整' t:2
+
+make_proc "$work/proc-hidepid"
+sed -i -E 's#^(proc /proc proc [^ ]*)#\1,hidepid=invisible#' "$work/proc-hidepid/mounts"
+check_proc=$work/proc-hidepid check "hidepid 掛載時以 4 結束" 4 "/proc 以 hidepid 掛載" t:2
+
+make_proc "$work/proc-hidepid-gid"
+sed -i -E "s#^(proc /proc proc [^ ]*)#\\1,hidepid=invisible,gid=$(id -g)#" "$work/proc-hidepid-gid/mounts"
+check_proc=$work/proc-hidepid-gid check "hidepid 的 gid 例外群組包含執行者時可見性完整" 0 $'== process 可見性 ==\n完整' t:2
+
+make_proc "$work/proc-no-server"
+rm "$work/proc-no-server/$server"
+check_proc=$work/proc-no-server check "看不到 tmux server 時以 4 結束" 4 "看不到 tmux server process（pid $server）" t:2
+
+make_proc "$work/proc-no-pane"
+rm "$work/proc-no-pane/$sleeper"
+check_proc=$work/proc-no-pane check "看不到 pane 的 process 時以 4 結束" 4 "看不到 pane 的 process（pid $sleeper）" t:2
+
+if ((EUID == 0)); then
+	echo "skip 讀不到 cmdline / 執行檔的案例：root 不受檔案權限限制"
+else
+	make_proc "$work/proc-cmdline"
+	mask "$work/proc-cmdline" "$r0" cmdline
+	check_proc=$work/proc-cmdline check "讀不到 runner 的 cmdline 時以 4 結束" 4 "無法確認是不是 runner 的 process：pid $r0" t:2
+	check_proc=$work/proc-cmdline check "pane 中讀不到 cmdline 時不推算 state root" 4 "pane 中有無法確認的 process（pid $r0）" t:0 --pr "$url"
+
+	make_proc "$work/proc-exe"
+	mask "$work/proc-exe" "$r6" exe
+	check_proc=$work/proc-exe absent="$r6 $work/tmux-ai-fix" check "讀不到改名建置的執行檔時以 4 結束" 4 "無法確認是不是 runner 的 process：pid $r6" t:2
+fi
 
 echo "結果：$passed 項通過，$failed 項失敗"
 exit "$fail"
