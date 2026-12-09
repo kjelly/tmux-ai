@@ -611,6 +611,16 @@ func (a *managedPRAgents) cleanupCheckout(ctx context.Context) {
 		retain("session archive pending for launch %s", strings.Join(pending, ", "))
 		return
 	}
+	// Launches of an earlier runner, such as one this runner resumed with
+	// --observe, are known only from their saved records.
+	if pending, err := launchesNeedingCheckout(a.checkout); err != nil || len(pending) > 0 {
+		if err != nil {
+			retain("%v; a launch may still need it", err)
+		} else {
+			retain("launch %s has not archived its session; retry with tmux-ai agent-sessions archive LAUNCH", strings.Join(pending, ", "))
+		}
+		return
+	}
 	if len(a.unrecordedPanes) > 0 {
 		retain("kept pane %s has no launch record; close it before removing the checkout", strings.Join(a.unrecordedPanes, ", "))
 		return

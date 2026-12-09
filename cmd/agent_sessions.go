@@ -428,6 +428,34 @@ func agentPaneStopped(state paneState) bool {
 	return state.Dead || isShellCommand(state.Command)
 }
 
+// launchesNeedingCheckout returns the saved launches in checkout that are
+// not archived: their panes may still be open and need it. A record that
+// cannot be read may be one of them, so it is an error.
+func launchesNeedingCheckout(checkout string) ([]string, error) {
+	records, err := agentsession.ListAll()
+	if err != nil {
+		return nil, err
+	}
+	var pending []string
+	for _, rec := range records {
+		if rec.Status != agentsession.StatusArchived && samePathOf(rec.WorkDir, checkout) {
+			pending = append(pending, rec.ID)
+		}
+	}
+	return pending, nil
+}
+
+// samePathOf reports whether two paths name the same directory, resolving
+// symbolic links while both exist.
+func samePathOf(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && ra == rb
+}
+
 // pendingAgentSessionArchives returns the launches that still need an
 // archive. A retry from another process may have finished some of them.
 func pendingAgentSessionArchives(ids []string) []string {

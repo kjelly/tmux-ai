@@ -964,3 +964,64 @@ func TestRetryKeepsCheckoutWhileALaunchRecordIsUnreadable(t *testing.T) {
 		t.Fatalf("checkout kept once every record was readable (%v):\n%s", err, out.String())
 	}
 }
+
+// A runner restarted with --observe knows earlier launches in its checkout
+// only from their saved records. An unarchived or unreadable one keeps the
+// checkout, even when its pane works outside it.
+func TestRunnerCleanupKeepsCheckoutForSavedLaunches(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	checkout := ownedCheckoutFixture(t)
+	ctx := context.Background()
+	earlier, _, err := prepareAgentSession(ctx, "agy", checkout, true, "PR #19 ready agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	earlier.Pane, earlier.RunnerPID = "%8", deadPID(t)
+	if err := earlier.Fail(errors.New(`no session adapter for "agy"`)); err != nil {
+		t.Fatal(err)
+	}
+	// A failed launch in another checkout does not keep this one.
+	elsewhere, _, err := prepareAgentSession(ctx, "agy", t.TempDir(), true, "PR #20 ready agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := elsewhere.Fail(errors.New("failed")); err != nil {
+		t.Fatal(err)
+	}
+	ex := tmux.NewFakeExecutor()
+	ex.ExecResult["list-panes -a -F "+checkoutPanesFormat] = "%8\t/tmp/elsewhere\n"
+	cleanup := func() string {
+		var out bytes.Buffer
+		agents := &managedPRAgents{executor: ex, out: &out, checkout: checkout, ownedCheckout: true}
+		agents.cleanupCheckout(ctx)
+		return out.String()
+	}
+	if out := cleanup(); !strings.Contains(out, "launch "+earlier.ID+" has not archived its session") {
+		t.Fatalf("checkout not retained for the failed launch:\n%s", out)
+	}
+	if _, err := os.Stat(checkoutReleasePath(checkout)); err != nil {
+		t.Fatalf("kept checkout was not released for a retry: %v", err)
+	}
+
+	earlier.Status = agentsession.StatusArchived
+	if err := earlier.Save(); err != nil {
+		t.Fatal(err)
+	}
+	damaged, _, err := prepareAgentSession(ctx, "codex", t.TempDir(), true, "PR #21 draft agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(damaged.Dir(), "record.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out := cleanup(); !strings.Contains(out, "cannot read launch record "+damaged.ID) {
+		t.Fatalf("checkout not retained for an unreadable record:\n%s", out)
+	}
+
+	if err := os.RemoveAll(damaged.Dir()); err != nil {
+		t.Fatal(err)
+	}
+	if out := cleanup(); func() bool { _, err := os.Stat(checkout); return !os.IsNotExist(err) }() {
+		t.Fatalf("checkout kept once every launch in it was archived:\n%s", out)
+	}
+}
