@@ -2213,3 +2213,12 @@ live tmux delivery 測試是 opt-in：它會建立真實 tmux session 與一個�
 不寫 Go 測試也能驗證交接：`examples/run-pingpong-smoke.sh` 會建立兩個 window 跑
 `examples/pingpong-demo-agent.py`，以真實的 pingpong 流程驗證兩個 agent 之間的
 prompt 交付與 receipt 交接。
+
+### 修復 pr-loop / issue-loop 的 agent skill
+
+repo 附有 `tmux-ai-loop-repair` skill：指定 tmux window 或 pane，要求 agent 修好其中的
+`pr-loop` / `issue-loop` 並追到成功時使用。內容放在 `.agents/skills/tmux-ai-loop-repair/`，
+Codex、agy 與 pi 從這裡讀取；Claude Code 透過 `.claude/skills/` 的 symlink 讀取同一份檔案。
+pi 須先信任這個專案才會載入專案 skill，也可用 `pi --skill .agents/skills/tmux-ai-loop-repair` 指定。
+修改 skill 的 `scripts/inspect-pane.sh` 後，執行 `.agents/skills/tmux-ai-loop-repair/scripts/inspect-pane-test.sh`
+（需要 tmux 與 go；在獨立的 tmux server 中執行假的 runner）。
