@@ -226,6 +226,33 @@ esac
 		}
 		return gate, task, log
 	}
+	t.Run("a Draft task without CI delivery needs no procfs", func(t *testing.T) {
+		gate, task, _ := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(procRoot); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { setPIDImage("401", "1000"); setPIDImage("403", "1000") })
+		ex := tmux.NewFakeExecutor()
+		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{session_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
+		save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, &managedPRAgents{executor: ex})
+		if err != nil {
+			t.Fatalf("a task with no CI handoff was refused without procfs: %v", err)
+		}
+		if err := save(); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(task.resumeReceipt)
+		if err != nil || strings.Contains(string(data), "auxv") || !strings.Contains(string(data), `"Process":""`) {
+			t.Fatalf("receipt without CI must carry no process identity: %s, %v", data, err)
+		}
+		// Automatic CI delivery still needs the identity, so it must refuse.
+		if _, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, &managedPRAgents{executor: ex, draftCI: &prDraftCI{dir: t.TempDir()}}); err == nil {
+			t.Fatal("a CI handoff was accepted without an agent process identity")
+		}
+	})
 	t.Run("a Draft observation requires approval before dispatch", func(t *testing.T) {
 		seed(t)
 		t.Setenv("TMUXAI_GATE_STATE", "MERGED")

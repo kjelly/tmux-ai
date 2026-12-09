@@ -121,6 +121,9 @@ func (g *draftReadyGate) verifyDraftAgentOwnsPane(ctx context.Context, receipt d
 	if err != nil {
 		return err
 	}
+	if receipt.Process == "" {
+		return fmt.Errorf("PR #%d saved Draft task has no agent process identity for CI delivery; omit --observe to send a new task", g.number)
+	}
 	process, err := draftPaneProcess(ctx, receipt.Identity)
 	if err != nil {
 		return fmt.Errorf("PR #%d could not verify the agent in Draft pane %s: %w: %w", g.number, receipt.Pane, errDraftPaneUnverified, err)
@@ -274,11 +277,17 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 	if revision.phase != prDraft {
 		return nil, nil, fmt.Errorf("PR #%d changed phase before the Draft task could be saved", g.number)
 	}
-	process, err := draftPaneProcess(ctx, identity)
-	if err != nil {
-		return nil, nil, fmt.Errorf("could not identify the agent in Draft pane %s: %w", task.pane, err)
+	receipt := draftTaskReceipt{Dir: task.dir, Pane: task.pane, Identity: identity, DraftEvent: revision.draftEvent}
+	// Only automatic CI delivery relies on the agent's process identity, which
+	// needs Linux procfs. A Draft task without a CI handoff must keep working on
+	// platforms that lack it.
+	if managed != nil && managed.draftCI != nil {
+		process, err := draftPaneProcess(ctx, identity)
+		if err != nil {
+			return nil, nil, fmt.Errorf("could not identify the agent in Draft pane %s for CI delivery (needs readable /proc on Linux; run without --wait-draft-ci elsewhere): %w", task.pane, err)
+		}
+		receipt.Process = process
 	}
-	receipt := draftTaskReceipt{Dir: task.dir, Pane: task.pane, Identity: identity, Process: process, DraftEvent: revision.draftEvent}
 	if managed != nil {
 		receipt.Session, receipt.Checkout, receipt.Isolated = managed.session, managed.checkout, managed.ownedCheckout
 		receipt.CheckoutSequence = managed.checkoutSequence
@@ -299,8 +308,10 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 		if currentIdentity != receipt.Identity {
 			return fmt.Errorf("%w: Draft pane %s changed before saving its task", errPRSubmitRejected, task.pane)
 		}
-		if currentProcess, err := draftPaneProcess(ctx, currentIdentity); err != nil || currentProcess != receipt.Process {
-			return fmt.Errorf("%w: Draft pane %s agent changed before saving its task", errPRSubmitRejected, task.pane)
+		if receipt.Process != "" {
+			if currentProcess, err := draftPaneProcess(ctx, currentIdentity); err != nil || currentProcess != receipt.Process {
+				return fmt.Errorf("%w: Draft pane %s agent changed before saving its task", errPRSubmitRejected, task.pane)
+			}
 		}
 		receipt.Submitted = time.Now()
 		data, err := json.Marshal(receipt)
