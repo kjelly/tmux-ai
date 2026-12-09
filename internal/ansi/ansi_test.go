@@ -14,6 +14,7 @@ func TestStrip(t *testing.T) {
 		{"plain text", "hello world", "hello world"},
 		{"CSI color", "\x1b[31mred\x1b[0m text", "red text"},
 		{"CSI 256-color", "\x1b[38;5;196mred\x1b[0m", "red"},
+		{"CSI colon subparameters", "\x1b[0;4:3m\x1b[58:2::255:0:0mcurly\x1b[0m", "curly"},
 		{"OSC title", "\x1b]0;Window Title\x07rest", "rest"},
 		{"OSC with ST", "\x1b]0;Title\x1b\\rest", "rest"},
 		{"cursor movement", "\x1b[2J\x1b[Hclean", "clean"},

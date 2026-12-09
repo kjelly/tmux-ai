@@ -16,6 +16,12 @@ import (
 
 type prPaneSender func(context.Context, string, string) error
 
+// prPaneGuard identifies the agent that owns a tmux pane.
+type prPaneGuard struct {
+	pid     int
+	command string
+}
+
 type genericPRTask struct {
 	dir, url, pane   string
 	number           int
@@ -25,6 +31,7 @@ type genericPRTask struct {
 	staleClose       *genericCloseRecommendation
 	closeWarning     string
 	draftIdle        prPaneIdle
+	draftNudges      int
 	recordFinding    func(genericPRBlocker) error
 	readyAccepted    bool
 	readyDraftEvent  string
@@ -116,9 +123,13 @@ func (t *genericPRTask) draftApprovalSuperseded(draftEvent string) bool {
 	return t != nil && t.phase == prDraft && t.readyAccepted && t.readyDraftEvent != draftEvent
 }
 
+const maxDraftIdleNudges = 2
+
 // Call after checking reports and CI handoffs, and only after task delivery.
 // Allow time for the terminal to settle and for a final GitHub update to appear.
-func (t *genericPRTask) checkDraftProgress(ctx context.Context, ex tmux.Executor, phase prPhase, now time.Time) error {
+func (t *genericPRTask) checkDraftProgress(ctx context.Context, ex tmux.Executor, phase prPhase, now time.Time,
+	gate *draftReadyGate, options prLoopOptions, out io.Writer,
+) error {
 	if t == nil || phase != prDraft || t.phase != prDraft || t.pane == "" {
 		return nil
 	}
@@ -140,7 +151,66 @@ func (t *genericPRTask) checkDraftProgress(ctx context.Context, ex tmux.Executor
 		t.draftIdle = prPaneIdle{}
 		return nil
 	}
-	return fmt.Errorf("PR #%d Draft agent in pane %s returned to its input prompt without a handoff or blocker report; PR is still Draft", t.number, t.pane)
+	if t.draftNudges >= maxDraftIdleNudges {
+		return fmt.Errorf("PR #%d Draft agent in pane %s returned to its input prompt without a handoff or blocker report after %d reminders; PR is still Draft", t.number, t.pane, maxDraftIdleNudges)
+	}
+	if gate == nil || t.resumeReceipt == "" {
+		return fmt.Errorf("PR #%d Draft agent in pane %s returned to its input prompt without a saved task or a report", t.number, t.pane)
+	}
+	delivery, err := gate.checkDraftTaskPane(ctx, ex, t, t.pane, "idle reminder", options.receiptTimeout())
+	if err != nil {
+		return err
+	}
+	verify := func(ctx context.Context) (prPaneGuard, error) {
+		return gate.verifyDraftTaskDelivery(ctx, ex, t, t.pane, "idle reminder", options.receiptTimeout(), nil, delivery)
+	}
+	guard, err := verify(ctx)
+	if err != nil {
+		return err
+	}
+	// The agent may have resumed work while GitHub was being queried. Styles
+	// show whether the composer holds a placeholder or text someone typed.
+	styled, err := ex.ExecContext(ctx, "capture-pane", "-p", "-e", "-J", "-t", t.pane)
+	if err != nil || plainPRCapture(styled) != plainPRCapture(screen) {
+		t.draftIdle = prPaneIdle{}
+		return ctx.Err()
+	}
+	if !prStyledComposerEmpty(styled) {
+		return fmt.Errorf("PR #%d Draft agent in pane %s returned to its input prompt with unsent text in its composer; no reminder was sent; PR is still Draft", t.number, t.pane)
+	}
+	// The final tmux guard also checks attachment. A user attaching after
+	// this observation must be able to keep editing without an injected Enter.
+	const inputFormat = "#{session_attached}|#{window_linked}|#{pane_input_off}"
+	inputState, err := ex.ExecContext(ctx, "display-message", "-p", "-t", t.pane, inputFormat)
+	if err != nil {
+		return fmt.Errorf("check whether pane %s is unattended: %w", t.pane, err)
+	}
+	if strings.TrimSpace(inputState) != "0|0|0" {
+		return fmt.Errorf("PR #%d Draft pane %s is attached, linked, or not accepting input; no reminder was sent", t.number, t.pane)
+	}
+	prompt := fmt.Sprintf("tmux-ai: continue the PR #%d task in %s. Wait in the foreground for any tests or commands you started instead of ending your turn to wait for background work. Return to the input prompt after writing one of the reports required by the task.", t.number, strconv.Quote(filepath.Join(t.dir, "prompt.txt")))
+	if err := submitDraftReminder(ctx, ex, t.pane, styled, prompt, options.SubmitDelay, guard, verify); err != nil {
+		return fmt.Errorf("%w: remind PR #%d Draft agent in pane %s: %w", errPRPromptDelivery, t.number, t.pane, err)
+	}
+	t.draftNudges++
+	t.draftIdle = prPaneIdle{}
+	fmt.Fprintf(out, "PR #%d: Draft agent in pane %s returned to its input prompt without a report; reminded it to continue (%d/%d).\n", t.number, t.pane, t.draftNudges, maxDraftIdleNudges)
+	return nil
+}
+
+// Preserve task files until tmux can confirm the pane no longer has an agent.
+func (t *genericPRTask) keepForLiveAgent(ctx context.Context, ex tmux.Executor, runErr error, out io.Writer) bool {
+	if t == nil || runErr == nil || t.pane == "" {
+		return false
+	}
+	probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskReceiptProbeInterval)
+	defer cancel()
+	state := readPaneStateContext(probe, ex, t.pane)
+	if state.Known && (state.Dead || isShellCommand(state.Command)) {
+		return false
+	}
+	fmt.Fprintf(out, "PR #%d: kept task directory %q because pane %s may still be using it; remove it after the agent stops.\n", t.number, t.dir, t.pane)
+	return true
 }
 
 const (
@@ -218,19 +288,33 @@ func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, promp
 	return waitForTaskReceipt(ctx, ex, pane, dir, kind, options, time.Now(), out)
 }
 
-// waitForTaskReceipt waits for a submitted task's receipt independently of
-// agent startup. The agent may need more than a minute to reach a queued task,
-// so the wait warns once and continues until the receipt appears, the agent
-// exits, or --task-receipt-timeout expires.
-func waitForTaskReceipt(ctx context.Context, ex tmux.Executor, pane, dir, kind string, options prLoopOptions, submitted time.Time, out io.Writer) error {
+// waitForTaskReceipt continues to require an on-disk receipt, including when
+// the AGY activity check grants more time on the original pane.
+func waitForTaskReceipt(parent context.Context, ex tmux.Executor, pane, dir, kind string, options prLoopOptions, submitted time.Time, out io.Writer) error {
 	timeout := options.receiptTimeout()
 	receipt := filepath.Join(dir, "received")
 	fmt.Fprintf(out, "Waiting up to %s for pane %s to confirm receipt of the %s task.\n", timeout, pane, kind)
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	deadline := time.Now().Add(timeout)
+	// The deadline moves at most twice: for the AGY assessment and for one
+	// extension. Each move cancels the previous context, and so does return.
+	var ctx context.Context
+	cancel := func() {}
+	defer func() { cancel() }()
+	setDeadline := func(at time.Time) {
+		cancel()
+		var next context.CancelFunc
+		ctx, next = context.WithDeadline(parent, at)
+		cancel = next
+	}
+	setDeadline(deadline)
 	poll := min(options.PollInterval, taskReceiptProbeInterval)
 	warned, known := false, true
-	var agentExited bool
+	var agentExited, assessed bool
+	var lastState paneState
+	var agyGuard prPaneGuard
+	var assessment <-chan string
+	status := "receipt still pending"
+wait:
 	for {
 		info, err := os.Lstat(receipt)
 		switch {
@@ -244,8 +328,37 @@ func waitForTaskReceipt(ctx context.Context, ex tmux.Executor, pane, dir, kind s
 		if agentExited {
 			return fmt.Errorf("pane %s: %s task not received after %s: %w", pane, kind, receiptElapsed(submitted), errTaskAgentExited)
 		}
-		if ctx.Err() != nil {
+		if parent.Err() != nil || assessed && ctx.Err() != nil {
 			break
+		}
+		select {
+		case activity := <-assessment:
+			assessment = nil
+			if !isAGYReceiptPane(lastState) || lastState.Command != agyGuard.command {
+				break wait
+			}
+			switch activity {
+			case "working":
+				setDeadline(deadline.Add(agyReceiptGrace))
+				fmt.Fprintf(out, "Pane %s: AGY is still working; extending the receipt deadline once by %s.\n", pane, agyReceiptGrace)
+			case "needs_input":
+				status = "AGY needs operator input and receipt is still pending"
+				break wait
+			case "idle":
+				status = "AGY is idle at its input prompt and receipt is still pending"
+				break wait
+			default:
+				break wait
+			}
+		default:
+		}
+		if ctx.Err() != nil {
+			if assessed || agyGuard.pid == 0 || !isAGYReceiptPane(lastState) || lastState.Command != agyGuard.command {
+				break
+			}
+			assessed = true
+			setDeadline(deadline.Add(agyReceiptAssessmentTimeout))
+			assessment = startAGYReceiptAssessment(ctx, ex, pane, agyGuard, options.receiptDiagnoser)
 		}
 		if !warned && time.Since(submitted) >= taskReceiptWarning {
 			fmt.Fprintf(out, "Pane %s: %s task submitted %s ago; receipt still pending. Monitoring the original pane.\n", pane, kind, receiptElapsed(submitted))
@@ -256,10 +369,13 @@ func waitForTaskReceipt(ctx context.Context, ex tmux.Executor, pane, dir, kind s
 		probeStart := time.Now()
 		probe, stop := context.WithTimeout(ctx, taskReceiptProbeInterval)
 		state := readPaneStateContext(probe, ex, pane)
+		if !assessed && agyGuard.pid == 0 && options.receiptDiagnoser != nil && isAGYReceiptPane(state) {
+			agyGuard = readAGYReceiptGuard(probe, ex, pane)
+		}
 		probeErr := probe.Err()
 		stop()
 		if probeErr == nil {
-			known = state.Known
+			lastState, known = state, state.Known
 			if state.Dead || state.Known && (state.Command == "" || isShellCommand(state.Command)) {
 				// Recheck the receipt in case the agent wrote it before exiting.
 				agentExited = true
@@ -268,11 +384,14 @@ func waitForTaskReceipt(ctx context.Context, ex tmux.Executor, pane, dir, kind s
 		}
 		_ = waitPRPoll(ctx, poll-time.Since(probeStart))
 	}
-	status := "receipt still pending"
 	if !known {
 		status = "pane unavailable and receipt unconfirmed"
 	}
-	return fmt.Errorf("pane %s did not confirm receipt of the %s task: %s after %s: %w", pane, kind, status, receiptElapsed(submitted), ctx.Err())
+	err := parent.Err()
+	if err == nil {
+		err = context.DeadlineExceeded
+	}
+	return fmt.Errorf("pane %s did not confirm receipt of the %s task: %s after %s: %w", pane, kind, status, receiptElapsed(submitted), err)
 }
 
 func (o prLoopOptions) receiptTimeout() time.Duration {

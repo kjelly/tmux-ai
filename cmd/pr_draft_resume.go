@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -43,6 +44,87 @@ func (t *genericPRTask) canResumeDraftAfter(ctx context.Context, err error) bool
 
 func draftPaneIdentity(ctx context.Context, ex tmux.Executor, pane string) (string, error) {
 	return ex.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{socket_path}\n#{session_id}\n#{pane_pid}")
+}
+
+type draftTaskDelivery struct {
+	guard prPaneGuard
+	saved []byte
+}
+
+func (g *draftReadyGate) checkDraftTaskPane(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane, action string, timeout time.Duration) (draftTaskDelivery, error) {
+	data, err := readGenericPRReport(task.resumeReceipt)
+	if err != nil {
+		return draftTaskDelivery{}, err
+	}
+	var receipt draftTaskReceipt
+	if json.Unmarshal(data, &receipt) != nil || receipt.Dir != task.dir || receipt.Pane != pane || receipt.DraftEvent != task.resumeDraftEvent {
+		return draftTaskDelivery{}, fmt.Errorf("PR #%d saved Draft handoff changed before the %s; rerun with --observe to check the current task", g.number, action)
+	}
+	identity := strings.Split(strings.TrimRight(receipt.Identity, "\n"), "\n")
+	pid, err := strconv.Atoi(identity[len(identity)-1])
+	if len(identity) != 3 || err != nil || pid <= 0 {
+		return draftTaskDelivery{}, fmt.Errorf("PR #%d saved Draft pane %s has an invalid process ID", g.number, pane)
+	}
+	paneCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	paneState, err := nativePRPaneStateContext(paneCtx, ex, pane)
+	if err != nil {
+		return draftTaskDelivery{}, err
+	}
+	if err := g.verifyDraftPane(paneCtx, ex, receipt, timeout, false); err != nil {
+		return draftTaskDelivery{}, err
+	}
+	if err := verifyDirectPaneAgent(paneCtx, pid); err != nil {
+		return draftTaskDelivery{}, err
+	}
+	return draftTaskDelivery{guard: prPaneGuard{pid: pid, command: paneState.Command}, saved: data}, nil
+}
+
+var errPRCIIndirectAgent = errors.New("the agent does not own its tmux pane")
+
+// tmux can compare the pane PID as it sends Enter, but cannot atomically
+// identify a foreground child of a launch shell. For automatic CI delivery,
+// require the agent itself to hold the pane PID.
+//
+// tmux names the pane after the foreground group leader, so a group led by the
+// pane PID means tmux's pane_current_command describes that process. Do not
+// compare it with ps: ps truncates or expands names differently by platform.
+func verifyDirectPaneAgent(ctx context.Context, pid int) error {
+	group, err := paneForegroundGroup(ctx, pid)
+	if err != nil {
+		return err
+	}
+	if pid != group {
+		return fmt.Errorf("%w; use exec in the launch command for automatic follow-ups", errPRCIIndirectAgent)
+	}
+	return nil
+}
+
+func (g *draftReadyGate) verifyDraftTaskDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane, action string, timeout time.Duration, ciResult *prDraftCIHandoff, expected draftTaskDelivery) (prPaneGuard, error) {
+	currentPane, err := g.checkDraftTaskPane(ctx, ex, task, pane, action, timeout)
+	if err != nil {
+		return prPaneGuard{}, err
+	}
+	if currentPane.guard != expected.guard || !bytes.Equal(currentPane.saved, expected.saved) {
+		return prPaneGuard{}, fmt.Errorf("PR #%d pane %s or its Draft handoff changed during delivery; Enter was not sent", g.number, pane)
+	}
+	// Keep the GitHub check last. The agent owns the pane process, which tmux
+	// can verify in the same command that sends Enter.
+	revision, err := g.readDraftTaskAssignment(ctx, task.resumeDraftEvent)
+	if err != nil {
+		return prPaneGuard{}, err
+	}
+	if ciResult != nil && (revision.head != ciResult.Head || revision.base != ciResult.Base) {
+		return prPaneGuard{}, fmt.Errorf("PR #%d %w; rerun with --observe to refresh CI", g.number, errDraftCIRevisionChanged)
+	}
+	current, err := readGenericPRReport(task.resumeReceipt)
+	if err != nil {
+		return prPaneGuard{}, err
+	}
+	if !bytes.Equal(current, expected.saved) {
+		return prPaneGuard{}, fmt.Errorf("PR #%d saved Draft handoff changed before the %s; rerun with --observe to check the current task", g.number, action)
+	}
+	return expected.guard, nil
 }
 
 func (g *draftReadyGate) verifyDraftCIResult(ctx context.Context, task *genericPRTask, ciDir string, result *prDraftCIHandoff) error {

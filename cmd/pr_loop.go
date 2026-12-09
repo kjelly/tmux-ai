@@ -44,6 +44,7 @@ type prLoopOptions struct {
 	DiagnoseIdleAfter                time.Duration
 	SystemOneModel                   string
 	legacyPaneDiagnostics            bool
+	receiptDiagnoser                 prSystemOneDiagnoser
 	StablePolls, MaxActions          int
 	MaxAutoDrafts                    int
 	Observe, DryRun, WatchPane       bool
@@ -232,10 +233,14 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	if runOptions.SystemOneModel != "" && !runOptions.DryRun && !runOptions.legacyPaneDiagnostics {
 		client := ollama.NewSystemOneClient(ollamaHost, runOptions.SystemOneModel)
 		advisor = &loopSystemOne{choose: client.ChooseMany, out: out}
+		runOptions.receiptDiagnoser = newPRSystemOneDiagnoser(ollamaHost, runOptions.SystemOneModel)
 	}
 	if runOptions.DiagnoseIdleAfter > 0 && !runOptions.DryRun {
 		if runOptions.SystemOneModel != "" {
-			systemOne = newPRSystemOneDiagnoser(ollamaHost, runOptions.SystemOneModel)
+			systemOne = runOptions.receiptDiagnoser
+			if systemOne == nil {
+				systemOne = newPRSystemOneDiagnoser(ollamaHost, runOptions.SystemOneModel)
+			}
 		} else {
 			client := ollama.NewClient(ollamaHost, model)
 			diagnose = func(ctx context.Context, screen string) (prPaneDiagnosis, error) {
@@ -245,6 +250,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	}
 	if issues != nil {
 		issues.systemOne, issues.advisor = systemOne, advisor
+		issues.options.receiptDiagnoser = runOptions.receiptDiagnoser
 	}
 	var genericTask *genericPRTask
 	var managed *managedPRAgents
@@ -256,6 +262,12 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	defer func() {
 		if genericTask.canResumeDraftAfter(ctx, runErr) {
 			fmt.Fprintf(out, "PR #%d: saved Draft handoff; rerun with --observe to resume.\n", genericTask.number)
+			return
+		}
+		if genericTask.keepForLiveAgent(ctx, ex, runErr, out) {
+			if managed != nil && managed.draftCI != nil {
+				fmt.Fprintf(out, "PR #%d: kept CI handoff directory %q.\n", genericTask.number, managed.draftCI.dir)
+			}
 			return
 		}
 		genericTask.cleanup(out)
@@ -582,7 +594,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					return "", nil
 				}
 			}
-			if err := genericTask.checkDraftProgress(ctx, ex, phase, time.Now()); err != nil {
+			if err := genericTask.checkDraftProgress(ctx, ex, phase, time.Now(), draftGate, runOptions, out); err != nil {
 				return "", err
 			}
 			if managed != nil {
@@ -1390,6 +1402,11 @@ func submitRecordedPRPrompt(ctx context.Context, ex tmux.Executor, pane string, 
 		return fmt.Errorf("%w: pane %s changed before Enter", errPRSubmitRejected, pane)
 	}
 	return err
+}
+
+func (g prPaneGuard) condition() string {
+	command := strings.NewReplacer("#", "##", ",", "#,", "}", "#}").Replace(g.command)
+	return fmt.Sprintf("#{&&:#{==:#{pane_pid},%d},#{&&:#{==:#{pane_current_command},%s},#{&&:#{==:#{pane_in_mode},0},#{==:#{pane_dead},0}}}}", g.pid, command)
 }
 
 func tmuxSubmitRejected(err error) bool {
