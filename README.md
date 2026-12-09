@@ -1137,8 +1137,10 @@ tmux-ai pr-loop 91 --repo kjelly/hufu \
 補充審查每次進入 Ready 時執行一輪，整輪受 `--phase-timeout` 限制。命令失敗、agent
 回報阻礙或 PR 的狀態／HEAD 在審查過程中改變時，runner 會停止並保留已發佈的結果。
 `--dry-run` 會列出 Ready 階段預計執行的 reviewer。
-agent 確認已讀取後，runner 才開始等待 GitHub 狀態變化。若在
-`--agent-start-timeout` 內無法確認，runner 會停下並顯示 pane 供檢查。
+agent 確認已讀取後，runner 才開始等待 GitHub 狀態變化。收件等待與 agent 啟動分開計時：
+送出滿一分鐘仍無回執時會提示仍在等待，直到收到回執、agent 退出或超過
+`--task-receipt-timeout`（預設五分鐘）。逾時或 agent 退出時，runner 會停下並顯示
+pane 與已等待的時間供檢查。
 Draft agent 會繼續修正可在該 PR 內處理的問題。Draft 或 Ready agent 遇到無法排除的
 阻礙時會回報原因。runner 向 GitHub 核對 PR 階段及 head 後會顯示原因，停止整批並保留
 pane。若 Draft agent 回到輸入提示後持續閒置，且 PR 仍是 Draft、沒有交接或有效的阻礙
@@ -1189,21 +1191,21 @@ stash 時才會移除 clone。
 
 加上 `--wait-draft-ci` 可讓 runner 接手等待 Draft PR 的 CI。派送 draft 指令時，runner
 會附上交接檔路徑和格式。draft agent 完成送審前的修正、push、審查和本機驗證後，
-會將已驗證的 head SHA、base SHA 和需要等的 checks 寫進交接檔，然後回到輸入提示。
-check 名稱使用 GitHub 顯示的 `workflow / check`、單獨的 check 名稱或 status context。
-runner 會把同一 head 上重複出現的 check 名稱視為尚未完成。交接時只列預期在該 head
-上回報一次的 checks。會因編輯 PR 說明或轉 Ready 而重跑的 checks，
-依 repo 規則由 agent 在適用的階段確認最新一輪。
+會將本輪交接 ID、已驗證的 head SHA、base SHA 和需要等的 checks 寫進交接檔，
+並在同一任務等待 runner 發布結果檔。check 名稱使用 GitHub 顯示的 `workflow / check`、
+單獨的 check 名稱或 status context。runner 會把同一 head 上重複出現的 check 名稱
+視為尚未完成。交接時只列預期在該 head 上回報一次的 checks。會因編輯 PR 說明或
+轉 Ready 而重跑的 checks，依 repo 規則由 agent 在適用的階段確認最新一輪。
 若沒有可交接的 checks，agent 自行等待並核對必要的 CI，跳過交接檔。
-已完成的 `SUCCESS`、`SKIPPED` 與 `NEUTRAL` check 都會喚回 agent 重核 Ready 條件。
+已完成的 `SUCCESS`、`SKIPPED` 與 `NEUTRAL` check 都視為通過。
 
-CI 通過後，runner 會喚回 draft agent 重核專案的送審條件並提交候選版本。
-CI 失敗或 head/base 變動時，runner 會把原因交回 draft agent。缺少或尚未完成的
-checks 會繼續等待，受 `--phase-timeout` 限制。每次喚回都計入 `--max-actions`。
-等待已交接的 CI 時，若 `gh pr view` 執行失敗，runner 會保留交接並在階段時限內
-重試。GitHub 再次確認 PR 仍為 Draft 後，才會繼續查 CI 和派工。
+CI 通過後，draft agent 讀取結果檔並重核專案的送審條件。CI 失敗或 head/base 變動時，
+agent 可讀取原因並決定後續處理。缺少或尚未完成的 checks 會繼續等待，受
+`--phase-timeout` 限制。等待已交接的 CI 時，若 `gh pr view` 執行失敗，runner 會
+保留交接並在階段時限內重試。GitHub 再次確認 PR 仍為 Draft 後，才會繼續查 CI。
 需要轉 Ready 才會開始的 checks 須依專案規則處理。`--wait-draft-ci` 適用於
-`--draft-agent` / `--ready-agent` 啟動模式。
+`--draft-agent` / `--ready-agent` 啟動模式。若 `--observe` 遇到舊版 CI 交接檔，
+請重新派送 Draft 任務以使用結果檔。
 
 若要沿用已啟動的 agent，改用 `--draft-pane` 和 `--ready-pane`：
 
@@ -1297,7 +1299,8 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--generic-prompts` | 未指定自訂指令時啟用 | 明確選擇內建 Draft／Ready 提示詞 |
 | `--ready-to-merge-label` | 空 | 審查通過後貼上既有的 GitHub 標籤，供手動合併。啟用內建提示詞，與自訂階段指令擇一 |
 | `--recommend-close-label` | 空 | 對已核實的關閉建議加上既有的 GitHub 標籤，適用於內建提示詞 |
-| `--agent-start-timeout` | `1m` | 等待 agent 啟動或確認通用提示詞的上限 |
+| `--agent-start-timeout` | `1m` | 等待新啟動的 agent 可接收輸入的上限 |
+| `--task-receipt-timeout` | `5m` | 送出通用任務後，等待 agent 寫出收件確認的上限 |
 | `--draft-pane` / `--ready-pane` | 空 | 已啟動 agent 的 window 編號或完整 pane target，與 agent 參數擇一組 |
 | `--draft-command` | 內建提示詞 | 自訂 Draft 階段指令，需同時指定 `--ready-command` |
 | `--ready-command` | 內建提示詞 | 自訂 Ready 階段指令，需同時指定 `--draft-command` |
@@ -1307,7 +1310,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--submit-delay` | `1s` | 貼上後等待多久再送 Enter |
 | `--max-actions` | `20` | 每支 PR 派送提示詞的次數上限，超過時以錯誤結束 |
 | `--max-auto-drafts` | `3` | 每支 PR 交還給 draft agent 的 bot 轉 Draft 次數上限（例如 CI 失敗後），超過時以錯誤結束；`0` 表示第一次就停止 |
-| `--observe` | `false` | 跳過清單中第一支 PR 起始階段的指令，等待下一次狀態變更 |
+| `--observe` | `false` | 跳過清單中第一支 PR 起始階段的指令，等待下一次狀態變更；接回已儲存的內建 Draft 任務 |
 | `--watch-pane` | `false` | 監看目前階段的 agent 畫面並提醒 |
 | `--diagnose-idle-after` | `0`（System One 為 `1m`） | 畫面持續多久未有可辨識進展後，請 Ollama 診斷；明確指定 `0` 時停用 |
 | `--system-one-model` | 空 | 使用指定的 Ollama decision 模型提供流程建議及 pane 狀態分類，例如 `tev1:4b` |
@@ -1380,7 +1383,20 @@ SIGTERM 可停止 runner；已送入 agent 的工作仍會繼續。
 
 批次中斷後可從當前 PR 和後續編號重新執行。
 如果 agent 還在處理當前 PR，將該 PR 放在第一個並加上 `--observe`。
-使用內建 Draft 提示詞時，收到任務確認後會保存 pane 和交接目錄，`--observe` 會接續處理該任務的交接檔。
+使用內建 Draft 提示詞時，按下 Enter 前會保存 pane 和交接目錄，`--observe` 會接續處理該任務的交接檔。
+若 runner 在收到回執前停止（例如超過 `--task-receipt-timeout`），`--observe` 會先核對原 pane
+與 Draft 指派，再於原 pane 繼續等待同一份回執，不會重送任務。原 pane 的 agent 在回執前退出時，
+`--observe` 會移除這份未收到的任務及其 CI 交接，即使之後在同一個 shell 重新啟動 agent 也不會再等待它；
+請檢查 pane 後省略 `--observe` 重新派工。
+tmux 無法在送出 Enter 的同一步驟核對前景 process group，因此 runner 會在 Enter 後再取樣一次。
+若前景已換成另一個 process group（例如同一個 shell 以同名指令取代了 agent），runner 會回報任務
+可能送到替換的 process，並移除這份任務及其交接，不會再提供給 `--observe`；請檢查 pane 後重新派工。
+若取樣時 agent 已結束（pane process 已退出或回到 shell），無法確認讀到 Enter 的是原 agent，
+Draft 任務會以同樣方式回報並移除，即使已出現回執也不採用；Ready 任務只在已建立回執時視為送達。
+終端機輸入一旦寫入 pane，就會由之後讀取它的 process 收到，因此替換的 process 仍可能讀到貼上的指示和 Enter。
+為此，Draft 任務送出的只是指向任務檔的短指示：任務內容先寫在暫存檔，Enter 後的取樣仍是原 agent 時才發布到
+指示中的路徑；取樣發現前景改變或 tmux 拒絕送出時，暫存檔會被刪除，替換的 process 只會讀到不存在的路徑。
+若 runner 在 Enter 後、發布前停止，`--observe` 會回報任務從未發布並移除這份交接；請檢查 pane 後重新派工。
 恢復時請使用同一個 tmux server 和暫存根目錄。
 若需要重新執行該階段，則省略此旗標。重新啟動前先查看 pane，處理可能尚未送出的輸入。
 若中斷發生在上一支合併後、`/new` 完成前，重啟前先在兩個 pane 完成 `/new`。

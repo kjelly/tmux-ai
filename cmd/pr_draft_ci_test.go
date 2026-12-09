@@ -39,9 +39,14 @@ func TestDraftCIFollowup(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := draftCIPageJSON(tc.head, tc.base, tc.rollup, tc.draft, false)
-			got, err := draftCIFollowup(data, 333, handoff)
+			result, err := draftCIFollowup(data, 333, handoff, nil)
+			got := result.prompt
 			if err != nil || tc.want == "" && got != "" || tc.want != "" && !strings.Contains(got, tc.want) {
 				t.Fatalf("followup = %q, err = %v, want %q", got, err, tc.want)
+			}
+			wantResult := tc.want != "" && tc.head == head && tc.base == base
+			if (result.result == handoff) != wantResult {
+				t.Fatalf("CI revision binding = %+v, want bound result %t", result.result, wantResult)
 			}
 		})
 	}
@@ -70,14 +75,55 @@ func TestDraftCIFollowupReadsAllPages(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := append(append([]byte(nil), first...), draftCIPageJSON(tc.head, base, external, tc.draft, false)...)
-			got, err := draftCIFollowup(data, 333, handoff)
+			result, err := draftCIFollowup(data, 333, handoff, nil)
+			got := result.prompt
 			if err != nil || tc.want == "" && got != "" || tc.want != "" && !strings.Contains(got, tc.want) {
 				t.Fatalf("followup = %q, err = %v, want %q", got, err, tc.want)
 			}
 		})
 	}
-	if _, err := draftCIFollowup(first, 333, handoff); err == nil {
+	if _, err := draftCIFollowup(first, 333, handoff, nil); err == nil {
 		t.Fatal("accepted a truncated paginated response")
+	}
+}
+
+func TestDraftCIFollowupChecksDraftAssignment(t *testing.T) {
+	head, base := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	handoff := &prDraftCIHandoff{Head: head, Base: base, Checks: []string{"external"}}
+	const failed = `{"__typename":"StatusContext","context":"external","state":"FAILURE"}`
+	response := draftCIPageJSON(head, base, failed, true, false)
+	for _, tc := range []struct {
+		name, saved, nodes string
+		wantChanged        bool
+	}{
+		{name: "original assignment", nodes: `[]`},
+		{name: "matching return to Draft", saved: "event-1", nodes: `[{"id":"event-1"}]`},
+		{name: "new return to Draft on same revisions", saved: "event-1", nodes: `[{"id":"event-2"}]`, wantChanged: true},
+		{name: "returned to Draft for first time", nodes: `[{"id":"event-2"}]`, wantChanged: true},
+		{name: "missing event history"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := response
+			if tc.nodes != "" {
+				data = bytes.Replace(response, []byte(`"commits":`), []byte(`"draftTransitions":{"nodes":`+tc.nodes+`},"commits":`), 1)
+			}
+			result, err := draftCIFollowup(data, 333, handoff, &tc.saved)
+			followup := result.prompt
+			switch {
+			case tc.wantChanged:
+				if followup != "" || !errors.Is(err, errDraftAssignmentChanged) {
+					t.Fatalf("stale assignment produced followup %q, err = %v", followup, err)
+				}
+			case tc.nodes == "":
+				if followup != "" || err == nil {
+					t.Fatalf("missing assignment produced followup %q, err = %v", followup, err)
+				}
+			default:
+				if err != nil || !strings.Contains(followup, `"external" (FAILURE)`) {
+					t.Fatalf("matching assignment produced followup %q, err = %v", followup, err)
+				}
+			}
+		})
 	}
 }
 
@@ -200,5 +246,64 @@ func TestReadPRDraftCIHandoff(t *testing.T) {
 		if tc.valid && (got == nil || err != nil) || !tc.valid && (got != nil || err == nil) {
 			t.Fatalf("handoff for %s = %v, %v", tc.checks, got, err)
 		}
+	}
+}
+
+func TestPollDraftCIResultUsesCurrentTaskFile(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	head, base := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	page := fmt.Sprintf(`{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":%q,"baseRef":{"target":{"oid":%q}},"commits":{"nodes":[{"commit":{"oid":%q,"statusCheckRollup":{"contexts":{"nodes":[{"__typename":"StatusContext","context":"build","state":"SUCCESS"}]}}}}]}}}}}`, head, base, head)
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/sh\nprintf '%s' '"+page+"'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	handoffPath := filepath.Join(dir, "handoff.json")
+	writeRequest := func(request string) {
+		t.Helper()
+		data := fmt.Appendf(nil, `{"request":%q,"head_sha":%q,"base_sha":%q,"checks":["build"]}`, request, head, base)
+		if err := os.WriteFile(handoffPath, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original, replacement := strings.Repeat("1", 32), strings.Repeat("2", 32)
+	writeRequest(original)
+	// No tmux executor is installed. Publishing CI must be independent of
+	// whichever process is reading the pane when the request completes.
+	agents := &managedPRAgents{
+		draftCI: &prDraftCI{dir: dir, prURL: "https://github.com/owner/repo/pull/333"},
+		out:     io.Discard,
+	}
+	waiting, err := agents.pollDraftCI(ctx, 333, nil, func(context.Context, *prDraftCIHandoff) error {
+		writeRequest(replacement)
+		return nil
+	})
+	if err != nil || !waiting {
+		t.Fatalf("superseded request: waiting = %t, err = %v", waiting, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "result-"+original+".txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("published superseded request: %v", err)
+	}
+
+	waiting, err = agents.pollDraftCI(ctx, 333, nil, nil)
+	if err != nil || !waiting {
+		t.Fatalf("current request: waiting = %t, err = %v", waiting, err)
+	}
+	result := filepath.Join(dir, "result-"+replacement+".txt")
+	if err := publishDraftCIResult(result, "duplicate observer"); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(result)
+	if err != nil || !strings.Contains(string(content), "checks passed at HEAD "+head+" and base "+base) {
+		t.Fatalf("result = %q, err = %v", content, err)
+	}
+	waiting, err = agents.pollDraftCI(ctx, 333, nil, func(context.Context, *prDraftCIHandoff) error {
+		t.Error("re-verified an already published result")
+		return nil
+	})
+	if err != nil || waiting {
+		t.Fatalf("already handled request: waiting = %t, err = %v", waiting, err)
 	}
 }

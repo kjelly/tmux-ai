@@ -155,6 +155,13 @@ func (f *FakeExecutor) ResolveTarget(target string) (string, error) {
 	return target, nil
 }
 
+func (f *FakeExecutor) ResolveTargetContext(ctx context.Context, target string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return f.ResolveTarget(target)
+}
+
 func (f *FakeExecutor) Exec(args ...string) (string, error) {
 	f.ExecCalls = append(f.ExecCalls, append([]string(nil), args...))
 	key := joinArgs(args)
@@ -170,6 +177,20 @@ func (f *FakeExecutor) Exec(args ...string) (string, error) {
 		return r, nil
 	}
 	return "", nil
+}
+
+func (f *FakeExecutor) ExecContext(ctx context.Context, args ...string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return f.Exec(args...)
+}
+
+func (f *FakeExecutor) CaptureScreenCleanContext(ctx context.Context, paneID string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return f.CaptureScreenClean(paneID)
 }
 
 func joinArgs(args []string) string {

@@ -76,10 +76,17 @@ func NewExecutorWithOptions(options Options) Executor {
 }
 
 func (e *executorImpl) exec(args ...string) (string, error) {
+	return e.ExecContext(context.Background(), args...)
+}
+
+func (e *executorImpl) ExecContext(ctx context.Context, args ...string) (string, error) {
 	if e.command != nil {
 		return e.command(args...)
 	}
-	cmd := exec.Command("tmux", args...)
+	cmd := exec.CommandContext(ctx, "tmux", args...)
+	if ctx.Done() != nil {
+		cmd.WaitDelay = 100 * time.Millisecond
+	}
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -87,6 +94,9 @@ func (e *executorImpl) exec(args ...string) (string, error) {
 		return "", fmt.Errorf("tmux %s: %w: %w", strings.Join(args, " "), ErrClientNotStarted, err)
 	}
 	if err := cmd.Wait(); err != nil {
+		if ctx.Err() != nil {
+			err = errors.Join(ctx.Err(), err)
+		}
 		return "", fmt.Errorf("tmux %s: %w, output: %s", strings.Join(args, " "), err, out.String())
 	}
 	return out.String(), nil
@@ -134,7 +144,11 @@ func (e *executorImpl) CapturePaneClean(paneID string, lines int) (string, error
 // visible screen: a TUI that redraws by scrolling pushes identical frames into
 // the scrollback, and including that history would read a repaint as output.
 func (e *executorImpl) CaptureScreenClean(paneID string) (string, error) {
-	out, err := e.exec("capture-pane", "-p", "-J", "-t", paneID)
+	return e.CaptureScreenCleanContext(context.Background(), paneID)
+}
+
+func (e *executorImpl) CaptureScreenCleanContext(ctx context.Context, paneID string) (string, error) {
+	out, err := e.ExecContext(ctx, "capture-pane", "-p", "-J", "-t", paneID)
 	if err != nil {
 		return "", err
 	}
@@ -156,7 +170,7 @@ func (e *executorImpl) SendKeysContext(ctx context.Context, paneID, keys string)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_, err := e.exec("send-keys", "-t", paneID, "Enter")
+	_, err := e.ExecContext(ctx, "send-keys", "-t", paneID, "Enter")
 	return err
 }
 
@@ -171,9 +185,9 @@ func (e *executorImpl) SendTextContext(ctx context.Context, paneID, content stri
 func (e *executorImpl) sendTextChunks(ctx context.Context, paneID, content string) error {
 	return sendMixedTextWith(
 		ctx, content, e.options.PasteChunkRunes, e.options.PasteChunkDelay,
-		func(chunk string) error { return e.pasteTextChunk(paneID, chunk) },
+		func(chunk string) error { return e.pasteTextChunk(ctx, paneID, chunk) },
 		func(control rune) error {
-			_, err := e.exec("send-keys", "-t", paneID, string(control))
+			_, err := e.ExecContext(ctx, "send-keys", "-t", paneID, string(control))
 			return err
 		},
 	)
@@ -237,7 +251,7 @@ func sendMixedTextWith(
 	return flush()
 }
 
-func (e *executorImpl) pasteTextChunk(paneID, content string) error {
+func (e *executorImpl) pasteTextChunk(ctx context.Context, paneID, content string) error {
 	tmpfile, err := os.CreateTemp("", "tmux-ai-*")
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
@@ -245,6 +259,7 @@ func (e *executorImpl) pasteTextChunk(paneID, content string) error {
 	defer os.Remove(tmpfile.Name())
 
 	if _, err := tmpfile.WriteString(content); err != nil {
+		_ = tmpfile.Close()
 		return fmt.Errorf("write temp file: %w", err)
 	}
 	if err := tmpfile.Close(); err != nil {
@@ -255,24 +270,25 @@ func (e *executorImpl) pasteTextChunk(paneID, content string) error {
 	if err != nil {
 		return fmt.Errorf("create buffer name: %w", err)
 	}
-	loaded := false
-	defer func() {
-		if loaded {
-			_, _ = e.exec("delete-buffer", "-b", bufferName)
+	cleanupBuffer := func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Millisecond)
+		defer cancel()
+		_, _ = e.ExecContext(cleanup, "delete-buffer", "-b", bufferName)
+	}
+	if _, err := e.ExecContext(ctx, "load-buffer", "-b", bufferName, tmpfile.Name()); err != nil {
+		// An interrupted client may have loaded the buffer before exiting.
+		if ctx.Err() != nil && !errors.Is(err, ErrClientNotStarted) {
+			cleanupBuffer()
 		}
-	}()
-
-	if _, err := e.exec("load-buffer", "-b", bufferName, tmpfile.Name()); err != nil {
 		return fmt.Errorf("load buffer: %w", err)
 	}
-	loaded = true
 	// Preserve newlines and use bracketed-paste mode when the destination TUI
 	// requests it. Agent editors can otherwise treat a large multi-line relay as
 	// individually typed lines and swallow the subsequent submit key.
-	if _, err := e.exec("paste-buffer", "-b", bufferName, "-d", "-p", "-r", "-t", paneID); err != nil {
+	if _, err := e.ExecContext(ctx, "paste-buffer", "-b", bufferName, "-d", "-p", "-r", "-t", paneID); err != nil {
+		cleanupBuffer()
 		return fmt.Errorf("paste buffer: %w", err)
 	}
-	loaded = false // paste-buffer -d removed the named buffer.
 	return nil
 }
 
@@ -412,7 +428,11 @@ func (e *executorImpl) ListWindows(sessionID string) ([]string, error) {
 // ResolveTarget converts any tmux target (alias, session:window, session:window.pane, %id)
 // to a canonical %pane_id by asking tmux directly.
 func (e *executorImpl) ResolveTarget(target string) (string, error) {
-	out, err := e.exec("display-message", "-p", "-t", target, "#{pane_id}")
+	return e.ResolveTargetContext(context.Background(), target)
+}
+
+func (e *executorImpl) ResolveTargetContext(ctx context.Context, target string) (string, error) {
+	out, err := e.ExecContext(ctx, "display-message", "-p", "-t", target, "#{pane_id}")
 	if err != nil {
 		return "", fmt.Errorf("cannot resolve target %q: %w", target, err)
 	}

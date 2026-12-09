@@ -19,6 +19,9 @@ const genericPRLabelQuery = `query($url: URI!, $label: String!, $applyLabel: Boo
     ... on PullRequest {
       id number state isDraft isInMergeQueue headRefOid
       baseRef { target { oid } }
+      draftTransitions: timelineItems(last: 1, itemTypes: [CONVERT_TO_DRAFT_EVENT]) {
+        nodes { ... on ConvertToDraftEvent { id } }
+      }
       repository { label(name: $label) @include(if: $applyLabel) { id } }
       labels(first: 100) { nodes { name } }
     }
@@ -76,15 +79,16 @@ func readGenericCloseRecommendation(path string, number int) (*genericCloseRecom
 }
 
 type genericPRLabelState struct {
-	ID             string
-	Number         int
-	State          string
-	IsDraft        *bool
-	IsInMergeQueue *bool
-	HeadRefOid     string
-	BaseRef        struct{ Target struct{ Oid string } }
-	Repository     struct{ Label struct{ ID string } }
-	Labels         struct{ Nodes []struct{ Name string } }
+	ID               string
+	Number           int
+	State            string
+	IsDraft          *bool
+	IsInMergeQueue   *bool
+	HeadRefOid       string
+	BaseRef          struct{ Target struct{ Oid string } }
+	DraftTransitions prDraftTransitions
+	Repository       struct{ Label struct{ ID string } }
+	Labels           struct{ Nodes []struct{ Name string } }
 }
 
 func (t *genericPRTask) checkCloseRecommendation(ctx context.Context, number int, phase prPhase, label string, beforeAccept func(context.Context) error, out io.Writer) error {
@@ -108,54 +112,71 @@ func (t *genericPRTask) checkCloseRecommendation(ctx context.Context, number int
 			"-f", "query="+genericPRLabelQuery, "-f", "url="+t.url,
 			"-f", "label="+label, "-F", "applyLabel="+strconv.FormatBool(applyLabel))
 	}
-	data, err := query(label != "")
 	var labelLookupErr error
-	if err != nil && label != "" && ctx.Err() == nil {
-		// GraphQL can fail the query because of the optional label field.
-		labelLookupErr = err
-		data, err = query(false)
-	}
-	if err != nil {
-		t.warnCloseRecommendation(out, fmt.Sprintf("could not verify close recommendation: %v", err))
-		return nil
-	}
-	var response struct {
-		Data struct{ Resource genericPRLabelState }
-	}
-	if err := json.Unmarshal(data, &response); err != nil {
-		t.warnCloseRecommendation(out, fmt.Sprintf("could not decode PR state for close recommendation: %v", err))
-		return nil
-	}
-	pr := response.Data.Resource
-	if pr.Number != number || pr.State == "" {
-		t.warnCloseRecommendation(out, "could not verify PR identity for close recommendation")
-		return nil
-	}
-	if pr.State != "OPEN" {
-		return nil
-	}
-	if pr.IsDraft == nil || pr.IsInMergeQueue == nil ||
-		!genericPRSHA.MatchString(pr.HeadRefOid) || !genericPRSHA.MatchString(pr.BaseRef.Target.Oid) {
-		t.warnCloseRecommendation(out, "could not verify open PR revision or phase for close recommendation")
-		return nil
-	}
-	if *pr.IsDraft != (phase == prDraft) || *pr.IsInMergeQueue {
-		return nil
-	}
-	if phase == prReady {
-		for _, current := range pr.Labels.Nodes {
-			if strings.EqualFold(current.Name, "merge-queue") {
-				return nil
+	verify := func() (*genericPRLabelState, error) {
+		data, err := query(label != "")
+		labelLookupErr = nil
+		if err != nil && label != "" && ctx.Err() == nil {
+			// GraphQL can fail the query because of the optional label field.
+			labelLookupErr = err
+			data, err = query(false)
+		}
+		if err != nil {
+			t.warnCloseRecommendation(out, fmt.Sprintf("could not verify close recommendation: %v", err))
+			return nil, nil
+		}
+		var response struct {
+			Data struct{ Resource genericPRLabelState }
+		}
+		if err := json.Unmarshal(data, &response); err != nil {
+			t.warnCloseRecommendation(out, fmt.Sprintf("could not decode PR state for close recommendation: %v", err))
+			return nil, nil
+		}
+		pr := response.Data.Resource
+		if pr.Number != number || pr.State == "" {
+			t.warnCloseRecommendation(out, "could not verify PR identity for close recommendation")
+			return nil, nil
+		}
+		if pr.State != "OPEN" {
+			return nil, nil
+		}
+		if pr.IsDraft == nil || pr.IsInMergeQueue == nil ||
+			!genericPRSHA.MatchString(pr.HeadRefOid) || !genericPRSHA.MatchString(pr.BaseRef.Target.Oid) {
+			t.warnCloseRecommendation(out, "could not verify open PR revision or phase for close recommendation")
+			return nil, nil
+		}
+		if *pr.IsDraft != (phase == prDraft) || *pr.IsInMergeQueue {
+			return nil, nil
+		}
+		event, known := pr.DraftTransitions.assignment()
+		if err := t.verifyDraftReportAssignment(event, known); err != nil {
+			return nil, err
+		}
+		if phase == prReady {
+			for _, current := range pr.Labels.Nodes {
+				if strings.EqualFold(current.Name, "merge-queue") {
+					return nil, nil
+				}
 			}
 		}
+		if pr.HeadRefOid != result.Head || pr.BaseRef.Target.Oid != result.Base {
+			t.staleClose = result
+			t.warnCloseRecommendation(out, "ignoring close recommendation for an older head or base")
+			return nil, nil
+		}
+		return &pr, nil
 	}
-	if pr.HeadRefOid != result.Head || pr.BaseRef.Target.Oid != result.Base {
-		t.staleClose = result
-		t.warnCloseRecommendation(out, "ignoring close recommendation for an older head or base")
-		return nil
+	pr, err := verify()
+	if err != nil || pr == nil {
+		return err
 	}
 	if beforeAccept != nil {
 		if err := beforeAccept(ctx); err != nil {
+			return err
+		}
+		// The issue-link check may outlive the verified Draft assignment.
+		pr, err = verify()
+		if err != nil || pr == nil {
 			return err
 		}
 	}

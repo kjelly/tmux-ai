@@ -3,10 +3,12 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -15,6 +17,18 @@ import (
 
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
+
+func TestManagedAgentCommandPreservesShellLaunch(t *testing.T) {
+	const launch = `MODE=review exec /bin/sh -c 'printf "%s" "$MODE"'`
+	command, err := managedAgentCommand(launch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("/bin/sh", "-c", command).CombinedOutput()
+	if err != nil || string(out) != "review" {
+		t.Fatalf("managed agent launch output = %q, error = %v", out, err)
+	}
+}
 
 func TestPRLoopManagedDryRun(t *testing.T) {
 	dir := fakePRGH(t)
@@ -272,7 +286,7 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
-	for _, mode := range []string{"native", "generic", "blocked", "repair", "recommend-close", "manual-merge"} {
+	for _, mode := range []string{"native", "native-superseded-ci", "generic", "blocked", "repair", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery", "superseded-ci-head", "superseded-ci-base"} {
 		t.Run(mode, func(t *testing.T) { testLivePRLoopManagedAgents(t, mode) })
 	}
 }
@@ -298,9 +312,13 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	t.Setenv("TMUXAI_TEST_PR_STATE", state)
 	t.Setenv("TMUXAI_TEST_PR_STATE_NEXT", state+"-next")
 	t.Setenv("TMUXAI_TEST_PR_LOOP_MODE", mode)
+	lateReceipt := mode == "late-receipt" || strings.HasPrefix(mode, "superseded-ci")
 	firstState := `{"number":333,"state":"OPEN","isDraft":false}`
 	if mode == "recommend-close" {
 		firstState = `{"number":333,"state":"OPEN","isDraft":true}`
+	}
+	if lateReceipt {
+		firstState = `{"number":333,"state":"OPEN","isDraft":true,"enteredDraft":true}`
 	}
 	for path, json := range map[string]string{
 		state:           firstState,
@@ -330,7 +348,7 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
       label=ready-to-merge
       if [ "$TMUXAI_TEST_PR_LOOP_MODE" = recommend-close ]; then label=recommended-close; fi
       [ "${10} ${12}" = "label=$label applyLabel=true" ] || exit 2
-      printf '{"data":{"resource":{"id":"pr-%s","number":%s,"state":"OPEN","isDraft":%s,"isInMergeQueue":false,"headRefOid":"%s","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"repository":{"label":{"id":"existing-label"}}}}}' "$number" "$number" "$draft" "$TMUXAI_TEST_PR_HEAD"
+      printf '{"data":{"resource":{"id":"pr-%s","number":%s,"state":"OPEN","isDraft":%s,"isInMergeQueue":false,"headRefOid":"%s","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"draftTransitions":{"nodes":[]},"repository":{"label":{"id":"existing-label"}}}}}' "$number" "$number" "$draft" "$TMUXAI_TEST_PR_HEAD"
       exit 0 ;;
     *addLabelsToLabelable*)
       case "$6" in
@@ -393,18 +411,50 @@ if [ "$1 $2 $3 $4 $5" = 'api --hostname github.com graphql --paginate' ]; then
   esac
   status=COMPLETED
   if [ -z "$conclusion" ]; then status=IN_PROGRESS; fi
-  printf '{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":"%s","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"commits":{"nodes":[{"commit":{"oid":"%s","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","checkSuite":{"workflowRun":{"workflow":{"name":"CI"}}},"name":"ci-success","status":"%s","conclusion":"%s"}]}}}}]}}}}}' "$head" "$head" "$status" "$conclusion"
+  draft_events='[]'
+  if [ "$TMUXAI_TEST_CI_DRAFT_CHANGED" = true ]; then
+    draft_events='[{"id":"new-draft-assignment"}]'
+    conclusion=FAILURE
+    status=COMPLETED
+  elif grep -Eq '"enteredDraft"[[:space:]]*:[[:space:]]*true' "$TMUXAI_TEST_PR_STATE"; then
+    draft_events='[{"id":"draft-assignment"}]'
+  fi
+  if [ "$TMUXAI_TEST_CI_CHANGES_DURING_DELIVERY" = true ]; then
+    : > "$TMUXAI_TEST_PR_STATE.ci-followup"
+    conclusion=FAILURE
+    status=COMPLETED
+  fi
+  if [ "$status" = COMPLETED ]; then
+    printf '%s' "$head" > "$TMUXAI_TEST_PR_STATE.ci-result-head"
+  fi
+  printf '{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":"%s","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"draftTransitions":{"nodes":%s},"commits":{"nodes":[{"commit":{"oid":"%s","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","checkSuite":{"workflowRun":{"workflow":{"name":"CI"}}},"name":"ci-success","status":"%s","conclusion":"%s"}]}}}}]}}}}}' "$head" "$draft_events" "$head" "$status" "$conclusion"
   exit 0
 fi
 if [ "$1 $2 $3 $4 $5 $7 $8" = 'api --hostname github.com graphql -f -f url=https://github.com/owner/repo/pull/333' ]; then
   exec python3 - <<'PY'
 import json, os, pathlib
 path = pathlib.Path(os.environ["TMUXAI_TEST_PR_STATE"])
+# Release a late receipt once a resumed runner reads the PR revision.
+if path.with_suffix(".arm-release").exists():
+    path.with_suffix(".arm-release").replace(path.with_suffix(".release-receipt"))
 view = json.loads(path.read_text())
 view.update(isInMergeQueue=False, headRefOid=os.environ["TMUXAI_TEST_PR_HEAD"],
             baseRef={"target": {"oid": "b" * 40}}, labels={"nodes": view.get("labels", [])},
             draftTransitions={"nodes": [{"id": "draft-assignment"}] if view.get("enteredDraft") else []},
             timelineItems={"nodes": [], "pageInfo": {"hasPreviousPage": False}})
+ci_head = path.with_suffix(".ci-result-head")
+if ci_head.exists():
+    view["headRefOid"] = ci_head.read_text()
+# The CI query still reports the old assignment or revision. The last
+# GitHub verification before writing the result sees the replacement.
+if path.with_suffix(".ci-followup").exists():
+    case = os.environ["TMUXAI_TEST_PR_LOOP_MODE"]
+    if case == "superseded-ci-head":
+        view["headRefOid"] = "e" * 40
+    elif case == "superseded-ci-base":
+        view["baseRef"]["target"]["oid"] = "e" * 40
+    else:
+        view["draftTransitions"]["nodes"] = [{"id": "new-draft-assignment"}]
 print(json.dumps({"data": {"resource": view}}))
 # GitHub reports the Ready agent's Draft conversion on a later poll.
 repair = path.with_suffix(".repair")
@@ -432,8 +482,9 @@ fi
 		t.Fatal(err)
 	}
 	agentPath := filepath.Join(dir, "fake agent.py")
-	const agent = `import json, os, pathlib, re, subprocess, sys
+	const agent = `import json, os, pathlib, re, subprocess, sys, time
 flag, role, first, log, repo, mode = sys.argv[1:]
+native = mode.startswith("native")
 assert flag == "--dangerously-skip-permissions"
 if role == "draft":
     assert os.environ["TMUXAI_TEST_AGENT_MODE"] == "draft mode"
@@ -451,11 +502,20 @@ started = False
 count = 0
 while True:
     prompt = input("❯\u00a0Try \"fix typecheck errors\" " if role == "draft" else "> ")
-    if mode != "native":
+    if not native:
         assert len(prompt) < 500
         task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0]))
+        # A recorded Draft task appears only after the runner confirms Enter
+        # reached this agent.
+        while not task.exists():
+            time.sleep(0.01)
         prompt = task.read_text()
         receipt = pathlib.Path(json.loads(prompt.split("create the empty directory ", 1)[1].split(" to confirm receipt", 1)[0]))
+        if (mode == "late-receipt" or mode.startswith("superseded-ci")) and role == "draft" and count == 0:
+            # Model an agent that reaches the queued task after the runner stopped.
+            while not pathlib.Path(first + ".release-receipt").exists():
+                time.sleep(0.02)
+            time.sleep(0.5)
         receipt.mkdir()
         if prompt.startswith("Independently review Draft PR "):
             head, base = re.findall(r"[a-f0-9]{40}", prompt)[:2]
@@ -468,7 +528,7 @@ while True:
     if not started:
         log_line(f"start:{branch}")
         started = True
-    if mode != "native":
+    if not native:
         if mode == "manual-merge":
             assert role == "ready"
             assert prompt.startswith(f"Review Ready PR #{number}")
@@ -503,7 +563,7 @@ while True:
     count += 1
     url = f"https://github.com/owner/repo/pull/{number}"
     if role == "draft":
-        if mode != "native":
+        if not native:
             assert prompt.startswith(f"Handle Draft PR #{number} at {url} ")
             assert "Only the runner may mark it Ready" in prompt
         else:
@@ -511,32 +571,43 @@ while True:
         if mode == "repair":
             assert count == 1
             assert "for repair at HEAD " + published_head + " with this finding: invalid probabilities stop the collector." in prompt
-        if count == 2:
-            assert '"CI / ci-success" (FAILURE)' in prompt
-        if count == 3:
-            assert "CI handoff expired" in prompt
-        if count == 4:
-            assert "CI checks passed at HEAD " + "d" * 40 in prompt
-            assert "all repository Ready requirements" in prompt
         log_line(f"/repair {number} turn {count}")
-        if count < 4 and mode != "repair":
+        if mode != "repair":
             handoff = pathlib.Path(json.loads(prompt.split("atomically write ", 1)[1].split(" as ", 1)[0]))
-            tmp_handoff = handoff.with_suffix(".tmp")
-            tmp_handoff.write_text(json.dumps({
-                "head_sha": ("a", "c", "d")[count - 1] * 40,
-                "base_sha": "b" * 40,
-                "checks": ["CI / ci-success"],
-            }))
-            os.replace(tmp_handoff, handoff)
-            continue
-        if mode != "native":
+            for round_number, head in enumerate(("a", "c", "d"), 1):
+                request = f"{round_number:032x}"
+                tmp_handoff = handoff.with_suffix(".tmp")
+                tmp_handoff.write_text(json.dumps({
+                    "request": request,
+                    "head_sha": head * 40,
+                    "base_sha": "b" * 40,
+                    "checks": ["CI / ci-success"],
+                }))
+                os.replace(tmp_handoff, handoff)
+                result = handoff.with_name(f"result-{request}.txt")
+                deadline = time.monotonic() + 25
+                while handoff.parent.exists() and not result.exists():
+                    assert time.monotonic() < deadline
+                    time.sleep(0.02)
+                assert result.exists()
+                message = result.read_text()
+                if round_number == 1:
+                    assert '"CI / ci-success" (FAILURE)' in message
+                if round_number == 2:
+                    assert "CI handoff expired" in message
+                if round_number == 3:
+                    assert "CI checks passed at HEAD " + "d" * 40 in message
+                    assert "all repository Ready requirements" in message
+                pathlib.Path(first + ".ci-result-head").unlink(missing_ok=True)
+                log_line(f"/repair {number} turn {round_number + 1}")
+        if not native:
             report = task.with_name("ready.json")
             temp = report.with_suffix(".tmp")
             temp.write_text(json.dumps({"pr": number, "head_sha": published_head, "base_sha": "b" * 40}))
             temp.replace(report)
             continue
     else:
-        if mode != "native":
+        if not native:
             assert prompt.startswith(f"Review Ready PR #{number} at {url} ")
             assert "--match-head-commit" in prompt
             if mode == "blocked":
@@ -569,7 +640,7 @@ while True:
             assert prompt == f"$review {number}"
         log_line(f"$review {number}")
     queued = role == "ready" and number == 334
-    merged = role == "ready" and not queued and count == 2
+    merged = role == "ready" and not queued and (count == 2 or mode == "late-receipt")
     with open(path + ".tmp", "w") as out:
         json.dump({"number": number, "state": "MERGED" if merged else "OPEN",
                    "isDraft": role == "ready" and not (queued or merged), "enteredDraft": number == 333,
@@ -583,7 +654,7 @@ while True:
 	}
 	agentCommand := "python3 " + shellQuote(agentPath) + " --dangerously-skip-permissions "
 	promptArgs := []string{"--draft-command", "/repair {pr}", "--ready-command", "$review {pr}"}
-	if mode != "native" {
+	if !strings.HasPrefix(mode, "native") {
 		promptArgs = []string{"--generic-prompts"}
 	}
 	if mode == "recommend-close" {
@@ -602,14 +673,123 @@ while True:
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
-	command := newPRLoopCommand()
-	command.SetContext(ctx)
-	command.SetArgs(append([]string{"333", "334", "--repo", "owner/repo", "--draft-agent", draftAgent,
+	args := append([]string{"333", "334", "--repo", "owner/repo", "--draft-agent", draftAgent,
 		"--ready-agent", readyAgent, "--isolated-checkout", "--wait-draft-ci", "--stable-polls", "1", "--poll-interval", "40ms", "--submit-delay", "30ms"},
-		promptArgs...))
+		promptArgs...)
 	var out bytes.Buffer
-	command.SetOut(&out)
-	err = command.Execute()
+	run := func(args []string) error {
+		command := newPRLoopCommand()
+		command.SetContext(ctx)
+		command.SetArgs(args)
+		command.SetOut(&out)
+		return command.Execute()
+	}
+	if lateReceipt {
+		args = append(args[:1], args[2:]...)
+		err := run(append(args, "--task-receipt-timeout", "300ms"))
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "receipt still pending") ||
+			!strings.Contains(out.String(), "rerun with --observe") {
+			t.Fatalf("receipt timeout did not keep the Draft task for --observe: %v\n%s", err, &out)
+		}
+		name := fmt.Sprintf("tmux-ai-pr-333-%d", os.Getpid())
+		pane, err := ex.Exec("list-panes", "-s", "-t", "="+name, "-F", "#{pane_id}")
+		if err != nil || len(strings.Fields(pane)) != 1 {
+			t.Fatalf("expected one Draft pane after receipt timeout: %q, %v", pane, err)
+		}
+		pane = strings.TrimSpace(pane)
+		if _, err := ex.Exec("copy-mode", "-t", pane); err != nil {
+			t.Fatal(err)
+		}
+		err = run(append(args, "--observe", "--task-receipt-timeout", "300ms"))
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "receipt still pending") {
+			t.Fatalf("--observe did not wait in copy mode: %v\n%s", err, &out)
+		}
+		if mode, err := ex.Exec("display-message", "-p", "-t", pane, "#{pane_in_mode}"); err != nil || strings.TrimSpace(mode) != "1" {
+			t.Fatalf("waiting for the receipt changed copy mode: %q, %v", mode, err)
+		}
+		if err := os.WriteFile(state+".arm-release", nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gate, err := newDraftReadyGate("https://github.com/owner/repo/pull/333", 333)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := readGenericPRReport(filepath.Join(gate.dir, "active-draft.json"))
+		var saved draftTaskReceipt
+		if err != nil || json.Unmarshal(data, &saved) != nil {
+			t.Fatalf("read saved Draft handoff: %v", err)
+		}
+		if _, err := gate.readRevision(ctx); err != nil {
+			t.Fatal(err)
+		}
+		receiptOptions := testPRLoopOptions()
+		receiptOptions.TaskReceiptTimeout = 5 * time.Second
+		if err := waitForTaskReceipt(ctx, ex, pane, saved.Dir, "generic PR", receiptOptions, saved.Submitted, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		observed := &managedPRAgents{options: prLoopOptions{IsolatedCheckout: true}}
+		if task, err := gate.resumeDraftTask(ctx, ex, pane, observed, receiptOptions, io.Discard); err != nil || task.dir != saved.Dir || observed.draftCI == nil {
+			t.Fatalf("could not adopt the received Draft task and CI in copy mode: %v", err)
+		}
+		if _, err := ex.Exec("send-keys", "-t", pane, "-X", "cancel"); err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasPrefix(mode, "superseded-ci") {
+			// The saved handoff stays the same while GitHub reports a new
+			// assignment or revision at a specific point in the CI flow.
+			if mode == "superseded-ci" {
+				t.Setenv("TMUXAI_TEST_CI_DRAFT_CHANGED", "true")
+			} else {
+				t.Setenv("TMUXAI_TEST_CI_CHANGES_DURING_DELIVERY", "true")
+			}
+			expected := errDraftAssignmentChanged
+			if mode == "superseded-ci-head" || mode == "superseded-ci-base" {
+				expected = errDraftCIRevisionChanged
+			}
+			start := out.Len()
+			err := run(append(args, "--observe"))
+			if !errors.Is(err, expected) {
+				t.Fatalf("--observe did not reject the stale CI result: %v\n%s", err, &out)
+			}
+			if preserved := strings.Contains(out.String()[start:], "saved Draft handoff; rerun with --observe"); preserved != (expected == errDraftCIRevisionChanged) {
+				t.Fatalf("saved handoff preservation = %t after %v\n%s", preserved, err, &out)
+			}
+			log, err := os.ReadFile(logPath)
+			want := []string{"draft:start:pr-333", "draft:/repair 333 turn 1"}
+			if got := strings.Split(strings.TrimSpace(string(log)), "\n"); err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("stale CI lifecycle = %v, want %v, err %v\n%s", got, want, err, &out)
+			}
+			return
+		}
+		if err := run(append(args, "--observe")); err != nil {
+			t.Fatalf("--observe did not resume the original Draft task: %v\n%s", err, &out)
+		}
+		data, err = os.ReadFile(logPath)
+		want := []string{"draft:start:pr-333", "draft:/repair 333 turn 1", "draft:/repair 333 turn 2",
+			"draft:/repair 333 turn 3", "draft:/repair 333 turn 4", "ready:start:pr-333", "ready:$review 333"}
+		if got := strings.Split(strings.TrimSpace(string(data)), "\n"); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("late receipt lifecycle = %v, want %v, err %v\n%s", got, want, err, &out)
+		}
+		for _, want := range []string{"has no receipt yet", "resumed Draft handoff from pane", "confirmed receipt; waiting for the independent Draft review verdict", "merged; stopped"} {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("late receipt output is missing %q:\n%s", want, &out)
+			}
+		}
+		return
+	}
+	if mode == "native-superseded-ci" {
+		t.Setenv("TMUXAI_TEST_CI_DRAFT_CHANGED", "true")
+		err := run(args)
+		if !errors.Is(err, errDraftAssignmentChanged) || strings.Contains(out.String(), "recorded Draft CI result") {
+			t.Fatalf("custom Draft task received a result after its assignment changed: %v\n%s", err, &out)
+		}
+		data, err := os.ReadFile(logPath)
+		if want := "ready:start:pr-333\nready:$review 333\ndraft:start:pr-333\ndraft:/repair 333 turn 1\n"; err != nil || string(data) != want {
+			t.Fatalf("custom Draft lifecycle = %q, want %q, err = %v", data, want, err)
+		}
+		return
+	}
+	err = run(args)
 	if mode == "blocked" {
 		if err == nil || !strings.Contains(err.Error(), "PR has a merge conflict") {
 			t.Fatalf("expected verified blocker, got %v\n%s", err, &out)

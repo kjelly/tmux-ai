@@ -28,21 +28,21 @@ const (
 const prHorizontalSpace = `[\t\p{Zs}]`
 
 var (
-	prWorkingLine       = regexp.MustCompile(`(?i)(?:^|[ (·•])(?:esc|ctrl\+c) to interrupt\)?(?: · .+)?$`)
-	prInputLine         = regexp.MustCompile(`(?i)^[│\s]*(?:waiting for (?:your )?(?:approval|input)[.!…]?|would you like to run (?:the following|this) command\?|do you want to proceed\?|press enter to confirm or esc to cancel\.?)[│\s]*$`)
-	prPromptLine        = regexp.MustCompile(`^(?:[›❯](?:` + prHorizontalSpace + `.*)?|>)$`)
-	prNumberedSelection = regexp.MustCompile(`^[›❯>]` + prHorizontalSpace + `*[0-9]+[.)](?:` + prHorizontalSpace + `|$)`)
-	prHorizontalRule    = regexp.MustCompile(`^─{3,}$`)
-	agyWorkingFooter    = regexp.MustCompile(`(?i)^esc to cancel(?:` + prHorizontalSpace + `{2,}\S.*)?$`)
-	agyRunningTimer     = regexp.MustCompile(`^● +\[[0-9]{2}:[0-9]{2}:[0-9]{2}\] .+ timer running$`)
-	agySpinner          = regexp.MustCompile(`^[⠀-⣿]+\s+`)
-	agyProgressAge      = regexp.MustCompile(`(?: ·)?\s+[0-9]+[hms](?:[0-9]+[ms])*$`)
-	claudeRunningShells = regexp.MustCompile(`(?:^| · )[1-9][0-9]* shells?(?: · |$)`)
-	openCodeBorder      = regexp.MustCompile(`^( *)╹(▀{3,})(?: |$)`)
-	openCodeCommands    = regexp.MustCompile(`(?:^|\s)\S+\s+commands(?:\s|$)`)
-	openCodeInterrupt   = regexp.MustCompile(`(?:^|\s)esc\s+(?:again to )?interrupt(?:\s|$)`)
-	openCodePalette     = regexp.MustCompile(`\bSearch commands[ \t]{2,}esc(?:\s|$)`)
-	piContextUsage      = regexp.MustCompile(`(?:^| )(?:(?:[0-9]+(?:\.[0-9]+)?)%|\?)/[0-9]+(?:\.[0-9]+)?[kKmM]?(?: |$)`)
+	prWorkingLine        = regexp.MustCompile(`(?i)(?:^|[ (·•])(?:esc|ctrl\+c) to interrupt\)?(?: · .+)?$`)
+	prInputLine          = regexp.MustCompile(`(?i)^[│\s]*(?:waiting for (?:your )?(?:approval|input)[.!…]?|would you like to run (?:the following|this) command\?|do you want to proceed\?|press enter to confirm or esc to cancel\.?)[│\s]*$`)
+	prPromptLine         = regexp.MustCompile(`^(?:[›❯](?:` + prHorizontalSpace + `.*)?|>)$`)
+	prNumberedSelection  = regexp.MustCompile(`^[›❯>]` + prHorizontalSpace + `*[0-9]+[.)](?:` + prHorizontalSpace + `|$)`)
+	prHorizontalRule     = regexp.MustCompile(`^─{3,}$`)
+	agyWorkingFooter     = regexp.MustCompile(`(?i)^esc to cancel(?:` + prHorizontalSpace + `{2,}\S.*)?$`)
+	agyRunningTimer      = regexp.MustCompile(`^● +\[[0-9]{2}:[0-9]{2}:[0-9]{2}\] .+ timer running$`)
+	agySpinner           = regexp.MustCompile(`^[⠀-⣿]+\s+`)
+	agyProgressAge       = regexp.MustCompile(`(?: ·)?\s+[0-9]+[hms](?:[0-9]+[ms])*$`)
+	claudeBackgroundTask = regexp.MustCompile(`(?:^| · |, )[1-9][0-9]* (?:shells?|monitors?)(?:, ?| · |$)`)
+	openCodeBorder       = regexp.MustCompile(`^( *)╹(▀{3,})(?: |$)`)
+	openCodeCommands     = regexp.MustCompile(`(?:^|\s)\S+\s+commands(?:\s|$)`)
+	openCodeInterrupt    = regexp.MustCompile(`(?:^|\s)esc\s+(?:again to )?interrupt(?:\s|$)`)
+	openCodePalette      = regexp.MustCompile(`\bSearch commands[ \t]{2,}esc(?:\s|$)`)
+	piContextUsage       = regexp.MustCompile(`(?:^| )(?:(?:[0-9]+(?:\.[0-9]+)?)%|\?)/[0-9]+(?:\.[0-9]+)?[kKmM]?(?: |$)`)
 )
 
 // OpenCode centers the composer on its home screen and moves it to the
@@ -135,11 +135,11 @@ func agyIsWorking(lines []string) bool {
 	return false
 }
 
-// Claude shows its input prompt while a background shell is still running.
+// Claude shows its input prompt while a background shell or monitor is running.
 // Use the current footer next to its composer, not earlier turn summaries.
-func claudeHasRunningShells(lines []string) bool {
+func claudeHasBackgroundTasks(lines []string) bool {
 	footer := len(lines) - 1
-	if footer < 3 || !claudeRunningShells.MatchString(strings.TrimSpace(lines[footer])) {
+	if footer < 3 || !claudeBackgroundTask.MatchString(strings.TrimSpace(lines[footer])) {
 		return false
 	}
 	for row := max(1, footer-4); row+1 < footer; row++ {
@@ -162,7 +162,7 @@ func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
 	composerStart, composerEnd, openCode := inspectOpenCodeComposer(lines)
 	piStart, piEnd, pi := inspectPiEditor(lines)
 	agyWorking := agyIsWorking(lines)
-	working := openCode == prPaneWorking || pi == prPaneWorking || agyWorking || claudeHasRunningShells(lines)
+	working := openCode == prPaneWorking || pi == prPaneWorking || agyWorking || claudeHasBackgroundTasks(lines)
 	needsInput := openCode == prPaneNeedsInput || pi == prPaneNeedsInput
 	prompt := openCode == prPanePrompt || pi == prPanePrompt
 	output := make([]string, 0, len(lines))
@@ -253,7 +253,10 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		w.unavailable = 0
 		w.lastProgress = now
 	}
-	state := readPaneState(w.executor, paneID)
+	state := readPaneStateContext(ctx, w.executor, paneID)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var unavailable prPaneActivity
 	switch {
 	case paneID == "" || !state.Known || state.Command == "" && !state.Dead:
@@ -283,7 +286,10 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 	if w.quiet && w.diagnose == nil && w.systemOne == nil {
 		return nil
 	}
-	screen, err := w.executor.CaptureScreenClean(paneID)
+	screen, err := w.executor.CaptureScreenCleanContext(ctx, paneID)
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		return cancelErr
+	}
 	if err != nil {
 		w.resetSystemOne()
 		w.report(phase, paneID, prPaneUnavailable)

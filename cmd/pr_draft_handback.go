@@ -277,10 +277,10 @@ func describePRFailingChecks(cause prDraftCause) string {
 // waitForPRPaneIdle waits for a prestarted agent to return to its input prompt.
 // It reports whether the agent was still busy when called.
 func waitForPRPaneIdle(ctx context.Context, ex tmux.Executor, pane string, o prLoopOptions, out io.Writer) (bool, error) {
-	if _, err := nativePRPaneState(ex, pane); err != nil {
+	if _, err := nativePRPaneStateContext(ctx, ex, pane); err != nil {
 		return false, err
 	}
-	screen, err := ex.CaptureScreenClean(pane)
+	screen, err := ex.CaptureScreenCleanContext(ctx, pane)
 	if err != nil {
 		return false, fmt.Errorf("read ready agent pane %s: %w", pane, err)
 	}
