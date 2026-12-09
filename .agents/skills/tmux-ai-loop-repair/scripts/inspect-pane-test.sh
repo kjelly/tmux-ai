@@ -31,7 +31,21 @@ import "time"
 
 func main() { time.Sleep(time.Hour) }
 EOF
-(cd "$work/fake" && GOFLAGS= go mod init fake >/dev/null 2>&1 && go build -o "$work/tmux-ai" .)
+# fixture 與外層環境隔離：mktemp 的目錄可能位在讀不到的 git repo 中（VCS stamping 會失敗），
+# 也可能沒有可寫的 Go build cache（例如沙箱）。
+gocache=$(go env GOCACHE 2>/dev/null) || gocache=
+if [[ -z $gocache ]] || ! mkdir -p "$gocache" 2>/dev/null || [[ ! -w $gocache ]]; then
+	gocache=$work/gocache
+fi
+if ! (
+	cd "$work/fake" &&
+		export GOFLAGS=-buildvcs=false GOWORK=off GOTOOLCHAIN=local GO111MODULE=on GOCACHE="$gocache" &&
+		go mod init fake >/dev/null 2>&1 &&
+		go build -o "$work/tmux-ai" .
+); then
+	echo "FAIL 無法建置假的 tmux-ai fixture（見上方 go 的錯誤）" >&2
+	exit 1
+fi
 
 url=https://github.com/example/repo/pull/7
 key=$(printf '%s' "$url" | sha256sum | cut -d' ' -f1)
@@ -60,6 +74,8 @@ for _ in $(seq 50); do
 done
 
 fail=0
+passed=0
+failed=0
 # 執行 inspect-pane.sh，檢查結束碼與輸出。$1 = 名稱，$2 = 預期結束碼，$3 = 輸出須含的字串，其餘為參數。
 check() {
 	local name=$1 want=$2 needle=$3 out got=0
@@ -71,8 +87,10 @@ check() {
 		echo "FAIL $name：結束碼 $got（預期 $want），輸出應包含「$needle」${absent:+、不應包含「$absent」}" >&2
 		printf '%s\n' "$out" | sed 's/^/    /' >&2
 		fail=1
+		((++failed))
 	else
 		echo "ok   $name"
+		((++passed))
 	fi
 }
 
@@ -92,4 +110,5 @@ check "列出 --flag=value 後的 issue-loop runner" 0 "$work/tmux-ai --config=/
 absent="$work/tmux-ai --model pr-loop run hi" check "旗標的值是 pr-loop 時不算 runner" 0 "這台機器上所有" t:2
 check "非 loop 的 tmux-ai 不提供 state root" 3 "pane 中沒有執行中的 pr-loop / issue-loop runner" t:3 --pr "$url"
 
+echo "結果：$passed 項通過，$failed 項失敗"
 exit "$fail"
