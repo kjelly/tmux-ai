@@ -2217,3 +2217,5 @@ repo 附有 `tmux-ai-loop-repair` skill：指定 tmux window 或 pane，要求 a
 `pr-loop` / `issue-loop` 並追到成功時使用。內容放在 `.agents/skills/tmux-ai-loop-repair/`，
 Codex、agy 與 pi 從這裡讀取；Claude Code 透過 `.claude/skills/` 的 symlink 讀取同一份檔案。
 pi 須先信任這個專案才會載入專案 skill，也可用 `pi --skill .agents/skills/tmux-ai-loop-repair` 指定。
+修改 skill 的 `scripts/inspect-pane.sh` 後，執行 `.agents/skills/tmux-ai-loop-repair/scripts/inspect-pane-test.sh`
+（需要 tmux 與 go；在獨立的 tmux server 中執行假的 runner）。

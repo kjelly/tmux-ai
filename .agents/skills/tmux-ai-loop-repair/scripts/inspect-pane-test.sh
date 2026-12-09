@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# inspect-pane.sh 的回歸測試：runner 與執行者的 state root 不同時，必須讀 runner 的紀錄。
+# 在獨立的 tmux server 中執行假的 tmux-ai runner，不會碰到使用者的 tmux 或 state 目錄。
+# 需要 tmux 與 go。用法：inspect-pane-test.sh
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+inspect=$here/inspect-pane.sh
+work=$(mktemp -d)
+sock=$work/tmux.sock
+cleanup() {
+	tmux -S "$sock" kill-server 2>/dev/null || true
+	rm -rf "$work"
+}
+trap cleanup EXIT
+
+# 只讓被測 script 連到這個測試用的 tmux server。
+mkdir -p "$work/path" "$work/fake"
+cat >"$work/path/tmux" <<EOF
+#!/bin/sh
+exec $(command -v tmux) -S '$sock' "\$@"
+EOF
+chmod +x "$work/path/tmux"
+
+# 執行檔名稱必須是 tmux-ai，script 才會認出 runner。
+cat >"$work/fake/main.go" <<'EOF'
+package main
+
+import "time"
+
+func main() { time.Sleep(time.Hour) }
+EOF
+(cd "$work/fake" && GOFLAGS= go mod init fake >/dev/null 2>&1 && go build -o "$work/tmux-ai" .)
+
+url=https://github.com/example/repo/pull/7
+key=$(printf '%s' "$url" | sha256sum | cut -d' ' -f1)
+make_record() { # $1 = state root
+	mkdir -p "$1/tmux-ai/draft-ready/$key"
+	printf '{"Dir":""}\n' >"$1/tmux-ai/draft-ready/$key/active-draft.json"
+}
+
+runner_root=$work/runner-state # runner 的 XDG_STATE_HOME
+runner_home=$work/runner-home  # runner 的 HOME（XDG_STATE_HOME 未設定時使用）
+caller_root=$work/caller-state # 執行 inspect-pane.sh 的 agent 的 XDG_STATE_HOME
+make_record "$runner_root"
+make_record "$runner_home/.local/state"
+mkdir -p "$caller_root"
+
+tmux -S "$sock" -f /dev/null new-session -d -s t -x 200 -y 50 \
+	"env -i HOME=$work XDG_STATE_HOME=$runner_root $work/tmux-ai"
+tmux -S "$sock" new-window -t t: "env -i HOME=$runner_home XDG_STATE_HOME=relative $work/tmux-ai"
+tmux -S "$sock" new-window -t t: "env -i HOME=$work sleep 3600"
+for _ in $(seq 50); do
+	(($(pgrep -fc "^$work/tmux-ai$" || true) == 2)) && break
+	sleep 0.1
+done
+
+fail=0
+# 執行 inspect-pane.sh，檢查結束碼與輸出。$1 = 名稱，$2 = 預期結束碼，$3 = 輸出須含的字串，其餘為參數。
+check() {
+	local name=$1 want=$2 needle=$3 out got=0
+	shift 3
+	out=$(env -u TMUX_PANE PATH="$work/path:$PATH" HOME="$work/caller-home" XDG_STATE_HOME="$caller_root" \
+		"$inspect" "$@" 2>&1) || got=$?
+	if ((got != want)) || [[ $out != *"$needle"* ]]; then
+		echo "FAIL $name：結束碼 $got（預期 $want），輸出應包含「$needle」" >&2
+		printf '%s\n' "$out" | sed 's/^/    /' >&2
+		fail=1
+	else
+		echo "ok   $name"
+	fi
+}
+
+check "runner 的 XDG_STATE_HOME 與執行者不同" 0 "state root：$runner_root（來源：pane 中 runner 的環境）" t:0 --pr "$url"
+check "不使用執行者的 state root" 0 "active-draft.json:" t:0 --pr "$url"
+check "runner 的 XDG_STATE_HOME 非絕對路徑時用它的 HOME" 0 "state root：$runner_home/.local/state" t:1 --pr "$url"
+check "pane 中沒有 runner 時要求 --state-root" 3 "請從原指令的環境變數前綴" t:2 --pr "$url"
+check "沒有 runner 時使用 --state-root" 0 "active-draft.json:" t:2 --pr "$url" --state-root "$runner_root"
+check "--state-root 與 runner 不同時警告" 0 "與 pane 中 runner 的 state root $runner_root 不同" t:0 --pr "$url" --state-root "$caller_root"
+check "--state-root 必須是絕對路徑" 2 "必須是絕對路徑" t:0 --pr "$url" --state-root relative
+check "不指定 --pr 時不需要 state root" 0 "scrollback" t:2
+
+exit "$fail"
