@@ -1113,6 +1113,23 @@ Runner 在 `${XDG_STATE_HOME:-~/.local/state}/tmux-ai/draft-ready` 保留已收�
 指派、head 與 live base；發布 CI 結果前也會確認記錄的 agent 仍在原 pane 的前景，
 tmux 暫時查不到時保留交接供 `--observe` 恢復，pane 已換手則不發布。若同一候選經修正交接後再次收到相同發現，或已達
 `--max-actions`，runner 會停止。重跑時也會附上先前的發現。
+
+每輪獨立審查的結果會寫入同一目錄的 `review-rounds.json`，保留最近 50 輪。每筆記錄受審的
+HEAD、live base、結論與下一個具體動作，並分開記錄 checks：`reported_checks` 是 reviewer 列出的名稱，
+僅代表其說法；`verified_checks` 只在該輪通過、runner 已在 GitHub 核實這些 checks 在受審版本通過時寫入。結論分為
+`passed`（通過且 checks 已核實）、`needs_fix`（reviewer 退回或有較新的發現）、
+`revision_changed`（審查期間 HEAD、live base 或 Draft 指派改變）和 `aborted`
+（沒有可用的結論或證據，例如 reviewer 中斷、結論格式不符、checks 未通過或查詢失敗）。
+審查中止時，runner 會立即印出受影響的 HEAD、base 和缺少的證據。連續兩輪以相同方式失敗時，
+記錄會標上 `repeated`，runner 提示先檢查共用的交接流程（收件回執、pane、CI 交接、GitHub
+版本核對），再決定下一輪的修正範圍。
+
+Runner 每次啟動時，第一次讀到 GitHub 版本後會列出最近五輪，並對照 live HEAD 與 base 標示證據狀態：
+`reusable` 表示在相同版本驗過，可以沿用；`re-verify` 表示通過的版本已被新的 HEAD 或 base 取代，
+需要重新驗收；`superseded` 表示未通過的輪次已不適用目前版本；同一版本的 `aborted` 輪次標為
+`not verified`，沒有可沿用的證據，需補上缺少的證據並重新審查。摘要將 checks 分為已核實與
+「reported but not verified」兩類。只有標為 `reusable` 的輪次含已核實的證據。獨立 reviewer 也會收到同樣的摘要。這份記錄只供接手判斷，轉 Ready 仍以
+`approved.json` 與 GitHub 的核對結果為準。
 內建提示詞也可搭配已啟動的 pane 使用。
 runner 會把完整提示詞放在本機的私有暫存檔，送給 agent 一段短指令來讀取。
 
@@ -1440,7 +1457,7 @@ tmux-ai issue-loop 12 15 19 --repo owner/repo \
 `origin` 的 fetch 和 push URL 都指向目標 repository。若已有 Issue 分支，會保留本地提交、
 接續遠端分支，或在本地只落後時快轉。若兩邊已分歧，runner 會停止並保留既有分支。
 agent 會驗證變更、push 並建立以預設分支為目標的 Draft PR。PR 說明使用
-`Closes #<number>` 建立關聯。省略 `--issue-agent` 時使用 `--draft-agent` 的啟動指令。
+`Closes #<number>` 建立關聯，並記錄原始失敗、預期結果和已執行的驗收案例。省略 `--issue-agent` 時使用 `--draft-agent` 的啟動指令。
 
 GitHub 確認 PR 與 Issue 的關聯，且實作 agent 收尾後，同一次執行會接著跑
 [`pr-loop`](#pr-loop--依-pr-狀態派工) 的流程，包含 Draft、Ready 與 merge train。

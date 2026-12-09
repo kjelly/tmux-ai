@@ -651,6 +651,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if err != nil {
 					return "", err
 				}
+				draftGate.out = out
 				draftGate.verifyReadyReports = func(phase prPhase, head string) error {
 					return genericTask.verifyReadyOutcome(pr, string(phase), head)
 				}

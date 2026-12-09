@@ -42,7 +42,8 @@ script 只讀取，不送按鍵。它會列出：
   先在看得到所有 process 的環境重跑。
 - PATH 上的 `tmux-ai` 實際指向哪個 checkout，以及它的建置 commit。
 - 該 PR 在 runner 的 `<state root>/tmux-ai/draft-ready/<sha256(PR URL)>` 的紀錄：
-  `active-draft.json`、`approved.json`、findings，以及任務目錄是否有 `received` 回執。
+  `active-draft.json`、`approved.json`、findings、`review-rounds.json`（每輪獨立審查的 HEAD、live base、
+  結論與下一步），以及任務目錄是否有 `received` 回執。
   state root 取自 pane 中 pr-loop / issue-loop runner 的環境（絕對路徑的 `XDG_STATE_HOME`，否則為 runner 的
   `$HOME/.local/state`），不是執行 skill 的 agent 自己的環境；兩者不同時用錯會誤報「沒有紀錄」。
   runner 已結束、讀不到它的環境，或 pane 中的 runner 使用不同 root 時，script 以 3 結束並要求
