@@ -150,6 +150,31 @@ esac
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// Pane PID 401 is a fixture: its exec image lives under a private proc root.
+	procRoot := t.TempDir()
+	setPIDImage := func(pid, image string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(procRoot, pid), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		fields := make([]string, 50)
+		for i := range fields {
+			fields[i] = "0"
+		}
+		fields[25] = image
+		stat := pid + " (claude) S " + strings.Join(fields, " ")
+		for name, content := range map[string]string{"auxv": "auxv-" + image, "stat": stat} {
+			if err := os.WriteFile(filepath.Join(procRoot, pid, name), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	setExecImage := func(image string) { setPIDImage("401", image) }
+	setExecImage("1000")
+	setPIDImage("403", "1000")
+	previousProcRoot := draftProcRoot
+	draftProcRoot = procRoot
+	t.Cleanup(func() { draftProcRoot = previousProcRoot })
 	ctx := context.Background()
 	candidate := draftReadyCandidate{PR: 104, Head: head, Base: base}
 	seed := func(t *testing.T) (*draftReadyGate, *genericPRTask, string) {
@@ -904,6 +929,19 @@ esac
 				t.Fatalf("a ps failure must keep the Draft handoff resumable: %v", err)
 			}
 			setForeground("401")
+			// Same PID, group, start time and arguments, but a new program image.
+			setExecImage("2000")
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); err == nil || late.canResumeDraftAfter(ctx, err) || !strings.Contains(err.Error(), "different process") {
+				t.Fatalf("published a CI result to a same-command exec replacement: %v", err)
+			}
+			// Without /proc the image cannot be checked: fail closed, stay resumable.
+			if err := os.RemoveAll(filepath.Join(procRoot, "401")); err != nil {
+				t.Fatal(err)
+			}
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); !errors.Is(err, errDraftPaneUnverified) || !late.canResumeDraftAfter(ctx, err) {
+				t.Fatalf("an unreadable exec image must not publish the CI result: %v", err)
+			}
+			setExecImage("1000")
 			// The pane PID and foreground group survive an exec; the process does not.
 			setProcess("Mon Dec 9 10:05:00 2026 other-agent")
 			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); err == nil || late.canResumeDraftAfter(ctx, err) || !strings.Contains(err.Error(), "different process") {

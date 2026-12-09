@@ -152,32 +152,44 @@ func draftPaneProcess(ctx context.Context, identity string) (string, error) {
 	if process == "" {
 		return "", fmt.Errorf("pane PID %d has no process", pid)
 	}
-	return process + " " + procExecImage(pid), nil
+	image, err := procExecImage(pid)
+	if err != nil {
+		return "", err
+	}
+	return process + " " + image, nil
 }
+
+// draftProcRoot is where procExecImage reads process files; tests point it at
+// a fixture.
+var draftProcRoot = "/proc"
 
 // procExecImage fingerprints the program image a PID currently runs. An exec
 // keeps the PID, process group, start time and, for a rerun of the same
 // command, the command line, but maps a new image: the kernel hands the new
 // image fresh ASLR addresses (vDSO, stack, AT_RANDOM) in its auxiliary vector
-// and stat. It is empty where /proc is unavailable; the ps fields still apply.
-func procExecImage(pid int) string {
-	auxv, err := os.ReadFile(fmt.Sprintf("/proc/%d/auxv", pid))
+// and stat. Without it a same-command exec cannot be told from the recorded
+// agent, so an unreadable image is an error, never an empty identity.
+func procExecImage(pid int) (string, error) {
+	auxv, err := os.ReadFile(fmt.Sprintf("%s/%d/auxv", draftProcRoot, pid))
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("read exec image of pane PID %d: %w", pid, err)
 	}
-	image := fmt.Sprintf("auxv=%x", auxv)
-	if stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil {
-		// comm may contain spaces; the fields after its closing parenthesis are
-		// numbered from 3. Keep start stack (28) and the arg/env ranges (48-51).
-		text := string(stat)
-		if end := strings.LastIndexByte(text, ')'); end >= 0 {
-			fields := strings.Fields(text[end+1:])
-			if len(fields) >= 49 {
-				image += " stat=" + fields[25] + "," + strings.Join(fields[45:49], ",")
-			}
-		}
+	stat, err := os.ReadFile(fmt.Sprintf("%s/%d/stat", draftProcRoot, pid))
+	if err != nil {
+		return "", fmt.Errorf("read exec image of pane PID %d: %w", pid, err)
 	}
-	return image
+	// comm may contain spaces; the fields after its closing parenthesis are
+	// numbered from 3. Keep start stack (28) and the arg/env ranges (48-51).
+	text := string(stat)
+	end := strings.LastIndexByte(text, ')')
+	if end < 0 || len(auxv) == 0 {
+		return "", fmt.Errorf("exec image of pane PID %d is unreadable", pid)
+	}
+	fields := strings.Fields(text[end+1:])
+	if len(fields) < 49 {
+		return "", fmt.Errorf("exec image of pane PID %d is unreadable", pid)
+	}
+	return fmt.Sprintf("auxv=%x stat=%s,%s", auxv, fields[25], strings.Join(fields[45:49], ",")), nil
 }
 
 func (g *draftReadyGate) verifyDraftTaskDelivery(ctx context.Context, ex tmux.Executor, task *genericPRTask, pane, action string, timeout time.Duration, ciResult *prDraftCIHandoff, expected draftTaskDelivery) (prPaneGuard, error) {
