@@ -629,6 +629,8 @@ func TestRetryKeepsCheckoutWhileUnrecordedPaneIsOpen(t *testing.T) {
 	launchClosed, keptClosed := false, false
 	ex.ExecHook = func(args []string) (string, bool, error) {
 		switch {
+		case args[0] == "list-panes" && args[3] == checkoutPanesFormat:
+			return "%0\t/\n", true, nil
 		case args[0] == "list-panes":
 			list := testTmuxSocket + "\t" + testTmuxStarted + "\t%0\t\n"
 			if !launchClosed {
@@ -748,5 +750,137 @@ func TestLaunchNeedsTheTmuxServerOfItsPane(t *testing.T) {
 	}
 	if len(ex.ExecCalls) != 0 {
 		t.Fatalf("retry used tmux: %v", ex.ExecCalls)
+	}
+}
+
+// When the kept pane cannot be recorded, the checkout is still kept: a
+// cleanup after the runner exits finds the pane working in it through tmux.
+func TestCheckoutKeptWhenKeptPaneCannotBeRecorded(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	home, _ := fakeCodexForArchive(t)
+	checkout := ownedCheckoutFixture(t)
+	gitDir := filepath.Join(checkout, ".git")
+	ctx := context.Background()
+	rec, _, err := prepareAgentSession(ctx, "codex", checkout, true, "PR #15 ready agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	launch := rec.ID
+	ex, _ := agentPaneExecutor("%5", &launch)
+	agentPane := ex.ExecHook
+	launchClosed, keptClosed := false, false
+	ex.ExecHook = func(args []string) (string, bool, error) {
+		switch {
+		case args[0] == "list-panes" && args[3] == checkoutPanesFormat:
+			list := "%0\t/\n"
+			if !keptClosed {
+				list += "%6\t" + filepath.Join(checkout, "cmd") + "\n"
+			}
+			return list, true, nil
+		case args[0] == "list-panes":
+			list := testTmuxSocket + "\t" + testTmuxStarted + "\t%0\t\n"
+			if !launchClosed {
+				list += testTmuxSocket + "\t" + testTmuxStarted + "\t%5\t" + launch + "\n"
+			}
+			return list, true, nil
+		case args[0] == "kill-pane" && args[2] == "%5":
+			launchClosed = true
+		}
+		return agentPane(args)
+	}
+	var out bytes.Buffer
+	options := testPRLoopOptions()
+	options.ArchiveSessions = true
+	agents := &managedPRAgents{executor: ex, options: options, out: &out, checkout: checkout, ownedCheckout: true,
+		panes: map[prPhase]string{prDraft: "%6", prReady: "%5"}}
+	if err := agents.bindAgentSession(ctx, rec, "tmux-ai-pr-15-1", "%5"); err != nil {
+		t.Fatal(err)
+	}
+	const thread = "019b0000-0000-7000-8000-000000000015"
+	writeCodexRollout(t, home, thread, checkout, time.Now())
+	if err := agentsession.RecordEvent(rec.BindingPath(), []byte(`{"thread-id":"`+thread+`"}`)); err != nil {
+		t.Fatal(err)
+	}
+	// The kept pane cannot be written to the checkout's git directory.
+	if err := os.Chmod(gitDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(gitDir, 0o700) })
+	t.Setenv("FAKE_CODEX_FAIL", "failed to archive session")
+	if err := agents.finishPR(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Could not record kept pane %6") {
+		t.Fatalf("persistence failure not reported:\n%s", out.String())
+	}
+	if kept, err := readKeptPanes(checkout); err != nil || len(kept) != 0 {
+		t.Fatalf("kept panes were recorded: %+v, %v", kept, err)
+	}
+
+	// The runner exits; a retry archives the launch, but the pane working in
+	// the checkout keeps it.
+	saved, err := agentsession.Load(rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved.RunnerPID = deadPID(t)
+	if err := saved.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(gitDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_CODEX_FAIL", "")
+	out.Reset()
+	if err := retryAgentSessionArchive(ctx, ex, &out, rec.ID); err != nil {
+		t.Fatalf("retry = %v\n%s", err, out.String())
+	}
+	if _, err := os.Stat(checkout); err != nil || !strings.Contains(out.String(), "pane %6 is working in it") {
+		t.Fatalf("checkout not retained (%v):\n%s", err, out.String())
+	}
+
+	keptClosed = true
+	out.Reset()
+	if err := retryAgentSessionArchive(ctx, ex, &out, rec.ID); err != nil {
+		t.Fatalf("second retry = %v\n%s", err, out.String())
+	}
+	if _, err := os.Stat(checkout); !os.IsNotExist(err) {
+		t.Fatalf("checkout kept after the pane closed (%v):\n%s", err, out.String())
+	}
+}
+
+// Checkout cleanup keeps the checkout when tmux cannot list its panes, and
+// removes it when no tmux server runs.
+func TestCheckoutCleanupNeedsThePaneList(t *testing.T) {
+	for _, tc := range []struct {
+		name, answer string
+		kept         bool
+	}{
+		{name: "tmux fails", answer: "tmux list-panes: exit status 1, output: lost server", kept: true},
+		{name: "socket not readable", answer: "tmux list-panes: exit status 1, output: error connecting to /tmp/tmux-1000/default (Permission denied)", kept: true},
+		{name: "no tmux server", answer: "tmux list-panes: exit status 1, output: error connecting to /tmp/tmux-1000/default (No such file or directory)"},
+		{name: "stale tmux socket", answer: "tmux list-panes: exit status 1, output: error connecting to /tmp/tmux-1000/default (Connection refused)"},
+		{name: "no tmux server, older tmux", answer: "tmux list-panes: exit status 1, output: no server running on /tmp/tmux-1000/default"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkout := ownedCheckoutFixture(t)
+			ex := tmux.NewFakeExecutor()
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				if args[0] == "list-panes" {
+					return "", true, errors.New(tc.answer)
+				}
+				return "", false, nil
+			}
+			var out bytes.Buffer
+			agents := &managedPRAgents{executor: ex, out: &out, checkout: checkout, ownedCheckout: true}
+			agents.cleanupCheckout(context.Background())
+			_, err := os.Stat(checkout)
+			if kept := err == nil; kept != tc.kept {
+				t.Fatalf("checkout kept = %t, want %t:\n%s", kept, tc.kept, out.String())
+			}
+			if tc.kept && !strings.Contains(out.String(), "cannot check for panes using it") {
+				t.Fatalf("output:\n%s", out.String())
+			}
+		})
 	}
 }

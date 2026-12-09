@@ -151,8 +151,53 @@ func (a *managedPRAgents) keepUnrecordedPane(ctx context.Context, pane string) {
 		err = writeKeptPanes(a.checkout, append(panes, entry))
 	}
 	if err != nil {
+		// Cleanup still keeps the checkout while any tmux pane works in it.
 		fmt.Fprintf(a.out, "Could not record kept pane %s in checkout %s: %v\n", pane, a.checkout, err)
 	}
+}
+
+// checkoutPanesFormat lists each pane with its current directory.
+const checkoutPanesFormat = "#{pane_id}\t#{pane_current_path}"
+
+// panesInCheckout returns the tmux panes whose current directory is inside
+// dir. It does not depend on any saved state, so it also covers a pane that
+// an earlier runner kept without a launch record and could not record. When
+// tmux cannot answer it returns an error, so that the checkout is kept.
+func panesInCheckout(ctx context.Context, ex tmux.Executor, dir string) ([]string, error) {
+	if ex == nil {
+		return nil, errors.New("cannot list tmux panes")
+	}
+	out, err := ex.ExecContext(ctx, "list-panes", "-a", "-F", checkoutPanesFormat)
+	if err != nil {
+		// Without a tmux server there is no pane to work in the checkout.
+		// Any other failure, such as a socket tmux may not open, could hide one.
+		if text := err.Error(); strings.Contains(text, "no server running on") ||
+			strings.Contains(text, "error connecting to") && (strings.Contains(text, "No such file or directory") || strings.Contains(text, "Connection refused")) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("cannot list tmux panes: %w", err)
+	}
+	dirs := []string{filepath.Clean(dir)}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil && resolved != dirs[0] {
+		dirs = append(dirs, resolved)
+	}
+	var panes []string
+	for _, line := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		pane, path, ok := strings.Cut(strings.TrimSuffix(line, "\r"), "\t")
+		if !ok || pane == "" {
+			return nil, fmt.Errorf("unexpected tmux pane list %q", line)
+		}
+		for _, d := range dirs {
+			if path == d || strings.HasPrefix(path, d+string(filepath.Separator)) {
+				panes = append(panes, pane)
+				break
+			}
+		}
+	}
+	return panes, nil
 }
 
 // keptPane is a pane kept without a launch record, with its tmux server.

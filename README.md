@@ -1289,6 +1289,8 @@ PR 或 Issue 實作任務成功完成後，runner 會在關閉 pane 前封存由
 保留該 pane 和專用 clone。pane 沒有啟動紀錄（例如並非由本次 runner 啟動）時無法重試封存，
 runner 同樣保留 pane 與專用 clone，並把 pane 與所屬 tmux server 記在 clone 的 `.git` 目錄；
 runner 結束後的 `archive` 重試在 tmux 確認該 pane 已關閉前也不會移除 clone。
+不論是否有紀錄，移除專用 clone 前都會列出 tmux pane：仍有 pane 的目前目錄在 clone 內，
+或 tmux 無法回答（沒有 tmux server 除外）時，會保留 clone。
 啟動 agent 時若無法取得 pane 所屬的 tmux server，啟動會失敗，以免日後無法判斷 pane 是否已關閉。封存結果與 PR 任務結果分開回報：PR 已合併時不會因封存失敗
 而停止或重新派工，runner 會繼續下一支 PR。目前支援 Claude Code 與 Codex，轉接器說明見
 [`agent-sessions`](#agent-sessions--查閱與恢復受管理-agent-的原生對話)。

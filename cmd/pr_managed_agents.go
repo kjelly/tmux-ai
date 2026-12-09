@@ -616,6 +616,16 @@ func (a *managedPRAgents) cleanupCheckout(ctx context.Context) {
 		}
 		return
 	}
+	// A kept pane may not be recorded anywhere, for example when the record
+	// could not be written; a pane still working in the checkout keeps it.
+	if panes, err := panesInCheckout(ctx, a.executor, a.checkout); err != nil || len(panes) > 0 {
+		if err != nil {
+			fmt.Fprintf(a.out, "Retained managed checkout at %s: cannot check for panes using it: %v\n", a.checkout, err)
+		} else {
+			fmt.Fprintf(a.out, "Retained managed checkout at %s: pane %s is working in it; close it before removing the checkout\n", a.checkout, strings.Join(panes, ", "))
+		}
+		return
+	}
 	if err := a.checkCheckoutCleanup(ctx); err != nil {
 		fmt.Fprintf(a.out, "Retained managed checkout at %s: %v\n", a.checkout, err)
 		return
