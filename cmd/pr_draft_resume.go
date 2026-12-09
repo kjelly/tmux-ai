@@ -472,8 +472,9 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 		if receipt.CIDir != "" {
 			managed.draftCI = &prDraftCI{dir: receipt.CIDir}
 		}
-		managed.checkout, managed.ownedCheckout, managed.checkedOutPR = receipt.Checkout, receipt.Isolated, g.number
-		managed.checkoutSequence = receipt.CheckoutSequence
+		if err := managed.adoptCheckout(receipt.Checkout, receipt.Isolated, g.number, receipt.CheckoutSequence); err != nil {
+			return nil, fmt.Errorf("PR #%d: %w", g.number, err)
+		}
 		managed.session, managed.activePane = receipt.Session, receipt.Pane
 		managed.panes = map[prPhase]string{prDraft: receipt.Pane}
 		if managed.options.ArchiveSessions {

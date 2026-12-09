@@ -36,6 +36,9 @@ type managedPRAgents struct {
 	// pendingArchives holds launches whose session archive failed; their
 	// panes and checkout are kept for a retry.
 	pendingArchives []string
+	// retryCleanup marks the cleanup of an agent-sessions retry. Only a
+	// runner releases a checkout it keeps; a retry never does.
+	retryCleanup bool
 	// unrecordedPanes holds panes kept because they have no launch record;
 	// nothing can archive them, so their checkout is kept as well.
 	unrecordedPanes []string
@@ -603,6 +606,9 @@ func (a *managedPRAgents) cleanupCheckout(ctx context.Context) {
 	// the reasons saved below are gone.
 	retain := func(format string, args ...any) {
 		fmt.Fprintf(a.out, "Retained managed checkout at %s: %s\n", a.checkout, fmt.Sprintf(format, args...))
+		if a.retryCleanup {
+			return
+		}
 		if err := os.WriteFile(checkoutReleasePath(a.checkout), []byte(fmt.Sprintf("runner %d\n", os.Getpid())), 0o600); err != nil {
 			fmt.Fprintf(a.out, "  It could not be released for removal by a retry (%v); remove it by hand once no pane uses it.\n", err)
 		}

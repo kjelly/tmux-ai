@@ -156,8 +156,33 @@ func (a *managedPRAgents) keepUnrecordedPane(ctx context.Context, pane string) {
 	if err != nil {
 		fmt.Fprintf(a.out, "Could not record kept pane %s in checkout %s: %v\n", pane, a.checkout, err)
 		fmt.Fprintf(a.out, "  The checkout is left in place and will not be removed automatically; remove it by hand once pane %s is closed.\n", pane)
+		if err := unreleaseCheckout(a.checkout); err != nil {
+			fmt.Fprintf(a.out, "  Could not withdraw its release for removal by a retry: %v\n", err)
+		}
 		a.checkout, a.ownedCheckout, a.checkedOutPR, a.checkoutSequence = "", false, 0, 0
 	}
+}
+
+// adoptCheckout takes over the checkout of a resumed task. An earlier runner
+// may have released a dedicated checkout for removal by a retry; this runner
+// withdraws that release first, and does not take the checkout over when it
+// cannot, since a retry could otherwise remove it while this runner uses it.
+func (a *managedPRAgents) adoptCheckout(checkout string, owned bool, pr, sequence int) error {
+	if owned {
+		if err := unreleaseCheckout(checkout); err != nil {
+			return fmt.Errorf("take over managed checkout %s: %w", checkout, err)
+		}
+	}
+	a.checkout, a.ownedCheckout, a.checkedOutPR, a.checkoutSequence = checkout, owned, pr, sequence
+	return nil
+}
+
+// unreleaseCheckout withdraws a runner's release of a checkout.
+func unreleaseCheckout(checkout string) error {
+	if err := os.Remove(checkoutReleasePath(checkout)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("withdraw release %s: %w", checkoutReleasePath(checkout), err)
+	}
+	return nil
 }
 
 // checkoutReleasePath marks a managed checkout that its runner released:
@@ -830,7 +855,7 @@ func releaseAgentSessionCheckout(ctx context.Context, ex tmux.Executor, out io.W
 		fmt.Fprintf(out, "Retained managed checkout at %s: its runner did not release it for removal; remove it by hand once no pane uses it\n", rec.WorkDir)
 		return
 	}
-	agents := managedPRAgents{executor: ex, checkout: rec.WorkDir, ownedCheckout: true, out: out}
+	agents := managedPRAgents{executor: ex, checkout: rec.WorkDir, ownedCheckout: true, out: out, retryCleanup: true}
 	agents.cleanupCheckout(ctx)
 	if _, err := os.Stat(rec.WorkDir); errors.Is(err, os.ErrNotExist) {
 		fmt.Fprintf(out, "Removed managed checkout %s.\n", rec.WorkDir)

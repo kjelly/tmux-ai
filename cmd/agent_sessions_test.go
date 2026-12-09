@@ -795,8 +795,19 @@ func TestCheckoutKeptWhenKeptPaneCannotBeRecorded(t *testing.T) {
 	var out bytes.Buffer
 	options := testPRLoopOptions()
 	options.ArchiveSessions = true
-	agents := &managedPRAgents{executor: ex, options: options, out: &out, checkout: checkout, ownedCheckout: true,
+	// An earlier runner released the checkout; this runner resumed with
+	// --observe takes it over, which withdraws the release.
+	if err := os.WriteFile(checkoutReleasePath(checkout), []byte("runner 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	agents := &managedPRAgents{executor: ex, options: options, out: &out,
 		panes: map[prPhase]string{prDraft: "%6", prReady: "%5"}}
+	if err := agents.adoptCheckout(checkout, true, 15, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(checkoutReleasePath(checkout)); !os.IsNotExist(err) {
+		t.Fatalf("adopted checkout is still released: %v", err)
+	}
 	if err := agents.bindAgentSession(ctx, rec, "tmux-ai-pr-15-1", "%5"); err != nil {
 		t.Fatal(err)
 	}
@@ -1023,5 +1034,39 @@ func TestRunnerCleanupKeepsCheckoutForSavedLaunches(t *testing.T) {
 	}
 	if out := cleanup(); func() bool { _, err := os.Stat(checkout); return !os.IsNotExist(err) }() {
 		t.Fatalf("checkout kept once every launch in it was archived:\n%s", out)
+	}
+}
+
+// A runner that cannot withdraw an earlier release does not take the
+// checkout over, and a retry's cleanup never releases a checkout.
+func TestCheckoutReleaseBelongsToRunners(t *testing.T) {
+	checkout := ownedCheckoutFixture(t)
+	gitDir := filepath.Join(checkout, ".git")
+	if err := os.WriteFile(checkoutReleasePath(checkout), []byte("runner 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(gitDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(gitDir, 0o700) })
+	agents := &managedPRAgents{out: &bytes.Buffer{}}
+	if err := agents.adoptCheckout(checkout, true, 22, 1); err == nil || !strings.Contains(err.Error(), "take over managed checkout") {
+		t.Fatalf("adopt = %v", err)
+	}
+	if agents.checkout != "" || agents.ownedCheckout {
+		t.Fatalf("runner took over checkout %q (owned %t)", agents.checkout, agents.ownedCheckout)
+	}
+	if err := os.Chmod(gitDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(checkoutReleasePath(checkout)); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	retry := &managedPRAgents{executor: tmux.NewFakeExecutor(), out: &out, checkout: checkout, ownedCheckout: true,
+		retryCleanup: true, unrecordedPanes: []string{"%7"}}
+	retry.cleanupCheckout(context.Background())
+	if _, err := os.Stat(checkoutReleasePath(checkout)); !os.IsNotExist(err) || !strings.Contains(out.String(), "Retained managed checkout") {
+		t.Fatalf("retry cleanup released the checkout (%v):\n%s", err, out.String())
 	}
 }
