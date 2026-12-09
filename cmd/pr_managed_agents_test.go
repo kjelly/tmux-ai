@@ -516,6 +516,9 @@ while True:
             time.sleep(0.01)
         prompt = task.read_text()
         receipt = pathlib.Path(json.loads(prompt.split("create the empty directory ", 1)[1].split(" to confirm receipt", 1)[0]))
+        # The task opens with the receipt step; the checks below read the body.
+        assert prompt.startswith("Receipt first:"), prompt[:80]
+        prompt = prompt.split("\n\n", 1)[1]
         if (mode == "late-receipt" or mode.startswith("superseded-ci")) and role == "draft" and count == 0:
             # Model an agent that reaches the queued task after the runner stopped.
             while not pathlib.Path(first + ".release-receipt").exists():

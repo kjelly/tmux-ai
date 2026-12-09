@@ -1141,7 +1141,9 @@ tmux-ai pr-loop 91 --repo kjelly/hufu \
 補充審查每次進入 Ready 時執行一輪，整輪受 `--phase-timeout` 限制。命令失敗、agent
 回報阻礙或 PR 的狀態／HEAD 在審查過程中改變時，runner 會停止並保留已發佈的結果。
 `--dry-run` 會列出 Ready 階段預計執行的 reviewer。
-agent 確認已讀取後，runner 才開始等待 GitHub 狀態變化。收件等待與 agent 啟動分開計時：
+agent 確認已讀取後，runner 才開始等待 GitHub 狀態變化。任務檔開頭先要求 agent 讀完後、
+執行其他指令前建立 `received` 回執，結尾再提醒一次，貼入 pane 的短指令也會提到這一步，
+以免長篇審查意見把收件步驟擠到最後而被略過。收件等待與 agent 啟動分開計時：
 送出滿一分鐘仍無回執時會提示仍在等待，直到收到回執、agent 退出或超過
 `--task-receipt-timeout`（預設五分鐘）。逾時或 agent 退出時，runner 會停下並顯示
 pane 與已等待的時間供檢查。
