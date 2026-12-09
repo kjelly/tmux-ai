@@ -328,7 +328,7 @@ func TestPollDraftCIChecksAgentLastBeforePublishing(t *testing.T) {
 	var order []string
 	replaced := true
 	agents := &managedPRAgents{out: io.Discard, draftCI: &prDraftCI{dir: dir, prURL: "https://github.com/owner/repo/pull/333"}}
-	agents.draftCI.verifyPublish = func(context.Context) error {
+	agents.draftCI.verifyPublish = func(context.Context, *prDraftCIHandoff) error {
 		order = append(order, "agent")
 		if replaced {
 			return errors.New("a replacement process holds the pane")

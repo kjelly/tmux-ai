@@ -580,9 +580,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					verifyResult = func(ctx context.Context, result *prDraftCIHandoff) error {
 						return draftGate.verifyDraftCIResult(ctx, ex, genericTask, managed.draftCI.dir, result, runOptions.receiptTimeout())
 					}
-					managed.draftCI.verifyPublish = func(ctx context.Context) error {
-						return draftGate.verifyDraftAgentIdentity(ctx, ex, genericTask, managed.draftCI.dir, runOptions.receiptTimeout())
-					}
+					managed.draftCI.verifyPublish = verifyResult
 				}
 				if beforeAccept != nil {
 					verifyDraft := verifyResult

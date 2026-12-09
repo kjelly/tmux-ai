@@ -247,29 +247,27 @@ func (g *draftReadyGate) verifyDraftAgentIdentity(ctx context.Context, ex tmux.E
 	return nil
 }
 
-// verifyDraftCIResult runs just before a CI result is published. Besides the
-// Draft assignment, revision and task directory, the recorded agent must still
-// hold its pane: a result for a task whose agent was replaced has no reader.
+// verifyDraftCIResult gates publishing a CI result: the Draft assignment and
+// revision must still match, and the recorded agent must still hold its pane,
+// since a result for a replaced agent has no reader.
+//
+// The agent is checked on both sides of the GitHub read. GitHub is slow, so a
+// replacement that appears during it is caught by the second agent check; the
+// GitHub read itself never runs between that check and the caller's publish.
+// What remains is the few milliseconds of the last local check, which no
+// client-side ordering can close: a later push makes any result stale anyway.
 func (g *draftReadyGate) verifyDraftCIResult(ctx context.Context, ex tmux.Executor, task *genericPRTask, ciDir string, result *prDraftCIHandoff, timeout time.Duration) error {
-	checkRevision := func() error {
-		revision, err := g.readDraftTaskAssignment(ctx, task.resumeDraftEvent)
-		if err != nil {
-			return err
-		}
-		if result != nil && (revision.head != result.Head || revision.base != result.Base) {
-			return fmt.Errorf("%w: PR #%d %w; rerun with --observe to refresh CI", errPRPromptDelivery, g.number, errDraftCIRevisionChanged)
-		}
-		return nil
-	}
-	if err := checkRevision(); err != nil {
-		return err
-	}
 	if err := g.verifyDraftAgentIdentity(ctx, ex, task, ciDir, timeout); err != nil {
 		return err
 	}
-	// Keep GitHub last: the pane check above is the slower, local one, and the
-	// revision may have moved while it ran.
-	return checkRevision()
+	revision, err := g.readDraftTaskAssignment(ctx, task.resumeDraftEvent)
+	if err != nil {
+		return err
+	}
+	if result != nil && (revision.head != result.Head || revision.base != result.Base) {
+		return fmt.Errorf("%w: PR #%d %w; rerun with --observe to refresh CI", errPRPromptDelivery, g.number, errDraftCIRevisionChanged)
+	}
+	return g.verifyDraftAgentIdentity(ctx, ex, task, ciDir, timeout)
 }
 
 // The returned rollback undoes an unsent save. It reports whether a saved

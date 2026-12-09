@@ -956,6 +956,24 @@ esac
 				t.Fatalf("a ps failure must keep the Draft handoff resumable: %v", err)
 			}
 			setForeground("401")
+			// A replacement that appears while GitHub is being read is caught by
+			// the agent check that follows the read.
+			identityCalls := 0
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				if strings.Join(args, " ") == identityCommand {
+					// The first check passes; the replacement appears before the
+					// second one, which follows the GitHub read.
+					if identityCalls++; identityCalls == 2 {
+						setExecImage("3000")
+					}
+				}
+				return "", false, nil
+			}
+			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); err == nil || !strings.Contains(err.Error(), "different process") || identityCalls < 2 {
+				t.Fatalf("published a CI result to an agent replaced during the GitHub read: calls=%d, %v", identityCalls, err)
+			}
+			setExecImage("1000")
+			ex.ExecHook = nil
 			// Same PID, group, start time and arguments, but a new program image.
 			setExecImage("2000")
 			if err := gate.verifyDraftCIResult(ctx, ex, late, ciDir, result, timeout); err == nil || late.canResumeDraftAfter(ctx, err) || !strings.Contains(err.Error(), "different process") {
