@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -2519,6 +2520,81 @@ esac
 			}
 			if _, err := gate.verified(ctx, prReady); err == nil || !strings.Contains(err.Error(), "findings newer") {
 				t.Fatalf("new finding did not invalidate approval: %v", err)
+			}
+		})
+	}
+	// Issue #46: a reviewer named a matrix summary that GitHub never reported.
+	// Only an unknown name earns a fresh review, bounded, with the reported
+	// names; a failing check stays a hard stop.
+	const summary = "CI / test (all matrix partitions)"
+	for _, tc := range []struct {
+		name, wantError, change string
+		checks                  string
+		verdicts                [][]string
+		wantReviews             int
+	}{
+		{name: "summary name repaired", verdicts: [][]string{{summary}, {"CI / repo verification"}}, wantReviews: 2},
+		{name: "repairs exhausted", verdicts: [][]string{{summary}, {summary}, {summary}}, wantReviews: 3,
+			wantError: "after 2 check-name repairs"},
+		{name: "partition failing is not repaired", checks: `[{"Name":"test (1)","Workflow":"CI","Bucket":"fail"}]`,
+			verdicts: [][]string{{"CI / test (1)"}}, wantReviews: 1, wantError: `"CI / test (1)" has no passing result`},
+		{name: "partition pending is not repaired", checks: `[{"Name":"test (1)","Workflow":"CI","Bucket":"pending"}]`,
+			verdicts: [][]string{{"CI / test (1)"}}, wantReviews: 1, wantError: "has no passing result"},
+		{name: "base moved during repair", verdicts: [][]string{{summary}, {"CI / repo verification"}}, wantReviews: 2,
+			change: "TMUXAI_GATE_BASE", wantError: "changed phase, HEAD or live base"},
+		{name: "Draft assignment changed during repair", verdicts: [][]string{{summary}, {"CI / repo verification"}}, wantReviews: 2,
+			change: "TMUXAI_GATE_DRAFT_EVENT", wantError: "returned to Draft during its independent review"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate, task, log := seed(t)
+			if err := gate.beginDraft(); err != nil {
+				t.Fatal(err)
+			}
+			if tc.checks != "" {
+				t.Setenv("TMUXAI_GATE_CHECKS", tc.checks)
+			}
+			var out bytes.Buffer
+			reviews := 0
+			ok, err := gate.accept(ctx, task, func(_ context.Context, seen draftReadyCandidate, findings string) (draftReadyReview, error) {
+				if seen != candidate {
+					t.Fatalf("review input = %+v", seen)
+				}
+				if repaired := strings.Contains(findings, "Check-name repair"); repaired != (reviews > 0) {
+					t.Fatalf("review %d repair note = %v: %q", reviews+1, repaired, findings)
+				}
+				if reviews > 0 && (!strings.Contains(findings, strconv.Quote(summary)) || !strings.Contains(findings, `"CI / repo verification"`)) {
+					t.Fatalf("repair note lacks the unknown and reported names: %q", findings)
+				}
+				if reviews == 1 {
+					switch tc.change {
+					case "TMUXAI_GATE_BASE":
+						t.Setenv(tc.change, advanced)
+					case "TMUXAI_GATE_DRAFT_EVENT":
+						t.Setenv(tc.change, "new-draft-event")
+					}
+				}
+				checks := tc.verdicts[reviews]
+				reviews++
+				approved := true
+				return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: "verified", Checks: checks}, nil
+			}, &out)
+			if reviews != tc.wantReviews {
+				t.Fatalf("reviews = %d, want %d", reviews, tc.wantReviews)
+			}
+			if tc.wantError != "" {
+				if ok || err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("accepted = %v, err = %v", ok, err)
+				}
+				if _, err := os.Stat(log); !os.IsNotExist(err) {
+					t.Fatalf("unexpected Ready mutation: %v", err)
+				}
+				return
+			}
+			if !ok || err != nil {
+				t.Fatalf("accept = %v, err = %v", ok, err)
+			}
+			if !strings.Contains(out.String(), "asking a fresh review for exact names (1/2)") {
+				t.Fatalf("repair not reported: %q", out.String())
 			}
 		})
 	}
