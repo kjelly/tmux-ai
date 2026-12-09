@@ -645,31 +645,46 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	if err != nil {
 		return false, err
 	}
-	result, err := review(ctx, candidate, findings)
-	if err != nil {
-		return false, err
-	}
-	currentDraft, err := g.checkedDraft(ctx, candidate)
-	if err != nil {
-		return false, err
-	}
-	if currentDraft != draftEvent {
-		return false, fmt.Errorf("PR #%d returned to Draft during its independent review", g.number)
-	}
-	if result.draftReadyCandidate != candidate || result.Approved == nil || strings.TrimSpace(result.Reason) == "" ||
-		strings.IndexFunc(result.Reason, unicode.IsControl) >= 0 {
-		return false, fmt.Errorf("PR #%d independent review did not supply a valid verdict for this candidate", g.number)
-	}
-	if !*result.Approved {
-		if err := g.recordFinding(genericPRBlocker{PR: g.number, Head: candidate.Head, Reason: result.Reason}); err != nil {
+	repair := ""
+	for repairs := 0; ; repairs++ {
+		result, err := review(ctx, candidate, findings+repair)
+		if err != nil {
 			return false, err
 		}
-		return false, &draftReadyRejection{draftReadyCandidate: candidate, draftEvent: draftEvent, reason: result.Reason}
+		currentDraft, err := g.checkedDraft(ctx, candidate)
+		if err != nil {
+			return false, err
+		}
+		if currentDraft != draftEvent {
+			return false, fmt.Errorf("PR #%d returned to Draft during its independent review", g.number)
+		}
+		if result.draftReadyCandidate != candidate || result.Approved == nil || strings.TrimSpace(result.Reason) == "" ||
+			strings.IndexFunc(result.Reason, unicode.IsControl) >= 0 {
+			return false, fmt.Errorf("PR #%d independent review did not supply a valid verdict for this candidate", g.number)
+		}
+		if !*result.Approved {
+			if err := g.recordFinding(genericPRBlocker{PR: g.number, Head: candidate.Head, Reason: result.Reason}); err != nil {
+				return false, err
+			}
+			return false, &draftReadyRejection{draftReadyCandidate: candidate, draftEvent: draftEvent, reason: result.Reason}
+		}
+		err = verifyDraftReadyChecks(ctx, g.url, result.Checks, result.CoverageChecks)
+		var unknown *draftReadyUnknownChecks
+		if !errors.As(err, &unknown) {
+			if err != nil {
+				return false, fmt.Errorf("PR #%d: verify Ready checks: %w", g.number, err)
+			}
+			break
+		}
+		if repairs == maxDraftReviewCheckRepairs {
+			return false, fmt.Errorf("PR #%d: verify Ready checks after %d check-name repairs: %w",
+				g.number, repairs, err)
+		}
+		fmt.Fprintf(out, "PR #%d: independent review named checks GitHub did not report (%s); asking a fresh review for exact names (%d/%d).\n",
+			g.number, quotedCheckNames(unknown.names), repairs+1, maxDraftReviewCheckRepairs)
+		repair = unknown.repairNote()
 	}
-	if err := verifyDraftReadyChecks(ctx, g.url, result.Checks, result.CoverageChecks); err != nil {
-		return false, fmt.Errorf("PR #%d: verify Ready checks: %w", g.number, err)
-	}
-	currentDraft, err = g.checkedDraft(ctx, candidate)
+	currentDraft, err := g.checkedDraft(ctx, candidate)
 	if err != nil {
 		return false, err
 	}
@@ -941,6 +956,7 @@ func verifyDraftReadyChecks(ctx context.Context, prURL string, names, coverageCh
 	if err != nil {
 		return err
 	}
+	var unknown []string
 	for _, name := range names {
 		var latest draftReadyCheck
 		for _, check := range checks {
@@ -952,11 +968,63 @@ func verifyDraftReadyChecks(ctx context.Context, prURL string, names, coverageCh
 				latest = check
 			}
 		}
+		if latest.Name == "" {
+			unknown = append(unknown, name)
+			continue
+		}
 		if latest.Bucket != "pass" && latest.Bucket != "skipping" {
 			return fmt.Errorf("repository check %q has no passing result", name)
 		}
 	}
+	if len(unknown) > 0 {
+		var reported []string
+		for _, check := range checks {
+			name := check.Name
+			if check.Workflow != "" {
+				name = check.Workflow + " / " + check.Name
+			}
+			if !slices.Contains(reported, name) {
+				reported = append(reported, name)
+			}
+		}
+		return &draftReadyUnknownChecks{names: unknown, reported: reported}
+	}
 	return nil
+}
+
+// maxDraftReviewCheckRepairs bounds the fresh reviews asked to replace check
+// names that GitHub never reported, such as a summary for matrix partitions.
+const maxDraftReviewCheckRepairs = 2
+
+// draftReadyUnknownChecks lists verdict check names that match no check GitHub
+// reported for the PR. A failing or pending check is a hard stop; an unknown
+// name may be the reviewer's wording, so a fresh review can name the checks
+// exactly. Its evidence must still pass the same verification.
+type draftReadyUnknownChecks struct {
+	names, reported []string
+}
+
+func (e *draftReadyUnknownChecks) Error() string {
+	return fmt.Sprintf("repository check %s has no passing result: GitHub reported no check with that name (reported: %s)",
+		quotedCheckNames(e.names), quotedCheckNames(e.reported))
+}
+
+func (e *draftReadyUnknownChecks) repairNote() string {
+	return "\n\nCheck-name repair: an earlier verdict for this candidate listed CI checks that GitHub did not report for this PR: " +
+		quotedCheckNames(e.names) + ". GitHub reported: " + quotedCheckNames(e.reported) + ". " +
+		"Review the candidate again and list each required check exactly as reported (name or workflow / name). " +
+		"Cover every required matrix partition; use a summary check only when GitHub reports that check itself."
+}
+
+func quotedCheckNames(names []string) string {
+	if len(names) == 0 {
+		return "none"
+	}
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = strconv.Quote(name)
+	}
+	return strings.Join(quoted, ", ")
 }
 
 func runDraftReadyReview(ctx context.Context, ex tmux.Executor, pane string, candidate draftReadyCandidate, prURL, findings string, options prLoopOptions, out io.Writer) (draftReadyReview, error) {
@@ -972,6 +1040,7 @@ func runDraftReadyReview(ctx context.Context, ex tmux.Executor, pane string, can
 		"Only review. Do not modify files in the checkout or change GitHub state. "+
 		"Atomically write %q as {\"pr\":%d,\"head_sha\":%q,\"base_sha\":%q,\"approved\":true or false,\"reason\":\"single-line verdict with evidence or concrete finding\",\"checks\":[\"workflow / repository-required check\"]}. "+
 		"List all CI checks required before Ready by the repository, whether or not configured as GitHub required checks. Use [] only when no such checks are required. "+
+		"Name each check exactly as `gh pr checks` reports it for this HEAD (name or workflow / name). List every required matrix partition; use a summary check only when GitHub reports that check itself. "+
 		"If the base has a code coverage rule, include a coverage_checks array listing the exact GitHub required check contexts for every expected coverage upload. Verify that the coverage reports for this PR are present. "+
 		"Reject when a finding is still open or evidence is incomplete. Return to your prompt after reporting. Saved findings:%s",
 		prURL, candidate.Head, candidate.Base, path, candidate.PR, candidate.Head, candidate.Base, findings)
