@@ -607,6 +607,15 @@ func (a *managedPRAgents) cleanupCheckout(ctx context.Context) {
 		fmt.Fprintf(a.out, "Retained managed checkout at %s: kept pane %s has no launch record; close it before removing the checkout\n", a.checkout, strings.Join(a.unrecordedPanes, ", "))
 		return
 	}
+	// Panes kept by an earlier runner are listed in the checkout itself.
+	if open, err := openKeptPanes(ctx, a.executor, a.checkout); err != nil || len(open) > 0 {
+		if err != nil {
+			fmt.Fprintf(a.out, "Retained managed checkout at %s: %v\n", a.checkout, err)
+		} else {
+			fmt.Fprintf(a.out, "Retained managed checkout at %s: kept pane %s has no launch record and may still use it; close it before removing the checkout\n", a.checkout, strings.Join(open, ", "))
+		}
+		return
+	}
 	if err := a.checkCheckoutCleanup(ctx); err != nil {
 		fmt.Fprintf(a.out, "Retained managed checkout at %s: %v\n", a.checkout, err)
 		return

@@ -1287,7 +1287,9 @@ PR 或 Issue 實作任務成功完成後，runner 會在關閉 pane 前封存由
 封存失敗、逾時（兩分鐘）、agent 仍在工作、找不到可驗證的 session ID，或 agent 沒有
 轉接器時，runner 會印出原因與 `tmux-ai agent-sessions archive LAUNCH` 重試指令，
 保留該 pane 和專用 clone。pane 沒有啟動紀錄（例如並非由本次 runner 啟動）時無法重試封存，
-runner 同樣保留 pane 與專用 clone，請自行關閉 pane 後再移除 clone。封存結果與 PR 任務結果分開回報：PR 已合併時不會因封存失敗
+runner 同樣保留 pane 與專用 clone，並把 pane 與所屬 tmux server 記在 clone 的 `.git` 目錄；
+runner 結束後的 `archive` 重試在 tmux 確認該 pane 已關閉前也不會移除 clone。
+啟動 agent 時若無法取得 pane 所屬的 tmux server，啟動會失敗，以免日後無法判斷 pane 是否已關閉。封存結果與 PR 任務結果分開回報：PR 已合併時不會因封存失敗
 而停止或重新派工，runner 會繼續下一支 PR。目前支援 Claude Code 與 Codex，轉接器說明見
 [`agent-sessions`](#agent-sessions--查閱與恢復受管理-agent-的原生對話)。
 獨立審查與 `--review-agent` 啟動的 reviewer 不封存，審查結束後照常關閉。
