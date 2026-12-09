@@ -34,7 +34,8 @@ type managedPRAgents struct {
 	// launches maps each managed pane to its native session record.
 	launches map[string]*agentsession.Record
 	// pendingArchives holds launches whose session archive failed; their
-	// panes and checkout are kept for a retry.
+	// panes and checkout are kept for a retry. The checkout stays even after
+	// a retry archives them (see #55).
 	pendingArchives []string
 	// adoptedCheckout marks a dedicated checkout taken over from an earlier
 	// runner; it is never removed automatically (see #55).
@@ -614,8 +615,11 @@ func (a *managedPRAgents) cleanupCheckout(ctx context.Context) {
 		retain("it was taken over from an earlier runner, which may have kept panes in it (automatic cleanup across restarts: #55)")
 		return
 	}
-	if pending := pendingAgentSessionArchives(a.pendingArchives); len(pending) > 0 {
-		retain("session archive pending for launch %s; retry with tmux-ai agent-sessions archive LAUNCH", strings.Join(pending, ", "))
+	// A retry may archive one of these launches while this runner runs, and
+	// closes its pane only afterwards, so an archived status does not show
+	// that the pane is gone. The runner keeps the checkout either way.
+	if len(a.pendingArchives) > 0 {
+		retain("session archive failed for launch %s, whose pane may still use it; retry with tmux-ai agent-sessions archive LAUNCH", strings.Join(a.pendingArchives, ", "))
 		return
 	}
 	if len(a.unrecordedPanes) > 0 {

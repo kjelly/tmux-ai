@@ -1291,7 +1291,7 @@ PR 或 Issue 實作任務成功完成後，runner 會在關閉 pane 前封存由
 保留該 pane 和專用 clone。pane 沒有啟動紀錄（例如並非由本次 runner 啟動）時無法重試封存，
 runner 同樣保留 pane 與專用 clone。
 Runner 只在確定沒有任何東西使用專用 clone 時才自動移除它；狀態有任何不確定時一律保留 clone，
-並印出原因與手動移除指令。保留的情況包括：有待重試的封存、有沒有啟動紀錄的 pane、
+並印出原因與手動移除指令。保留的情況包括：這個 runner 封存失敗過的啟動（之後即使重試已完成封存也一樣，因為重試先標記封存、才關閉 pane）、有沒有啟動紀錄的 pane、
 同一 clone 內有尚未封存的已保存啟動紀錄或任何啟動紀錄無法讀取、仍有 pane 的目前目錄在 clone 內、
 tmux 無法列出 pane（沒有 tmux server 除外），以及以 `--observe` 接手前一個 runner 的 clone
 （前一個 runner 保留的 pane 無法得知）。跨 runner 重啟的安全自動清理見 #55。

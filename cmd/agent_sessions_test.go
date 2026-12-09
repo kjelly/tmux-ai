@@ -191,7 +191,7 @@ func TestFinishPRKeepsPaneAndCheckoutUntilArchiveRetry(t *testing.T) {
 				}
 			}
 			agents.cleanupCheckout(ctx)
-			if _, err := os.Stat(checkout); err != nil || !strings.Contains(out.String(), "session archive pending for launch "+rec.ID) {
+			if _, err := os.Stat(checkout); err != nil || !strings.Contains(out.String(), "session archive failed for launch "+rec.ID) {
 				t.Fatalf("checkout not retained (%v):\n%s", err, out.String())
 			}
 			saved, err := agentsession.Load(rec.ID)
@@ -785,5 +785,31 @@ func TestAdoptedCheckoutIsKept(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("output lacks %q:\n%s", want, out.String())
 		}
+	}
+}
+
+// A retry from another process marks the launch archived before it closes
+// the pane, and may fail to close it. The runner that kept the pane still
+// keeps the checkout, even when the pane works outside it.
+func TestRunnerKeepsCheckoutAfterAnotherProcessArchives(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	checkout := ownedCheckoutFixture(t)
+	ctx := context.Background()
+	rec, _, err := prepareAgentSession(ctx, "agy", checkout, true, "PR #25 ready agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Pane, rec.Status = "%9", agentsession.StatusArchived
+	if err := rec.Save(); err != nil {
+		t.Fatal(err)
+	}
+	ex := tmux.NewFakeExecutor()
+	ex.ExecResult["list-panes -a -F "+checkoutPanesFormat] = "%9\t/tmp/elsewhere\n"
+	var out bytes.Buffer
+	agents := &managedPRAgents{executor: ex, out: &out, checkout: checkout, ownedCheckout: true, pendingArchives: []string{rec.ID}}
+	agents.cleanupCheckout(ctx)
+	if _, err := os.Stat(checkout); err != nil || !strings.Contains(out.String(), "session archive failed for launch "+rec.ID) ||
+		!strings.Contains(out.String(), "remove it by hand: rm -rf "+shellQuote(checkout)) {
+		t.Fatalf("checkout not retained (%v):\n%s", err, out.String())
 	}
 }

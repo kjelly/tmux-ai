@@ -359,18 +359,6 @@ func samePathOf(a, b string) bool {
 	return errA == nil && errB == nil && ra == rb
 }
 
-// pendingAgentSessionArchives returns the launches that still need an
-// archive. A retry from another process may have finished some of them.
-func pendingAgentSessionArchives(ids []string) []string {
-	var pending []string
-	for _, id := range ids {
-		if rec, err := agentsession.Load(id); err != nil || rec.Status != agentsession.StatusArchived {
-			pending = append(pending, id)
-		}
-	}
-	return pending
-}
-
 func init() {
 	command := &cobra.Command{
 		Use:   "agent-sessions",
