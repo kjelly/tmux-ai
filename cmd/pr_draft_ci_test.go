@@ -307,3 +307,53 @@ func TestPollDraftCIResultUsesCurrentTaskFile(t *testing.T) {
 		t.Fatalf("already handled request: waiting = %t, err = %v", waiting, err)
 	}
 }
+
+// The agent identity is checked after the slow GitHub work, so a replacement
+// that appears while GitHub is queried must not receive the result.
+func TestPollDraftCIChecksAgentLastBeforePublishing(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	head, base := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	page := fmt.Sprintf(`{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":%q,"baseRef":{"target":{"oid":%q}},"commits":{"nodes":[{"commit":{"oid":%q,"statusCheckRollup":{"contexts":{"nodes":[{"__typename":"StatusContext","context":"build","state":"SUCCESS"}]}}}}]}}}}}`, head, base, head)
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/sh\nprintf '%s' '"+page+"'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	request := strings.Repeat("3", 32)
+	data := fmt.Appendf(nil, `{"request":%q,"head_sha":%q,"base_sha":%q,"checks":["build"]}`, request, head, base)
+	if err := os.WriteFile(filepath.Join(dir, "handoff.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	replaced := true
+	agents := &managedPRAgents{out: io.Discard, draftCI: &prDraftCI{dir: dir, prURL: "https://github.com/owner/repo/pull/333"}}
+	agents.draftCI.verifyPublish = func(context.Context) error {
+		order = append(order, "agent")
+		if replaced {
+			return errors.New("a replacement process holds the pane")
+		}
+		return nil
+	}
+	verifyResult := func(context.Context, *prDraftCIHandoff) error {
+		order = append(order, "github")
+		return nil
+	}
+	result := filepath.Join(dir, "result-"+request+".txt")
+	if _, err := agents.pollDraftCI(ctx, 333, nil, verifyResult); err == nil {
+		t.Fatal("published a CI result although the agent was replaced after the GitHub checks")
+	}
+	if _, err := os.Stat(result); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("result file exists for a replaced agent: %v", err)
+	}
+	if strings.Join(order, ",") != "github,agent" {
+		t.Fatalf("the agent must be verified last, got %v", order)
+	}
+	replaced = false
+	if waiting, err := agents.pollDraftCI(ctx, 333, nil, verifyResult); err != nil || !waiting {
+		t.Fatalf("unchanged agent: waiting = %t, err = %v", waiting, err)
+	}
+	if _, err := os.Stat(result); err != nil {
+		t.Fatalf("result was not published for the recorded agent: %v", err)
+	}
+}

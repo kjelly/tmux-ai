@@ -222,6 +222,31 @@ func (g *draftReadyGate) verifyDraftTaskDelivery(ctx context.Context, ex tmux.Ex
 	return expected.guard, nil
 }
 
+// verifyDraftAgentIdentity checks that the agent recorded with the task still
+// holds its pane. It is local and fast, so pollDraftCI runs it again as the last
+// step before the result is published, after every GitHub query.
+func (g *draftReadyGate) verifyDraftAgentIdentity(ctx context.Context, ex tmux.Executor, task *genericPRTask, ciDir string, timeout time.Duration) error {
+	data, err := readGenericPRReport(task.resumeReceipt)
+	if err != nil {
+		return err
+	}
+	var receipt draftTaskReceipt
+	if json.Unmarshal(data, &receipt) != nil || receipt.Dir != task.dir || receipt.Pane != task.pane ||
+		receipt.DraftEvent != task.resumeDraftEvent || receipt.CIDir != ciDir {
+		return fmt.Errorf("PR #%d saved Draft handoff changed before publishing the CI result", g.number)
+	}
+	if err := g.verifyDraftPane(ctx, ex, receipt, timeout, true); err != nil {
+		return err
+	}
+	// A foreground command name is not an identity: a launch shell can run a
+	// replacement process in the same pane. Require the recorded agent to hold
+	// the pane PID itself, as automatic follow-up delivery does.
+	if err := g.verifyDraftAgentOwnsPane(ctx, receipt, timeout); err != nil {
+		return err
+	}
+	return nil
+}
+
 // verifyDraftCIResult runs just before a CI result is published. Besides the
 // Draft assignment, revision and task directory, the recorded agent must still
 // hold its pane: a result for a task whose agent was replaced has no reader.
@@ -239,22 +264,7 @@ func (g *draftReadyGate) verifyDraftCIResult(ctx context.Context, ex tmux.Execut
 	if err := checkRevision(); err != nil {
 		return err
 	}
-	data, err := readGenericPRReport(task.resumeReceipt)
-	if err != nil {
-		return err
-	}
-	var receipt draftTaskReceipt
-	if json.Unmarshal(data, &receipt) != nil || receipt.Dir != task.dir || receipt.Pane != task.pane ||
-		receipt.DraftEvent != task.resumeDraftEvent || receipt.CIDir != ciDir {
-		return fmt.Errorf("PR #%d saved Draft handoff changed before publishing the CI result", g.number)
-	}
-	if err := g.verifyDraftPane(ctx, ex, receipt, timeout, true); err != nil {
-		return err
-	}
-	// A foreground command name is not an identity: a launch shell can run a
-	// replacement process in the same pane. Require the recorded agent to hold
-	// the pane PID itself, as automatic follow-up delivery does.
-	if err := g.verifyDraftAgentOwnsPane(ctx, receipt, timeout); err != nil {
+	if err := g.verifyDraftAgentIdentity(ctx, ex, task, ciDir, timeout); err != nil {
 		return err
 	}
 	// Keep GitHub last: the pane check above is the slower, local one, and the

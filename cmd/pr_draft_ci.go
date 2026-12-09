@@ -23,6 +23,9 @@ type prDraftCI struct {
 	draftEvent  *string
 	handoff     *prDraftCIHandoff
 	queryErrors int
+	// verifyPublish runs last, right before the result file is published, so
+	// nothing slow (GitHub) can run between it and the publication.
+	verifyPublish func(context.Context) error
 }
 
 type prDraftCIFollowup struct {
@@ -178,6 +181,11 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 	}
 	if err := ctx.Err(); err != nil {
 		return true, err
+	}
+	if ci.verifyPublish != nil {
+		if err := ci.verifyPublish(ctx); err != nil {
+			return true, err
+		}
 	}
 	if err := publishDraftCIResult(resultPath, response.prompt); err != nil {
 		return true, fmt.Errorf("publish PR #%d CI result: %w", number, err)
