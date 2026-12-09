@@ -497,3 +497,105 @@ func TestRetryArchiveNeedsAKnownPaneState(t *testing.T) {
 		})
 	}
 }
+
+// After the runner types /exit, only positive evidence counts as an exit: a
+// dead pane, a shell in the foreground, or a pane list from the pane's server
+// without the pane. An unreadable pane state alone keeps the session
+// unarchived and the pane open.
+func TestArchiveNeedsEvidenceThatTheAgentExited(t *testing.T) {
+	lookupFailed := errors.New("tmux: exit status 1, output: server not responding")
+	alive := func(t *testing.T) string { s, _ := listenUnixSocket(t); return s }
+	for _, tc := range []struct {
+		name     string
+		socket   func(t *testing.T) string
+		state    string // pane state after /exit; "" when it cannot be read
+		list     string // pane list after /exit; "" when it cannot be read
+		want     string
+		archived bool
+	}{
+		{name: "state and pane list unreadable", socket: alive, want: "did not show that it exited"},
+		{name: "pane listed but state unreadable", socket: alive, list: "SOCKET\t%3\tLAUNCH\n", want: "lists pane %3 but cannot read its state"},
+		{name: "empty fields for a listed pane", socket: alive, state: "|||", list: "SOCKET\t%3\tLAUNCH\n", want: "lists pane %3 but cannot read its state"},
+		{name: "empty fields for a closed pane", socket: alive, state: "|||", list: "SOCKET\t%0\t\n", archived: true},
+		{name: "agent still in the foreground", socket: alive, state: "0|0||codex", list: "SOCKET\t%3\tLAUNCH\n", want: "did not exit after /exit"},
+		{name: "pane dead", socket: alive, state: "0|1||codex", archived: true},
+		{name: "shell in the foreground", socket: alive, state: "0|0||zsh", archived: true},
+		{name: "pane missing from its server", socket: alive, list: "SOCKET\t%0\t\n", archived: true},
+		{name: "server exited", socket: func(t *testing.T) string { return filepath.Join(t.TempDir(), "default") }, archived: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			home, calls := fakeCodexForArchive(t)
+			previous := agentSessionExitTimeout
+			agentSessionExitTimeout = time.Second
+			t.Cleanup(func() { agentSessionExitTimeout = previous })
+			work := t.TempDir()
+			ctx := context.Background()
+			rec, _, err := prepareAgentSession(ctx, "codex", work, false, "PR #12 draft agent")
+			if err != nil {
+				t.Fatal(err)
+			}
+			socket := tc.socket(t)
+			ex := tmux.NewFakeExecutor()
+			ex.Captures["%3"] = "OpenAI Codex\n› Ask Codex to do anything\n──────────────────"
+			exited := false
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				switch {
+				case args[0] == "display-message" && args[4] == "#{socket_path}":
+					return socket + "\n", true, nil
+				case args[0] == "display-message" && args[4] == paneStateFormat:
+					if !exited {
+						return "0|0||codex", true, nil
+					}
+					if tc.state == "" {
+						return "", true, lookupFailed
+					}
+					return tc.state, true, nil
+				case args[0] == "list-panes":
+					if tc.list == "" {
+						return "", true, lookupFailed
+					}
+					return strings.NewReplacer("SOCKET", socket, "LAUNCH", rec.ID).Replace(tc.list), true, nil
+				case args[0] == "send-keys" && args[len(args)-1] == "Enter":
+					exited = true
+				}
+				return "", false, nil
+			}
+			var out bytes.Buffer
+			options := testPRLoopOptions()
+			options.ArchiveSessions = true
+			agents := &managedPRAgents{executor: ex, options: options, out: &out, checkout: work, panes: map[prPhase]string{prDraft: "%3"}}
+			if err := agents.bindAgentSession(ctx, rec, "tmux-ai-pr-12-1", "%3"); err != nil {
+				t.Fatal(err)
+			}
+			const thread = "019b0000-0000-7000-8000-000000000012"
+			writeCodexRollout(t, home, thread, work, time.Now())
+			if err := agentsession.RecordEvent(rec.BindingPath(), []byte(`{"thread-id":"`+thread+`"}`)); err != nil {
+				t.Fatal(err)
+			}
+			if err := agents.finishPR(ctx); err != nil {
+				t.Fatal(err)
+			}
+			data, _ := os.ReadFile(calls)
+			saved, err := agentsession.Load(rec.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !exited {
+				t.Fatalf("/exit was not submitted:\n%s", out.String())
+			}
+			if !tc.archived {
+				if len(data) != 0 || saved.Status == agentsession.StatusArchived || countCalls(ex, "kill-pane", "%3") != 0 {
+					t.Fatalf("archived without exit evidence: calls %q, status %s, kill-pane %d", data, saved.Status, countCalls(ex, "kill-pane", "%3"))
+				}
+				if !strings.Contains(out.String(), tc.want) || !strings.Contains(out.String(), "Retry: tmux-ai agent-sessions archive "+rec.ID) {
+					t.Fatalf("output lacks %q:\n%s", tc.want, out.String())
+				}
+				return
+			}
+			if saved.Status != agentsession.StatusArchived || !strings.Contains(string(data), "archive "+thread) || countCalls(ex, "kill-pane", "%3") != 1 {
+				t.Fatalf("status %s, calls %q, kill-pane %d\n%s", saved.Status, data, countCalls(ex, "kill-pane", "%3"), out.String())
+			}
+		})
+	}
+}

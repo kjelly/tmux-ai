@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -61,6 +62,12 @@ func liveOptions() prLoopOptions {
 	return options
 }
 
+// liveReply matches the agent's reply to livePrompt. Models sometimes put a
+// space between the word and the token despite the prompt.
+func liveReply(token string) *regexp.Regexp {
+	return regexp.MustCompile(`PONG\s?` + regexp.QuoteMeta(token))
+}
+
 func livePrompt(token string) string {
 	return fmt.Sprintf("Reply with exactly the word PONG followed by %s, with no space, and do not run any tools.", token)
 }
@@ -81,10 +88,10 @@ func liveAsk(t *testing.T, ex tmux.Executor, pane, token string) {
 		}
 	}
 	send()
-	reply := "PONG" + token
+	reply := liveReply(token)
 	for polls := 0; ctx.Err() == nil; polls++ {
 		screen, _ := ex.CaptureScreenCleanContext(ctx, pane)
-		if strings.Count(screen, reply) > strings.Count(livePrompt(token), reply) && managedPRStartupReady(screen) {
+		if len(reply.FindAllString(screen, -1)) > len(reply.FindAllString(livePrompt(token), -1)) && managedPRStartupReady(screen) {
 			return
 		}
 		// An agent that was still starting can drop the typed prompt.
@@ -118,7 +125,7 @@ func liveCheckArchived(t *testing.T, rec *agentsession.Record, token string) {
 		t.Fatalf("record %s = %+v", rec.ID, rec)
 	}
 	turn, err := agentsession.LastTurn(rec.Agent, rec.Sessions[0].Archive.Location)
-	if err != nil || !strings.Contains(turn.User, token) || !strings.Contains(turn.Assistant, "PONG"+token) {
+	if err != nil || !strings.Contains(turn.User, token) || !liveReply(token).MatchString(turn.Assistant) {
 		t.Fatalf("last turn of %s = %+v, %v", rec.ID, turn, err)
 	}
 }
@@ -142,7 +149,7 @@ func liveUserSessionKept(t *testing.T, agent, token string) bool {
 		if info, err := os.Stat(path); err != nil || info.ModTime().Before(cutoff) {
 			continue
 		}
-		if data, err := os.ReadFile(path); err == nil && bytes.Contains(data, []byte("PONG"+token)) {
+		if data, err := os.ReadFile(path); err == nil && liveReply(token).Match(data) {
 			return true
 		}
 	}
@@ -335,7 +342,7 @@ func liveIsolatedArchive(t *testing.T, agent, workdir, binary string) {
 
 	// The removed checkout no longer blocks viewing or resuming.
 	show, err := exec.Command(binary, "agent-sessions", "show", id, "--last-turn").CombinedOutput()
-	if err != nil || !strings.Contains(string(show), "PONG"+token) {
+	if err != nil || !liveReply(token).Match(show) {
 		t.Fatalf("show: %v\n%s", err, show)
 	}
 	resumeSession := "tmux-ai-live-resume-" + token
@@ -352,7 +359,7 @@ func liveIsolatedArchive(t *testing.T, agent, workdir, binary string) {
 	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		screen, _ := ex.CaptureScreenClean(resumePane)
-		if strings.Contains(screen, "PONG"+token) && managedPRStartupReady(screen) {
+		if liveReply(token).MatchString(screen) && managedPRStartupReady(screen) {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -361,7 +368,7 @@ func liveIsolatedArchive(t *testing.T, agent, workdir, binary string) {
 		time.Sleep(time.Second)
 	}
 	// Close the resumed agent and archive the session again.
-	if err := stopManagedAgent(context.Background(), ex, resumePane, "/exit"); err != nil {
+	if err := stopManagedAgent(context.Background(), ex, resumePane, "", "/exit"); err != nil {
 		t.Fatal(err)
 	}
 	if agent == "codex" {

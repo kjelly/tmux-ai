@@ -154,7 +154,7 @@ func archiveLaunch(ctx context.Context, ex tmux.Executor, rec *agentsession.Reco
 		return nil
 	}
 	if pane != "" {
-		if err := stopManagedAgent(ctx, ex, pane, adapter.ExitCommand()); err != nil {
+		if err := stopManagedAgent(ctx, ex, pane, rec.TmuxSocket, adapter.ExitCommand()); err != nil {
 			return errors.Join(err, rec.Fail(err))
 		}
 	}
@@ -168,15 +168,24 @@ func archiveLaunch(ctx context.Context, ex tmux.Executor, rec *agentsession.Reco
 }
 
 // stopManagedAgent ends an idle agent so that it stops writing its session.
-// The pane stays open because managed panes remain on exit.
-func stopManagedAgent(ctx context.Context, ex tmux.Executor, pane, exit string) error {
+// The pane stays open because managed panes remain on exit. It returns only
+// on positive evidence that the agent is gone: tmux shows the pane dead or
+// back at a shell, or shows that the pane or its server no longer exists.
+// socket names the pane's tmux server; "" accepts the server tmux reaches.
+func stopManagedAgent(ctx context.Context, ex tmux.Executor, pane, socket, exit string) error {
 	state := readPaneStateContext(ctx, ex, pane)
-	if !state.Known {
-		return fmt.Errorf("cannot read pane %s", pane)
-	}
-	// tmux reports empty fields for a pane that no longer exists.
-	if agentPaneStopped(state) {
+	if state.Known && agentPaneStopped(state) {
 		return nil
+	}
+	if !state.Known || state.Command == "" {
+		gone, err := paneGone(ctx, ex, pane, socket)
+		if err != nil {
+			return fmt.Errorf("cannot read pane %s: %w", pane, err)
+		}
+		if gone {
+			return nil
+		}
+		return fmt.Errorf("cannot read the state of pane %s", pane)
 	}
 	screen, err := ex.CaptureScreenCleanContext(ctx, pane)
 	if err != nil {
@@ -197,20 +206,51 @@ func stopManagedAgent(ctx context.Context, ex tmux.Executor, pane, exit string) 
 	}
 	wait, cancel := context.WithTimeout(ctx, agentSessionExitTimeout)
 	defer cancel()
+	var unknown error
 	for {
-		// A pane that closed when its agent exited cannot be read anymore.
 		state := readPaneStateContext(wait, ex, pane)
-		if wait.Err() == nil && (!state.Known || agentPaneStopped(state)) {
-			return nil
+		if wait.Err() == nil {
+			if state.Known && agentPaneStopped(state) {
+				return nil
+			}
+			if !state.Known || state.Command == "" {
+				// The pane may have closed, or tmux may have failed to answer:
+				// only a pane list that lacks the pane shows that it closed.
+				gone, err := paneGone(wait, ex, pane, socket)
+				if err == nil && gone {
+					return nil
+				}
+				if err == nil {
+					err = fmt.Errorf("tmux lists pane %s but cannot read its state", pane)
+				}
+				unknown = err
+			}
 		}
 		if err := waitPRPoll(wait, 250*time.Millisecond); err != nil {
+			if unknown != nil {
+				return fmt.Errorf("the agent in pane %s did not show that it exited after %s within %s: %w", pane, exit, agentSessionExitTimeout, unknown)
+			}
 			return fmt.Errorf("the agent in pane %s did not exit after %s within %s", pane, exit, agentSessionExitTimeout)
 		}
 	}
 }
 
+// paneGone reports whether the pane's tmux server no longer lists the pane.
+// A state query cannot tell: tmux answers it for a closed pane with empty
+// fields, and a failed query proves nothing.
+func paneGone(ctx context.Context, ex tmux.Executor, pane, socket string) (bool, error) {
+	panes, gone, err := tmuxPanes(ctx, ex, socket)
+	if err != nil {
+		return false, err
+	}
+	_, open := panes[pane]
+	return gone || !open, nil
+}
+
+// agentPaneStopped reports positive evidence that the pane's agent exited:
+// the pane is dead, or its foreground process is a shell again.
 func agentPaneStopped(state paneState) bool {
-	return state.Dead || state.Command == "" || isShellCommand(state.Command)
+	return state.Dead || isShellCommand(state.Command)
 }
 
 // pendingAgentSessionArchives returns the launches that still need an
@@ -418,9 +458,6 @@ func shellJoin(argv []string) string {
 	return strings.Join(parts, " ")
 }
 
-// launchPanesFormat lists each pane with its server and owning launch.
-const launchPanesFormat = "#{socket_path}\t#{pane_id}\t#{" + agentSessionPaneOption + "}"
-
 // launchPane returns the recorded pane while it still belongs to the launch,
 // or "" once tmux shows that it is gone. When tmux cannot tell, it returns an
 // error: archiving then could copy a session its agent is still writing.
@@ -428,33 +465,49 @@ func launchPane(ctx context.Context, ex tmux.Executor, rec *agentsession.Record)
 	if rec.Pane == "" {
 		return "", nil
 	}
-	out, err := ex.ExecContext(ctx, "list-panes", "-a", "-F", launchPanesFormat)
+	panes, gone, err := tmuxPanes(ctx, ex, rec.TmuxSocket)
 	if err != nil {
-		if tmuxServerGone(rec.TmuxSocket) {
-			return "", nil
-		}
 		return "", fmt.Errorf("cannot check whether pane %s of launch %s is still open: %w", rec.Pane, rec.ID, err)
 	}
-	socket, found := "", false
+	if !gone && panes[rec.Pane] == rec.ID {
+		return rec.Pane, nil
+	}
+	return "", nil
+}
+
+// launchPanesFormat lists each pane with its server and owning launch.
+const launchPanesFormat = "#{socket_path}\t#{pane_id}\t#{" + agentSessionPaneOption + "}"
+
+// tmuxPanes lists the panes of the tmux server at socket, each with the
+// launch that owns it, or reports that the server has exited. It returns an
+// error when tmux cannot tell, or when it reaches another server. An empty
+// socket accepts the server that tmux reaches.
+func tmuxPanes(ctx context.Context, ex tmux.Executor, socket string) (map[string]string, bool, error) {
+	out, err := ex.ExecContext(ctx, "list-panes", "-a", "-F", launchPanesFormat)
+	if err != nil {
+		if tmuxServerGone(socket) {
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+	panes := map[string]string{}
+	current := ""
 	// A pane without the option ends its line with a tab, so trim only newlines.
 	for _, line := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
 		fields := strings.Split(strings.TrimSuffix(line, "\r"), "\t")
 		if len(fields) != 3 {
-			return "", fmt.Errorf("cannot check whether pane %s of launch %s is still open: unexpected tmux pane list %q", rec.Pane, rec.ID, line)
+			return nil, false, fmt.Errorf("unexpected tmux pane list %q", line)
 		}
-		socket = fields[0]
-		found = found || fields[1] == rec.Pane && fields[2] == rec.ID
+		current = fields[0]
+		panes[fields[1]] = fields[2]
 	}
-	if rec.TmuxSocket != "" && socket != rec.TmuxSocket {
-		if tmuxServerGone(rec.TmuxSocket) {
-			return "", nil
+	if socket != "" && current != socket {
+		if tmuxServerGone(socket) {
+			return nil, true, nil
 		}
-		return "", fmt.Errorf("pane %s of launch %s is on tmux server %s, not %s; run the retry from that server", rec.Pane, rec.ID, rec.TmuxSocket, socket)
+		return nil, false, fmt.Errorf("the pane is on tmux server %s, not %s; run the retry from that server", socket, current)
 	}
-	if found {
-		return rec.Pane, nil
-	}
-	return "", nil
+	return panes, false, nil
 }
 
 // tmuxServerGone reports whether the tmux server at socket has exited: its

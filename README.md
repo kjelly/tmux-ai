@@ -1276,7 +1276,9 @@ stash 時才會移除 clone。
 PR 或 Issue 實作任務成功完成後，runner 會在關閉 pane 前封存由它啟動的 Draft、Ready
 與 Issue 實作 agent 的原生對話。流程如下：
 
-1. 等 agent 回到輸入提示，再輸入 `/exit` 結束它，確保對話不再寫入。
+1. 等 agent 回到輸入提示，再輸入 `/exit` 結束它，確保對話不再寫入。只有 tmux 顯示 pane 已結束
+   （pane 標為 dead、前景回到 shell），或該 tmux server 的 pane 清單已沒有這個 pane 時才繼續；
+   tmux 查詢失敗時繼續等待，逾時則視為封存失敗。
 2. 由轉接器確認哪些對話是這次啟動建立的，再逐一封存，並核對封存內容對應同一份對話。
 3. 封存與查閱、恢復資訊都寫入啟動紀錄後才關閉 pane，並印出封存位置與
    `tmux-ai agent-sessions show/resume LAUNCH` 入口。
