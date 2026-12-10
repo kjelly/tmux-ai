@@ -386,12 +386,12 @@ agent 是否已結束，會拒絕封存；請先關閉該 agent 的 pane，再�
 `checkouts` 列出 tmux-ai 建立並保留下來的專用 clone（`${XDG_CACHE_HOME:-~/.cache}/tmux-ai/pr-loop-N`、
 `issue-loop-N`）：路徑、大小、關聯的啟動紀錄與狀態、目前有沒有 pane 的目前目錄在裡面，以及保留原因
 （封存失敗、啟動被中斷、有 pane 在裡面、啟動紀錄讀不到、沒有啟動紀錄，或 `--observe` 接手等 runner 無法確定而保留的情況）。
-`--remove PATH` 只刪除你明確指定的那一個 clone，不做批次清理，且必須同時符合：路徑是 tmux-ai 快取目錄下直接的
-`pr-loop-N` 或 `issue-loop-N` 目錄（不是符號連結、有 `.git`）、沒有 pane 的目前目錄在裡面（tmux 無法回答時也拒絕）、
-沒有仍在執行中的 runner 使用它（包含尚未建立啟動紀錄的 runner）、啟動紀錄都能讀取；否則印出原因並保留。
-是否為 tmux-ai 建立，以 runner 在 clone 旁寫下的 `pr-loop-N.tmux-ai-owner` 標記（內含建立者 PID 與該目錄的 device:inode）為準；
-`checkouts` 也只列出標記與目前目錄相符者。名稱與 `.git` 相符的外部 repository、clone 被刪除後在同一路徑重建的目錄，
-或標記導入前就保留下來的舊 clone，都不列出也會被拒絕，需自行確認後手動刪除（舊的 `owned_checkout` 啟動紀錄不能證明目前目錄是誰建立的）。
+`--remove PATH` 只刪除你明確指定的那一個 clone，不做批次清理，且必須同時符合三個條件，否則印出原因並保留：
+
+1. 目錄內現存 tmux-ai 標記（clone 完成後寫入 `.git/tmux-ai-managed`）；路徑、舊的啟動紀錄與 `.git` 都不算證明，
+   所以名稱相符的外部 repository、路徑被重用的目錄，以及標記導入前保留下來的舊 clone 都不列出也會被拒絕，需自行確認後手動刪除。
+2. 目前沒有任何 tmux-ai `pr-loop`／`issue-loop` 程序在執行（依程序清單判斷，不看啟動紀錄，含 `--observe` 接手中的 runner；無法列出程序時也拒絕）。清理前請先停掉所有 loop。
+3. 沒有 pane 的目前目錄在 clone 內（tmux 無法回答時也拒絕，沒有 tmux server 除外）。
 
 ---
 
