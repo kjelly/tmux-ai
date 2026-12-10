@@ -1,5 +1,16 @@
 # tmux-ai agent 指引
 
+## 使用情境：一人使用的工具
+
+- tmux-ai 是給一個人使用的工具。作者、審查者與合併者通常是同一個人和同一個 GitHub 帳號，審查與實作由不同的 coding agent 分工，沒有其他團隊成員可以核准、補權限或維護 repo 設定。
+- 設計功能或審查時，不要假設有團隊流程、管理員權限或第二個帳號。GitHub 不允許核准自己的 PR，所以 tmux-ai 的獨立審查就是正式審查紀錄。
+
+## 內建提示詞與 runner 的流程條件
+
+- 內建提示詞與 runner 不得要求超出 GitHub 實際會擋下的流程條件。只有在 GitHub 會拒絕合併時，才把該條件當成阻礙，例如必要 checks 未通過、合併衝突，或 GitHub 回報的 merge 錯誤。
+- 不要求、也不等待 GitHub approve，不查詢 branch protection 或 ruleset 設定，不額外檢查覆蓋率、code scanning 等規則；這些由 GitHub 在合併時判斷。也不要因為審查者的環境跑不了測試、讀不到設定或權限不足，就退回已有 CI 證據的版本。
+- 要新增任何流程條件，須先在 issue 說明 GitHub 在直接合併時會如何擋下它，並附上重現案例。
+
 ## GitHub PR 工作範圍
 
 - 以 GitHub PR 的直接合併流程作為開發與驗收範圍。只有任務明確要求時，才新增、擴充、修復或測試 GitHub 原生 Merge Queue 的支援。
