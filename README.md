@@ -2,6 +2,9 @@
 
 用自然語言操作 tmux 的 CLI 工具。透過 [Ollama](https://ollama.com) 本地 LLM 的 function calling，讓 AI agent 直接控制 tmux 的 session、window、pane，執行指令、監控輸出、協調多個 AI agent。
 
+tmux-ai 是一人使用的工具：`pr-loop` 與 `issue-loop` 預設作者、審查者與合併者共用同一個 GitHub
+帳號，以 tmux-ai 的獨立審查作為審查紀錄，不要求 GitHub approve，也只以 GitHub 實際會擋下合併的條件（例如必要 checks）作為阻礙。
+
 ---
 
 ## 目錄
