@@ -368,7 +368,7 @@ func TestCodexArchivesSubagentThreadsOfTheLaunch(t *testing.T) {
 	// A sub-agent is reported before its own sub-agent's parent is known to
 	// be owned, so ownership must follow the chain, not the report order.
 	codex.childRollout(t, sub, work, at, `"source":{"subagent":{"thread_spawn":{"parent_thread_id":"`+fork+`","agent_path":"/root/review"}}}`, "turn-sub-first", "turn-fork", "turn-"+main)
-	codex.childRollout(t, fork, work, at, `"forked_from_id":"`+main+`"`, "turn-fork-first", "turn-"+main)
+	codex.childRollout(t, fork, work, at, `"forked_from_id":"`+main+`","source":{"subagent":{"thread_spawn":{"parent_thread_id":"`+main+`","agent_path":"/root/fork"}}}`, "turn-fork-first", "turn-"+main)
 	hook(t, rec, map[string]string{"thread-id": sub, "turn-id": "turn-sub"})
 	hook(t, rec, map[string]string{"thread-id": fork, "turn-id": "turn-fork"})
 	hook(t, rec, map[string]string{"thread-id": main, "turn-id": "turn-" + main})
@@ -435,7 +435,7 @@ func TestCodexRejectsForksNotSpawnedByLaunchTurns(t *testing.T) {
 	codex.rollout(t, own, work, at, "task")
 	// No spawning turn, and a spawning turn the launch never reported.
 	for _, parentTurn := range []string{"", "turn-unreported"} {
-		codex.childRollout(t, forked, work, at, `"forked_from_id":"`+own+`"`, "turn-"+own, parentTurn)
+		codex.childRollout(t, forked, work, at, `"forked_from_id":"`+own+`","source":{"subagent":{"thread_spawn":{"parent_thread_id":"`+own+`"}}}`, "turn-"+own, parentTurn)
 		hook(t, rec, map[string]string{"thread-id": own, "turn-id": "turn-" + own})
 		hook(t, rec, map[string]string{"thread-id": forked, "turn-id": "turn-forked"})
 		if err := ArchiveAll(context.Background(), rec); err == nil || !strings.Contains(err.Error(), "first turn was not run by this launch") {
@@ -444,6 +444,31 @@ func TestCodexRejectsForksNotSpawnedByLaunchTurns(t *testing.T) {
 		if codex.callCount(t) != 0 {
 			t.Fatal("codex archive ran for a fork the launch did not spawn")
 		}
+	}
+}
+
+// An external fork of an owned thread has no sub-agent spawn source. Even when
+// a launch turn later resumes it and attributes a turn to a reported parent
+// turn, it was not created by the launch.
+func TestCodexRejectsExternalForkLaterAttributedToLaunchTurn(t *testing.T) {
+	setupState(t)
+	codex := newFakeCodex(t)
+	work := t.TempDir()
+	rec := newRecord(t, work)
+	rec.Agent, rec.Executable = "codex", codex.path
+	own := "019b0000-0000-7000-8000-000000000001"
+	forked := "019b0000-0000-7000-8000-000000000002"
+	at := rec.StartedAt.Add(time.Second)
+	codex.rollout(t, own, work, at, "task")
+	// Its own first turn was run elsewhere; a later turn names a launch turn.
+	codex.childRollout(t, forked, work, at, `"forked_from_id":"`+own+`","source":"cli"`, "turn-elsewhere", "", "turn-"+own)
+	hook(t, rec, map[string]string{"thread-id": own, "turn-id": "turn-" + own})
+	hook(t, rec, map[string]string{"thread-id": forked, "turn-id": "turn-forked"})
+	if err := ArchiveAll(context.Background(), rec); err == nil || !strings.Contains(err.Error(), "first turn was not run by this launch") {
+		t.Fatalf("ArchiveAll = %v", err)
+	}
+	if codex.callCount(t) != 0 {
+		t.Fatal("codex archive ran for an external fork")
 	}
 }
 

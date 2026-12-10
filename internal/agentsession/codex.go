@@ -84,13 +84,15 @@ type codexSessionMeta struct {
 	ID        string    `json:"id"`
 	Timestamp time.Time `json:"timestamp"`
 	Cwd       string    `json:"cwd"`
-	// ForkedFromID and Source name the thread a forked or sub-agent thread
-	// was spawned from. Source is a plain string for ordinary threads.
-	ForkedFromID string          `json:"forked_from_id"`
-	Source       json.RawMessage `json:"source"`
+	// Source is a plain string for ordinary threads. For a sub-agent it names
+	// the spawning thread, which Codex writes when it creates the thread.
+	Source json.RawMessage `json:"source"`
 }
 
-// parents returns the threads this thread was forked or spawned from.
+// parents returns the thread that spawned this one as a sub-agent. A thread
+// that only has forked_from_id may have been forked by any Codex process, so
+// it never counts as spawned by this launch, even if a launch turn later
+// resumed it as a sub-agent and gave it an attributed turn.
 func (m codexSessionMeta) parents() []string {
 	var source struct {
 		Subagent struct {
@@ -100,13 +102,10 @@ func (m codexSessionMeta) parents() []string {
 		} `json:"subagent"`
 	}
 	_ = json.Unmarshal(m.Source, &source) // a string source has no parent
-	var ids []string
-	for _, id := range []string{m.ForkedFromID, source.Subagent.ThreadSpawn.ParentThreadID} {
-		if id != "" {
-			ids = append(ids, id)
-		}
+	if id := source.Subagent.ThreadSpawn.ParentThreadID; id != "" {
+		return []string{id}
 	}
-	return ids
+	return nil
 }
 
 func readCodexSessionMeta(path string) (codexSessionMeta, error) {
