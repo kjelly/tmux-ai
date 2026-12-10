@@ -1420,7 +1420,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--generic-prompts` | 未指定自訂指令時啟用 | 明確選擇內建 Draft／Ready 提示詞 |
 | `--ready-to-merge-label` | 空 | 審查通過後貼上既有的 GitHub 標籤，供手動合併。啟用內建提示詞，與自訂階段指令擇一 |
 | `--recommend-close-label` | 空 | 對已核實的關閉建議加上既有的 GitHub 標籤，適用於內建提示詞 |
-| `--agent-start-timeout` | `1m` | 等待新啟動的 agent 可接收輸入的上限 |
+| `--agent-start-timeout` | `1m` | 等待新啟動的 agent 出現輸入提示的上限（另加 2 秒穩定視窗） |
 | `--task-receipt-timeout` | `5m` | 送出通用任務後的收件期限。啟用 System One 時，仍在工作的 AGY 最多延長一次 |
 | `--draft-pane` / `--ready-pane` | 空 | 已啟動 agent 的 window 編號或完整 pane target，與 agent 參數擇一組 |
 | `--draft-command` | 內建提示詞 | 自訂 Draft 階段指令，需同時指定 `--ready-command` |

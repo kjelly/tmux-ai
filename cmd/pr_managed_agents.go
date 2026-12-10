@@ -576,9 +576,11 @@ func killPRPane(ctx context.Context, ex tmux.Executor, pane string) error {
 }
 
 func (a *managedPRAgents) waitForStartup(ctx context.Context, pane string) error {
-	ctx, cancel := context.WithTimeout(ctx, a.options.AgentStartTimeout)
-	defer cancel()
+	// The timeout bounds the wait for the prompt to appear; the stability
+	// window that confirms it is added on top so short timeouts stay valid.
 	poll := min(a.options.PollInterval, 250*time.Millisecond)
+	ctx, cancel := context.WithTimeout(ctx, a.options.AgentStartTimeout+prStartupStable+poll)
+	defer cancel()
 	var gate prStartupGate
 	for ctx.Err() == nil {
 		state := readPaneStateContext(ctx, a.executor, pane)

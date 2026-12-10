@@ -976,3 +976,20 @@ func shortenPRStartupStable(t *testing.T) {
 	prStartupStable = 0
 	t.Cleanup(func() { prStartupStable = old })
 }
+
+// A short --agent-start-timeout must not be consumed by the stability window:
+// a trusted agent with an immediate prompt still starts.
+func TestWaitForStartupShortTimeoutCoversStabilityWindow(t *testing.T) {
+	old := prStartupStable
+	prStartupStable = 300 * time.Millisecond
+	t.Cleanup(func() { prStartupStable = old })
+	ex := tmux.NewFakeExecutor()
+	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||claude"
+	ex.CaptureHook = func(string, int) (string, error) { return "> ", nil }
+	opts := testPRLoopOptions()
+	opts.AgentStartTimeout = 50 * time.Millisecond
+	agents := managedPRAgents{executor: ex, options: opts, out: &bytes.Buffer{}}
+	if err := agents.waitForStartup(context.Background(), "%1"); err != nil {
+		t.Fatalf("waitForStartup with short timeout: %v", err)
+	}
+}
