@@ -240,7 +240,7 @@ func listManagedCheckoutsTo(ctx context.Context, ex tmux.Executor, out io.Writer
 			return err
 		}
 	}
-	fmt.Fprintln(out, "\nThis list only reads; tmux-ai never deletes a checkout. It cannot see a running loop: before you remove one yourself, check that no pr-loop or issue-loop is running and that no pane on any tmux server or agent uses it. This list asked one tmux server only.")
+	fmt.Fprintln(out, "\nThis listing command only reads: it deletes nothing and changes no file or record. A pr-loop or issue-loop removes its own checkout by itself when it finishes and is sure nothing uses it, so a checkout listed here may be gone later; the runner keeps one only when unsure, and this command offers no removal. It cannot see a running loop: before you remove one yourself, check that no pr-loop or issue-loop is running and that no pane on any tmux server or agent uses it. This list asked one tmux server only.")
 	return nil
 }
 
@@ -267,8 +267,10 @@ size, saved launches and their state, whether a pane of the tmux server it asks 
 why it is listed. A directory is shown as created by tmux-ai only when the tmux-ai
 marker is inside it now. A fact that cannot be determined is shown as unknown with the reason.
 
-The command only reads. It never deletes a checkout or changes a file or a
-launch record; remove a checkout yourself only after checking that no loop, pane (on any tmux server) or agent uses it.`,
+This listing command only reads: it deletes nothing and changes no file or
+launch record. It is not the runner's own cleanup, which still removes a
+dedicated checkout when the runner finishes and is sure nothing uses it, so a
+listed checkout may be gone later. This command offers no removal; remove a checkout yourself only after checking that no loop, pane (on any tmux server) or agent uses it.`,
 		Args:        cobra.NoArgs,
 		Annotations: map[string]string{noLLMAnnotation: "true"},
 		RunE: func(cmd *cobra.Command, _ []string) error {

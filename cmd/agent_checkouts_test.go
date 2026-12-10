@@ -86,7 +86,7 @@ func TestCheckoutsListReasons(t *testing.T) {
 		"record of launch " + i.ID + " says it was running, but its runner PID",
 		"pane %7 has its current directory inside it", "yes, on the default tmux server: %7",
 		"unknown: tmux-ai cannot say why it is here", "Runner using it:",
-		"never deletes a checkout", "It cannot see a running loop",
+		"This listing command only reads: it deletes nothing", "removes its own checkout by itself when it finishes", "this command offers no removal", "It cannot see a running loop",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("list lacks %q:\n%s", want, got)
