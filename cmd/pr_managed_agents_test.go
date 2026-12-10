@@ -994,3 +994,24 @@ func TestWaitForStartupShortTimeoutCoversStabilityWindow(t *testing.T) {
 		t.Fatalf("waitForStartup with short timeout: %v", err)
 	}
 }
+
+func TestPRStartupGateUpdateMenu(t *testing.T) {
+	const codexUpdate = "  Update available · 0.174.0 → 0.175.0\n› 1. Update now (runs `sh -c '...install.sh...'`)\n  2. Skip\n  3. Skip until next version\n  enter continue · esc skip"
+	start := time.Unix(1000, 0)
+	var gate prStartupGate
+	ready, err := gate.observe(codexUpdate, start)
+	if ready || !errors.Is(err, errPRAgentUpdateMenu) || errors.Is(err, errPRAgentNeedsConfirmation) {
+		t.Fatalf("update menu: ready=%t err=%v", ready, err)
+	}
+	if !strings.Contains(err.Error(), "Update available") {
+		t.Fatalf("error lacks the first screen line: %v", err)
+	}
+	// A prompt that only mentions an update is not stopped.
+	gate = prStartupGate{}
+	if _, err := gate.observe("OpenAI Codex\n\n› Ask Codex to do anything\n", start); err != nil {
+		t.Fatalf("plain prompt: %v", err)
+	}
+	if managedPRStartupUpdateMenu("› Please update now the README\n") != "" {
+		t.Fatal("a mention of update was taken for the menu")
+	}
+}
