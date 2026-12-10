@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -2307,26 +2306,27 @@ esac
 		const noRules = `{"data":{"resource":{"baseRef":{"rules":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}`
 		const requiredRule = `{"data":{"resource":{"baseRef":{"rules":{"nodes":[{"type":"REQUIRED_STATUS_CHECKS","parameters":{"requiredStatusChecks":[{"context":"test"},{"context":"build"}]}}],"pageInfo":{"hasNextPage":false}}}}}}`
 		const testPass = `[{"Name":"test","Bucket":"pass"}]`
-		const advancedRules = `{"data":{"resource":{"mergeStateStatus":%q,"baseRef":{"rules":{"nodes":[{"type":"%s"}],"pageInfo":{"hasNextPage":false}}}}}}`
+		// Other rule types are GitHub's to enforce at merge; tmux-ai does not
+		// hold a Draft back for them.
+		const advancedRules = `{"data":{"resource":{"mergeStateStatus":%q,"baseRef":{"rules":{"nodes":[{"type":"%s"}],"pageInfo":{"hasNextPage":true}}}}}}`
 		for _, tc := range []struct{ name, cliError, rules, reports, wantError string }{
 			{"no check reports", "no checks reported on the 'topic' branch", noRules, "", ""},
 			{"no required reports", "no required checks reported on the 'topic' branch", noRules, "", ""},
 			{"no configured check has reported", "no checks reported on the 'topic' branch", requiredRule, "", `required check "test" has not reported`},
 			{"only some checks reported", "", requiredRule, testPass, `required check "build" has not reported`},
 			{"both configured checks passed", "", requiredRule, `[{"Name":"test","Bucket":"pass"},{"Name":"build","Bucket":"skipping"}]`, ""},
-			{"passing status does not satisfy a pending workflow", "", fmt.Sprintf(advancedRules, "BLOCKED", "WORKFLOWS"), testPass, "has not confirmed required WORKFLOWS results"},
-			{"passing status does not satisfy pending code scanning", "", fmt.Sprintf(advancedRules, "UNSTABLE", "CODE_SCANNING"), testPass, "has not confirmed required CODE_SCANNING results"},
-			{"coverage pending", "", fmt.Sprintf(advancedRules, "BLOCKED", "CODE_COVERAGE"), testPass, "has not confirmed required CODE_COVERAGE results"},
-			{"quality pending", "", fmt.Sprintf(advancedRules, "BLOCKED", "CODE_QUALITY"), testPass, "has not confirmed required CODE_QUALITY results"},
-			{"GitHub confirms full merge state for advanced rules", "", fmt.Sprintf(advancedRules, "CLEAN", "WORKFLOWS"), testPass, ""},
-			{"incomplete branch data", "no checks reported on the 'topic' branch", `{"data":{"resource":null}}`, "", "all base branch CI requirements"},
+			{"required check pending", "", requiredRule, `[{"Name":"test","Bucket":"pass"},{"Name":"build","Bucket":"pending"}]`, `check "build" is pending`},
+			{"workflow rule left to GitHub", "", fmt.Sprintf(advancedRules, "BLOCKED", "WORKFLOWS"), testPass, ""},
+			{"code scanning left to GitHub", "", fmt.Sprintf(advancedRules, "UNSTABLE", "CODE_SCANNING"), testPass, ""},
+			{"coverage left to GitHub", "", fmt.Sprintf(advancedRules, "BLOCKED", "CODE_COVERAGE"), testPass, ""},
+			{"unreadable base rules", "no checks reported on the 'topic' branch", `{"data":{"resource":null}}`, "", ""},
 			{"unrelated CLI failure", "not authorized", noRules, "", "GitHub did not return check results"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Setenv("TMUXAI_GATE_CHECKS_ERROR", tc.cliError)
 				t.Setenv("TMUXAI_GATE_RULES", tc.rules)
 				t.Setenv("TMUXAI_GATE_REQUIRED", tc.reports)
-				err := verifyDraftReadyChecks(ctx, prURL, nil, nil)
+				_, err := verifyDraftReadyChecks(ctx, prURL)
 				if tc.wantError == "" {
 					if err != nil {
 						t.Fatal(err)
@@ -2337,21 +2337,30 @@ esac
 			})
 		}
 	})
-	t.Run("CLEAN does not establish that required coverage was uploaded", func(t *testing.T) {
+	// Without required checks configured, every check GitHub reports for the
+	// head must pass or be skipped. The latest run of a check decides.
+	t.Run("every reported check must pass", func(t *testing.T) {
 		seed(t)
-		t.Setenv("TMUXAI_GATE_RULES", `{"data":{"resource":{"mergeStateStatus":"CLEAN","baseRef":{"rules":{"nodes":[{"type":"CODE_COVERAGE"},{"type":"REQUIRED_STATUS_CHECKS","parameters":{"requiredStatusChecks":[{"context":"coverage upload"}]}}],"pageInfo":{"hasNextPage":false}}}}}}`)
-		t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"coverage upload","Bucket":"pass"}]`)
-		if err := verifyDraftReadyChecks(ctx, prURL, nil, nil); err == nil || !strings.Contains(err.Error(), "not identified") {
-			t.Fatalf("coverage without an independent report: %v", err)
-		}
-		t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"coverage upload","Bucket":"skipping"}]`)
-		names := []string{"coverage upload"}
-		if err := verifyDraftReadyChecks(ctx, prURL, nil, names); err == nil || !strings.Contains(err.Error(), "must be configured as required and have a passing result") {
-			t.Fatalf("skipped upload accepted: %v", err)
-		}
-		t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"coverage upload","Bucket":"pass"}]`)
-		if err := verifyDraftReadyChecks(ctx, prURL, nil, names); err != nil {
-			t.Fatalf("verified coverage upload: %v", err)
+		t.Setenv("TMUXAI_GATE_REQUIRED", "")
+		t.Setenv("TMUXAI_GATE_CHECKS_ERROR", "no required checks reported on the 'topic' branch")
+		for _, tc := range []struct{ name, checks, wantError string }{
+			{"all pass", `[{"Name":"lint","Workflow":"CI","Bucket":"pass"},{"Name":"docs","Workflow":"CI","Bucket":"skipping"}]`, ""},
+			{"optional check failing", `[{"Name":"lint","Workflow":"CI","Bucket":"pass"},{"Name":"test (1)","Workflow":"CI","Bucket":"fail"}]`, `check "CI / test (1)" is fail`},
+			{"check pending", `[{"Name":"lint","Workflow":"CI","Bucket":"pending"}]`, `check "CI / lint" is pending`},
+			{"rerun passed", `[{"Name":"ci-success","Workflow":"CI","Bucket":"fail","StartedAt":"2026-12-09T14:00:00Z"},{"Name":"ci-success","Workflow":"CI","Bucket":"pass","StartedAt":"2026-12-09T14:51:50Z"}]`, ""},
+			{"rerun failed", `[{"Name":"ci-success","Workflow":"CI","Bucket":"pass","StartedAt":"2026-12-09T14:00:00Z"},{"Name":"ci-success","Workflow":"CI","Bucket":"fail","StartedAt":"2026-12-09T14:51:50Z"}]`, "is fail"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("TMUXAI_GATE_CHECKS", tc.checks)
+				names, err := verifyDraftReadyChecks(ctx, prURL)
+				if tc.wantError == "" {
+					if err != nil || len(names) == 0 {
+						t.Fatalf("verified = %v, err = %v", names, err)
+					}
+				} else if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("check error = %v, want %q", err, tc.wantError)
+				}
+			})
 		}
 	})
 	t.Run("Ready verification cannot confirm entry at an advanced base", func(t *testing.T) {
@@ -2440,13 +2449,13 @@ esac
 	for _, tc := range []struct {
 		name, wantError string
 		reject, stale   bool
-		checks          []string
+		checks          string
 	}{
-		{name: "approved", checks: []string{"CI / repo verification"}},
+		{name: "approved"},
 		{name: "unresolved finding", reject: true, wantError: "independent review rejected"},
 		{name: "base moved during review", stale: true, wantError: "changed phase, HEAD or live base"},
-		{name: "repository check missing", checks: []string{"missing check"}, wantError: "has no passing result"},
-		{name: "required CI did not pass", wantError: "required check"},
+		{name: "reported check failing", checks: `[{"Name":"repo verification","Workflow":"CI","Bucket":"fail"}]`, wantError: `"CI / repo verification" is fail`},
+		{name: "required CI did not pass", wantError: `check "test" is pending`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gate, task, log := seed(t)
@@ -2455,6 +2464,9 @@ esac
 			}
 			if err := gate.recordFinding(genericPRBlocker{PR: 104, Head: head, Reason: "prior finding"}); err != nil {
 				t.Fatal(err)
+			}
+			if tc.checks != "" {
+				t.Setenv("TMUXAI_GATE_CHECKS", tc.checks)
 			}
 			if tc.name == "required CI did not pass" {
 				t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"test","Bucket":"pending"}]`)
@@ -2468,7 +2480,7 @@ esac
 					t.Setenv("TMUXAI_GATE_BASE", head)
 				}
 				approved := !tc.reject
-				return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: "review outcome", Checks: tc.checks}, nil
+				return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: "review outcome"}, nil
 			}, &out)
 			if tc.wantError != "" {
 				if ok || err == nil || !strings.Contains(err.Error(), tc.wantError) {
@@ -2524,81 +2536,6 @@ esac
 			}
 		})
 	}
-	// Issue #46: a reviewer named a matrix summary that GitHub never reported.
-	// Only an unknown name earns a fresh review, bounded, with the reported
-	// names; a failing check stays a hard stop.
-	const summary = "CI / test (all matrix partitions)"
-	for _, tc := range []struct {
-		name, wantError, change string
-		checks                  string
-		verdicts                [][]string
-		wantReviews             int
-	}{
-		{name: "summary name repaired", verdicts: [][]string{{summary}, {"CI / repo verification"}}, wantReviews: 2},
-		{name: "repairs exhausted", verdicts: [][]string{{summary}, {summary}, {summary}}, wantReviews: 3,
-			wantError: "after 2 check-name repairs"},
-		{name: "partition failing is not repaired", checks: `[{"Name":"test (1)","Workflow":"CI","Bucket":"fail"}]`,
-			verdicts: [][]string{{"CI / test (1)"}}, wantReviews: 1, wantError: `"CI / test (1)" has no passing result`},
-		{name: "partition pending is not repaired", checks: `[{"Name":"test (1)","Workflow":"CI","Bucket":"pending"}]`,
-			verdicts: [][]string{{"CI / test (1)"}}, wantReviews: 1, wantError: "has no passing result"},
-		{name: "base moved during repair", verdicts: [][]string{{summary}, {"CI / repo verification"}}, wantReviews: 2,
-			change: "TMUXAI_GATE_BASE", wantError: "changed phase, HEAD or live base"},
-		{name: "Draft assignment changed during repair", verdicts: [][]string{{summary}, {"CI / repo verification"}}, wantReviews: 2,
-			change: "TMUXAI_GATE_DRAFT_EVENT", wantError: "returned to Draft during its independent review"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			gate, task, log := seed(t)
-			if err := gate.beginDraft(); err != nil {
-				t.Fatal(err)
-			}
-			if tc.checks != "" {
-				t.Setenv("TMUXAI_GATE_CHECKS", tc.checks)
-			}
-			var out bytes.Buffer
-			reviews := 0
-			ok, err := gate.accept(ctx, task, func(_ context.Context, seen draftReadyCandidate, findings string) (draftReadyReview, error) {
-				if seen != candidate {
-					t.Fatalf("review input = %+v", seen)
-				}
-				if repaired := strings.Contains(findings, "Check-name repair"); repaired != (reviews > 0) {
-					t.Fatalf("review %d repair note = %v: %q", reviews+1, repaired, findings)
-				}
-				if reviews > 0 && (!strings.Contains(findings, strconv.Quote(summary)) || !strings.Contains(findings, `"CI / repo verification"`)) {
-					t.Fatalf("repair note lacks the unknown and reported names: %q", findings)
-				}
-				if reviews == 1 {
-					switch tc.change {
-					case "TMUXAI_GATE_BASE":
-						t.Setenv(tc.change, advanced)
-					case "TMUXAI_GATE_DRAFT_EVENT":
-						t.Setenv(tc.change, "new-draft-event")
-					}
-				}
-				checks := tc.verdicts[reviews]
-				reviews++
-				approved := true
-				return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: "verified", Checks: checks}, nil
-			}, &out)
-			if reviews != tc.wantReviews {
-				t.Fatalf("reviews = %d, want %d", reviews, tc.wantReviews)
-			}
-			if tc.wantError != "" {
-				if ok || err == nil || !strings.Contains(err.Error(), tc.wantError) {
-					t.Fatalf("accepted = %v, err = %v", ok, err)
-				}
-				if _, err := os.Stat(log); !os.IsNotExist(err) {
-					t.Fatalf("unexpected Ready mutation: %v", err)
-				}
-				return
-			}
-			if !ok || err != nil {
-				t.Fatalf("accept = %v, err = %v", ok, err)
-			}
-			if !strings.Contains(out.String(), "asking a fresh review for exact names (1/2)") {
-				t.Fatalf("repair not reported: %q", out.String())
-			}
-		})
-	}
 	// Issue #40 drill: one aborted review and one target branch change. Each
 	// round records its HEAD, live base, checks, outcome and next action, and
 	// a later run can tell which evidence still applies.
@@ -2609,7 +2546,7 @@ esac
 		}
 		const moved = "dddddddddddddddddddddddddddddddddddddddd"
 		verdict := func(approved bool, reason string) draftReadyReview {
-			return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: reason, Checks: []string{"CI / repo verification"}}
+			return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: reason}
 		}
 		round := func(t *testing.T, review func(context.Context, draftReadyCandidate, string) (draftReadyReview, error)) (string, error) {
 			t.Helper()
@@ -2673,8 +2610,12 @@ esac
 				t.Fatalf("round %d = %+v", i+1, got)
 			}
 		}
-		if !slices.Equal(rounds[0].ReportedChecks, []string{"CI / repo verification"}) || rounds[0].VerifiedChecks != nil || rounds[1].ReportedChecks != nil {
-			t.Fatalf("checks run were not recorded per round: %+v", rounds)
+		// Reviewers no longer report checks; only the runner records them, and
+		// only for a round that passed.
+		for _, got := range rounds {
+			if len(got.ReportedChecks) != 0 || got.VerifiedChecks != nil {
+				t.Fatalf("checks recorded for a round that did not pass: %+v", rounds)
+			}
 		}
 		if !strings.Contains(rounds[2].Next, "shared handoff flow") {
 			t.Fatalf("repeated round lacks the handoff check: %q", rounds[2].Next)
@@ -2690,7 +2631,7 @@ esac
 				t.Fatalf("reviewer cannot tell superseded evidence: %q", findings)
 			}
 			approved := true
-			return draftReadyReview{draftReadyCandidate: current, Approved: &approved, Reason: "verified at the new base", Checks: []string{"CI / repo verification"}}, nil
+			return draftReadyReview{draftReadyCandidate: current, Approved: &approved, Reason: "verified at the new base"}, nil
 		}, io.Discard)
 		if !ok || err != nil {
 			t.Fatalf("accept = %v, %v", ok, err)
@@ -2699,7 +2640,7 @@ esac
 			t.Fatalf("Ready mutation: %v", err)
 		}
 		if rounds, err := gate.reviewRounds(); err != nil || len(rounds) != 5 ||
-			!slices.Equal(rounds[4].VerifiedChecks, []string{"CI / repo verification"}) {
+			!slices.Equal(rounds[4].VerifiedChecks, []string{"test", "CI / repo verification"}) {
 			t.Fatalf("passed round lacks its verified checks: %+v, %v", rounds, err)
 		}
 		// A later run reads the record against the live revision.
@@ -2714,7 +2655,7 @@ esac
 			t.Fatalf("poll = %s, %v", phase, err)
 		}
 		if text := report.String(); !strings.Contains(text, "round 5 passed at HEAD eeeeeeeeeeee, base cccccccccccc") ||
-			!strings.Contains(text, `verified checks: "CI / repo verification"`) ||
+			!strings.Contains(text, `verified checks: "test", "CI / repo verification"`) ||
 			!strings.Contains(text, "reusable: same HEAD and live base") || !strings.Contains(text, "round 1 needs_fix") ||
 			!strings.Contains(text, "superseded: live base is now cccccccccccc") {
 			t.Fatalf("handoff report = %q", text)
@@ -2746,7 +2687,7 @@ esac
 		}
 		approve := func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
 			approved := true
-			return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: "looks good", Checks: []string{"CI / repo verification"}}, nil
+			return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: "looks good"}, nil
 		}
 		t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"test","Bucket":"pending"}]`)
 		var out bytes.Buffer
@@ -2754,15 +2695,14 @@ esac
 			t.Fatalf("accept = %v, %v", ok, err)
 		}
 		rounds, err := gate.reviewRounds()
-		if err != nil || len(rounds) != 1 || rounds[0].Outcome != reviewAborted || rounds[0].VerifiedChecks != nil ||
-			!slices.Equal(rounds[0].ReportedChecks, []string{"CI / repo verification"}) {
+		if err != nil || len(rounds) != 1 || rounds[0].Outcome != reviewAborted || rounds[0].VerifiedChecks != nil {
 			t.Fatalf("rounds = %+v, %v", rounds, err)
 		}
 		t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"test","Bucket":"pass"}]`)
 		ok, err := gate.accept(ctx, task, func(ctx context.Context, seen draftReadyCandidate, findings string) (draftReadyReview, error) {
 			history := findings[strings.Index(findings, "Earlier review rounds"):]
-			if !strings.Contains(history, "round 1 aborted") || !strings.Contains(history, `verified checks: none; reported but not verified: "CI / repo verification"`) ||
-				!strings.Contains(history, "not verified: review this HEAD again; missing evidence: passing results for the required checks") ||
+			if !strings.Contains(history, "round 1 aborted") || !strings.Contains(history, "verified checks: none") ||
+				!strings.Contains(history, "not verified: review this HEAD again; missing evidence: passing results for the checks GitHub reports") ||
 				strings.Contains(history, "reusable:") || strings.Contains(history, "reusable except") {
 				t.Fatalf("unverified checks offered as reusable: %q", history)
 			}
@@ -2793,10 +2733,12 @@ esac
 	})
 }
 
+// An older reviewer may still send "checks"; the runner ignores it and reads
+// GitHub's checks itself.
 func TestDraftReadyVerdictJSON(t *testing.T) {
 	var verdict draftReadyReview
 	if err := json.Unmarshal([]byte(`{"pr":104,"head_sha":"head","base_sha":"base","approved":true,"reason":"line","checks":[]}`), &verdict); err != nil ||
-		verdict.PR != 104 || verdict.Head != "head" || verdict.Base != "base" || verdict.Approved == nil || !*verdict.Approved || verdict.Checks == nil {
+		verdict.PR != 104 || verdict.Head != "head" || verdict.Base != "base" || verdict.Approved == nil || !*verdict.Approved {
 		t.Fatalf("verdict = %+v, err = %v", verdict, err)
 	}
 }
