@@ -254,7 +254,9 @@ func (f fakeCodex) rollout(t *testing.T, id, cwd string, created time.Time, prom
 }
 
 // childRollout saves a thread whose session_meta carries extra fields, such as
-// forked_from_id, and whose first turn belongs to its parent.
+// forked_from_id. Like a real forked rollout, it begins with the parent's
+// copied history, whose turn has no parent_turn_id, followed by the thread's
+// own first turn, spawned by parentTurn.
 func (f fakeCodex) childRollout(t *testing.T, id, cwd string, created time.Time, extra, turn, parentTurn string) {
 	t.Helper()
 	dir := filepath.Join(f.home, "sessions", "2026", "12", "09")
@@ -263,6 +265,8 @@ func (f fakeCodex) childRollout(t *testing.T, id, cwd string, created time.Time,
 	}
 	lines := []string{
 		fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"timestamp":%q,"cwd":%q,%s}}`, id, created.UTC().Format(time.RFC3339Nano), cwd, extra),
+		`{"type":"session_meta","payload":{"id":"copied-parent","source":"vscode"}}`,
+		`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-copied","turn_attribution":{"turn_id":"turn-copied","parent_turn_id":null}}}`,
 		fmt.Sprintf(`{"type":"event_msg","payload":{"type":"task_started","turn_id":%q,"turn_attribution":{"turn_id":%q,"parent_turn_id":%q}}}`, turn, turn, parentTurn),
 	}
 	name := fmt.Sprintf("rollout-2026-12-09T11-17-50-%s.jsonl", id)

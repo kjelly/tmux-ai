@@ -140,14 +140,47 @@ func samePath(a, b string) bool {
 	return filepath.Clean(a) == filepath.Clean(b)
 }
 
-// codexFirstTurn returns the ID of the first turn saved in a rollout and, when
-// Codex recorded one, the turn that spawned it. Codex writes the spawning turn
-// (parent_turn_id) when the agent starts a sub-agent thread; a thread forked by
-// another process has none.
-func codexFirstTurn(path string) (turn, parentTurn string, err error) {
+// codexFirstTurn returns the ID of the first turn saved in a rollout.
+func codexFirstTurn(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", "", err
+		return "", err
+	}
+	defer f.Close()
+	reader := bufio.NewReaderSize(f, 1<<20)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			var entry struct {
+				Type    string `json:"type"`
+				Payload struct {
+					Type   string `json:"type"`
+					TurnID string `json:"turn_id"`
+				} `json:"payload"`
+			}
+			if json.Unmarshal(line, &entry) == nil && entry.Payload.TurnID != "" &&
+				(entry.Type == "turn_context" || entry.Type == "event_msg" && entry.Payload.Type == "task_started") {
+				return entry.Payload.TurnID, nil
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return "", nil
+		}
+		if err != nil {
+			return "", fmt.Errorf("read %s: %w", path, err)
+		}
+	}
+}
+
+// codexSpawnTurn returns the turn that spawned a sub-agent thread. Codex
+// records it as parent_turn_id when the agent starts the thread; a forked
+// rollout begins with the parent's copied history, whose turns have none, so
+// the first turn with a parent_turn_id is the one that created the thread. A
+// thread forked by another process has no such turn until it spawns its own.
+func codexSpawnTurn(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
 	}
 	defer f.Close()
 	reader := bufio.NewReaderSize(f, 1<<20)
@@ -158,30 +191,21 @@ func codexFirstTurn(path string) (turn, parentTurn string, err error) {
 				Type    string `json:"type"`
 				Payload struct {
 					Type        string `json:"type"`
-					TurnID      string `json:"turn_id"`
 					Attribution struct {
 						ParentTurnID string `json:"parent_turn_id"`
 					} `json:"turn_attribution"`
 				} `json:"payload"`
 			}
-			if json.Unmarshal(line, &entry) == nil && entry.Payload.TurnID != "" &&
-				(entry.Type == "turn_context" || entry.Type == "event_msg" && entry.Payload.Type == "task_started") {
-				if turn == "" {
-					turn = entry.Payload.TurnID
-				}
-				if entry.Payload.TurnID != turn {
-					return turn, "", nil
-				}
-				if entry.Payload.Attribution.ParentTurnID != "" {
-					return turn, entry.Payload.Attribution.ParentTurnID, nil
-				}
+			if json.Unmarshal(line, &entry) == nil && entry.Type == "event_msg" &&
+				entry.Payload.Type == "task_started" && entry.Payload.Attribution.ParentTurnID != "" {
+				return entry.Payload.Attribution.ParentTurnID, nil
 			}
 		}
 		if errors.Is(err, io.EOF) {
-			return turn, "", nil
+			return "", nil
 		}
 		if err != nil {
-			return "", "", fmt.Errorf("read %s: %w", path, err)
+			return "", fmt.Errorf("read %s: %w", path, err)
 		}
 	}
 }
@@ -266,17 +290,22 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 		if err != nil {
 			return nil, err
 		}
-		first, spawnedBy, err := codexFirstTurn(path)
+		first, err := codexFirstTurn(path)
 		if err != nil {
 			return nil, err
 		}
-		candidates = append(candidates, &candidate{
-			session:   Session{ID: id, Source: path},
-			parents:   meta.parents(),
-			first:     first,
-			spawnedBy: spawnedBy,
-			owned:     first != "" && turns[id][first],
-		})
+		c := &candidate{
+			session: Session{ID: id, Source: path},
+			parents: meta.parents(),
+			first:   first,
+			owned:   first != "" && turns[id][first],
+		}
+		if !c.owned && len(c.parents) > 0 {
+			if c.spawnedBy, err = codexSpawnTurn(path); err != nil {
+				return nil, err
+			}
+		}
+		candidates = append(candidates, c)
 	}
 	// A thread that the launch's thread forked or spawned as a sub-agent
 	// belongs to the launch, even though its first turn ran under the parent.
