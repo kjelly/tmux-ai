@@ -38,6 +38,14 @@ func fakeClone(t *testing.T, root, name string) string {
 	return dir
 }
 
+// markOwned writes the owner marker a runner leaves, for a finished runner.
+func markOwned(t *testing.T, dir string, pid int) {
+	t.Helper()
+	if err := writeOwnerMarker(dir, pid); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func saveLaunch(t *testing.T, dir string, status agentsession.Status, pid int) *agentsession.Record {
 	t.Helper()
 	rec, err := agentsession.Create("claude", dir, "task")
@@ -95,6 +103,7 @@ func TestCheckoutsListEmpty(t *testing.T) {
 func TestCheckoutsRemoveRefusesPane(t *testing.T) {
 	root := checkoutsEnv(t)
 	dir := fakeClone(t, root, "pr-loop-1")
+	markOwned(t, dir, deadPID(t))
 	ex := tmux.NewFakeExecutor()
 	ex.ExecResult["list-panes -a -F "+checkoutPanesFormat] = "%7\t" + dir + "\n"
 	err := removeManagedCheckout(context.Background(), ex, &bytes.Buffer{}, dir)
@@ -109,6 +118,7 @@ func TestCheckoutsRemoveRefusesPane(t *testing.T) {
 func TestCheckoutsRemoveRefusesWhenPanesUnknown(t *testing.T) {
 	root := checkoutsEnv(t)
 	dir := fakeClone(t, root, "pr-loop-1")
+	markOwned(t, dir, deadPID(t))
 	ex := tmux.NewFakeExecutor()
 	ex.ExecError = os.ErrPermission
 	if err := removeManagedCheckout(context.Background(), ex, &bytes.Buffer{}, dir); err == nil {
@@ -166,6 +176,7 @@ func TestCheckoutsRemoveDeletesManagedClone(t *testing.T) {
 	dir := fakeClone(t, root, "issue-loop-8")
 	other := fakeClone(t, root, "pr-loop-9")
 	saveLaunch(t, dir, agentsession.StatusFailed, deadPID(t))
+	markOwned(t, dir, deadPID(t))
 	ex := tmux.NewFakeExecutor()
 	ex.ExecResult["list-panes -a -F "+checkoutPanesFormat] = "%1\t/tmp/elsewhere\n"
 	var out bytes.Buffer
@@ -180,5 +191,47 @@ func TestCheckoutsRemoveDeletesManagedClone(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Removed managed checkout "+dir) {
 		t.Fatalf("output: %s", out.String())
+	}
+}
+
+func TestCheckoutsRemoveRefusesForeignRepositoryWithManagedName(t *testing.T) {
+	root := checkoutsEnv(t)
+	dir := fakeClone(t, root, "pr-loop-1") // looks right but tmux-ai never created it
+	err := removeManagedCheckout(context.Background(), tmux.NewFakeExecutor(), &bytes.Buffer{}, dir)
+	if err == nil || !strings.Contains(err.Error(), "no record that it created") {
+		t.Fatalf("err = %v", err)
+	}
+	if _, statErr := os.Stat(dir); statErr != nil {
+		t.Fatal(statErr)
+	}
+}
+
+func TestCheckoutsRemoveRefusesUnreadableLaunchRecord(t *testing.T) {
+	root := checkoutsEnv(t)
+	dir := fakeClone(t, root, "pr-loop-1")
+	markOwned(t, dir, deadPID(t))
+	rec := saveLaunch(t, dir, agentsession.StatusFailed, deadPID(t))
+	if err := os.WriteFile(filepath.Join(filepath.Dir(rec.BindingPath()), "record.json"), []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := removeManagedCheckout(context.Background(), tmux.NewFakeExecutor(), &bytes.Buffer{}, dir)
+	if err == nil || !strings.Contains(err.Error(), "refusing to remove") {
+		t.Fatalf("err = %v", err)
+	}
+	if _, statErr := os.Stat(dir); statErr != nil {
+		t.Fatal(statErr)
+	}
+}
+
+func TestCheckoutsRemoveRefusesRunnerWithoutLaunchRecord(t *testing.T) {
+	root := checkoutsEnv(t)
+	dir := fakeClone(t, root, "pr-loop-1")
+	markOwned(t, dir, os.Getpid()) // runner alive, no launch saved yet
+	err := removeManagedCheckout(context.Background(), tmux.NewFakeExecutor(), &bytes.Buffer{}, dir)
+	if err == nil || !strings.Contains(err.Error(), "may still be running") {
+		t.Fatalf("err = %v", err)
+	}
+	if _, statErr := os.Stat(dir); statErr != nil {
+		t.Fatal(statErr)
 	}
 }

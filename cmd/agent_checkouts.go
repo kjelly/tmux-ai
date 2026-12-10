@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 
@@ -29,6 +30,35 @@ func managedCheckoutRoot() (string, error) {
 		return "", err
 	}
 	return filepath.Join(cache, "tmux-ai"), nil
+}
+
+// ownerMarkerPath is the file beside a clone that records tmux-ai created it
+// and which runner process did. It sits outside the clone because the clone
+// directory must be empty when gh clones into it.
+func ownerMarkerPath(checkout string) string {
+	return filepath.Clean(checkout) + ".tmux-ai-owner"
+}
+
+// writeOwnerMarker records the creating runner before anything is cloned, so
+// a runner with no launch record yet is still known.
+func writeOwnerMarker(checkout string, pid int) error {
+	return os.WriteFile(ownerMarkerPath(checkout), []byte(strconv.Itoa(pid)+"\n"), 0o600)
+}
+
+// readOwnerMarker returns the creating runner PID; ok is false without a marker.
+func readOwnerMarker(checkout string) (pid int, ok bool, err error) {
+	data, err := os.ReadFile(ownerMarkerPath(checkout))
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	pid, err = strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		return 0, true, fmt.Errorf("owner marker %s is unreadable: %w", ownerMarkerPath(checkout), err)
+	}
+	return pid, true, nil
 }
 
 // managedCheckout is one dedicated clone with what is known about its use.
@@ -226,16 +256,38 @@ func removeManagedCheckout(ctx context.Context, ex tmux.Executor, out io.Writer,
 	if _, err := os.Stat(filepath.Join(abs, ".git")); err != nil {
 		return fmt.Errorf("refusing to remove: %s is not a git clone", abs)
 	}
+	records, unreadable, err := loadLaunchRecords()
+	if err != nil {
+		return fmt.Errorf("refusing to remove %s: %w", abs, err)
+	}
+	if len(unreadable) > 0 {
+		return fmt.Errorf("refusing to remove %s: some launch records cannot be read (%s); a launch may still need it", abs, strings.Join(unreadable, "; "))
+	}
+	// A directory name and a .git entry do not show that tmux-ai made the
+	// clone: a foreign repository may be named the same.
+	markerPID, marked, err := readOwnerMarker(abs)
+	if err != nil {
+		return fmt.Errorf("refusing to remove %s: %w", abs, err)
+	}
+	recorded := false
+	for _, rec := range records {
+		if rec.OwnedCheckout && samePathOf(rec.WorkDir, abs) {
+			recorded = true
+		}
+	}
+	if !marked && !recorded {
+		return fmt.Errorf("refusing to remove %s: tmux-ai has no record that it created this directory (no owner marker %s and no launch record)", abs, ownerMarkerPath(abs))
+	}
+	// A runner writes its marker before it has any launch record.
+	if marked && markerPID > 0 && !errors.Is(probeLoopRunner(markerPID), os.ErrProcessDone) {
+		return fmt.Errorf("refusing to remove %s: the runner that created it (PID %d) may still be running", abs, markerPID)
+	}
 	panes, err := panesInCheckout(ctx, ex, abs)
 	if err != nil {
 		return fmt.Errorf("refusing to remove %s: %w", abs, err)
 	}
 	if len(panes) > 0 {
 		return fmt.Errorf("refusing to remove %s: pane %s is working in it; close it first", abs, strings.Join(panes, ", "))
-	}
-	records, _, err := loadLaunchRecords()
-	if err != nil {
-		return fmt.Errorf("refusing to remove %s: %w", abs, err)
 	}
 	for _, rec := range records {
 		if rec.Status == agentsession.StatusRunning && samePathOf(rec.WorkDir, abs) && runnerAlive(rec) {
@@ -245,6 +297,7 @@ func removeManagedCheckout(ctx context.Context, ex tmux.Executor, out io.Writer,
 	if err := os.RemoveAll(abs); err != nil {
 		return fmt.Errorf("remove %s: %w", abs, err)
 	}
+	_ = os.Remove(ownerMarkerPath(abs))
 	fmt.Fprintf(out, "Removed managed checkout %s.\n", abs)
 	return nil
 }
@@ -264,8 +317,9 @@ func newCheckoutsCommand() *cobra.Command {
 size, saved launches, whether a pane is working in it, and why it was kept.
 
 --remove PATH deletes the one clone you name, only when tmux-ai created it
-(a pr-loop-N or issue-loop-N directory in the tmux-ai cache) and no tmux pane
-works in it. It never removes anything in bulk.`,
+(a pr-loop-N or issue-loop-N directory in the tmux-ai cache with its owner
+marker or a launch record), no launch record is unreadable, and no runner or
+tmux pane uses it. It never removes anything in bulk.`,
 		Args:        cobra.NoArgs,
 		Annotations: map[string]string{noLLMAnnotation: "true"},
 		RunE: func(cmd *cobra.Command, _ []string) error {

@@ -291,6 +291,10 @@ func (a *managedPRAgents) cloneRepository(ctx context.Context, baseURL, kind str
 	if err != nil {
 		return err
 	}
+	if err := writeOwnerMarker(a.checkout, os.Getpid()); err != nil {
+		_ = os.Remove(a.checkout)
+		return err
+	}
 	a.ownedCheckout, a.adoptedCheckout = true, false
 	fmt.Fprintf(a.out, "Managed %s checkout: %s\n", kind, a.checkout)
 	if _, err := runOwnedCheckoutCommand(ctx, "", "gh", "repo", "clone", baseURL, a.checkout); err != nil {
@@ -692,7 +696,9 @@ func (a *managedPRAgents) cleanupCheckout(ctx context.Context) {
 	}
 	if err := os.RemoveAll(a.checkout); err != nil {
 		fmt.Fprintf(a.out, "Could not remove managed checkout at %s: %v\n", a.checkout, err)
+		return
 	}
+	_ = os.Remove(ownerMarkerPath(a.checkout))
 }
 
 func (a *managedPRAgents) checkCheckoutCleanup(ctx context.Context) error {
