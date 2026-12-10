@@ -448,6 +448,7 @@ echo "$*" >> %[2]q
 if [ "$1 $2" = "session export" ]; then
   [ -n "$FAKE_OPENCODE_FAIL" ] && { echo "$FAKE_OPENCODE_FAIL" >&2; exit 1; }
   [ -f %[1]q/"$3".json ] || { echo "Session not found: $3" >&2; exit 1; }
+  if [ -p /dev/stdout ] && [ -n "$FAKE_OPENCODE_PIPE_TRUNCATES" ]; then head -c 100 %[1]q/"$3".json; exit 0; fi
   cat %[1]q/"$3".json
 elif [ "$1 $2" = "session import" ]; then
   id=$(basename "$5" .json)
@@ -563,6 +564,25 @@ func TestOpencodeBindsArchivesAndResumesItsOwnSession(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(store, rec.ExpectedID+".json")); err != nil {
 		t.Fatalf("session was not imported: %v", err)
+	}
+}
+
+// OpenCode truncates a large export written to a pipe (anomalyco/opencode#57266),
+// so the export must be captured through a file.
+func TestOpencodeArchivesALargeExportThatTruncatesOnAPipe(t *testing.T) {
+	setupState(t)
+	store, _ := fakeOpencode(t)
+	t.Setenv("FAKE_OPENCODE_PIPE_TRUNCATES", "1")
+	rec := newRecord(t, "/work")
+	rec.Agent, rec.ExpectedID = "opencode", "ses_big"
+	writeOpencodeSession(t, store, "ses_big", "p", strings.Repeat("long reply ", 5000))
+	if err := ArchiveAll(context.Background(), rec); err != nil {
+		t.Fatalf("ArchiveAll = %v", err)
+	}
+	want, _ := os.ReadFile(filepath.Join(store, "ses_big.json"))
+	got, err := os.ReadFile(filepath.Join(rec.Dir(), "opencode", "ses_big.json"))
+	if err != nil || string(got) != string(want) {
+		t.Fatalf("archive incomplete: %v (%d of %d bytes)", err, len(got), len(want))
 	}
 }
 

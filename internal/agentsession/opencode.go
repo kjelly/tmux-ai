@@ -56,15 +56,28 @@ func opencodeExecutable(rec *Record) string {
 
 // opencodeExport asks OpenCode for the native JSON of a session.
 func opencodeExport(ctx context.Context, rec *Record, id string) ([]byte, error) {
+	// Stdout goes to a file, not a pipe: OpenCode truncates large exports
+	// written to a pipe (anomalyco/opencode#57266), which would make long
+	// sessions fail JSON verification.
+	tmp, err := os.CreateTemp("", "tmux-ai-opencode-export-*.json")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
 	cmd := exec.CommandContext(ctx, opencodeExecutable(rec), "session", "export", id)
 	var stderr strings.Builder
+	cmd.Stdout = tmp
 	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
+	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("opencode session export: %w", ctx.Err())
 		}
 		return nil, fmt.Errorf("opencode session export %s: %w: %s", id, err, strings.TrimSpace(stderr.String()))
+	}
+	out, err := os.ReadFile(tmp.Name())
+	if err != nil {
+		return nil, err
 	}
 	if err := verifyOpencodeExport(out, id); err != nil {
 		return nil, err
