@@ -31,26 +31,6 @@ func managedCheckoutRoot() (string, error) {
 	return filepath.Join(cache, "tmux-ai"), nil
 }
 
-// checkoutMarkerName is the file tmux-ai writes inside a clone's .git
-// directory once the clone exists. It is inside the directory, so a directory
-// created later at the same path never has it, and it goes with the clone.
-const checkoutMarkerName = "tmux-ai-managed"
-
-func checkoutMarkerPath(checkout string) string {
-	return filepath.Join(checkout, ".git", checkoutMarkerName)
-}
-
-// writeCheckoutMarker marks the clone at checkout as created by tmux-ai.
-func writeCheckoutMarker(checkout string) error {
-	return os.WriteFile(checkoutMarkerPath(checkout), []byte("created by tmux-ai\n"), 0o600)
-}
-
-// hasCheckoutMarker reports whether the marker exists now in the directory.
-func hasCheckoutMarker(checkout string) bool {
-	info, err := os.Lstat(checkoutMarkerPath(checkout))
-	return err == nil && info.Mode().IsRegular()
-}
-
 // managedCheckout is one dedicated clone with what is known about its use.
 type managedCheckout struct {
 	Path    string
@@ -58,10 +38,14 @@ type managedCheckout struct {
 	Launch  []string // "ID (state)" for every saved launch in the clone
 	Panes   []string
 	Reasons []string // why the clone is still there
+	// LaunchesUnknown and PanesUnknown say why that part could not be
+	// determined; the listing shows it as unknown instead of guessing.
+	LaunchesUnknown string
+	PanesUnknown    string
 }
 
-// listManagedCheckouts returns the dedicated clones that tmux-ai created,
-// found under the cache directory by the marker inside them, sorted by path.
+// listManagedCheckouts returns the dedicated clones in the tmux-ai cache
+// directory (pr-loop-N and issue-loop-N), sorted by path. It only reads.
 func listManagedCheckouts(ctx context.Context, ex tmux.Executor) ([]managedCheckout, error) {
 	root, err := managedCheckoutRoot()
 	if err != nil {
@@ -76,12 +60,7 @@ func listManagedCheckouts(ctx context.Context, ex tmux.Executor) ([]managedCheck
 		if !managedCheckoutName.MatchString(entry.Name()) || !entry.IsDir() {
 			continue
 		}
-		path := filepath.Join(root, entry.Name())
-		// A matching name alone is not proof: list only directories that
-		// carry the tmux-ai marker now.
-		if hasCheckoutMarker(path) {
-			paths[path] = true
-		}
+		paths[filepath.Join(root, entry.Name())] = true
 	}
 	records, unreadable, recErr := loadLaunchRecords()
 	var list []managedCheckout
@@ -94,12 +73,15 @@ func listManagedCheckouts(ctx context.Context, ex tmux.Executor) ([]managedCheck
 			}
 		}
 		if recErr != nil {
-			c.Reasons = append(c.Reasons, fmt.Sprintf("launch records cannot be read (%v); a launch may still need it", recErr))
+			c.LaunchesUnknown = fmt.Sprintf("launch records cannot be read: %v", recErr)
+			c.Reasons = append(c.Reasons, c.LaunchesUnknown+"; a launch may still need it")
 		} else if len(unreadable) > 0 {
-			c.Reasons = append(c.Reasons, "some launch records cannot be read; a launch may still need it")
+			c.LaunchesUnknown = "some launch records cannot be read: " + strings.Join(unreadable, "; ")
+			c.Reasons = append(c.Reasons, c.LaunchesUnknown+"; a launch may still need it")
 		}
 		panes, err := panesInCheckout(ctx, ex, path)
 		if err != nil {
+			c.PanesUnknown = err.Error()
 			c.Reasons = append(c.Reasons, fmt.Sprintf("cannot check for panes using it: %v", err))
 		}
 		c.Panes = panes
@@ -146,15 +128,6 @@ func launchReasons(rec *agentsession.Record) []string {
 	default:
 		return []string{fmt.Sprintf("launch %s is still running (runner PID %d)", rec.ID, rec.RunnerPID)}
 	}
-}
-
-// isManagedCheckoutPath checks that path is a clone directly under root.
-func isManagedCheckoutPath(root, path string) error {
-	clean := filepath.Clean(path)
-	if !filepath.IsAbs(clean) || filepath.Dir(clean) != filepath.Clean(root) || !managedCheckoutName.MatchString(filepath.Base(clean)) {
-		return fmt.Errorf("%s is not a tmux-ai managed checkout (expected %s%c(pr|issue)-loop-N)", path, root, filepath.Separator)
-	}
-	return nil
 }
 
 func dirSize(path string) int64 {
@@ -206,9 +179,17 @@ func listManagedCheckoutsTo(ctx context.Context, ex tmux.Executor, out io.Writer
 		if len(c.Launch) > 0 {
 			launches = strings.Join(c.Launch, ", ")
 		}
+		if c.LaunchesUnknown != "" {
+			launches = "unknown (" + c.LaunchesUnknown + ")"
+			if len(c.Launch) > 0 {
+				launches = strings.Join(c.Launch, ", ") + "; others unknown (" + c.LaunchesUnknown + ")"
+			}
+		}
 		fmt.Fprintf(w, "Launches:\t%s\n", launches)
 		panes := "no"
-		if len(c.Panes) > 0 {
+		if c.PanesUnknown != "" {
+			panes = "unknown (" + c.PanesUnknown + ")"
+		} else if len(c.Panes) > 0 {
 			panes = "yes: " + strings.Join(c.Panes, ", ")
 		}
 		fmt.Fprintf(w, "Pane inside:\t%s\n", panes)
@@ -217,85 +198,30 @@ func listManagedCheckoutsTo(ctx context.Context, ex tmux.Executor, out io.Writer
 			return err
 		}
 	}
-	fmt.Fprintf(out, "\nRemove one after checking it: tmux-ai agent-sessions checkouts --remove PATH\n")
+	fmt.Fprintln(out, "\nThis list only reads; tmux-ai never deletes a kept checkout. Check that no pane or agent uses one before you remove it yourself.")
 	return nil
 }
 
-// removeManagedCheckout deletes the clone at path when it was created by
-// tmux-ai and no pane works in it. It removes only the path the user names.
-func removeManagedCheckout(ctx context.Context, ex tmux.Executor, out io.Writer, path string) error {
-	root, err := managedCheckoutRoot()
-	if err != nil {
-		return err
-	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return err
-	}
-	if err := isManagedCheckoutPath(root, abs); err != nil {
-		return fmt.Errorf("refusing to remove: %w", err)
-	}
-	info, err := os.Lstat(abs)
-	if err != nil {
-		return fmt.Errorf("refusing to remove: %w", err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("refusing to remove: %s is not a directory (a symbolic link is not followed)", abs)
-	}
-	// 2. No pr-loop or issue-loop runs. Each holds a shared lock from its
-	// start; the exclusive lock is taken without waiting and kept until the
-	// clone is gone, so a runner that starts now waits for the deletion.
-	unlock, err := lockNoLoopRunners()
-	if err != nil {
-		return fmt.Errorf("refusing to remove %s: %w", abs, err)
-	}
-	defer unlock()
-	// 1. The directory carries the marker tmux-ai wrote when it cloned.
-	if !hasCheckoutMarker(abs) {
-		return fmt.Errorf("refusing to remove %s: it has no tmux-ai marker (%s), so tmux-ai did not create it", abs, checkoutMarkerPath(abs))
-	}
-	// 3. No tmux pane works in the clone.
-	panes, err := panesInCheckout(ctx, ex, abs)
-	if err != nil {
-		return fmt.Errorf("refusing to remove %s: %w", abs, err)
-	}
-	if len(panes) > 0 {
-		return fmt.Errorf("refusing to remove %s: pane %s is working in it; close it first", abs, strings.Join(panes, ", "))
-	}
-	if err := os.RemoveAll(abs); err != nil {
-		return fmt.Errorf("remove %s: %w", abs, err)
-	}
-	fmt.Fprintf(out, "Removed managed checkout %s.\n", abs)
-	return nil
-}
-
-// manualCleanupHint is the line that tells how to remove a kept checkout.
+// manualCleanupHint is the line that points at the list of kept checkouts.
 func manualCleanupHint(checkout string) string {
-	return fmt.Sprintf("Once no pane uses it, remove it: tmux-ai agent-sessions checkouts --remove %s", shellQuote(checkout))
+	return fmt.Sprintf("List kept checkouts with their state: tmux-ai agent-sessions checkouts (%s). Check that no pane or agent uses it before you remove it yourself.", shellQuote(checkout))
 }
 
 // newCheckoutsCommand builds the agent-sessions checkouts subcommand.
 func newCheckoutsCommand() *cobra.Command {
-	var remove string
-	command := &cobra.Command{
+	return &cobra.Command{
 		Use:   "checkouts",
-		Short: "List kept dedicated checkouts, or remove one you name with --remove",
+		Short: "List the dedicated checkouts that pr-loop and issue-loop kept (read only)",
 		Long: `List the dedicated clones that pr-loop and issue-loop created and kept: path,
-size, saved launches, whether a pane is working in it, and why it was kept.
+size, saved launches and their state, whether a pane is working in it, and why
+it was kept. A fact that cannot be determined is shown as unknown with the reason.
 
---remove PATH deletes the one clone you name, only when tmux-ai created it
-(a pr-loop-N or issue-loop-N directory in the tmux-ai cache that has the tmux-ai
-marker inside it), no tmux-ai pr-loop or issue-loop runner holds the loop lock, and no
-tmux pane works in it. It never removes anything in bulk.`,
+The command only reads. It never deletes a checkout or changes a file or a
+launch record; remove a kept checkout yourself after checking that nothing uses it.`,
 		Args:        cobra.NoArgs,
 		Annotations: map[string]string{noLLMAnnotation: "true"},
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if cmd.Flags().Changed("remove") {
-				return removeManagedCheckout(cmd.Context(), tmux.NewExecutor(), cmd.OutOrStdout(), remove)
-			}
 			return listManagedCheckoutsTo(cmd.Context(), tmux.NewExecutor(), cmd.OutOrStdout())
 		},
 	}
-	command.Flags().StringVar(&remove, "remove", "", "Remove the named managed checkout when no pane works in it")
-	return command
 }

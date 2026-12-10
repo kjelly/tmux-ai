@@ -296,7 +296,7 @@ func (a *managedPRAgents) cloneRepository(ctx context.Context, baseURL, kind str
 	if _, err := runOwnedCheckoutCommand(ctx, "", "gh", "repo", "clone", baseURL, a.checkout); err != nil {
 		return err
 	}
-	return writeCheckoutMarker(a.checkout)
+	return nil
 }
 
 func queryPRCheckoutHead(ctx context.Context, url string) (string, error) {
