@@ -302,7 +302,7 @@ echo "$count" > "$TMUXAI_TEST_SHIM_DIR/ps-count"
 if [ "$count" -le 2 ]; then echo 200; else echo "$TMUXAI_TEST_AFTER_ENTER_GROUP"; fi
 `
 	const shim = `#!/bin/sh
-if [ "$1" = display-message ] && [ "$5" = "$(printf '#{socket_path}\n#{session_id}\n#{pane_pid}')" ]; then
+if [ "$1" = display-message ] && [ "$5" = "$(printf '#{socket_path}\n#{pane_id}\n#{pane_pid}')" ]; then
   printf '/tmp/fake-socket\n$1\n123\n'
   exit 0
 fi
@@ -406,7 +406,7 @@ func TestPRPromptSubmissionRespectsCallerDeadline(t *testing.T) {
 			t.Setenv("TMUXAI_TEST_STALL", command)
 			t.Setenv("TMUXAI_TEST_SHIM_DIR", dir)
 			const shim = `#!/bin/sh
-if [ "$1" = display-message ] && [ "$5" = "$(printf '#{socket_path}\n#{session_id}\n#{pane_pid}')" ]; then
+if [ "$1" = display-message ] && [ "$5" = "$(printf '#{socket_path}\n#{pane_id}\n#{pane_pid}')" ]; then
   printf '/tmp/fake-socket\n$1\n123\n'
   exit 0
 fi
@@ -540,7 +540,7 @@ printf '{"data":{"resource":{"number":333,"state":"OPEN","isDraft":%s,"isInMerge
 				t.Fatal(err)
 			}
 			ex := tmux.NewFakeExecutor()
-			const identityQuery = "display-message -p -t %7 #{socket_path}\n#{session_id}\n#{pane_pid}"
+			const identityQuery = "display-message -p -t %7 #{socket_path}\n#{pane_id}\n#{pane_pid}"
 			ex.ExecResult[identityQuery] = identity
 			ex.ExecResult["display-message -p -t %7 "+paneStateFormat] = "0|0||pi"
 			const inputQuery = "display-message -p -t %7 #{session_attached}|#{window_linked}|#{pane_input_off}"

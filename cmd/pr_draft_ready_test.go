@@ -237,7 +237,7 @@ esac
 		}
 		t.Cleanup(func() { setPIDImage("401", "1000"); setPIDImage("403", "1000") })
 		ex := tmux.NewFakeExecutor()
-		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{session_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
+		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{pane_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
 		save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, &managedPRAgents{executor: ex})
 		if err != nil {
 			t.Fatalf("a task with no CI handoff was refused without procfs: %v", err)
@@ -328,7 +328,7 @@ exec sleep 3
 				}
 				task.pane = "%33"
 				ex := tmux.NewFakeExecutor()
-				ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{session_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401\n"
+				ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{pane_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401\n"
 				save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, nil)
 				if err != nil {
 					t.Fatal(err)
@@ -386,7 +386,7 @@ esac
 		}
 		task.pane = "%33"
 		ex := tmux.NewFakeExecutor()
-		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{session_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
+		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{pane_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
 		save, rollback, err := gate.prepareDraftTaskReceipt(ctx, ex, task, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -425,7 +425,7 @@ esac
 			t.Fatal(err)
 		}
 		ex := tmux.NewFakeExecutor()
-		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{session_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
+		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{pane_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
 		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
 		newDraftTask := func() *genericPRTask {
 			t.Helper()
@@ -478,7 +478,7 @@ esac
 			t.Fatal(err)
 		}
 		ex := tmux.NewFakeExecutor()
-		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{session_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
+		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{pane_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
 		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
 		newDraftTask := func() *genericPRTask {
 			t.Helper()
@@ -539,7 +539,7 @@ esac
 		}
 		task.pane = "%33"
 		ex := tmux.NewFakeExecutor()
-		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{session_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
+		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{pane_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
 		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
 		ciDir, err := os.MkdirTemp("", "tmux-ai-pr-ci-")
 		if err != nil {
@@ -596,7 +596,7 @@ esac
 		}
 		task.pane = "%33"
 		ex := tmux.NewFakeExecutor()
-		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{session_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
+		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{pane_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
 		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
 		save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, nil)
 		if err != nil {
@@ -645,7 +645,7 @@ esac
 		}
 		ex := tmux.NewFakeExecutor()
 		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
-		const identityCommand = "display-message -p -t %33 #{socket_path}\n#{session_id}\n#{pane_pid}"
+		const identityCommand = "display-message -p -t %33 #{socket_path}\n#{pane_id}\n#{pane_pid}"
 		ex.ExecResult[identityCommand] = "/tmp/tmux/socket\n$42\n401"
 		ciDir, err := os.MkdirTemp("", "tmux-ai-pr-ci-")
 		if err != nil {
@@ -1014,7 +1014,7 @@ esac
 		// A fresh runner may have launched a different pane before it tries to
 		// replace the saved task. The old receipt is still the rollback target.
 		next.pane = "%34"
-		ex.ExecResult["display-message -p -t %34 #{socket_path}\n#{session_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$43\n403"
+		ex.ExecResult["display-message -p -t %34 #{socket_path}\n#{pane_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$43\n403"
 		ex.ExecHook = func(args []string) (string, bool, error) {
 			if strings.Join(args, " ") == identityCommand {
 				return "", true, errors.New("old Draft pane is temporarily unreachable")
