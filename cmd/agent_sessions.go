@@ -120,6 +120,16 @@ func (a *managedPRAgents) archiveAgentSession(ctx context.Context, pane string) 
 		fmt.Fprintf(a.out, "Session archive skipped for pane %s: no launch record; kept the pane and its checkout.\n", pane)
 		return false
 	}
+	if agentsession.Lookup(rec.Agent) == nil {
+		// Archiving is an extra for supported agents. Without an adapter the
+		// pane closes as it did before session archiving existed.
+		reason := rec.Unsupported
+		if reason == "" {
+			reason = fmt.Sprintf("no session adapter for %q", rec.Agent)
+		}
+		fmt.Fprintf(a.out, "Session archive skipped for %s: %s; closing the pane.\n", rec.Label(), reason)
+		return true
+	}
 	if err := archiveLaunch(ctx, a.executor, rec, pane); err != nil {
 		a.pendingArchives = append(a.pendingArchives, rec.ID)
 		fmt.Fprintf(a.out, "Session archive failed for %s: %v\n", rec.Label(), err)
@@ -341,7 +351,9 @@ func launchesNeedingCheckout(checkout string) ([]string, error) {
 	}
 	var pending []string
 	for _, rec := range records {
-		if rec.Status != agentsession.StatusArchived && samePathOf(rec.WorkDir, checkout) {
+		// A launch without a session adapter never archives; its pane closes
+		// without archiving, and panesInCheckout still finds one left open.
+		if rec.Status != agentsession.StatusArchived && rec.Unsupported == "" && samePathOf(rec.WorkDir, checkout) {
 			pending = append(pending, rec.ID)
 		}
 	}

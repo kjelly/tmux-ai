@@ -1288,9 +1288,10 @@ PR 或 Issue 實作任務成功完成後，runner 會在關閉 pane 前封存由
 3. 封存與查閱、恢復資訊都寫入啟動紀錄後才關閉 pane，並印出封存位置與
    `tmux-ai agent-sessions show/resume LAUNCH` 入口。
 
-封存失敗、逾時（兩分鐘）、agent 仍在工作、找不到可驗證的 session ID，或 agent 沒有
-轉接器時，runner 會印出原因與 `tmux-ai agent-sessions archive LAUNCH` 重試指令，
-保留該 pane 和專用 clone。pane 沒有啟動紀錄（例如並非由本次 runner 啟動）時無法重試封存，
+Agent 沒有轉接器時（例如 OpenCode、Pi、AGY 或自訂指令），runner 印出一行說明後照舊關閉
+pane，不封存；這類啟動紀錄也不會擋住專用 clone 的清理。
+封存失敗、逾時（兩分鐘）、agent 仍在工作，或找不到可驗證的 session ID 時，runner 會印出
+原因與 `tmux-ai agent-sessions archive LAUNCH` 重試指令，保留該 pane 和專用 clone。pane 沒有啟動紀錄（例如並非由本次 runner 啟動）時無法重試封存，
 runner 同樣保留 pane 與專用 clone。
 Runner 只在確定沒有任何東西使用專用 clone 時才自動移除它；狀態有任何不確定時一律保留 clone，
 並印出原因與手動移除指令。保留的情況包括：這個 runner 封存失敗過的啟動（之後即使重試已完成封存也一樣，因為重試先標記封存、才關閉 pane）、有沒有啟動紀錄的 pane、
@@ -1412,7 +1413,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--review-agent` | 空 | 將審查結果發佈到 PR 的互動 coding agent 啟動指令，可重複指定 |
 | `--wait-draft-ci` | `false` | draft agent 交接已驗證的候選版本後，由 runner 等待 CI |
 | `--isolated-checkout` | `false` | 為 PR agent 建立專用 clone |
-| `--archive-sessions` | `true` | 任務完成後先封存啟動的 agent 原生對話再關閉 pane；沒有轉接器或封存失敗時保留 pane |
+| `--archive-sessions` | `true` | 任務完成後先封存啟動的 agent 原生對話再關閉 pane；封存失敗時保留 pane，沒有轉接器的 agent 不封存、照舊關閉 |
 | `--generic-prompts` | 未指定自訂指令時啟用 | 明確選擇內建 Draft／Ready 提示詞 |
 | `--ready-to-merge-label` | 空 | 審查通過後貼上既有的 GitHub 標籤，供手動合併。啟用內建提示詞，與自訂階段指令擇一 |
 | `--recommend-close-label` | 空 | 對已核實的關閉建議加上既有的 GitHub 標籤，適用於內建提示詞 |
@@ -1535,14 +1536,15 @@ agent 會驗證變更、push 並建立以預設分支為目標的 Draft PR。PR 
 
 GitHub 確認 PR 與 Issue 的關聯，且實作 agent 收尾後，同一次執行會接著跑
 [`pr-loop`](#pr-loop--依-pr-狀態派工) 的流程，包含 Draft、Ready 與 merge train。
-派送各階段指令前會重新核對關聯。上一支 PR 合併並經 GitHub 確認已關閉對應的 Issue，
-或收到已核實的關閉建議後，才處理下一個 Issue。關閉建議保留 Issue
-與 PR 的狀態。PR 合併後最多等 10 秒，讓 GitHub 更新 Issue 和關閉事件。若關閉事件
+派送各階段指令前會重新核對關聯。候選 PR 來自 Issue 的關閉連結，或同一 repository 中
+`tmux-ai/issue-N` 分支的 PR；不要求 PR 寫 `Closes #N`，一支 PR 也可以同時關閉清單中的多個 Issue。
+上一支 PR 合併，或收到已核實的關閉建議後，才處理下一個 Issue。關閉建議保留 Issue
+與 PR 的狀態。PR 合併後最多等 10 秒，讓 GitHub 更新 Issue 和關閉事件；Issue 仍未關閉、
+由其他 PR 關閉或無法核實時，runner 只印出警告並繼續下一個 Issue，請事後手動確認。若關閉事件
 記錄的是 commit，runner 會核對該 commit 是否關聯到同一 repository 中唯一一支已合併、
 且具有該 Issue 關閉連結的 PR。已能核實合併關係的關閉 Issue 會跳過。
 
-有多支候選 PR、同一支 PR 關聯到清單中的多個 Issue、Issue 已關閉但無法核實對應的
-合併 PR，或流程失敗時，整批會停止。恢復前先確認先前的 agent 已停止，再從當前
+有多支候選 PR、處理前 Issue 已關閉但無法核實對應的合併 PR，或流程失敗時，整批會停止。恢復前先確認先前的 agent 已停止，再從當前
 Issue 和後續編號重跑。Runner 會先查 GitHub，以接回已建立的 PR。遇到失敗時會保留
 既有的 agent pane 與 checkout 供檢查。
 
