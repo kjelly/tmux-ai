@@ -242,7 +242,7 @@ func (f fakeCodex) rollout(t *testing.T, id, cwd string, created time.Time, prom
 	}
 	lines := []string{
 		fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"timestamp":%q,"cwd":%q}}`, id, created.UTC().Format(time.RFC3339Nano), cwd),
-		fmt.Sprintf(`{"type":"event_msg","payload":{"type":"task_started","turn_id":%q}}`, "turn-"+id),
+		fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"task_started","turn_id":%q}}`, created.UTC().Format(time.RFC3339Nano), "turn-"+id),
 		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>x</environment_context>"}]}}`,
 		fmt.Sprintf(`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]}}`, prompt),
 		`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"PONG"}]}}`,
@@ -276,6 +276,23 @@ func (f fakeCodex) childRollout(t *testing.T, id, cwd string, created time.Time,
 	lines = append(lines, fmt.Sprintf(`{"type":"event_msg","payload":{"type":"task_started","turn_id":%q,"turn_attribution":{"turn_id":%q,"parent_turn_id":%q}}}`, turn, turn, parentTurn))
 	name := fmt.Sprintf("rollout-2026-12-09T11-17-50-%s.jsonl", id)
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// appendTurn adds a turn the thread ran itself, started at the given time.
+func (f fakeCodex) appendTurn(t *testing.T, id, turn string, at time.Time) {
+	t.Helper()
+	matches, _ := filepath.Glob(filepath.Join(f.home, "sessions", "*", "*", "*", "rollout-*-"+id+".jsonl"))
+	if len(matches) != 1 {
+		t.Fatalf("rollout of %s: %v", id, matches)
+	}
+	file, err := os.OpenFile(matches[0], os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if _, err := fmt.Fprintf(file, `{"timestamp":%q,"type":"event_msg","payload":{"type":"task_started","turn_id":%q}}`+"\n", at.UTC().Format(time.RFC3339Nano), turn); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -368,7 +385,8 @@ func TestCodexArchivesSubagentThreadsOfTheLaunch(t *testing.T) {
 	// A sub-agent is reported before its own sub-agent's parent is known to
 	// be owned, so ownership must follow the chain, not the report order.
 	codex.childRollout(t, sub, work, at, `"source":{"subagent":{"thread_spawn":{"parent_thread_id":"`+fork+`","agent_path":"/root/review"}}}`, "turn-sub-first", "turn-fork", "turn-"+main)
-	codex.childRollout(t, fork, work, at, `"forked_from_id":"`+main+`","source":{"subagent":{"thread_spawn":{"parent_thread_id":"`+main+`","agent_path":"/root/fork"}}}`, "turn-fork-first", "turn-"+main)
+	codex.childRollout(t, fork, work, at, `"forked_from_id":"`+main+`"`, "turn-fork-first", "turn-"+main)
+	codex.appendTurn(t, fork, "turn-fork", at)
 	hook(t, rec, map[string]string{"thread-id": sub, "turn-id": "turn-sub"})
 	hook(t, rec, map[string]string{"thread-id": fork, "turn-id": "turn-fork"})
 	hook(t, rec, map[string]string{"thread-id": main, "turn-id": "turn-" + main})
@@ -435,7 +453,7 @@ func TestCodexRejectsForksNotSpawnedByLaunchTurns(t *testing.T) {
 	codex.rollout(t, own, work, at, "task")
 	// No spawning turn, and a spawning turn the launch never reported.
 	for _, parentTurn := range []string{"", "turn-unreported"} {
-		codex.childRollout(t, forked, work, at, `"forked_from_id":"`+own+`","source":{"subagent":{"thread_spawn":{"parent_thread_id":"`+own+`"}}}`, "turn-"+own, parentTurn)
+		codex.childRollout(t, forked, work, at, `"forked_from_id":"`+own+`"`, "turn-"+own, parentTurn)
 		hook(t, rec, map[string]string{"thread-id": own, "turn-id": "turn-" + own})
 		hook(t, rec, map[string]string{"thread-id": forked, "turn-id": "turn-forked"})
 		if err := ArchiveAll(context.Background(), rec); err == nil || !strings.Contains(err.Error(), "first turn was not run by this launch") {
@@ -447,10 +465,9 @@ func TestCodexRejectsForksNotSpawnedByLaunchTurns(t *testing.T) {
 	}
 }
 
-// An external fork of an owned thread has no sub-agent spawn source. Even when
-// a launch turn later resumes it and attributes a turn to a reported parent
-// turn, it was not created by the launch.
-func TestCodexRejectsExternalForkLaterAttributedToLaunchTurn(t *testing.T) {
+// A fork that names a launch turn but was created after that turn ended was
+// not created during it.
+func TestCodexRejectsForksCreatedOutsideTheNamedTurn(t *testing.T) {
 	setupState(t)
 	codex := newFakeCodex(t)
 	work := t.TempDir()
@@ -458,17 +475,15 @@ func TestCodexRejectsExternalForkLaterAttributedToLaunchTurn(t *testing.T) {
 	rec.Agent, rec.Executable = "codex", codex.path
 	own := "019b0000-0000-7000-8000-000000000001"
 	forked := "019b0000-0000-7000-8000-000000000002"
-	at := rec.StartedAt.Add(time.Second)
-	codex.rollout(t, own, work, at, "task")
-	// Its own first turn was run elsewhere; a later turn names a launch turn.
-	codex.childRollout(t, forked, work, at, `"forked_from_id":"`+own+`","source":"cli"`, "turn-elsewhere", "", "turn-"+own)
+	codex.rollout(t, own, work, rec.StartedAt.Add(time.Second), "task")
+	codex.childRollout(t, forked, work, time.Now().Add(time.Hour), `"forked_from_id":"`+own+`"`, "turn-forked-first", "turn-"+own)
 	hook(t, rec, map[string]string{"thread-id": own, "turn-id": "turn-" + own})
 	hook(t, rec, map[string]string{"thread-id": forked, "turn-id": "turn-forked"})
 	if err := ArchiveAll(context.Background(), rec); err == nil || !strings.Contains(err.Error(), "first turn was not run by this launch") {
 		t.Fatalf("ArchiveAll = %v", err)
 	}
 	if codex.callCount(t) != 0 {
-		t.Fatal("codex archive ran for an external fork")
+		t.Fatal("codex archive ran for a fork created after its named turn ended")
 	}
 }
 
