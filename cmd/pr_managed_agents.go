@@ -36,10 +36,10 @@ type managedPRAgents struct {
 	launches map[string]*agentsession.Record
 	// pendingArchives holds launches whose session archive failed; their
 	// panes and checkout are kept for a retry. The checkout stays even after
-	// a retry archives them (see #55).
+	// a retry archives them.
 	pendingArchives []string
 	// adoptedCheckout marks a dedicated checkout taken over from an earlier
-	// runner; it is never removed automatically (see #55).
+	// runner; it is never removed automatically.
 	adoptedCheckout bool
 	// unrecordedPanes holds panes kept because they have no launch record;
 	// nothing can archive them, so their checkout is kept as well.
@@ -645,18 +645,17 @@ func (a *managedPRAgents) finishPR(ctx context.Context) error {
 
 // cleanupCheckout removes a dedicated checkout only when this runner is sure
 // that nothing uses it. Whenever anything is uncertain, it keeps the
-// checkout and tells how to remove it by hand. Automatic cleanup that is safe
-// across runner restarts is tracked in #55.
+// checkout and tells how to remove it with tmux-ai agent-sessions checkouts.
 func (a *managedPRAgents) cleanupCheckout(ctx context.Context) {
 	if a.checkout == "" || !a.ownedCheckout {
 		return
 	}
 	retain := func(format string, args ...any) {
 		fmt.Fprintf(a.out, "Retained managed checkout at %s: %s\n", a.checkout, fmt.Sprintf(format, args...))
-		fmt.Fprintf(a.out, "  Once no pane uses it, remove it by hand: rm -rf %s\n", shellQuote(a.checkout))
+		fmt.Fprintf(a.out, "  %s\n", manualCleanupHint(a.checkout))
 	}
 	if a.adoptedCheckout {
-		retain("it was taken over from an earlier runner, which may have kept panes in it (automatic cleanup across restarts: #55)")
+		retain("it was taken over from an earlier runner, which may have kept panes in it")
 		return
 	}
 	// A retry may archive one of these launches while this runner runs, and

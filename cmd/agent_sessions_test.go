@@ -220,7 +220,7 @@ func TestFinishPRKeepsPaneAndCheckoutUntilArchiveRetry(t *testing.T) {
 				t.Fatalf("retry removed the checkout (%v):\n%s", err, out.String())
 			}
 			for _, want := range []string{"Archived Issue #41 issue agent, codex", "native archive", "Resume: tmux-ai agent-sessions resume " + rec.ID, "Closed pane %5",
-				"Kept managed checkout " + checkout + ": archive retries do not remove checkouts (see #55)", "remove it by hand: rm -rf " + shellQuote(checkout)} {
+				"Kept managed checkout " + checkout + ": archive retries do not remove checkouts", "agent-sessions checkouts --remove " + shellQuote(checkout)} {
 				if !strings.Contains(out.String(), want) {
 					t.Fatalf("retry output lacks %q:\n%s", want, out.String())
 				}
@@ -821,7 +821,7 @@ func TestRetryNeedsConfirmationWithoutRecordedPane(t *testing.T) {
 }
 
 // A runner keeps a checkout it took over from an earlier runner, which may
-// have kept panes in it that this runner cannot know about (#55).
+// have kept panes in it that this runner cannot know about.
 func TestAdoptedCheckoutIsKept(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	checkout := ownedCheckoutFixture(t)
@@ -832,7 +832,7 @@ func TestAdoptedCheckoutIsKept(t *testing.T) {
 	if _, err := os.Stat(checkout); err != nil {
 		t.Fatalf("adopted checkout removed: %v", err)
 	}
-	for _, want := range []string{"taken over from an earlier runner", "#55", "remove it by hand: rm -rf " + shellQuote(checkout)} {
+	for _, want := range []string{"taken over from an earlier runner", "agent-sessions checkouts --remove " + shellQuote(checkout)} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("output lacks %q:\n%s", want, out.String())
 		}
@@ -860,7 +860,7 @@ func TestRunnerKeepsCheckoutAfterAnotherProcessArchives(t *testing.T) {
 	agents := &managedPRAgents{executor: ex, out: &out, checkout: checkout, ownedCheckout: true, pendingArchives: []string{rec.ID}}
 	agents.cleanupCheckout(ctx)
 	if _, err := os.Stat(checkout); err != nil || !strings.Contains(out.String(), "session archive failed for launch "+rec.ID) ||
-		!strings.Contains(out.String(), "remove it by hand: rm -rf "+shellQuote(checkout)) {
+		!strings.Contains(out.String(), "agent-sessions checkouts --remove "+shellQuote(checkout)) {
 		t.Fatalf("checkout not retained (%v):\n%s", err, out.String())
 	}
 }
