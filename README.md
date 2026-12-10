@@ -1524,6 +1524,8 @@ tmux-ai pr-loop 333 --draft-agent claude --ready-agent codex \
 | 派送 Issue 實作 | 根據 Issue 說明與近期留言，提示先核對驗收條件、可能重複的工作或前置依賴，接著重新驗證 Issue 和 PR 的關聯。 |
 | PR 或 Issue 實作失敗 | 根據可取得的最後派工階段、checkout、CI 交接和 GitHub 狀態，提示先檢查哪一處。取消執行時直接使用本地提示。 |
 
+這四個接點也有 [合成測試資料](examples/systemone-loop-advice-cases.json)，每個 suite 對應一種 runner 送出的 `state` 和 `questions`。
+
 這些建議會將上述摘錄送到 `--host` 設定的 Ollama 服務。模型錯誤或逾時會略過建議，
 原有驗證和派工規則繼續生效。個別流程分析最多等 10 秒。使用 `--diagnose-idle-after 0`
 可啟用流程建議和收件逾時判斷，並停用閒置畫面診斷。`--dry-run` 不呼叫模型。舊的 `--diagnose-systemone-model` 保留原本的
