@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -313,21 +314,29 @@ func liveIsolatedArchive(t *testing.T, agent, workdir, binary string) {
 	}
 	ex := tmux.NewExecutor()
 	ctx, stop := context.WithCancel(context.Background())
-	go acceptCloneTrust(ctx, ex, clone)
 	var out bytes.Buffer
-	a, pane := liveLaunch(t, agent, clone, true, 9100, &out)
-	// Claude Code's trust menu can pass for an input prompt, and Codex draws
-	// its input prompt about a second before its trust prompt. Wait until the
-	// prompt has stayed up without a trust prompt for a few seconds.
-	for deadline, ready := time.Now().Add(time.Minute), 0; ; time.Sleep(time.Second) {
-		screen, _ := ex.CaptureScreenClean(pane)
-		if strings.Contains(screen, "trust") || !managedPRStartupReady(screen) {
-			ready = 0
-		} else if ready++; ready >= 3 {
+	// A first launch in a new clone shows the folder trust prompt. Startup must
+	// report it for manual confirmation and keep the pane, never treat Claude
+	// Code's trust menu or Codex's early input prompt as ready.
+	a := &managedPRAgents{executor: ex, options: liveOptions(), out: &out, checkout: clone, ownedCheckout: true}
+	pane, err := a.launchAgent(context.Background(), 9100, issueImplementation, agent)
+	if err == nil {
+		t.Logf("%s did not ask to trust the new clone; the manual-confirmation case was not exercised", agent)
+	} else if !errors.Is(err, errPRAgentNeedsConfirmation) {
+		t.Fatalf("launch %s: %v\n%s", agent, err, out.String())
+	} else if pane = a.panes[issueImplementation]; !livePaneExists(ex, pane) {
+		t.Fatalf("pane %s was not kept after the trust prompt", pane)
+	}
+	t.Cleanup(func() { _ = killPRPane(context.Background(), ex, pane) })
+	go acceptCloneTrust(ctx, ex, clone)
+	// After the trust prompt is answered, startup completes on a stable prompt.
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Second) {
+		err := a.waitForStartup(context.Background(), pane)
+		if err == nil {
 			break
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("agent did not start in the clone:\n%s", screen)
+		if !errors.Is(err, errPRAgentNeedsConfirmation) || time.Now().After(deadline) {
+			t.Fatalf("agent did not start in the clone: %v", err)
 		}
 	}
 	stop()
