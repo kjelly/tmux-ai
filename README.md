@@ -347,6 +347,7 @@ tmux-ai agent-sessions                         # 列出啟動紀錄，最新的�
 tmux-ai agent-sessions show LAUNCH --last-turn # 封存位置、恢復指令與最後一輪對話
 tmux-ai agent-sessions resume LAUNCH [--cd DIR]
 tmux-ai agent-sessions archive LAUNCH          # 重試失敗的封存
+tmux-ai agent-sessions checkouts               # 唯讀列出專用 clone（此指令不刪除任何東西）
 ```
 
 `pr-loop` 和 `issue-loop` 啟動 Draft、Ready 或 Issue 實作 agent 時，會在
@@ -377,9 +378,22 @@ Agent 在同一 pane 內用 `/clear` 開新對話時會一併封存；改用 `/r
 才直接封存。tmux 查詢失敗、在其他 tmux server 執行重試，或 pane 仍開著但已沒有這次啟動的
 標記時會拒絕封存，以免複製仍在寫入的對話；請先關閉該 pane 再重試。
 成功後若原 pane 仍屬於這次啟動就關閉它。重試不會移除保留的專用 clone，只會印出 clone 位置與
-手動移除指令（`rm -rf <clone>`），請確認沒有 pane 使用後自行移除；跨 runner 重啟的安全自動清理見 #55。
+`checkouts` 列表指令，請確認沒有 pane 或 agent 使用後自行移除。
 啟動紀錄沒有記下 pane（例如 agent 已啟動，但取得 tmux server 或寫入紀錄失敗）時，重試無法確認
 agent 是否已結束，會拒絕封存；請先關閉該 agent 的 pane，再以 `--pane-closed` 重試。
+
+`checkouts` 列出 tmux-ai 建立並保留下來的專用 clone（`${XDG_CACHE_HOME:-~/.cache}/tmux-ai/pr-loop-N`、
+`issue-loop-N`）：路徑、大小、關聯的啟動紀錄與狀態、目前有沒有 pane 的目前目錄在裡面，以及它在清單裡的原因（不確定的一律標為 unknown，包含是否有 runner 在使用；清單看不到執行中的 loop）
+（封存失敗、啟動被中斷、有 pane 在裡面、啟動紀錄讀不到、沒有啟動紀錄，或 `--observe` 接手等 runner 無法確定而保留的情況）。
+clone 建立完成後，runner 會在 `.git/tmux-ai-managed` 寫入標記；只有目錄內現存這個標記才顯示為 tmux-ai 建立。
+名稱相符但沒有標記的目錄（標記導入前的舊 clone、路徑被重用的目錄、不是 tmux-ai 的目錄）列為「unknown」，不宣稱是 runner 保留的，請確認認得它再處理。
+啟動紀錄只依路徑比對，標為「Launches by path (not verified)」與「Possibly related records」：路徑被重用時，舊紀錄可能與目前的目錄無關，
+所以它們的狀態與保留原因不會當成這個目錄的事實，也不會據此斷言有 runner 在使用（「Runner using it」一律是 unknown）。
+pane 欄只寫實際檢查過的範圍：只問目前 shell 所在（或預設）的 tmux server，寫成「no pane found on 該 server」，
+其他 server（例如 `tmux -L NAME`）一律標為未檢查、unknown；大小只計可讀取的檔案。
+狀態無法確定時（tmux 無法回答、啟動紀錄讀不到）照實顯示「unknown」與原因。這個列表指令只讀取：它不刪除 clone，也不修改任何檔案或啟動紀錄。
+這不等於 runner 的自動清理：`pr-loop`／`issue-loop` 結束時，確定沒有東西使用專用 clone 才會自己移除它，所以列出的 clone 之後可能消失；
+狀態不確定時 runner 才保留。此指令不提供移除功能，也看不到執行中的 loop；請確認沒有 `pr-loop`／`issue-loop` 在執行、沒有 pane 或 agent 使用後自行移除。
 
 ---
 
@@ -1297,10 +1311,10 @@ pane，不封存；這類啟動紀錄也不會擋住專用 clone 的清理。
 原因與 `tmux-ai agent-sessions archive LAUNCH` 重試指令，保留該 pane 和專用 clone。pane 沒有啟動紀錄（例如並非由本次 runner 啟動）時無法重試封存，
 runner 同樣保留 pane 與專用 clone。
 Runner 只在確定沒有任何東西使用專用 clone 時才自動移除它；狀態有任何不確定時一律保留 clone，
-並印出原因與手動移除指令。保留的情況包括：這個 runner 封存失敗過的啟動（之後即使重試已完成封存也一樣，因為重試先標記封存、才關閉 pane）、有沒有啟動紀錄的 pane、
+並印出原因與 `tmux-ai agent-sessions checkouts` 列表指令（列出保留的 clone 見 [`agent-sessions`](#agent-sessions--查閱與恢復受管理-agent-的原生對話)）。保留的情況包括：這個 runner 封存失敗過的啟動（之後即使重試已完成封存也一樣，因為重試先標記封存、才關閉 pane）、有沒有啟動紀錄的 pane、
 同一 clone 內有尚未封存的已保存啟動紀錄或任何啟動紀錄無法讀取、仍有 pane 的目前目錄在 clone 內、
 tmux 無法列出 pane（沒有 tmux server 除外），以及以 `--observe` 接手前一個 runner 的 clone
-（前一個 runner 保留的 pane 無法得知）。跨 runner 重啟的安全自動清理見 #55。
+（前一個 runner 保留的 pane 無法得知）。跨 runner 重啟的自動判斷與自動刪除不在範圍內，保留的 clone 由使用者查看後手動清理。
 啟動 agent 時若無法取得 pane 所屬的 tmux server，啟動會失敗，以免日後無法判斷 pane 是否已關閉。封存結果與 PR 任務結果分開回報：PR 已合併時不會因封存失敗
 而停止或重新派工，runner 會繼續下一支 PR。目前支援 Claude Code 與 Codex，轉接器說明見
 [`agent-sessions`](#agent-sessions--查閱與恢復受管理-agent-的原生對話)。

@@ -149,7 +149,7 @@ func (a *managedPRAgents) keepUnrecordedPane(pane string) {
 
 // adoptCheckout takes over the checkout of a task that an earlier runner
 // started. This runner cannot know every pane the earlier one kept, so it
-// never removes an adopted checkout; see #55.
+// never removes an adopted checkout.
 func (a *managedPRAgents) adoptCheckout(checkout string, owned bool, pr, sequence int) {
 	a.checkout, a.ownedCheckout, a.checkedOutPR, a.checkoutSequence = checkout, owned, pr, sequence
 	a.adoptedCheckout = owned
@@ -414,7 +414,7 @@ storage, or in a native export next to the index.`,
 		Long: `Retry the archive of a launch whose archive failed. Sessions archived by an
 earlier attempt are reused. After a successful archive the kept pane is closed
 when it still belongs to the launch. A kept managed checkout is never removed
-here; the command prints how to remove it by hand (see #55).`,
+here; the command prints how to remove it with agent-sessions checkouts.`,
 		Args:        cobra.ExactArgs(1),
 		Annotations: map[string]string{noLLMAnnotation: "true"},
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -423,6 +423,7 @@ here; the command prints how to remove it by hand (see #55).`,
 	}
 	archive.Flags().BoolVar(&paneClosed, "pane-closed", false, "Confirm that the agent's pane is closed, for a launch that did not record its pane")
 	command.AddCommand(archive)
+	command.AddCommand(newCheckoutsCommand())
 	var resumeDir, resumeSession string
 	resume := &cobra.Command{
 		Use:         "resume LAUNCH",
@@ -714,7 +715,7 @@ func retryAgentSessionArchive(ctx context.Context, ex tmux.Executor, out io.Writ
 
 // reportKeptCheckout tells how to remove a dedicated checkout that a runner
 // kept for this launch. A retry runs after the runner, which cannot be sure
-// what still uses the checkout, so it never removes one; see #55.
+// what still uses the checkout, so it never removes one.
 func reportKeptCheckout(out io.Writer, rec *agentsession.Record) {
 	if !rec.OwnedCheckout {
 		return
@@ -722,8 +723,8 @@ func reportKeptCheckout(out io.Writer, rec *agentsession.Record) {
 	if _, err := os.Stat(rec.WorkDir); err != nil {
 		return
 	}
-	fmt.Fprintf(out, "Kept managed checkout %s: archive retries do not remove checkouts (see #55).\n", rec.WorkDir)
-	fmt.Fprintf(out, "  Once no pane uses it, remove it by hand: rm -rf %s\n", shellQuote(rec.WorkDir))
+	fmt.Fprintf(out, "Kept managed checkout %s: archive retries do not remove checkouts.\n", rec.WorkDir)
+	fmt.Fprintf(out, "  %s\n", manualCleanupHint(rec.WorkDir))
 }
 
 func resumeAgentSession(ctx context.Context, id, sessionID, dir string) error {
