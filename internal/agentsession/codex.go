@@ -84,6 +84,31 @@ type codexSessionMeta struct {
 	ID        string    `json:"id"`
 	Timestamp time.Time `json:"timestamp"`
 	Cwd       string    `json:"cwd"`
+	// ForkedFromID and Source name the thread a forked or sub-agent thread
+	// was spawned from. Source is a plain string for ordinary threads.
+	ForkedFromID string          `json:"forked_from_id"`
+	Source       json.RawMessage `json:"source"`
+}
+
+// parents returns the threads this thread was forked or spawned from. Codex
+// records no process that created a thread, so a parent link alone does not
+// prove the launch created it; see codexRunsContain.
+func (m codexSessionMeta) parents() []string {
+	var source struct {
+		Subagent struct {
+			ThreadSpawn struct {
+				ParentThreadID string `json:"parent_thread_id"`
+			} `json:"thread_spawn"`
+		} `json:"subagent"`
+	}
+	_ = json.Unmarshal(m.Source, &source) // a string source has no parent
+	var ids []string
+	for _, id := range []string{m.ForkedFromID, source.Subagent.ThreadSpawn.ParentThreadID} {
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 func readCodexSessionMeta(path string) (codexSessionMeta, error) {
@@ -149,34 +174,78 @@ func codexFirstTurn(path string) (string, error) {
 	}
 }
 
-// verifyCodexOwner checks that a rollout was created by this launch. turns
-// holds the turns the launch reported for the thread. Another Codex session
-// created in the same directory after the launch passes the time and
-// directory checks; when the agent resumes it, its first turn ran elsewhere.
-func verifyCodexOwner(rec *Record, id, path string, turns map[string]bool) error {
+// codexSpawnTurns returns the parent_turn_id of every turn in a rollout that
+// has one. Codex records it on the turn an agent starts in a thread it spawned.
+// A forked rollout begins with its parent's copied history, so it also holds
+// the turns that created its ancestors, but those name turns of strict
+// ancestors, never of the thread's own parent. A thread forked by another
+// process names none of the launch's turns.
+func codexSpawnTurns(path string) (map[string]bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	spawned := map[string]bool{}
+	reader := bufio.NewReaderSize(f, 1<<20)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			var entry struct {
+				Type    string `json:"type"`
+				Payload struct {
+					Type        string `json:"type"`
+					Attribution struct {
+						ParentTurnID string `json:"parent_turn_id"`
+					} `json:"turn_attribution"`
+				} `json:"payload"`
+			}
+			if json.Unmarshal(line, &entry) == nil && entry.Type == "event_msg" &&
+				entry.Payload.Type == "task_started" && entry.Payload.Attribution.ParentTurnID != "" {
+				spawned[entry.Payload.Attribution.ParentTurnID] = true
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return spawned, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", path, err)
+		}
+	}
+}
+
+// verifyCodexLaunch checks that a rollout was created in this launch's
+// directory after the launch started, and returns its metadata. Another Codex
+// session created in the same directory after the launch passes these checks.
+func verifyCodexLaunch(rec *Record, id, path string) (codexSessionMeta, error) {
 	meta, err := readCodexSessionMeta(path)
 	if err != nil {
-		return err
+		return meta, err
 	}
 	if meta.ID != id {
-		return fmt.Errorf("%s belongs to thread %s, expected %s", path, meta.ID, id)
+		return meta, fmt.Errorf("%s belongs to thread %s, expected %s", path, meta.ID, id)
 	}
 	// Rollout timestamps have millisecond precision; the launch time is
 	// recorded before tmux starts the agent.
 	if meta.Timestamp.Before(rec.StartedAt.Add(-time.Second)) {
-		return fmt.Errorf("the agent opened Codex thread %s, created at %s before this launch; archive or close it yourself", id, meta.Timestamp.Format(time.RFC3339))
+		return meta, fmt.Errorf("the agent opened Codex thread %s, created at %s before this launch; archive or close it yourself", id, meta.Timestamp.Format(time.RFC3339))
 	}
 	if !samePath(meta.Cwd, rec.WorkDir) {
-		return fmt.Errorf("Codex thread %s runs in %q, not in the launch directory %q", id, meta.Cwd, rec.WorkDir)
+		return meta, fmt.Errorf("Codex thread %s runs in %q, not in the launch directory %q", id, meta.Cwd, rec.WorkDir)
 	}
-	first, err := codexFirstTurn(path)
-	if err != nil {
-		return err
-	}
-	if first == "" || !turns[first] {
-		return fmt.Errorf("the agent opened Codex thread %s, whose first turn was not run by this launch; archive or close it yourself", id)
-	}
-	return nil
+	return meta, nil
+}
+
+// codexCandidate is a thread the launch reported, with what decides whether
+// the launch owns it.
+type candidate struct {
+	session Session
+	parents []string
+	first   string
+	// spawnedBy holds the turns its rollout names as spawning a turn in it.
+	spawnedBy map[string]bool
+	created   time.Time
+	owned     bool
 }
 
 func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) {
@@ -184,17 +253,18 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 	if err != nil {
 		return nil, err
 	}
-	turns := map[string]map[string]bool{}
+	// turns holds, per thread, the turns the launch reported and when.
+	turns := map[string]map[string]time.Time{}
 	for _, event := range events {
 		if turns[event.SessionID] == nil {
-			turns[event.SessionID] = map[string]bool{}
+			turns[event.SessionID] = map[string]time.Time{}
 		}
 		if event.TurnID != "" {
-			turns[event.SessionID][event.TurnID] = true
+			turns[event.SessionID][event.TurnID] = event.Time
 		}
 	}
 	seen := map[string]bool{}
-	var sessions []Session
+	var candidates []*candidate
 	for _, event := range events {
 		id := event.SessionID
 		if seen[id] {
@@ -205,29 +275,84 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 		if err != nil {
 			return nil, err
 		}
+		var path string
 		switch {
 		case active != "":
-			if err := verifyCodexOwner(rec, id, active, turns[id]); err != nil {
-				return nil, err
-			}
-			sessions = append(sessions, Session{ID: id, Source: active})
+			path = active
 		case archived != "":
 			// An earlier attempt may have archived it before saving the record.
 			if s := rec.Session(id); s != nil {
-				sessions = append(sessions, *s)
+				candidates = append(candidates, &candidate{session: *s, owned: true})
 				continue
 			}
 			if strings.HasSuffix(archived, ".zst") {
 				return nil, fmt.Errorf("Codex thread %s is already archived at %s and was not archived by this launch", id, archived)
 			}
-			if err := verifyCodexOwner(rec, id, archived, turns[id]); err != nil {
+			path = archived
+		default:
+			// Codex also reports internal threads, such as title generation
+			// or a temporary auto-review session, that it never saves. They
+			// have nothing to archive.
+			continue
+		}
+		meta, err := verifyCodexLaunch(rec, id, path)
+		if err != nil {
+			return nil, err
+		}
+		first, err := codexFirstTurn(path)
+		if err != nil {
+			return nil, err
+		}
+		c := &candidate{
+			session: Session{ID: id, Source: path},
+			created: meta.Timestamp,
+			parents: meta.parents(),
+			first:   first,
+			owned:   first != "" && !turns[id][first].IsZero(),
+		}
+		if !c.owned && len(c.parents) > 0 {
+			if c.spawnedBy, err = codexSpawnTurns(path); err != nil {
 				return nil, err
 			}
-			sessions = append(sessions, Session{ID: id, Source: archived})
-		default:
-			// Codex also reports internal threads, such as title generation,
-			// that it never saves. They have nothing to archive.
 		}
+		candidates = append(candidates, c)
+	}
+	// A thread that the launch's thread forked or spawned as a sub-agent
+	// belongs to the launch, even though its first turn ran under the parent.
+	byID := map[string]*candidate{}
+	for _, c := range candidates {
+		byID[c.session.ID] = c
+	}
+	owned := map[string]bool{}
+	for _, c := range candidates {
+		if c.owned {
+			owned[c.session.ID] = true
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, c := range candidates {
+			if c.owned {
+				continue
+			}
+			for _, parent := range c.parents {
+				// The thread's own creation turn must be a launch turn of the
+				// parent, and the thread must have been created while it ran.
+				// Copied parent history never names a turn of the parent.
+				if owned[parent] && codexCreatedDuringLaunchTurn(byID[parent], c, turns[parent]) {
+					c.owned, changed = true, true
+					owned[c.session.ID] = true
+					break
+				}
+			}
+		}
+	}
+	var sessions []Session
+	for _, c := range candidates {
+		if !c.owned {
+			return nil, fmt.Errorf("the agent opened Codex thread %s, whose first turn was not run by this launch; archive or close it yourself", c.session.ID)
+		}
+		sessions = append(sessions, c.session)
 	}
 	return sessions, nil
 }
@@ -269,4 +394,66 @@ func (codexAdapter) Resume(rec *Record, s Session, dir string) [][]string {
 		return [][]string{resume} // already unarchived
 	}
 	return [][]string{{executable, "unarchive", s.ID}, resume}
+}
+
+// codexRunSlack absorbs clock and timestamp rounding between Codex and the
+// launch's hook.
+const codexRunSlack = time.Second
+
+// codexCreatedDuringLaunchTurn reports whether a child thread names a turn the
+// launch ran in its parent as its creation turn, and was created while that
+// turn was running: after the turn started in the parent's rollout and before
+// the launch's report of its completion.
+//
+// Known limit: Codex does not record which process created a thread, so a fork
+// made by another Codex process during such a turn and resumed in this launch
+// is indistinguishable and is archived with the launch.
+func codexCreatedDuringLaunchTurn(parent, child *candidate, reported map[string]time.Time) bool {
+	for turn := range child.spawnedBy {
+		end := reported[turn]
+		if end.IsZero() {
+			continue
+		}
+		start, err := codexTurnStart(parent.session.Source, turn)
+		if err != nil || start.IsZero() {
+			continue
+		}
+		if !child.created.Before(start.Add(-codexRunSlack)) && !child.created.After(end.Add(codexRunSlack)) {
+			return true
+		}
+	}
+	return false
+}
+
+// codexTurnStart returns when a turn started, per its task_started line.
+func codexTurnStart(path, turn string) (time.Time, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer f.Close()
+	reader := bufio.NewReaderSize(f, 1<<20)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			var entry struct {
+				Timestamp time.Time `json:"timestamp"`
+				Type      string    `json:"type"`
+				Payload   struct {
+					Type   string `json:"type"`
+					TurnID string `json:"turn_id"`
+				} `json:"payload"`
+			}
+			if json.Unmarshal(line, &entry) == nil && entry.Type == "event_msg" &&
+				entry.Payload.Type == "task_started" && entry.Payload.TurnID == turn {
+				return entry.Timestamp, nil
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return time.Time{}, nil
+		}
+		if err != nil {
+			return time.Time{}, fmt.Errorf("read %s: %w", path, err)
+		}
+	}
 }

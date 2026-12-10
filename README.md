@@ -371,6 +371,15 @@ Runner 從啟動指令的執行檔名稱選擇轉接器，例如 `claude --dange
 Agent 在同一 pane 內用 `/clear` 開新對話時會一併封存（OpenCode 與 Pi 只封存啟動時指定的那一個 session，pane 內用 `/new` 另開的對話不在封存範圍）；改用 `/resume` 開啟其他對話，
 或 Codex 回報了本次啟動之前、其他目錄建立，或第一個 turn 不是由本次啟動執行的 thread（例如在 pane 內恢復使用者稍後在同一目錄開啟的 session）時，runner 會拒絕封存並保留 pane。
 
+Codex 的 sub-agent 或 fork thread 的第一個 turn 不是本次啟動執行的，仍視為本次啟動擁有，條件是：
+`forked_from_id` 或 `source.subagent.thread_spawn.parent_thread_id` 指向本次啟動擁有的 thread（巢狀時沿父鏈判斷）、
+它自己的建立 turn（`parent_turn_id`，複製來的父層歷史不算）是本次啟動在父 thread 回報過的 turn，
+且建立時間落在該 turn 執行期間內。
+
+> **已知限制**：Codex 的 rollout 不記錄建立 thread 的程序。如果在本次啟動的 turn 執行期間，另一個 Codex 程序 fork 了同一個 thread，
+> 再回到這個 pane 用 `/resume` 打開它，這個 fork 會被誤認為本次啟動擁有而一併封存。被誤封存的 thread 可以用
+> `codex unarchive <id>` 還原。
+
 `resume` 預設在原工作目錄執行；原目錄已移除時（例如隔離 checkout 已清理）改用目前目錄，
 也可用 `--cd` 指定。一次啟動有多個封存的對話時，以 `--session` 選擇。
 
