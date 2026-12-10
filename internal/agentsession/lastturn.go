@@ -49,7 +49,7 @@ func localCommand(text string) bool {
 }
 
 // LastTurn reads the last turn of an archived conversation in Claude Code or
-// Codex JSONL format. Compressed archives are not read.
+// Codex JSONL format, or an OpenCode JSON export. Compressed archives are not read.
 func LastTurn(agent, path string) (Turn, error) {
 	if strings.HasSuffix(path, ".zst") {
 		return Turn{}, errors.New("the archive is compressed; open it with the resume command")
@@ -59,6 +59,9 @@ func LastTurn(agent, path string) (Turn, error) {
 		return Turn{}, err
 	}
 	defer f.Close()
+	if agent == "opencode" {
+		return opencodeLastTurn(path)
+	}
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 64<<20)
 	var turn Turn

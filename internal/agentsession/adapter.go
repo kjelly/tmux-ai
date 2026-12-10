@@ -58,6 +58,7 @@ func Lookup(name string) Adapter {
 func init() {
 	Register(claudeAdapter{})
 	Register(codexAdapter{})
+	Register(opencodeAdapter{})
 }
 
 // Detect returns the adapter for a launch command and the executable it runs.

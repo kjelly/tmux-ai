@@ -146,6 +146,19 @@ func liveUserSessionKept(t *testing.T, agent, token string) bool {
 	t.Helper()
 	var pattern string
 	switch agent {
+	case "opencode":
+		// OpenCode keeps sessions in its own database; ask it.
+		list, err := exec.Command("opencode", "session", "list").Output()
+		if err != nil {
+			t.Fatalf("opencode session list: %v", err)
+		}
+		for _, line := range strings.Split(string(list), "\n") {
+			id, _, _ := strings.Cut(line, "\t")
+			if data, err := exec.Command("opencode", "session", "export", strings.TrimSpace(id)).Output(); err == nil && liveReply(token).Match(data) {
+				return true
+			}
+		}
+		return false
 	case "claude":
 		home, _ := os.UserHomeDir()
 		pattern = filepath.Join(home, ".claude", "projects", "*", "*.jsonl")

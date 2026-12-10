@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -433,5 +434,194 @@ func TestListAllReportsUnreadableRecords(t *testing.T) {
 				t.Fatalf("ListAll = %v, %v", records, err)
 			}
 		})
+	}
+}
+
+// fakeOpencode installs an opencode executable backed by a directory of
+// exported sessions. It logs every call; FAKE_OPENCODE_FAIL makes export fail.
+func fakeOpencode(t *testing.T) (store, calls string) {
+	t.Helper()
+	store, calls = t.TempDir(), filepath.Join(t.TempDir(), "calls")
+	bin := t.TempDir()
+	writeExecutable(t, bin, "opencode", fmt.Sprintf(`[ "$1" = --version ] && { echo "opencode v0.0.0-test"; exit 0; }
+echo "$*" >> %[2]q
+if [ "$1 $2" = "session export" ]; then
+  [ -n "$FAKE_OPENCODE_FAIL" ] && { echo "$FAKE_OPENCODE_FAIL" >&2; exit 1; }
+  [ -f %[1]q/"$3".json ] || { echo "Session not found: $3" >&2; exit 1; }
+  if [ -p /dev/stdout ] && [ -n "$FAKE_OPENCODE_PIPE_TRUNCATES" ]; then head -c 100 %[1]q/"$3".json; exit 0; fi
+  cat %[1]q/"$3".json
+elif [ "$1 $2" = "session import" ]; then
+  id=$(basename "$5" .json)
+  [ -f %[1]q/"$id".json ] && { echo "Session already exists"; exit 0; }
+  cp "$5" %[1]q/"$id".json
+fi
+`, store, calls))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_OPENCODE_FAIL", "")
+	return store, calls
+}
+
+func writeOpencodeSession(t *testing.T, store, id, prompt, reply string) {
+	t.Helper()
+	data, err := json.Marshal(map[string]any{
+		"info": map[string]any{"id": id},
+		"messages": []any{
+			map[string]any{"type": "user", "text": "old prompt"},
+			map[string]any{"type": "assistant", "content": []any{map[string]any{"type": "text", "text": "old reply"}}},
+			map[string]any{"type": "user", "text": prompt},
+			map[string]any{"type": "assistant", "content": []any{
+				map[string]any{"type": "reasoning", "text": "hidden"},
+				map[string]any{"type": "text", "text": reply}}},
+			map[string]any{"type": "idle"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store, id+".json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpencodeBindsArchivesAndResumesItsOwnSession(t *testing.T) {
+	setupState(t)
+	store, calls := fakeOpencode(t)
+	adapter, executable, reason := Detect("opencode --auto")
+	if adapter == nil || adapter.Name() != "opencode" || reason != "" {
+		t.Fatalf("Detect = %v, %q, %q", adapter, executable, reason)
+	}
+	rec, err := Create("opencode --auto", "/work", "Issue #1 issue agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	args, err := Prepare(context.Background(), rec, adapter, executable, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(args) != 2 || args[0] != "--session" || args[1] != rec.ExpectedID || !strings.HasPrefix(rec.ExpectedID, "ses_") ||
+		rec.AgentVersion != "opencode v0.0.0-test" {
+		t.Fatalf("args = %q, record = %+v", args, rec)
+	}
+	other, err := newOpencodeSessionID()
+	if err != nil || other == rec.ExpectedID {
+		t.Fatalf("session IDs repeat: %q %q (%v)", other, rec.ExpectedID, err)
+	}
+
+	// Nothing was saved yet, for example because the user never sent a prompt.
+	if err := ArchiveAll(context.Background(), rec); err == nil || !strings.Contains(err.Error(), "saved no session") {
+		t.Fatalf("ArchiveAll without a session = %v", err)
+	}
+	// Another OpenCode session in the same directory is never taken.
+	writeOpencodeSession(t, store, "ses_someoneelse", "theirs", "theirs")
+	writeOpencodeSession(t, store, rec.ExpectedID, "last prompt", "last reply")
+
+	t.Setenv("FAKE_OPENCODE_FAIL", "export broke")
+	if err := ArchiveAll(context.Background(), rec); err == nil || !strings.Contains(err.Error(), "export broke") || rec.Status == StatusArchived {
+		t.Fatalf("ArchiveAll with failing export = %v, status %s", err, rec.Status)
+	}
+	t.Setenv("FAKE_OPENCODE_FAIL", "")
+	if err := ArchiveAll(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Status != StatusArchived || len(rec.Sessions) != 1 || rec.Sessions[0].ID != rec.ExpectedID {
+		t.Fatalf("record = %+v", rec)
+	}
+	archive := rec.Sessions[0].Archive
+	if archive == nil || archive.Kind != KindExport || archive.Location != filepath.Join(rec.Dir(), "opencode", rec.ExpectedID+".json") {
+		t.Fatalf("archive = %+v", archive)
+	}
+	log, _ := os.ReadFile(calls)
+	if strings.Contains(string(log), "ses_someoneelse") {
+		t.Fatalf("touched another session:\n%s", log)
+	}
+	turn, err := LastTurn("opencode", archive.Location)
+	if err != nil || turn.User != "last prompt" || turn.Assistant != "last reply" {
+		t.Fatalf("LastTurn = %+v, %v", turn, err)
+	}
+
+	// Archiving again reuses the archive even after OpenCode forgot the session.
+	if err := os.Remove(filepath.Join(store, rec.ExpectedID+".json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ArchiveAll(context.Background(), rec); err != nil {
+		t.Fatalf("second ArchiveAll = %v", err)
+	}
+
+	// Resume imports the session again, then opens it by ID.
+	dir := t.TempDir()
+	resume := adapter.Resume(rec, rec.Sessions[0], dir)
+	want := [][]string{
+		{executable, "session", "import", "--directory", dir, archive.Location},
+		{executable, "--session", rec.ExpectedID},
+	}
+	if fmt.Sprint(resume) != fmt.Sprint(want) {
+		t.Fatalf("resume = %q, want %q", resume, want)
+	}
+	for _, argv := range resume[:1] {
+		if out, err := exec.Command(argv[0], argv[1:]...).CombinedOutput(); err != nil {
+			t.Fatalf("%q: %v\n%s", argv, err, out)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(store, rec.ExpectedID+".json")); err != nil {
+		t.Fatalf("session was not imported: %v", err)
+	}
+}
+
+// OpenCode truncates a large export written to a pipe (anomalyco/opencode#57266),
+// so the export must be captured through a file.
+func TestOpencodeArchivesALargeExportThatTruncatesOnAPipe(t *testing.T) {
+	setupState(t)
+	store, _ := fakeOpencode(t)
+	t.Setenv("FAKE_OPENCODE_PIPE_TRUNCATES", "1")
+	rec := newRecord(t, "/work")
+	rec.Agent, rec.ExpectedID = "opencode", "ses_big"
+	writeOpencodeSession(t, store, "ses_big", "p", strings.Repeat("long reply ", 5000))
+	if err := ArchiveAll(context.Background(), rec); err != nil {
+		t.Fatalf("ArchiveAll = %v", err)
+	}
+	want, _ := os.ReadFile(filepath.Join(store, "ses_big.json"))
+	got, err := os.ReadFile(filepath.Join(rec.Dir(), "opencode", "ses_big.json"))
+	if err != nil || string(got) != string(want) {
+		t.Fatalf("archive incomplete: %v (%d of %d bytes)", err, len(got), len(want))
+	}
+}
+
+func TestOpencodeRearchivesWhenTheArchiveFileWasDeleted(t *testing.T) {
+	setupState(t)
+	store, _ := fakeOpencode(t)
+	rec := newRecord(t, "/work")
+	rec.Agent, rec.ExpectedID = "opencode", "ses_gone"
+	writeOpencodeSession(t, store, "ses_gone", "p", "r")
+	if err := ArchiveAll(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	path := rec.Session("ses_gone").Archive.Location
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	rec.Status = StatusFailed
+	if err := ArchiveAll(context.Background(), rec); err != nil {
+		t.Fatalf("retry = %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("archive was not rewritten: %v", err)
+	}
+	if rec.Status != StatusArchived {
+		t.Fatalf("status = %v", rec.Status)
+	}
+}
+
+func TestOpencodeRefusesAnExportOfAnotherSession(t *testing.T) {
+	setupState(t)
+	store, _ := fakeOpencode(t)
+	rec := newRecord(t, "/work")
+	rec.Agent, rec.ExpectedID = "opencode", "ses_mine"
+	writeOpencodeSession(t, store, "ses_mine", "p", "r")
+	writeOpencodeSession(t, store, "ses_wrong", "p", "r")
+	if err := os.Rename(filepath.Join(store, "ses_wrong.json"), filepath.Join(store, "ses_mine.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ArchiveAll(context.Background(), rec); err == nil || !strings.Contains(err.Error(), "expected ses_mine") {
+		t.Fatalf("ArchiveAll = %v", err)
 	}
 }

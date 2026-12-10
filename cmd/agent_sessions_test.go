@@ -864,3 +864,75 @@ func TestRunnerKeepsCheckoutAfterAnotherProcessArchives(t *testing.T) {
 		t.Fatalf("checkout not retained (%v):\n%s", err, out.String())
 	}
 }
+
+// An OpenCode launch is bound by the session ID it was started with. A failed
+// export keeps the pane for a retry, and the retry archives the same session.
+func TestFinishPRKeepsOpencodePaneWhenExportFails(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	store := t.TempDir()
+	bin := t.TempDir()
+	script := fmt.Sprintf(`#!/bin/sh
+[ "$1" = --version ] && { echo "opencode v0.0.0-test"; exit 0; }
+[ -n "$FAKE_OPENCODE_FAIL" ] && { echo "$FAKE_OPENCODE_FAIL" >&2; exit 1; }
+cat %q/"$3".json
+`, store)
+	if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_OPENCODE_FAIL", "")
+	work := t.TempDir()
+	ctx := context.Background()
+	rec, args, err := prepareAgentSession(ctx, "opencode --auto", work, false, "Issue #53 issue agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Agent != "opencode" || len(args) != 2 || args[0] != "--session" || args[1] != rec.ExpectedID {
+		t.Fatalf("record %+v, args %q", rec, args)
+	}
+	command, err := managedAgentCommand("opencode --auto", args...)
+	if err != nil || command != "opencode --auto '--session' "+shellQuote(rec.ExpectedID) {
+		t.Fatalf("command = %q, %v", command, err)
+	}
+	if err := os.WriteFile(filepath.Join(store, rec.ExpectedID+".json"),
+		[]byte(`{"info":{"id":"`+rec.ExpectedID+`"},"messages":[{"type":"user","text":"hi"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	launch := rec.ID
+	ex, exited := agentPaneExecutor("%4", &launch)
+	var out bytes.Buffer
+	options := testPRLoopOptions()
+	options.ArchiveSessions = true
+	agents := &managedPRAgents{executor: ex, options: options, out: &out, checkout: work, panes: map[prPhase]string{issueImplementation: "%4"}}
+	if err := agents.bindAgentSession(ctx, rec, "tmux-ai-issue-53-1", "%4"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_OPENCODE_FAIL", "export broke")
+	if err := agents.finishPR(ctx); err != nil {
+		t.Fatalf("finishPR = %v", err)
+	}
+	if !*exited || countCalls(ex, "kill-pane", "%4") != 0 {
+		t.Fatalf("agent exited %t, kill-pane calls %d", *exited, countCalls(ex, "kill-pane", "%4"))
+	}
+	for _, want := range []string{"Session archive failed for Issue #53 issue agent, opencode", "export broke", "Kept pane %4", "Retry: tmux-ai agent-sessions archive " + rec.ID} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("output lacks %q:\n%s", want, out.String())
+		}
+	}
+	saved, err := agentsession.Load(rec.ID)
+	if err != nil || saved.Status != agentsession.StatusFailed {
+		t.Fatalf("saved record %+v, %v", saved, err)
+	}
+	saved.RunnerPID = deadPID(t)
+	if err := saved.Save(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_OPENCODE_FAIL", "")
+	out.Reset()
+	if err := retryAgentSessionArchive(ctx, ex, &out, rec.ID, false); err != nil {
+		t.Fatalf("retry = %v\n%s", err, out.String())
+	}
+	if countCalls(ex, "kill-pane", "%4") != 1 || !strings.Contains(out.String(), "Archived Issue #53 issue agent, opencode") {
+		t.Fatalf("kill-pane calls %d:\n%s", countCalls(ex, "kill-pane", "%4"), out.String())
+	}
+}
