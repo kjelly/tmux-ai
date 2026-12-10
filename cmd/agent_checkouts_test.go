@@ -83,8 +83,8 @@ func TestCheckoutsListReasons(t *testing.T) {
 		"session archive failed for launch " + f.ID,
 		"launch " + i.ID + " was interrupted",
 		"pane %7 is working in it", "yes: %7",
-		"no launch record; kept by a runner",
-		"never deletes a kept checkout",
+		"unknown: no launch record and no pane inside it", "Runner using it:",
+		"never deletes a checkout", "It cannot see a running loop",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("list lacks %q:\n%s", want, got)
@@ -198,7 +198,7 @@ func TestCheckoutsListLabelsUnconfirmedDirectoriesUnknown(t *testing.T) {
 			t.Errorf("list lacks %q:\n%s", want, got)
 		}
 	}
-	for _, bad := range []string{"yes (tmux-ai marker inside)", "kept by a runner", "session archive failed"} {
+	for _, bad := range []string{"yes (tmux-ai marker inside)", "kept by a runner", "no known user now", "Kept because", "session archive failed"} {
 		if strings.Contains(got, bad) {
 			t.Errorf("list claims %q for an unconfirmed directory:\n%s", bad, got)
 		}

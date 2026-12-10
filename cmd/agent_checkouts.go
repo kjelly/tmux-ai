@@ -64,6 +64,9 @@ type managedCheckout struct {
 	Confirmed bool
 	// LaunchesUnknown and PanesUnknown say why that part could not be
 	// determined; the listing shows it as unknown instead of guessing.
+	// RunnerUse says whether a pr-loop or issue-loop is known to use it. Only
+	// a saved launch whose runner is alive shows it; otherwise it is unknown.
+	RunnerUse       string
 	LaunchesUnknown string
 	PanesUnknown    string
 }
@@ -93,6 +96,9 @@ func listManagedCheckouts(ctx context.Context, ex tmux.Executor) ([]managedCheck
 		for _, rec := range records {
 			if samePathOf(rec.WorkDir, path) {
 				c.Launch = append(c.Launch, fmt.Sprintf("%s (%s)", rec.ID, agentSessionState(rec)))
+				if agentSessionState(rec) == string(agentsession.StatusRunning) {
+					c.RunnerUse = fmt.Sprintf("yes: launch %s, runner PID %d", rec.ID, rec.RunnerPID)
+				}
 				if c.Confirmed {
 					c.Reasons = append(c.Reasons, launchReasons(rec)...)
 				}
@@ -104,6 +110,9 @@ func listManagedCheckouts(ctx context.Context, ex tmux.Executor) ([]managedCheck
 		} else if len(unreadable) > 0 {
 			c.LaunchesUnknown = "some launch records cannot be read: " + strings.Join(unreadable, "; ")
 			c.Reasons = append(c.Reasons, c.LaunchesUnknown+"; a launch may still need it")
+		}
+		if c.RunnerUse == "" {
+			c.RunnerUse = "unknown (this list does not look for a running pr-loop or issue-loop, and an --observe handoff may not be recorded yet)"
 		}
 		panes, err := panesInCheckout(ctx, ex, path)
 		if err != nil {
@@ -118,9 +127,9 @@ func listManagedCheckouts(ctx context.Context, ex tmux.Executor) ([]managedCheck
 			c.Reasons = append([]string{"unknown: tmux-ai cannot confirm it created this directory (no tmux-ai marker inside; an older checkout has none, and a directory at a reused path or one that is not tmux-ai's does not either); do not remove it unless you recognize it"}, c.Reasons...)
 		} else if len(c.Reasons) == 0 {
 			if len(c.Launch) == 0 {
-				c.Reasons = append(c.Reasons, "no launch record; kept by a runner that could not be sure nothing used it (for example --observe took over, or a pane had no record)")
+				c.Reasons = append(c.Reasons, "unknown: no launch record and no pane inside it, so tmux-ai cannot say why it is here or whether anything uses it")
 			} else {
-				c.Reasons = append(c.Reasons, "kept by a runner that could not be sure nothing used it (for example --observe took over); no known user now")
+				c.Reasons = append(c.Reasons, "unknown: no saved launch needs it and no pane is inside it, but tmux-ai cannot say whether anything else uses it")
 			}
 		}
 		list = append(list, c)
@@ -225,33 +234,34 @@ func listManagedCheckoutsTo(ctx context.Context, ex tmux.Executor, out io.Writer
 		} else if len(c.Panes) > 0 {
 			panes = "yes: " + strings.Join(c.Panes, ", ")
 		}
+		fmt.Fprintf(w, "Runner using it:\t%s\n", c.RunnerUse)
 		fmt.Fprintf(w, "Pane inside:\t%s\n", panes)
-		fmt.Fprintf(w, "Kept because:\t%s\n", strings.Join(c.Reasons, "; "))
+		fmt.Fprintf(w, "Why it is here:\t%s\n", strings.Join(c.Reasons, "; "))
 		if err := w.Flush(); err != nil {
 			return err
 		}
 	}
-	fmt.Fprintln(out, "\nThis list only reads; tmux-ai never deletes a kept checkout. Check that no pane or agent uses one before you remove it yourself.")
+	fmt.Fprintln(out, "\nThis list only reads; tmux-ai never deletes a checkout. It cannot see a running loop: before you remove one yourself, check that no pr-loop or issue-loop is running and no pane or agent uses it.")
 	return nil
 }
 
-// manualCleanupHint is the line that points at the list of kept checkouts.
+// manualCleanupHint is the line that points at the list of dedicated checkouts.
 func manualCleanupHint(checkout string) string {
-	return fmt.Sprintf("List kept checkouts with their state: tmux-ai agent-sessions checkouts (%s). Check that no pane or agent uses it before you remove it yourself.", shellQuote(checkout))
+	return fmt.Sprintf("List dedicated checkouts with their state: tmux-ai agent-sessions checkouts (%s). Before you remove it yourself, check that no pr-loop or issue-loop is running and no pane or agent uses it.", shellQuote(checkout))
 }
 
 // newCheckoutsCommand builds the agent-sessions checkouts subcommand.
 func newCheckoutsCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "checkouts",
-		Short: "List the dedicated checkouts that pr-loop and issue-loop kept (read only)",
-		Long: `List the dedicated clones that pr-loop and issue-loop created and kept: path,
+		Short: "List the dedicated checkouts of pr-loop and issue-loop (read only)",
+		Long: `List the dedicated clones that pr-loop and issue-loop created: path,
 size, saved launches and their state, whether a pane is working in it, and why
-it was kept. A directory is shown as created by tmux-ai only when the tmux-ai
+why it is listed. A directory is shown as created by tmux-ai only when the tmux-ai
 marker is inside it now. A fact that cannot be determined is shown as unknown with the reason.
 
 The command only reads. It never deletes a checkout or changes a file or a
-launch record; remove a kept checkout yourself after checking that nothing uses it.`,
+launch record; remove a checkout yourself only after checking that no loop, pane or agent uses it.`,
 		Args:        cobra.NoArgs,
 		Annotations: map[string]string{noLLMAnnotation: "true"},
 		RunE: func(cmd *cobra.Command, _ []string) error {

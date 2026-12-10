@@ -347,7 +347,7 @@ tmux-ai agent-sessions                         # 列出啟動紀錄，最新的�
 tmux-ai agent-sessions show LAUNCH --last-turn # 封存位置、恢復指令與最後一輪對話
 tmux-ai agent-sessions resume LAUNCH [--cd DIR]
 tmux-ai agent-sessions archive LAUNCH          # 重試失敗的封存
-tmux-ai agent-sessions checkouts               # 唯讀列出保留的專用 clone（不刪除）
+tmux-ai agent-sessions checkouts               # 唯讀列出專用 clone（不刪除）
 ```
 
 `pr-loop` 和 `issue-loop` 啟動 Draft、Ready 或 Issue 實作 agent 時，會在
@@ -383,12 +383,12 @@ Agent 在同一 pane 內用 `/clear` 開新對話時會一併封存；改用 `/r
 agent 是否已結束，會拒絕封存；請先關閉該 agent 的 pane，再以 `--pane-closed` 重試。
 
 `checkouts` 列出 tmux-ai 建立並保留下來的專用 clone（`${XDG_CACHE_HOME:-~/.cache}/tmux-ai/pr-loop-N`、
-`issue-loop-N`）：路徑、大小、關聯的啟動紀錄與狀態、目前有沒有 pane 的目前目錄在裡面，以及保留原因
+`issue-loop-N`）：路徑、大小、關聯的啟動紀錄與狀態、目前有沒有 pane 的目前目錄在裡面，以及它在清單裡的原因（不確定的一律標為 unknown，包含是否有 runner 在使用；清單看不到執行中的 loop）
 （封存失敗、啟動被中斷、有 pane 在裡面、啟動紀錄讀不到、沒有啟動紀錄，或 `--observe` 接手等 runner 無法確定而保留的情況）。
 clone 建立完成後，runner 會在 `.git/tmux-ai-managed` 寫入標記；只有目錄內現存這個標記才顯示為 tmux-ai 建立。
 名稱相符但沒有標記的目錄（標記導入前的舊 clone、路徑被重用的目錄、不是 tmux-ai 的目錄）列為「unknown」，不宣稱是 runner 保留的，請確認認得它再處理。
 狀態無法確定時（tmux 無法回答、啟動紀錄讀不到）照實顯示「unknown」與原因。這個指令只讀取：不刪除 clone，也不修改任何檔案或啟動紀錄；
-tmux-ai 不提供刪除保留 clone 的指令，請確認沒有 pane 或 agent 使用後自行移除。
+tmux-ai 不提供刪除保留 clone 的指令，也看不到執行中的 loop；請確認沒有 `pr-loop`／`issue-loop` 在執行、沒有 pane 或 agent 使用後自行移除。
 
 ---
 
