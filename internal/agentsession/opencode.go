@@ -111,6 +111,9 @@ func (opencodeAdapter) Sessions(ctx context.Context, rec *Record) ([]Session, er
 		if _, err := os.Stat(s.Archive.Location); err == nil {
 			return []Session{*s}, nil
 		}
+		// The recorded archive file is gone: drop the stale metadata so
+		// ArchiveAll exports again instead of trusting a missing file.
+		s.Archive = nil
 	}
 	if _, err := opencodeExport(ctx, rec, rec.ExpectedID); err != nil {
 		if strings.Contains(err.Error(), "not found") {

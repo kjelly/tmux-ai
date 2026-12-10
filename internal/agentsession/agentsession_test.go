@@ -586,6 +586,31 @@ func TestOpencodeArchivesALargeExportThatTruncatesOnAPipe(t *testing.T) {
 	}
 }
 
+func TestOpencodeRearchivesWhenTheArchiveFileWasDeleted(t *testing.T) {
+	setupState(t)
+	store, _ := fakeOpencode(t)
+	rec := newRecord(t, "/work")
+	rec.Agent, rec.ExpectedID = "opencode", "ses_gone"
+	writeOpencodeSession(t, store, "ses_gone", "p", "r")
+	if err := ArchiveAll(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	path := rec.Session("ses_gone").Archive.Location
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	rec.Status = StatusFailed
+	if err := ArchiveAll(context.Background(), rec); err != nil {
+		t.Fatalf("retry = %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("archive was not rewritten: %v", err)
+	}
+	if rec.Status != StatusArchived {
+		t.Fatalf("status = %v", rec.Status)
+	}
+}
+
 func TestOpencodeRefusesAnExportOfAnotherSession(t *testing.T) {
 	setupState(t)
 	store, _ := fakeOpencode(t)
