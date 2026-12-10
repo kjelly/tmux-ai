@@ -48,7 +48,25 @@ func (t *genericPRTask) canResumeDraftAfter(ctx context.Context, err error) bool
 }
 
 func draftPaneIdentity(ctx context.Context, ex tmux.Executor, pane string) (string, error) {
-	return ex.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{socket_path}\n#{session_id}\n#{pane_pid}")
+	// #{session_id} is not used: it changes for a pane once its session joins a
+	// session group (for example an -eink grouped session). The pane ID is
+	// unique within one tmux server and the process ID detects a respawn.
+	return ex.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{socket_path}\n#{pane_id}\n#{pane_pid}")
+}
+
+// draftPaneIdentityMatches reports whether current names the same pane process
+// as saved. A receipt saved before pane IDs were recorded has a session ID
+// ("$…") on its second line; it matches on socket and process ID alone.
+func draftPaneIdentityMatches(saved, current string) bool {
+	if saved == current {
+		return true
+	}
+	a := strings.Split(strings.TrimRight(saved, "\n"), "\n")
+	b := strings.Split(strings.TrimRight(current, "\n"), "\n")
+	if len(a) != 3 || len(b) != 3 || a[0] != b[0] || a[2] != b[2] {
+		return false
+	}
+	return strings.HasPrefix(a[1], "$") || a[1] == b[1]
 }
 
 type draftTaskDelivery struct {
@@ -319,7 +337,7 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 		if err != nil {
 			return fmt.Errorf("verify Draft pane %s before saving its task: %w", task.pane, err)
 		}
-		if currentIdentity != receipt.Identity {
+		if !draftPaneIdentityMatches(receipt.Identity, currentIdentity) {
 			return fmt.Errorf("%w: Draft pane %s changed before saving its task", errPRSubmitRejected, task.pane)
 		}
 		if receipt.Process != "" {
@@ -500,7 +518,7 @@ func (g *draftReadyGate) verifyDraftPane(ctx context.Context, ex tmux.Executor, 
 	if err != nil {
 		return fmt.Errorf("PR #%d could not verify Draft pane %s; retry --observe after checking tmux: %w: %w", g.number, receipt.Pane, errDraftPaneUnverified, err)
 	}
-	if identity != receipt.Identity {
+	if !draftPaneIdentityMatches(receipt.Identity, identity) {
 		return fmt.Errorf("PR #%d Draft pane %s changed; omit --observe to send a new task", g.number, receipt.Pane)
 	}
 	return nil
