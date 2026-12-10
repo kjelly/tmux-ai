@@ -625,3 +625,110 @@ func TestOpencodeRefusesAnExportOfAnotherSession(t *testing.T) {
 		t.Fatalf("ArchiveAll = %v", err)
 	}
 }
+
+// fakePi installs a pi executable that only answers --version; tests write the
+// session files Pi would have saved in the launch's session directory.
+func fakePi(t *testing.T) {
+	t.Helper()
+	bin := t.TempDir()
+	writeExecutable(t, bin, "pi", `[ "$1" = --version ] && { echo "1.2.3-test"; exit 0; }
+exit 0
+`)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func writePiSession(t *testing.T, dir, id, prompt, reply string) string {
+	t.Helper()
+	lines := []string{
+		fmt.Sprintf(`{"type":"session","version":3,"id":%q,"timestamp":"2026-01-01T00:00:00.000Z","cwd":"/work"}`, id),
+		`{"type":"message","id":"a","message":{"role":"system","content":""}}`,
+		fmt.Sprintf(`{"type":"message","id":"b","message":{"role":"user","content":[{"type":"text","text":%q}]}}`, prompt),
+		fmt.Sprintf(`{"type":"message","id":"c","message":{"role":"assistant","content":[{"type":"text","text":%q}]}}`, reply),
+	}
+	path := filepath.Join(dir, "2026-01-01T00-00-00-000Z_"+id+".jsonl")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestPiBindsArchivesAndResumesItsOwnSession(t *testing.T) {
+	setupState(t)
+	fakePi(t)
+	adapter, executable, reason := Detect("pi --offline")
+	if adapter == nil || adapter.Name() != "pi" || reason != "" {
+		t.Fatalf("Detect = %v, %q, %q", adapter, executable, reason)
+	}
+	rec, err := Create("pi --offline", "/work", "Issue #1 issue agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	args, err := Prepare(context.Background(), rec, adapter, executable, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(rec.Dir(), "pi-sessions")
+	if fmt.Sprint(args) != fmt.Sprint([]string{"--session-dir", dir, "--session-id", rec.ExpectedID}) ||
+		rec.ExpectedID == "" || rec.AgentVersion != "1.2.3-test" {
+		t.Fatalf("args = %q, record = %+v", args, rec)
+	}
+	if adapter.ExitCommand() != "/quit" {
+		t.Fatalf("exit command = %q", adapter.ExitCommand())
+	}
+
+	// Pi saved nothing yet, for example because the user never sent a prompt.
+	if err := ArchiveAll(context.Background(), rec); err == nil || !strings.Contains(err.Error(), "saved no session") {
+		t.Fatalf("ArchiveAll without a session = %v", err)
+	}
+	// A session started by /new in the same pane is not this launch's session.
+	writePiSession(t, dir, "other-session", "theirs", "theirs")
+	if err := ArchiveAll(context.Background(), rec); err == nil || rec.Status == StatusArchived {
+		t.Fatalf("ArchiveAll took another session: %v", err)
+	}
+	// A file named for the launch whose header names another session is refused.
+	bad := writePiSession(t, dir, "other-session", "p", "r")
+	if err := os.Rename(bad, filepath.Join(dir, "2026-01-02T00-00-00-000Z_"+rec.ExpectedID+".jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ArchiveAll(context.Background(), rec); err == nil || !strings.Contains(err.Error(), "expected "+rec.ExpectedID) {
+		t.Fatalf("ArchiveAll with a mismatched header = %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, "2026-01-02T00-00-00-000Z_"+rec.ExpectedID+".jsonl")); err != nil {
+		t.Fatal(err)
+	}
+
+	source := writePiSession(t, dir, rec.ExpectedID, "last prompt", "last reply")
+	if err := ArchiveAll(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Status != StatusArchived || len(rec.Sessions) != 1 || rec.Sessions[0].ID != rec.ExpectedID {
+		t.Fatalf("record = %+v", rec)
+	}
+	archive := rec.Sessions[0].Archive
+	if archive == nil || archive.Kind != KindExport || archive.Location != filepath.Join(rec.Dir(), "pi", rec.ExpectedID+".jsonl") {
+		t.Fatalf("archive = %+v", archive)
+	}
+	want, _ := os.ReadFile(source)
+	if got, err := os.ReadFile(archive.Location); err != nil || string(got) != string(want) {
+		t.Fatalf("archive differs from the session file: %v", err)
+	}
+	turn, err := LastTurn("pi", archive.Location)
+	if err != nil || turn.User != "last prompt" || turn.Assistant != "last reply" {
+		t.Fatalf("LastTurn = %+v, %v", turn, err)
+	}
+
+	// The native session may disappear; the archive still resumes it.
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := ArchiveAll(context.Background(), rec); err != nil {
+		t.Fatalf("repeated ArchiveAll after the session file vanished = %v", err)
+	}
+	resume := adapter.Resume(rec, rec.Sessions[0], t.TempDir())
+	if fmt.Sprint(resume) != fmt.Sprint([][]string{{executable, "--session", archive.Location}}) {
+		t.Fatalf("resume = %q", resume)
+	}
+}

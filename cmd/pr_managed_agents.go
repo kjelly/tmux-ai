@@ -62,8 +62,8 @@ var prStartupStable = 2 * time.Second
 
 // prStartupTrustPrompt matches the folder trust prompts of Claude Code ("Do you
 // trust this folder?", "❯ No, exit") and Codex ("Trust this folder?", "Trust
-// and continue").
-var prStartupTrustPrompt = regexp.MustCompile(`(?i)\btrust (?:the files in )?this (?:folder|directory)\b|\btrust and continue\b|^[›❯>]` + prHorizontalSpace + `*(?:[0-9]+[.)]` + prHorizontalSpace + `*)?(?:yes, i trust|no, exit)\b`)
+// and continue"), and of Pi ("Trust project folder?").
+var prStartupTrustPrompt = regexp.MustCompile(`(?i)\btrust (?:the files in )?this (?:folder|directory)\b|\btrust project folder\?|\btrust and continue\b|^[›❯>]` + prHorizontalSpace + `*(?:[0-9]+[.)]` + prHorizontalSpace + `*)?(?:yes, i trust|no, exit)\b`)
 
 // managedPRStartupTrustPrompt reports whether the bottom of the screen shows a
 // trust prompt. It applies only during startup, where no transcript exists yet.

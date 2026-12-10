@@ -932,9 +932,10 @@ func TestPRStartupGateTrustPrompts(t *testing.T) {
 	const claudeExitSelected = "Quick safety check\n Do you trust this folder?\n   Yes, I trust this folder\n ❯ No, exit\n Enter to confirm"
 	const codexPrompt = "OpenAI Codex\n\n› Ask Codex to do anything\n"
 	const codexTrust = "Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No, quit\n\nTrust this folder?\n  Trust and continue"
+	const piTrust = "Trust project folder?\n /work/repo\n → Trust\n   Trust parent folder (/work)\n   Trust (this session only)\n   Do not trust\n ↑↓ navigate  enter select  escape/ctrl+c cancel"
 	start := time.Unix(1000, 0)
 
-	for _, tc := range []struct{ name, screen string }{{"claude", claudeTrust}, {"claude exit selected", claudeExitSelected}, {"codex", codexTrust}} {
+	for _, tc := range []struct{ name, screen string }{{"claude", claudeTrust}, {"claude exit selected", claudeExitSelected}, {"codex", codexTrust}, {"pi", piTrust}} {
 		var gate prStartupGate
 		if ready, err := gate.observe(tc.screen, start); ready || !errors.Is(err, errPRAgentNeedsConfirmation) {
 			t.Fatalf("%s trust prompt: ready=%t err=%v", tc.name, ready, err)

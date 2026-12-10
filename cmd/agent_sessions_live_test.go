@@ -165,6 +165,10 @@ func liveUserSessionKept(t *testing.T, agent, token string) bool {
 	case "codex":
 		home, _ := os.UserHomeDir()
 		pattern = filepath.Join(home, ".codex", "sessions", "*", "*", "*", "rollout-*.jsonl")
+	case "pi":
+		// Pi's default store; the launches under test use their own directory.
+		home, _ := os.UserHomeDir()
+		pattern = filepath.Join(home, ".pi", "agent", "sessions", "*", "*.jsonl")
 	}
 	matches, _ := filepath.Glob(pattern)
 	cutoff := time.Now().Add(-30 * time.Minute)
@@ -210,8 +214,9 @@ func liveParallelArchive(t *testing.T, agent, workdir string) {
 		return
 	}
 	waitStartup(t, ex, userPane)
-	tokens := [2]string{"A" + suffix, "B" + suffix}
-	userToken := "U" + suffix
+	// Digits only: models tend to drop a letter prefix glued to PONG.
+	tokens := [2]string{suffix + "1", suffix + "2"}
+	userToken := suffix + "3"
 	var asks sync.WaitGroup
 	for i := range managed {
 		asks.Add(1)
@@ -297,6 +302,16 @@ func acceptCloneTrust(ctx context.Context, ex tmux.Executor, clone string) {
 			switch {
 			case strings.Contains(screen, "Trust this folder?") && strings.Contains(screen, "Trust and continue"):
 				_, _ = ex.ExecContext(ctx, "send-keys", "-t", pane, "Enter") // Codex
+			case strings.Contains(screen, "Trust project folder?") && strings.Contains(screen, "Trust (this session only)"):
+				// Pi: choose "Trust (this session only)", two rows below the
+				// default, so the clone is not trusted for later runs.
+				key := "Down"
+				for _, line := range strings.Split(screen, "\n") {
+					if strings.Contains(line, "→") && strings.Contains(line, "this session only") {
+						key = "Enter"
+					}
+				}
+				_, _ = ex.ExecContext(ctx, "send-keys", "-t", pane, key)
 			case strings.Contains(screen, "Yes, I trust this folder"):
 				// Claude Code: move the selection to the Yes choice first.
 				key := "Down"
@@ -353,7 +368,7 @@ func liveIsolatedArchive(t *testing.T, agent, workdir, binary string) {
 		}
 	}
 	stop()
-	token := "I" + fmt.Sprintf("%d", time.Now().UnixNano()%1_000_000)
+	token := fmt.Sprintf("%d4", time.Now().UnixNano()%1_000_000)
 	liveAsk(t, ex, pane, token)
 	a.activePane = pane
 	if err := a.finishPR(context.Background()); err != nil {
@@ -393,13 +408,18 @@ func liveIsolatedArchive(t *testing.T, agent, workdir, binary string) {
 		if liveReply(token).MatchString(screen) && managedPRStartupReady(screen) {
 			break
 		}
+		if strings.Contains(screen, "Session cwd does not exist") && strings.Contains(screen, "→ Continue in") {
+			// Pi asks how to open a session whose directory is gone; the
+			// default choice continues the same session in the current one.
+			_, _ = ex.Exec("send-keys", "-t", resumePane, "Enter")
+		}
 		if time.Now().After(deadline) {
 			t.Fatalf("resumed %s session does not show the last turn:\n%s", agent, screen)
 		}
 		time.Sleep(time.Second)
 	}
 	// Close the resumed agent and archive the session again.
-	if err := stopManagedAgent(context.Background(), ex, resumePane, tmuxServer{}, "/exit"); err != nil {
+	if err := stopManagedAgent(context.Background(), ex, resumePane, tmuxServer{}, agentsession.Lookup(agent).ExitCommand()); err != nil {
 		t.Fatal(err)
 	}
 	if agent == "codex" {

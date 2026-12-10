@@ -363,11 +363,12 @@ agent 類型與版本、原生 session ID、工作目錄、tmux pane、任務名
 | Claude Code | 以 `--session-id` 指定新 UUID，並由 `--settings` 加入的 SessionStart hook 回報 `transcript_path` | 匯出備份：核對 session ID 後複製原生 JSONL | `claude --resume <封存檔>`，可在任何目錄開啟 |
 | Codex | 以 `-c notify=[...]` 讓本次啟動回報 thread 與 turn ID；只接受本次啟動後、在同一工作目錄建立，且第一個 turn 由本次啟動回報的 rollout | 原生封存：`codex archive <id>` | `codex unarchive <id>` 後 `codex resume <id> -C <目錄>` |
 | OpenCode | 以 `--session ses_…` 指定本次啟動自選的 session ID（OpenCode 會以該 ID 建立 session），只封存這個 ID，不用「最新 session」推測 | 匯出備份：`opencode session export <id>` 的原生 JSON，核對 `info.id` 後存在啟動紀錄目錄 | `opencode session import --directory <目錄> <封存檔>`（session 仍在時為無動作）後 `opencode --session <id>` |
+| Pi | 以 `--session-dir` 指定本次啟動專用的 session 目錄、`--session-id` 指定自選的 UUID，只封存目錄內檔名與標頭 `id` 都符合該 ID 的 JSONL，不用「最新 session」推測 | 匯出備份：核對標頭 `id` 後複製原生 JSONL 到啟動紀錄目錄 | `pi --session <封存檔>`。原工作目錄已移除時，Pi 會問是否改在目前目錄繼續：選 `Continue` 沿用同一個 session（下次仍會再問），選 `Fork` 則另開新 session ID |
 
 Runner 從啟動指令的執行檔名稱選擇轉接器，例如 `claude --dangerously-skip-permissions`
 或 Codex 執行檔的完整路徑。使用 shell 語法（引號、管線、`$VAR` 等）的啟動指令無法安全
 附加參數，會視為沒有轉接器。Codex 轉接器會取代該次啟動的 `notify` 設定。
-Agent 在同一 pane 內用 `/clear` 開新對話時會一併封存（OpenCode 只封存啟動時指定的那一個 session，pane 內用 `/new` 另開的對話不在封存範圍）；改用 `/resume` 開啟其他對話，
+Agent 在同一 pane 內用 `/clear` 開新對話時會一併封存（OpenCode 與 Pi 只封存啟動時指定的那一個 session，pane 內用 `/new` 另開的對話不在封存範圍）；改用 `/resume` 開啟其他對話，
 或 Codex 回報了本次啟動之前、其他目錄建立，或第一個 turn 不是由本次啟動執行的 thread（例如在 pane 內恢復使用者稍後在同一目錄開啟的 session）時，runner 會拒絕封存並保留 pane。
 
 `resume` 預設在原工作目錄執行；原目錄已移除時（例如隔離 checkout 已清理）改用目前目錄，
@@ -1306,7 +1307,7 @@ PR 或 Issue 實作任務成功完成後，runner 會在關閉 pane 前封存由
 3. 封存與查閱、恢復資訊都寫入啟動紀錄後才關閉 pane，並印出封存位置與
    `tmux-ai agent-sessions show/resume LAUNCH` 入口。
 
-Agent 沒有轉接器時（例如 OpenCode、Pi、AGY 或自訂指令），runner 印出一行說明後照舊關閉
+Agent 沒有轉接器時（例如 AGY 或自訂指令），runner 印出一行說明後照舊關閉
 pane，不封存；這類啟動紀錄也不會擋住專用 clone 的清理。
 封存失敗、逾時（兩分鐘）、agent 仍在工作，或找不到可驗證的 session ID 時，runner 會印出
 原因與 `tmux-ai agent-sessions archive LAUNCH` 重試指令，保留該 pane 和專用 clone。pane 沒有啟動紀錄（例如並非由本次 runner 啟動）時無法重試封存，
@@ -1317,7 +1318,7 @@ Runner 只在確定沒有任何東西使用專用 clone 時才自動移除它；
 tmux 無法列出 pane（沒有 tmux server 除外），以及以 `--observe` 接手前一個 runner 的 clone
 （前一個 runner 保留的 pane 無法得知）。跨 runner 重啟的自動判斷與自動刪除不在範圍內，保留的 clone 由使用者查看後手動清理。
 啟動 agent 時若無法取得 pane 所屬的 tmux server，啟動會失敗，以免日後無法判斷 pane 是否已關閉。封存結果與 PR 任務結果分開回報：PR 已合併時不會因封存失敗
-而停止或重新派工，runner 會繼續下一支 PR。目前支援 Claude Code、Codex 與 OpenCode，轉接器說明見
+而停止或重新派工，runner 會繼續下一支 PR。目前支援 Claude Code、Codex、OpenCode 與 Pi，轉接器說明見
 [`agent-sessions`](#agent-sessions--查閱與恢復受管理-agent-的原生對話)。
 獨立審查與 `--review-agent` 啟動的 reviewer 不封存，審查結束後照常關閉。
 加上 `--archive-sessions=false` 可停用封存，恢復任務完成後直接關閉 pane 的行為。
