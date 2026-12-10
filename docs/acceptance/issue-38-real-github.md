@@ -45,7 +45,7 @@
 
 | 驗收項目 | 實際發生 | 結果 |
 | --- | --- | --- |
-| Draft 指派或修訂版改變 | tmux-ai #67：Draft agent 在 runner 派送退回意見之前已推上新 commit | Runner 拒絕派送：`PR #67 changed phase, HEAD or live base ... has a new Draft assignment`，重跑後以新 HEAD 重新驗收通過 |
+| Draft 指派或修訂版改變 | tmux-ai #67：Draft agent 在 runner 派送退回意見之前已推上新 commit | Runner 拒絕派送：`PR #67 changed phase, HEAD or live base ... has a new Draft assignment`，重跑後 runner 對新 HEAD 重新送審（該輪因其他理由被退回，與 HEAD 變動無關） |
 | 未經驗收的 Ready | hufu #125 舊流程留下 Ready 的 PR | Runner 拒絕：`became ready without an accepted Draft candidate; return it to Draft and rerun`，退回 Draft 重跑後通過 |
 | Ready agent 發現問題 | tmux-ai #65、hufu #126 | Ready agent 退回 Draft，修正後重新審查再合併 |
 
