@@ -1,0 +1,1 @@
+case A: deferred receipt, then --observe resume
