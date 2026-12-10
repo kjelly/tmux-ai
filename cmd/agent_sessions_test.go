@@ -936,3 +936,62 @@ cat %q/"$3".json
 		t.Fatalf("kill-pane calls %d:\n%s", countCalls(ex, "kill-pane", "%4"), out.String())
 	}
 }
+
+// A Pi launch is bound by its own session directory and ID. When Pi has saved
+// no session file the pane is kept, and a retry archives it once it exists.
+func TestFinishPRKeepsPiPaneWhenNoSessionWasSaved(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "pi"), []byte("#!/bin/sh\n[ \"$1\" = --version ] && { echo \"1.2.3-test\"; exit 0; }\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	work := t.TempDir()
+	ctx := context.Background()
+	rec, args, err := prepareAgentSession(ctx, "pi --offline", work, false, "Issue #60 issue agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Agent != "pi" || len(args) != 4 || args[0] != "--session-dir" || args[2] != "--session-id" || args[3] != rec.ExpectedID {
+		t.Fatalf("record %+v, args %q", rec, args)
+	}
+	launch := rec.ID
+	ex, exited := agentPaneExecutor("%4", &launch)
+	var out bytes.Buffer
+	options := testPRLoopOptions()
+	options.ArchiveSessions = true
+	agents := &managedPRAgents{executor: ex, options: options, out: &out, checkout: work, panes: map[prPhase]string{issueImplementation: "%4"}}
+	if err := agents.bindAgentSession(ctx, rec, "tmux-ai-issue-60-1", "%4"); err != nil {
+		t.Fatal(err)
+	}
+	if err := agents.finishPR(ctx); err != nil {
+		t.Fatalf("finishPR = %v", err)
+	}
+	if !*exited || countCalls(ex, "kill-pane", "%4") != 0 {
+		t.Fatalf("agent exited %t, kill-pane calls %d", *exited, countCalls(ex, "kill-pane", "%4"))
+	}
+	for _, want := range []string{"Session archive failed for Issue #60 issue agent, pi", "saved no session", "Kept pane %4", "Retry: tmux-ai agent-sessions archive " + rec.ID} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("output lacks %q:\n%s", want, out.String())
+		}
+	}
+	saved, err := agentsession.Load(rec.ID)
+	if err != nil || saved.Status != agentsession.StatusFailed {
+		t.Fatalf("saved record %+v, %v", saved, err)
+	}
+	saved.RunnerPID = deadPID(t)
+	if err := saved.Save(); err != nil {
+		t.Fatal(err)
+	}
+	header := `{"type":"session","version":3,"id":"` + rec.ExpectedID + `","cwd":"` + work + `"}` + "\n"
+	if err := os.WriteFile(filepath.Join(args[1], "2026-01-01T00-00-00-000Z_"+rec.ExpectedID+".jsonl"), []byte(header), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := retryAgentSessionArchive(ctx, ex, &out, rec.ID, false); err != nil {
+		t.Fatalf("retry = %v\n%s", err, out.String())
+	}
+	if countCalls(ex, "kill-pane", "%4") != 1 || !strings.Contains(out.String(), "Archived Issue #60 issue agent, pi") {
+		t.Fatalf("kill-pane calls %d:\n%s", countCalls(ex, "kill-pane", "%4"), out.String())
+	}
+}

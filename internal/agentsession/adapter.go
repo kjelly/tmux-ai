@@ -59,6 +59,7 @@ func init() {
 	Register(claudeAdapter{})
 	Register(codexAdapter{})
 	Register(opencodeAdapter{})
+	Register(piAdapter{})
 }
 
 // Detect returns the adapter for a launch command and the executable it runs.
