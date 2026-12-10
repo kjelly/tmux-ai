@@ -253,6 +253,24 @@ func (f fakeCodex) rollout(t *testing.T, id, cwd string, created time.Time, prom
 	}
 }
 
+// childRollout saves a thread whose session_meta carries extra fields, such as
+// forked_from_id, and whose first turn belongs to its parent.
+func (f fakeCodex) childRollout(t *testing.T, id, cwd string, created time.Time, extra, turn string) {
+	t.Helper()
+	dir := filepath.Join(f.home, "sessions", "2026", "12", "09")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lines := []string{
+		fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"timestamp":%q,"cwd":%q,%s}}`, id, created.UTC().Format(time.RFC3339Nano), cwd, extra),
+		fmt.Sprintf(`{"type":"event_msg","payload":{"type":"task_started","turn_id":%q}}`, turn),
+	}
+	name := fmt.Sprintf("rollout-2026-12-09T11-17-50-%s.jsonl", id)
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (f fakeCodex) callCount(t *testing.T) int {
 	data, err := os.ReadFile(f.calls)
 	if os.IsNotExist(err) {
@@ -323,6 +341,73 @@ func TestCodexArchivesBoundThreadsOnce(t *testing.T) {
 	resume := codexAdapter{}.Resume(rec, rec.Sessions[0], "/elsewhere")
 	if len(resume) != 2 || resume[0][1] != "unarchive" || strings.Join(resume[1][1:], " ") != "resume "+own+" -C /elsewhere" {
 		t.Fatalf("resume = %q", resume)
+	}
+}
+
+func TestCodexArchivesSubagentThreadsOfTheLaunch(t *testing.T) {
+	setupState(t)
+	codex := newFakeCodex(t)
+	work := t.TempDir()
+	rec := newRecord(t, work)
+	rec.Agent, rec.Executable = "codex", codex.path
+	main := "019b0000-0000-7000-8000-000000000001"
+	fork := "019b0000-0000-7000-8000-000000000002"
+	sub := "019b0000-0000-7000-8000-000000000003"
+	temp := "019b0000-0000-7000-8000-000000000004"
+	at := rec.StartedAt.Add(time.Second)
+	codex.rollout(t, main, work, at, "task")
+	// A sub-agent is reported before its own sub-agent's parent is known to
+	// be owned, so ownership must follow the chain, not the report order.
+	codex.childRollout(t, sub, work, at, `"source":{"subagent":{"thread_spawn":{"parent_thread_id":"`+fork+`","agent_path":"/root/review"}}}`, "turn-"+main)
+	codex.childRollout(t, fork, work, at, `"forked_from_id":"`+main+`"`, "turn-"+main)
+	hook(t, rec, map[string]string{"thread-id": sub, "turn-id": "turn-sub"})
+	hook(t, rec, map[string]string{"thread-id": fork, "turn-id": "turn-fork"})
+	hook(t, rec, map[string]string{"thread-id": main, "turn-id": "turn-" + main})
+	// A temporary auto-review session is reported but has no rollout.
+	hook(t, rec, map[string]string{"thread-id": temp, "turn-id": "turn-temp"})
+	if err := ArchiveAll(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Status != StatusArchived || len(rec.Sessions) != 3 {
+		t.Fatalf("record = %+v", rec)
+	}
+	for _, id := range []string{main, fork, sub} {
+		if active, archived, _ := codexRollouts(id); active != "" || archived == "" {
+			t.Fatalf("thread %s: active %q archived %q", id, active, archived)
+		}
+	}
+}
+
+func TestCodexRejectsForksOfThreadsTheLaunchDoesNotOwn(t *testing.T) {
+	setupState(t)
+	codex := newFakeCodex(t)
+	work := t.TempDir()
+	rec := newRecord(t, work)
+	rec.Agent, rec.Executable = "codex", codex.path
+	own := "019b0000-0000-7000-8000-000000000001"
+	user := "019b0000-0000-7000-8000-000000000002"
+	forked := "019b0000-0000-7000-8000-000000000003"
+	at := rec.StartedAt.Add(time.Second)
+	codex.rollout(t, own, work, at, "task")
+	codex.rollout(t, user, work, at, "mine")
+	codex.childRollout(t, forked, work, at, `"forked_from_id":"`+user+`"`, "turn-"+user)
+	hook(t, rec, map[string]string{"thread-id": own, "turn-id": "turn-" + own})
+	hook(t, rec, map[string]string{"thread-id": forked, "turn-id": "turn-forked"})
+	if err := ArchiveAll(context.Background(), rec); err == nil || !strings.Contains(err.Error(), "first turn was not run by this launch") {
+		t.Fatalf("ArchiveAll = %v", err)
+	}
+	if codex.callCount(t) != 0 {
+		t.Fatal("codex archive ran although a reported thread is not the launch's")
+	}
+	// A fork in another directory is rejected even when its parent is owned.
+	rec = newRecord(t, work)
+	rec.Agent, rec.Executable = "codex", codex.path
+	other := "019b0000-0000-7000-8000-000000000004"
+	codex.childRollout(t, other, t.TempDir(), at, `"forked_from_id":"`+own+`"`, "turn-"+own)
+	hook(t, rec, map[string]string{"thread-id": own, "turn-id": "turn-" + own})
+	hook(t, rec, map[string]string{"thread-id": other, "turn-id": "turn-other"})
+	if err := ArchiveAll(context.Background(), rec); err == nil || !strings.Contains(err.Error(), "not in the launch directory") {
+		t.Fatalf("ArchiveAll of a fork elsewhere = %v", err)
 	}
 }
 

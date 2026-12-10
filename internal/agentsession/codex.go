@@ -84,6 +84,29 @@ type codexSessionMeta struct {
 	ID        string    `json:"id"`
 	Timestamp time.Time `json:"timestamp"`
 	Cwd       string    `json:"cwd"`
+	// ForkedFromID and Source name the thread a forked or sub-agent thread
+	// was spawned from. Source is a plain string for ordinary threads.
+	ForkedFromID string          `json:"forked_from_id"`
+	Source       json.RawMessage `json:"source"`
+}
+
+// parents returns the threads this thread was forked or spawned from.
+func (m codexSessionMeta) parents() []string {
+	var source struct {
+		Subagent struct {
+			ThreadSpawn struct {
+				ParentThreadID string `json:"parent_thread_id"`
+			} `json:"thread_spawn"`
+		} `json:"subagent"`
+	}
+	_ = json.Unmarshal(m.Source, &source) // a string source has no parent
+	var ids []string
+	for _, id := range []string{m.ForkedFromID, source.Subagent.ThreadSpawn.ParentThreadID} {
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 func readCodexSessionMeta(path string) (codexSessionMeta, error) {
@@ -149,34 +172,26 @@ func codexFirstTurn(path string) (string, error) {
 	}
 }
 
-// verifyCodexOwner checks that a rollout was created by this launch. turns
-// holds the turns the launch reported for the thread. Another Codex session
-// created in the same directory after the launch passes the time and
-// directory checks; when the agent resumes it, its first turn ran elsewhere.
-func verifyCodexOwner(rec *Record, id, path string, turns map[string]bool) error {
+// verifyCodexLaunch checks that a rollout was created in this launch's
+// directory after the launch started, and returns its metadata. Another Codex
+// session created in the same directory after the launch passes these checks.
+func verifyCodexLaunch(rec *Record, id, path string) (codexSessionMeta, error) {
 	meta, err := readCodexSessionMeta(path)
 	if err != nil {
-		return err
+		return meta, err
 	}
 	if meta.ID != id {
-		return fmt.Errorf("%s belongs to thread %s, expected %s", path, meta.ID, id)
+		return meta, fmt.Errorf("%s belongs to thread %s, expected %s", path, meta.ID, id)
 	}
 	// Rollout timestamps have millisecond precision; the launch time is
 	// recorded before tmux starts the agent.
 	if meta.Timestamp.Before(rec.StartedAt.Add(-time.Second)) {
-		return fmt.Errorf("the agent opened Codex thread %s, created at %s before this launch; archive or close it yourself", id, meta.Timestamp.Format(time.RFC3339))
+		return meta, fmt.Errorf("the agent opened Codex thread %s, created at %s before this launch; archive or close it yourself", id, meta.Timestamp.Format(time.RFC3339))
 	}
 	if !samePath(meta.Cwd, rec.WorkDir) {
-		return fmt.Errorf("Codex thread %s runs in %q, not in the launch directory %q", id, meta.Cwd, rec.WorkDir)
+		return meta, fmt.Errorf("Codex thread %s runs in %q, not in the launch directory %q", id, meta.Cwd, rec.WorkDir)
 	}
-	first, err := codexFirstTurn(path)
-	if err != nil {
-		return err
-	}
-	if first == "" || !turns[first] {
-		return fmt.Errorf("the agent opened Codex thread %s, whose first turn was not run by this launch; archive or close it yourself", id)
-	}
-	return nil
+	return meta, nil
 }
 
 func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) {
@@ -193,8 +208,14 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 			turns[event.SessionID][event.TurnID] = true
 		}
 	}
+	type candidate struct {
+		session Session
+		parents []string
+		first   string
+		owned   bool
+	}
 	seen := map[string]bool{}
-	var sessions []Session
+	var candidates []*candidate
 	for _, event := range events {
 		id := event.SessionID
 		if seen[id] {
@@ -205,29 +226,70 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 		if err != nil {
 			return nil, err
 		}
+		var path string
 		switch {
 		case active != "":
-			if err := verifyCodexOwner(rec, id, active, turns[id]); err != nil {
-				return nil, err
-			}
-			sessions = append(sessions, Session{ID: id, Source: active})
+			path = active
 		case archived != "":
 			// An earlier attempt may have archived it before saving the record.
 			if s := rec.Session(id); s != nil {
-				sessions = append(sessions, *s)
+				candidates = append(candidates, &candidate{session: *s, owned: true})
 				continue
 			}
 			if strings.HasSuffix(archived, ".zst") {
 				return nil, fmt.Errorf("Codex thread %s is already archived at %s and was not archived by this launch", id, archived)
 			}
-			if err := verifyCodexOwner(rec, id, archived, turns[id]); err != nil {
-				return nil, err
-			}
-			sessions = append(sessions, Session{ID: id, Source: archived})
+			path = archived
 		default:
-			// Codex also reports internal threads, such as title generation,
-			// that it never saves. They have nothing to archive.
+			// Codex also reports internal threads, such as title generation
+			// or a temporary auto-review session, that it never saves. They
+			// have nothing to archive.
+			continue
 		}
+		meta, err := verifyCodexLaunch(rec, id, path)
+		if err != nil {
+			return nil, err
+		}
+		first, err := codexFirstTurn(path)
+		if err != nil {
+			return nil, err
+		}
+		candidates = append(candidates, &candidate{
+			session: Session{ID: id, Source: path},
+			parents: meta.parents(),
+			first:   first,
+			owned:   first != "" && turns[id][first],
+		})
+	}
+	// A thread that the launch's thread forked or spawned as a sub-agent
+	// belongs to the launch, even though its first turn ran under the parent.
+	owned := map[string]bool{}
+	for _, c := range candidates {
+		if c.owned {
+			owned[c.session.ID] = true
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, c := range candidates {
+			if c.owned {
+				continue
+			}
+			for _, parent := range c.parents {
+				if owned[parent] {
+					c.owned, changed = true, true
+					owned[c.session.ID] = true
+					break
+				}
+			}
+		}
+	}
+	var sessions []Session
+	for _, c := range candidates {
+		if !c.owned {
+			return nil, fmt.Errorf("the agent opened Codex thread %s, whose first turn was not run by this launch; archive or close it yourself", c.session.ID)
+		}
+		sessions = append(sessions, c.session)
 	}
 	return sessions, nil
 }
