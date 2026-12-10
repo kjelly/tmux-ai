@@ -55,6 +55,46 @@ var errPRPromptDelivery = errors.New("deliver PR task")
 // does not send the task.
 var errPRAgentNeedsConfirmation = errors.New("agent is waiting for a manual confirmation (folder trust prompt); the pane was kept and the PR prompt was not sent")
 
+// errPRAgentUpdateMenu reports an agent update menu left on the screen at
+// startup. The runner never picks an option: "Update now" runs a remotely
+// downloaded install script, and the other choices belong to the user.
+var errPRAgentUpdateMenu = errors.New("agent startup stopped at an update menu that needs a person")
+
+// prStartupUpdateMenu matches the update menu of Codex: the "Update available"
+// banner, or its "Update now" / "Skip until next version" options.
+var prStartupUpdateMenu = regexp.MustCompile(`(?i)^(?:update available\b|[›❯>]?` + prHorizontalSpace + `*(?:[0-9]+[.)]` + prHorizontalSpace + `*)?(?:update now\b|skip until next version\b))`)
+
+// managedPRStartupUpdateMenu returns the first screen line of an update menu,
+// or "" when the bottom of the screen shows none. A menu needs the banner or
+// "Update now" plus a skip option, so a prompt that merely mentions an update
+// is not stopped.
+func managedPRStartupUpdateMenu(screen string) string {
+	lines := strings.Split(strings.TrimRight(screen, " \t\r\n"), "\n")
+	first, banner, update, skip := "", false, false, false
+	for _, line := range lines[max(0, len(lines)-20):] {
+		line = strings.TrimSpace(line)
+		if !prStartupUpdateMenu.MatchString(line) {
+			continue
+		}
+		if first == "" {
+			first = line
+		}
+		lower := strings.ToLower(strings.TrimLeft(line, "›❯> 0123456789.)\t"))
+		switch {
+		case strings.HasPrefix(lower, "update available"):
+			banner = true
+		case strings.HasPrefix(lower, "update now"):
+			update = true
+		case strings.HasPrefix(lower, "skip until next version"):
+			skip = true
+		}
+	}
+	if (banner && (update || skip)) || (update && skip) {
+		return first
+	}
+	return ""
+}
+
 // prStartupStable is how long an input prompt must stay up, without a trust
 // prompt, before the task is sent. Codex draws its input prompt about a second
 // before its folder trust prompt, so the window must outlast that gap.
@@ -85,6 +125,9 @@ type prStartupGate struct{ promptSince time.Time }
 func (g *prStartupGate) observe(screen string, now time.Time) (bool, error) {
 	if managedPRStartupTrustPrompt(screen) {
 		return false, errPRAgentNeedsConfirmation
+	}
+	if first := managedPRStartupUpdateMenu(screen); first != "" {
+		return false, fmt.Errorf("%w: the screen shows %q", errPRAgentUpdateMenu, first)
 	}
 	if !managedPRStartupReady(screen) {
 		g.promptSince = time.Time{}
@@ -596,6 +639,9 @@ func (a *managedPRAgents) waitForStartup(ctx context.Context, pane string) error
 				return fmt.Errorf("read agent startup in pane %s: %w", pane, err)
 			}
 			ready, err := gate.observe(screen, time.Now())
+			if errors.Is(err, errPRAgentUpdateMenu) {
+				return fmt.Errorf("pane %s: %w; the task was not sent and the pane was kept; the runner chooses no option (\"Update now\" runs a downloaded install script). Handle the menu in the pane, then rerun the same batch (issue-loop reconnects to the PR it already created)", pane, err)
+			}
 			if err != nil {
 				return fmt.Errorf("pane %s: %w", pane, err)
 			}

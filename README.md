@@ -1300,7 +1300,12 @@ force-push 後，下一次派工可以使用新版 head，先前的本機分支�
 Runner 會在送指令前再核對版本，避免派工到 agent 啟動期間已被取代的版本。
 
 Runner 會印出 session 名稱和工作目錄。若 agent 顯示登入或信任目錄提示，可進入該
-session 處理。 `--agent-start-timeout` 預設為一分鐘，可延長啟動等待時間。發生錯誤或
+session 處理。若啟動畫面停在 agent 的更新選單（例如 Codex 的 `Update available`，選項含
+`Update now`、`Skip`、`Skip until next version`），runner 一偵測到就立即中斷整批，不等滿
+`--agent-start-timeout`。錯誤訊息會附畫面第一行與 pane ID，並說明任務沒有送出、pane 已保留；
+這個錯誤和一般啟動逾時不同。Runner 不會替你選任何選項（「Update now」會執行遠端下載的安裝腳本），
+處理完選單後照原指令重跑同一批，`issue-loop` 會接回已建立的 PR。信任目錄提示的處理不變。
+`--agent-start-timeout` 預設為一分鐘，可延長啟動等待時間。發生錯誤或
 中斷時會保留 pane 和 clone。成功後只有在確認沒有未提交變更、未發佈的 commit 或
 stash 時才會移除 clone。
 
