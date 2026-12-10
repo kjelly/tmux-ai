@@ -35,6 +35,6 @@
 
 ## 限制與可重現的失敗條件
 
-- 尚未用真實 GitHub 測試 PR 做完整的端到端流程。目前的端到端案例使用 fake `gh`，PR 狀態由測試檔驅動；這一項要用真實 PR 補驗。
+- 真實 GitHub 的端到端驗收已補做，見 [issue-38-real-github.md](issue-38-real-github.md)。本文的案例對照仍使用 fake `gh`。
 - `submitDraftReminder` 先後以 `capture-pane -p -e -J` 擷取兩次，並逐位元組比對。若 agent 的畫面持續變動（例如每秒更新的計時 footer），即使輸入區是空的也會回報 `composer changed before the reminder was pasted`，提醒不會送出。這屬於保守的拒絕：閒置的 agent 不應有變動的畫面，但若有 agent 在閒置時仍重繪計時器，Draft 提醒就一直送不出去。重現方式：在 `livePane(t, "submit")` 使用的假 agent（footer 含 `%ds` 計時）上呼叫 `submitDraftReminder`。
 - 提醒也要求框線包住的單列 composer 與淡色 placeholder（`prStyledComposerEmpty`）。沒有框線或沒有 placeholder 樣式的 TUI，會被視為有未送文字。
