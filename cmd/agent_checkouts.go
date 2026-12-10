@@ -31,6 +31,26 @@ func managedCheckoutRoot() (string, error) {
 	return filepath.Join(cache, "tmux-ai"), nil
 }
 
+// checkoutMarkerName is the file tmux-ai writes inside a clone's .git
+// directory once the clone exists. It is inside the directory, so a different
+// directory created later at the same path never has it.
+const checkoutMarkerName = "tmux-ai-managed"
+
+func checkoutMarkerPath(checkout string) string {
+	return filepath.Join(checkout, ".git", checkoutMarkerName)
+}
+
+// writeCheckoutMarker marks the clone at checkout as created by tmux-ai.
+func writeCheckoutMarker(checkout string) error {
+	return os.WriteFile(checkoutMarkerPath(checkout), []byte("created by tmux-ai\n"), 0o600)
+}
+
+// hasCheckoutMarker reports whether the marker exists now in the directory.
+func hasCheckoutMarker(checkout string) bool {
+	info, err := os.Lstat(checkoutMarkerPath(checkout))
+	return err == nil && info.Mode().IsRegular()
+}
+
 // managedCheckout is one dedicated clone with what is known about its use.
 type managedCheckout struct {
 	Path    string
@@ -38,6 +58,10 @@ type managedCheckout struct {
 	Launch  []string // "ID (state)" for every saved launch in the clone
 	Panes   []string
 	Reasons []string // why the clone is still there
+	// Confirmed is true when the tmux-ai marker is inside the directory now.
+	// Without it the directory only has a matching name: it may be an older
+	// clone made before the marker existed, or not tmux-ai's at all.
+	Confirmed bool
 	// LaunchesUnknown and PanesUnknown say why that part could not be
 	// determined; the listing shows it as unknown instead of guessing.
 	LaunchesUnknown string
@@ -65,11 +89,13 @@ func listManagedCheckouts(ctx context.Context, ex tmux.Executor) ([]managedCheck
 	records, unreadable, recErr := loadLaunchRecords()
 	var list []managedCheckout
 	for path := range paths {
-		c := managedCheckout{Path: path, Size: dirSize(path)}
+		c := managedCheckout{Path: path, Size: dirSize(path), Confirmed: hasCheckoutMarker(path)}
 		for _, rec := range records {
 			if samePathOf(rec.WorkDir, path) {
 				c.Launch = append(c.Launch, fmt.Sprintf("%s (%s)", rec.ID, agentSessionState(rec)))
-				c.Reasons = append(c.Reasons, launchReasons(rec)...)
+				if c.Confirmed {
+					c.Reasons = append(c.Reasons, launchReasons(rec)...)
+				}
 			}
 		}
 		if recErr != nil {
@@ -88,7 +114,9 @@ func listManagedCheckouts(ctx context.Context, ex tmux.Executor) ([]managedCheck
 		if len(panes) > 0 {
 			c.Reasons = append(c.Reasons, fmt.Sprintf("pane %s is working in it", strings.Join(panes, ", ")))
 		}
-		if len(c.Reasons) == 0 {
+		if !c.Confirmed {
+			c.Reasons = append([]string{"unknown: tmux-ai cannot confirm it created this directory (no tmux-ai marker inside; an older checkout has none, and a directory at a reused path or one that is not tmux-ai's does not either); do not remove it unless you recognize it"}, c.Reasons...)
+		} else if len(c.Reasons) == 0 {
 			if len(c.Launch) == 0 {
 				c.Reasons = append(c.Reasons, "no launch record; kept by a runner that could not be sure nothing used it (for example --observe took over, or a pane had no record)")
 			} else {
@@ -175,6 +203,11 @@ func listManagedCheckoutsTo(ctx context.Context, ex tmux.Executor, out io.Writer
 		w := tabwriter.NewWriter(out, 0, 0, 1, ' ', 0)
 		fmt.Fprintf(w, "Path:\t%s\n", c.Path)
 		fmt.Fprintf(w, "Size:\t%s\n", humanSize(c.Size))
+		created := "yes (tmux-ai marker inside)"
+		if !c.Confirmed {
+			created = "unknown (no tmux-ai marker inside)"
+		}
+		fmt.Fprintf(w, "Created by tmux-ai:\t%s\n", created)
 		launches := "none"
 		if len(c.Launch) > 0 {
 			launches = strings.Join(c.Launch, ", ")
@@ -214,7 +247,8 @@ func newCheckoutsCommand() *cobra.Command {
 		Short: "List the dedicated checkouts that pr-loop and issue-loop kept (read only)",
 		Long: `List the dedicated clones that pr-loop and issue-loop created and kept: path,
 size, saved launches and their state, whether a pane is working in it, and why
-it was kept. A fact that cannot be determined is shown as unknown with the reason.
+it was kept. A directory is shown as created by tmux-ai only when the tmux-ai
+marker is inside it now. A fact that cannot be determined is shown as unknown with the reason.
 
 The command only reads. It never deletes a checkout or changes a file or a
 launch record; remove a kept checkout yourself after checking that nothing uses it.`,

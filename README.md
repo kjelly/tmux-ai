@@ -385,6 +385,8 @@ agent 是否已結束，會拒絕封存；請先關閉該 agent 的 pane，再�
 `checkouts` 列出 tmux-ai 建立並保留下來的專用 clone（`${XDG_CACHE_HOME:-~/.cache}/tmux-ai/pr-loop-N`、
 `issue-loop-N`）：路徑、大小、關聯的啟動紀錄與狀態、目前有沒有 pane 的目前目錄在裡面，以及保留原因
 （封存失敗、啟動被中斷、有 pane 在裡面、啟動紀錄讀不到、沒有啟動紀錄，或 `--observe` 接手等 runner 無法確定而保留的情況）。
+clone 建立完成後，runner 會在 `.git/tmux-ai-managed` 寫入標記；只有目錄內現存這個標記才顯示為 tmux-ai 建立。
+名稱相符但沒有標記的目錄（標記導入前的舊 clone、路徑被重用的目錄、不是 tmux-ai 的目錄）列為「unknown」，不宣稱是 runner 保留的，請確認認得它再處理。
 狀態無法確定時（tmux 無法回答、啟動紀錄讀不到）照實顯示「unknown」與原因。這個指令只讀取：不刪除 clone，也不修改任何檔案或啟動紀錄；
 tmux-ai 不提供刪除保留 clone 的指令，請確認沒有 pane 或 agent 使用後自行移除。
 

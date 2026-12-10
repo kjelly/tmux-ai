@@ -51,6 +51,14 @@ func saveLaunch(t *testing.T, dir string, status agentsession.Status, pid int) *
 	return rec
 }
 
+// markOwned writes the marker tmux-ai leaves inside a clone it created.
+func markOwned(t *testing.T, dir string) {
+	t.Helper()
+	if err := writeCheckoutMarker(dir); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCheckoutsListReasons(t *testing.T) {
 	root := checkoutsEnv(t)
 	failed := fakeClone(t, root, "pr-loop-1")
@@ -58,6 +66,9 @@ func TestCheckoutsListReasons(t *testing.T) {
 	withPane := fakeClone(t, root, "pr-loop-3")
 	orphan := fakeClone(t, root, "pr-loop-4")
 	fakeClone(t, root, "unrelated-dir")
+	for _, d := range []string{failed, interrupted, withPane, orphan} {
+		markOwned(t, d)
+	}
 	f := saveLaunch(t, failed, agentsession.StatusFailed, os.Getpid())
 	i := saveLaunch(t, interrupted, agentsession.StatusRunning, deadPID(t))
 	ex := tmux.NewFakeExecutor()
@@ -68,7 +79,7 @@ func TestCheckoutsListReasons(t *testing.T) {
 	}
 	got := out.String()
 	for _, want := range []string{
-		failed, interrupted, withPane, orphan, "5 B",
+		failed, interrupted, withPane, orphan, "24 B",
 		"session archive failed for launch " + f.ID,
 		"launch " + i.ID + " was interrupted",
 		"pane %7 is working in it", "yes: %7",
@@ -95,6 +106,7 @@ func TestCheckoutsListEmpty(t *testing.T) {
 func TestCheckoutsListShowsUnknown(t *testing.T) {
 	root := checkoutsEnv(t)
 	dir := fakeClone(t, root, "pr-loop-1")
+	markOwned(t, dir)
 	rec := saveLaunch(t, dir, agentsession.StatusFailed, os.Getpid())
 	if err := os.WriteFile(filepath.Join(filepath.Dir(rec.BindingPath()), "record.json"), []byte("{broken"), 0o600); err != nil {
 		t.Fatal(err)
@@ -106,7 +118,7 @@ func TestCheckoutsListShowsUnknown(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := out.String()
-	for _, want := range []string{dir, "Pane inside:  unknown (", "Launches:     unknown (", "cannot check for panes using it"} {
+	for _, want := range []string{dir, "unknown (cannot list tmux panes", "Launches:           unknown (", "cannot check for panes using it"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("list lacks %q:\n%s", want, got)
 		}
@@ -152,5 +164,43 @@ func TestCheckoutsListChangesNothing(t *testing.T) {
 func TestCheckoutsCommandHasNoRemoveFlag(t *testing.T) {
 	if newCheckoutsCommand().Flags().Lookup("remove") != nil {
 		t.Fatal("checkouts must not offer deletion")
+	}
+}
+
+// A matching name is not proof. A foreign directory, and a directory that
+// replaced a removed clone at the same path, are listed as unknown, with no
+// claim that a runner kept them.
+func TestCheckoutsListLabelsUnconfirmedDirectoriesUnknown(t *testing.T) {
+	root := checkoutsEnv(t)
+	reused := fakeClone(t, root, "pr-loop-1")
+	markOwned(t, reused)
+	saveLaunch(t, reused, agentsession.StatusFailed, deadPID(t))
+	if err := os.RemoveAll(reused); err != nil { // normal cleanup; the record stays
+		t.Fatal(err)
+	}
+	fakeClone(t, root, "pr-loop-1") // a foreign repository now at that path
+	notGit := filepath.Join(root, "issue-loop-5")
+	if err := os.Mkdir(notGit, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(notGit, "notes.txt"), []byte("mine"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ex := tmux.NewFakeExecutor()
+	ex.ExecResult["list-panes -a -F "+checkoutPanesFormat] = ""
+	var out bytes.Buffer
+	if err := listManagedCheckoutsTo(context.Background(), ex, &out); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	for _, want := range []string{reused, notGit, "unknown (no tmux-ai marker inside)", "do not remove it unless you recognize it"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("list lacks %q:\n%s", want, got)
+		}
+	}
+	for _, bad := range []string{"yes (tmux-ai marker inside)", "kept by a runner", "session archive failed"} {
+		if strings.Contains(got, bad) {
+			t.Errorf("list claims %q for an unconfirmed directory:\n%s", bad, got)
+		}
 	}
 }
