@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -66,6 +67,10 @@ func TestCheckoutsListReasons(t *testing.T) {
 	withPane := fakeClone(t, root, "pr-loop-3")
 	orphan := fakeClone(t, root, "pr-loop-4")
 	fakeClone(t, root, "unrelated-dir")
+	foreign := fakeClone(t, root, "pr-loop-5") // matching name, no owner marker
+	for _, d := range []string{failed, interrupted, withPane, orphan} {
+		markOwned(t, d, deadPID(t))
+	}
 	f := saveLaunch(t, failed, agentsession.StatusFailed, os.Getpid())
 	i := saveLaunch(t, interrupted, agentsession.StatusRunning, deadPID(t))
 	ex := tmux.NewFakeExecutor()
@@ -86,6 +91,9 @@ func TestCheckoutsListReasons(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("list lacks %q:\n%s", want, got)
 		}
+	}
+	if strings.Contains(got, foreign) {
+		t.Errorf("list shows a directory without an owner marker:\n%s", got)
 	}
 	if strings.Contains(got, "unrelated-dir") {
 		t.Errorf("list shows a directory tmux-ai did not create:\n%s", got)
@@ -164,6 +172,7 @@ func TestCheckoutsRemoveRefusesForeignDirectories(t *testing.T) {
 func TestCheckoutsRemoveRefusesLiveRunner(t *testing.T) {
 	root := checkoutsEnv(t)
 	dir := fakeClone(t, root, "pr-loop-1")
+	markOwned(t, dir, deadPID(t))
 	rec := saveLaunch(t, dir, agentsession.StatusRunning, os.Getpid())
 	err := removeManagedCheckout(context.Background(), tmux.NewFakeExecutor(), &bytes.Buffer{}, dir)
 	if err == nil || !strings.Contains(err.Error(), "launch "+rec.ID+" is still running") {
@@ -198,7 +207,7 @@ func TestCheckoutsRemoveRefusesForeignRepositoryWithManagedName(t *testing.T) {
 	root := checkoutsEnv(t)
 	dir := fakeClone(t, root, "pr-loop-1") // looks right but tmux-ai never created it
 	err := removeManagedCheckout(context.Background(), tmux.NewFakeExecutor(), &bytes.Buffer{}, dir)
-	if err == nil || !strings.Contains(err.Error(), "no record that it created") {
+	if err == nil || !strings.Contains(err.Error(), "no owner marker") {
 		t.Fatalf("err = %v", err)
 	}
 	if _, statErr := os.Stat(dir); statErr != nil {
@@ -233,5 +242,40 @@ func TestCheckoutsRemoveRefusesRunnerWithoutLaunchRecord(t *testing.T) {
 	}
 	if _, statErr := os.Stat(dir); statErr != nil {
 		t.Fatal(statErr)
+	}
+}
+
+// After a runner removes its clone and marker, a foreign repository may be
+// created at the same path; the leftover launch record must not vouch for it.
+func TestCheckoutsRemoveRefusesReusedPath(t *testing.T) {
+	root := checkoutsEnv(t)
+	dir := fakeClone(t, root, "pr-loop-1")
+	markOwned(t, dir, deadPID(t))
+	saveLaunch(t, dir, agentsession.StatusArchived, deadPID(t))
+	// Normal cleanup: clone and marker go, the record stays.
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(ownerMarkerPath(dir))
+	fakeClone(t, root, "pr-loop-1")
+	assertRefused := func(when string) {
+		t.Helper()
+		err := removeManagedCheckout(context.Background(), tmux.NewFakeExecutor(), &bytes.Buffer{}, dir)
+		if err == nil || !strings.Contains(err.Error(), "no owner marker") {
+			t.Fatalf("%s: err = %v", when, err)
+		}
+		if _, statErr := os.Stat(dir); statErr != nil {
+			t.Fatalf("%s: foreign directory removed: %v", when, statErr)
+		}
+	}
+	assertRefused("record only")
+	// A stale marker left for the old directory does not match the new one.
+	if err := os.WriteFile(ownerMarkerPath(dir), []byte(strconv.Itoa(deadPID(t))+" 1:1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertRefused("stale marker")
+	var out bytes.Buffer
+	if err := listManagedCheckoutsTo(context.Background(), tmux.NewFakeExecutor(), &out); err != nil || !strings.Contains(out.String(), "No managed checkouts.") {
+		t.Fatalf("list shows the foreign directory: %v: %s", err, out.String())
 	}
 }
