@@ -389,6 +389,8 @@ clone 建立完成後，runner 會在 `.git/tmux-ai-managed` 寫入標記；只�
 名稱相符但沒有標記的目錄（標記導入前的舊 clone、路徑被重用的目錄、不是 tmux-ai 的目錄）列為「unknown」，不宣稱是 runner 保留的，請確認認得它再處理。
 啟動紀錄只依路徑比對，標為「Launches by path (not verified)」與「Possibly related records」：路徑被重用時，舊紀錄可能與目前的目錄無關，
 所以它們的狀態與保留原因不會當成這個目錄的事實，也不會據此斷言有 runner 在使用（「Runner using it」一律是 unknown）。
+pane 欄只寫實際檢查過的範圍：只問目前 shell 所在（或預設）的 tmux server，寫成「no pane found on 該 server」，
+其他 server（例如 `tmux -L NAME`）一律標為未檢查、unknown；大小只計可讀取的檔案。
 狀態無法確定時（tmux 無法回答、啟動紀錄讀不到）照實顯示「unknown」與原因。這個指令只讀取：不刪除 clone，也不修改任何檔案或啟動紀錄；
 tmux-ai 不提供刪除保留 clone 的指令，也看不到執行中的 loop；請確認沒有 `pr-loop`／`issue-loop` 在執行、沒有 pane 或 agent 使用後自行移除。
 

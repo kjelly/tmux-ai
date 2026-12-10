@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,7 @@ func checkoutsEnv(t *testing.T) string {
 	cache := t.TempDir()
 	t.Setenv("XDG_CACHE_HOME", cache)
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("TMUX", "") // the server scope in the output must not depend on where tests run
 	root := filepath.Join(cache, "tmux-ai")
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		t.Fatal(err)
@@ -80,10 +82,10 @@ func TestCheckoutsListReasons(t *testing.T) {
 	got := out.String()
 	for _, want := range []string{
 		failed, interrupted, withPane, orphan, "24 B",
-		"session archive failed for launch " + f.ID,
-		"launch " + i.ID + " was interrupted",
-		"pane %7 is working in it", "yes: %7",
-		"unknown: no pane is inside it", "Runner using it:",
+		"record of launch " + f.ID + " says its session archive failed",
+		"record of launch " + i.ID + " says it was running, but its runner PID",
+		"pane %7 has its current directory inside it", "yes, on the default tmux server: %7",
+		"unknown: tmux-ai cannot say why it is here", "Runner using it:",
 		"never deletes a checkout", "It cannot see a running loop",
 	} {
 		if !strings.Contains(got, want) {
@@ -98,7 +100,7 @@ func TestCheckoutsListReasons(t *testing.T) {
 func TestCheckoutsListEmpty(t *testing.T) {
 	checkoutsEnv(t)
 	var out bytes.Buffer
-	if err := listManagedCheckoutsTo(context.Background(), tmux.NewFakeExecutor(), &out); err != nil || !strings.Contains(out.String(), "No managed checkouts.") {
+	if err := listManagedCheckoutsTo(context.Background(), tmux.NewFakeExecutor(), &out); err != nil || !strings.Contains(out.String(), "No pr-loop-N or issue-loop-N directory found") {
 		t.Fatalf("%v: %s", err, out.String())
 	}
 }
@@ -229,7 +231,7 @@ func TestCheckoutsListDoesNotInheritOldRecordsAtReusedPath(t *testing.T) {
 	got := out.String()
 	for _, want := range []string{"yes (tmux-ai marker inside)", "Launches by path (not verified):", old.ID,
 		"Possibly related records (matched by path, not verified):", "unknown (this list does not look for a running pr-loop or issue-loop",
-		"unknown: no pane is inside it"} {
+		"unknown: tmux-ai cannot say why it is here"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("list lacks %q:\n%s", want, got)
 		}
@@ -242,5 +244,52 @@ func TestCheckoutsListDoesNotInheritOldRecordsAtReusedPath(t *testing.T) {
 	// The old record's reason is shown only on the related line.
 	if strings.Contains(strings.SplitN(got, "Possibly related", 2)[0], "is still running (runner PID") {
 		t.Errorf("an old record's state became a fact about the clone:\n%s", got)
+	}
+}
+
+// tmux answers for one server. With no pane on that server the list must not
+// say there is none anywhere: a pane on a tmux -L server can be in the clone,
+// and no default server may exist while that other server runs.
+func TestCheckoutsListScopesPaneAnswerToOneTmuxServer(t *testing.T) {
+	root := checkoutsEnv(t)
+	dir := fakeClone(t, root, "pr-loop-1")
+	markOwned(t, dir)
+	t.Setenv("TMUX", "")
+	for name, ex := range map[string]*tmux.FakeExecutor{
+		"server without panes in the clone": func() *tmux.FakeExecutor {
+			e := tmux.NewFakeExecutor()
+			e.ExecResult["list-panes -a -F "+checkoutPanesFormat] = "%1\t/tmp/elsewhere\n"
+			return e
+		}(),
+		"no default server": func() *tmux.FakeExecutor {
+			e := tmux.NewFakeExecutor()
+			e.ExecError = errors.New("no server running on /tmp/tmux-1000/default")
+			return e
+		}(),
+	} {
+		var out bytes.Buffer
+		if err := listManagedCheckoutsTo(context.Background(), ex, &out); err != nil {
+			t.Fatal(name, err)
+		}
+		got := out.String()
+		for _, want := range []string{"no pane found on the default tmux server", "panes on other tmux servers (for example tmux -L NAME) were not checked: unknown"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("%s: list lacks %q:\n%s", name, want, got)
+			}
+		}
+		if strings.Contains(got, "Pane inside:        no\n") {
+			t.Errorf("%s: list asserts there is no pane:\n%s", name, got)
+		}
+	}
+	// Inside tmux the scope names that server's socket.
+	t.Setenv("TMUX", "/tmp/tmux-1000/work,123,0")
+	ex := tmux.NewFakeExecutor()
+	ex.ExecResult["list-panes -a -F "+checkoutPanesFormat] = "%9\t" + dir + "\n"
+	var out bytes.Buffer
+	if err := listManagedCheckoutsTo(context.Background(), ex, &out); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); !strings.Contains(got, "yes, on the tmux server of this shell (socket /tmp/tmux-1000/work): %9") {
+		t.Errorf("list lacks the server scope for a found pane:\n%s", got)
 	}
 }
