@@ -1,1 +1,2 @@
 case B: HEAD changes during independent review
+second line pushed during the review
