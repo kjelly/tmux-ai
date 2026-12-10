@@ -365,6 +365,13 @@ agent 類型與版本、原生 session ID、工作目錄、tmux pane、任務名
 | OpenCode | 以 `--session ses_…` 指定本次啟動自選的 session ID（OpenCode 會以該 ID 建立 session），只封存這個 ID，不用「最新 session」推測 | 匯出備份：`opencode session export <id>` 的原生 JSON，核對 `info.id` 後存在啟動紀錄目錄 | `opencode session import --directory <目錄> <封存檔>`（session 仍在時為無動作）後 `opencode --session <id>` |
 | Pi | 以 `--session-dir` 指定本次啟動專用的 session 目錄、`--session-id` 指定自選的 UUID，只封存目錄內檔名與標頭 `id` 都符合該 ID 的 JSONL，不用「最新 session」推測 | 匯出備份：核對標頭 `id` 後複製原生 JSONL 到啟動紀錄目錄 | `pi --session <封存檔>`。原工作目錄已移除時，Pi 會問是否改在目前目錄繼續：選 `Continue` 沿用同一個 session（下次仍會再問），選 `Fork` 則另開新 session ID |
 
+**AGY 不支援封存，也不計畫支援**（以 agy 1.5.27 查證）：封存需要用可驗證的 ID 綁定本次啟動，並有可靠的方式取出對話。
+agy 的啟動參數沒有指定新對話 ID 的選項（只有 `--conversation` 恢復既有對話），`conversations` 子指令只有
+`list`、`clean`、`compact`，沒有匯出或封存。因此 tmux-ai 無法判斷哪個對話屬於本次啟動，只能用「最新的對話」推測，
+這正是其他轉接器明確避免的做法。agy 的 `--settings` 是否能回報對話 ID 尚未驗證，因為決定不做這項功能，所以沒有繼續研究。
+用 agy 啟動的 agent 與沒有轉接器的 agent 相同：任務完成後印出一行說明，照舊關閉 pane，不封存。
+想保留 agy 對話時，請在 agy 內自行處理，或改用有轉接器的 agent。若 agy 日後提供可指定的對話 ID 與匯出方式，再重新評估。
+
 Runner 從啟動指令的執行檔名稱選擇轉接器，例如 `claude --dangerously-skip-permissions`
 或 Codex 執行檔的完整路徑。使用 shell 語法（引號、管線、`$VAR` 等）的啟動指令無法安全
 附加參數，會視為沒有轉接器。Codex 轉接器會取代該次啟動的 `notify` 設定。
