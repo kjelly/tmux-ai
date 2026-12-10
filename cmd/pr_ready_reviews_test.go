@@ -132,6 +132,7 @@ prompt = path.read_text()
 assert "https://github.com/owner/repo/pull/333" in prompt
 assert "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" in prompt
 assert "Post your findings" in prompt
+assert "as a GitHub comment" in prompt and "Do not approve or request changes" in prompt
 (path.parent / "received").mkdir()
 pathlib.Path(log).write_text("posted")
 (path.parent / "published").mkdir()

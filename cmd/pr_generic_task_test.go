@@ -813,3 +813,21 @@ func TestBuiltInPromptsSkipBranchProtection(t *testing.T) {
 		}
 	}
 }
+
+// One developer may author, review and merge with a single GitHub account,
+// which cannot approve its own PR, and a sandboxed reviewer often cannot run
+// the tests. The built-in prompts must not make either a blocker.
+func TestBuiltInPromptsSupportOneAccountAndSandboxedReview(t *testing.T) {
+	for name, prompt := range map[string]string{
+		"draft": genericDraftPRPrompt, "ready": genericReadyPRPrompt, "label ready": genericLabelReadyPRPrompt,
+	} {
+		if !strings.Contains(prompt, singleAccountNotice) || strings.Contains(prompt, "obtain any required review") {
+			t.Fatalf("%s prompt may wait for a GitHub approval: %q", name, prompt)
+		}
+	}
+	for name, prompt := range map[string]string{"ready": genericReadyPRPrompt, "label ready": genericLabelReadyPRPrompt} {
+		if !strings.Contains(prompt, reviewEvidenceNotice) {
+			t.Fatalf("%s prompt may demand evidence the reviewer cannot produce: %q", name, prompt)
+		}
+	}
+}

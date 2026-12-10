@@ -1140,12 +1140,12 @@ ready agent 則依 repo 規則審查、合併或入列。Draft 候選須先由 R
 CI，驗收通過後才轉 Ready。若 PR 提早轉 Ready，runner 會停止並顯示原因。
 基底分支的 GitHub 必要 checks 由 runner 自行讀取。內建提示詞要求 agent 不要查詢 branch
 protection 設定；token 沒有管理權限時，讀不到這些設定不算缺少證據。
-審查結論須以 `gh pr checks` 回報的精確名稱列出必要 checks；matrix 分區須逐一列出，
-只有 GitHub 實際回報的彙總 check 才能代表分區。結論列出 GitHub 沒有回報的名稱時，
-runner 會附上缺失名稱與實際 checks，另開一次獨立審查重新列出，最多兩次，每次都重新核對
-Draft 指派、head 與 live base；仍無法比對時停止並列出名稱。已回報但失敗或未完成的 check
-不會觸發重審，直接拒絕轉 Ready。
-若基底分支啟用了 GitHub 覆蓋率規則，獨立審查還須確認報告已上傳，並列出已通過的必要上傳檢查。
+獨立審查只判斷 diff 與保存的發現，不列出 checks，也不必自己重跑測試、lint 或實機驗證；
+審查環境跑不了，或證據由作者提供，都不是退回的理由。轉 Ready 前，runner 要求 GitHub 對這個
+head 回報的每個 check 都已通過或略過（同名 check 以最新一次執行為準），且 GitHub 設定的
+必要 checks 都已回報。覆蓋率、code scanning 等其他規則由 GitHub 在合併時執行，tmux-ai 不另外檢查。
+作者、審查者與合併者可以是同一個 GitHub 帳號。GitHub 不允許核准自己的 PR，所以內建提示詞
+以 tmux-ai 的獨立審查為準，不要求、也不等待 GitHub 核准；補充審查以 PR 留言發布結果。
 派送 Ready agent 前與第一次看到入列時，runner 會再核對已驗收的 head 與 live base；
 確認入列後只鎖定 head 與審查發現，因此前面的佇列項目合併、base 前進時仍會繼續監看。
 每次入列都以 GitHub 的入列事件（原生佇列事件或 `merge-queue` 標籤事件）識別，
