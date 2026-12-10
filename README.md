@@ -1138,6 +1138,8 @@ tmux-ai pr-loop 333 334 335 --repo owner/repo \
 ready agent 則依 repo 規則審查、合併或入列。Draft 候選須先由 Ready agent 獨立審查，
 啟動模式會為這次審查另開工作階段。Runner 向 GitHub 核對 head、live base 與送審所需的
 CI，驗收通過後才轉 Ready。若 PR 提早轉 Ready，runner 會停止並顯示原因。
+基底分支的 GitHub 必要 checks 由 runner 自行讀取。內建提示詞要求 agent 不要查詢 branch
+protection 設定；token 沒有管理權限時，讀不到這些設定不算缺少證據。
 審查結論須以 `gh pr checks` 回報的精確名稱列出必要 checks；matrix 分區須逐一列出，
 只有 GitHub 實際回報的彙總 check 才能代表分區。結論列出 GitHub 沒有回報的名稱時，
 runner 會附上缺失名稱與實際 checks，另開一次獨立審查重新列出，最多兩次，每次都重新核對
