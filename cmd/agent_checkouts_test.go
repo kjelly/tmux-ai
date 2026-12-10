@@ -83,7 +83,7 @@ func TestCheckoutsListReasons(t *testing.T) {
 		"session archive failed for launch " + f.ID,
 		"launch " + i.ID + " was interrupted",
 		"pane %7 is working in it", "yes: %7",
-		"unknown: no launch record and no pane inside it", "Runner using it:",
+		"unknown: no pane is inside it", "Runner using it:",
 		"never deletes a checkout", "It cannot see a running loop",
 	} {
 		if !strings.Contains(got, want) {
@@ -118,7 +118,7 @@ func TestCheckoutsListShowsUnknown(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := out.String()
-	for _, want := range []string{dir, "unknown (cannot list tmux panes", "Launches:           unknown (", "cannot check for panes using it"} {
+	for _, want := range []string{dir, "unknown (cannot list tmux panes", "unknown (some launch records cannot be read", "cannot check for panes using it"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("list lacks %q:\n%s", want, got)
 		}
@@ -174,8 +174,8 @@ func TestCheckoutsListLabelsUnconfirmedDirectoriesUnknown(t *testing.T) {
 	root := checkoutsEnv(t)
 	reused := fakeClone(t, root, "pr-loop-1")
 	markOwned(t, reused)
-	saveLaunch(t, reused, agentsession.StatusFailed, deadPID(t))
-	if err := os.RemoveAll(reused); err != nil { // normal cleanup; the record stays
+	old := saveLaunch(t, reused, agentsession.StatusRunning, os.Getpid()) // a live PID, even
+	if err := os.RemoveAll(reused); err != nil {                          // the clone is removed; the record stays
 		t.Fatal(err)
 	}
 	fakeClone(t, root, "pr-loop-1") // a foreign repository now at that path
@@ -193,14 +193,54 @@ func TestCheckoutsListLabelsUnconfirmedDirectoriesUnknown(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := out.String()
-	for _, want := range []string{reused, notGit, "unknown (no tmux-ai marker inside)", "do not remove it unless you recognize it"} {
+	for _, want := range []string{reused, notGit, "unknown (no tmux-ai marker inside)", "do not remove it unless you recognize it",
+		"Launches by path (not verified):", "Possibly related records (matched by path, not verified):", old.ID,
+		"unknown (this list does not look for a running pr-loop or issue-loop"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("list lacks %q:\n%s", want, got)
 		}
 	}
-	for _, bad := range []string{"yes (tmux-ai marker inside)", "kept by a runner", "no known user now", "Kept because", "session archive failed"} {
+	for _, bad := range []string{"yes (tmux-ai marker inside)", "kept by a runner", "yes: launch", "Kept because"} {
 		if strings.Contains(got, bad) {
 			t.Errorf("list claims %q for an unconfirmed directory:\n%s", bad, got)
 		}
+	}
+}
+
+// A later clone with a marker at the same path matches an older launch by
+// path only. The list shows that record as possibly related, never as a fact
+// about this clone: no runner use, and no reason taken from it.
+func TestCheckoutsListDoesNotInheritOldRecordsAtReusedPath(t *testing.T) {
+	root := checkoutsEnv(t)
+	first := fakeClone(t, root, "pr-loop-1")
+	markOwned(t, first)
+	old := saveLaunch(t, first, agentsession.StatusRunning, os.Getpid())
+	if err := os.RemoveAll(first); err != nil {
+		t.Fatal(err)
+	}
+	second := fakeClone(t, root, "pr-loop-1") // a new, marked clone at the path
+	markOwned(t, second)
+	ex := tmux.NewFakeExecutor()
+	ex.ExecResult["list-panes -a -F "+checkoutPanesFormat] = ""
+	var out bytes.Buffer
+	if err := listManagedCheckoutsTo(context.Background(), ex, &out); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	for _, want := range []string{"yes (tmux-ai marker inside)", "Launches by path (not verified):", old.ID,
+		"Possibly related records (matched by path, not verified):", "unknown (this list does not look for a running pr-loop or issue-loop",
+		"unknown: no pane is inside it"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("list lacks %q:\n%s", want, got)
+		}
+	}
+	for _, bad := range []string{"yes: launch", "Kept because"} {
+		if strings.Contains(got, bad) {
+			t.Errorf("list claims %q:\n%s", bad, got)
+		}
+	}
+	// The old record's reason is shown only on the related line.
+	if strings.Contains(strings.SplitN(got, "Possibly related", 2)[0], "is still running (runner PID") {
+		t.Errorf("an old record's state became a fact about the clone:\n%s", got)
 	}
 }

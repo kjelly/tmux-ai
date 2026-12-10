@@ -53,20 +53,21 @@ func hasCheckoutMarker(checkout string) bool {
 
 // managedCheckout is one dedicated clone with what is known about its use.
 type managedCheckout struct {
-	Path    string
-	Size    int64
-	Launch  []string // "ID (state)" for every saved launch in the clone
-	Panes   []string
-	Reasons []string // why the clone is still there
+	Path   string
+	Size   int64
+	Launch []string // "ID (state)" for every saved launch in the clone
+	Panes  []string
+	// Reasons are facts about the directory itself. Related are the saved
+	// launches whose recorded path equals this path: matched by path only,
+	// not verified, and so never taken as facts about this directory.
+	Reasons []string
+	Related []string
 	// Confirmed is true when the tmux-ai marker is inside the directory now.
 	// Without it the directory only has a matching name: it may be an older
 	// clone made before the marker existed, or not tmux-ai's at all.
 	Confirmed bool
 	// LaunchesUnknown and PanesUnknown say why that part could not be
 	// determined; the listing shows it as unknown instead of guessing.
-	// RunnerUse says whether a pr-loop or issue-loop is known to use it. Only
-	// a saved launch whose runner is alive shows it; otherwise it is unknown.
-	RunnerUse       string
 	LaunchesUnknown string
 	PanesUnknown    string
 }
@@ -96,12 +97,7 @@ func listManagedCheckouts(ctx context.Context, ex tmux.Executor) ([]managedCheck
 		for _, rec := range records {
 			if samePathOf(rec.WorkDir, path) {
 				c.Launch = append(c.Launch, fmt.Sprintf("%s (%s)", rec.ID, agentSessionState(rec)))
-				if agentSessionState(rec) == string(agentsession.StatusRunning) {
-					c.RunnerUse = fmt.Sprintf("yes: launch %s, runner PID %d", rec.ID, rec.RunnerPID)
-				}
-				if c.Confirmed {
-					c.Reasons = append(c.Reasons, launchReasons(rec)...)
-				}
+				c.Related = append(c.Related, launchReasons(rec)...)
 			}
 		}
 		if recErr != nil {
@@ -110,9 +106,6 @@ func listManagedCheckouts(ctx context.Context, ex tmux.Executor) ([]managedCheck
 		} else if len(unreadable) > 0 {
 			c.LaunchesUnknown = "some launch records cannot be read: " + strings.Join(unreadable, "; ")
 			c.Reasons = append(c.Reasons, c.LaunchesUnknown+"; a launch may still need it")
-		}
-		if c.RunnerUse == "" {
-			c.RunnerUse = "unknown (this list does not look for a running pr-loop or issue-loop, and an --observe handoff may not be recorded yet)"
 		}
 		panes, err := panesInCheckout(ctx, ex, path)
 		if err != nil {
@@ -126,11 +119,7 @@ func listManagedCheckouts(ctx context.Context, ex tmux.Executor) ([]managedCheck
 		if !c.Confirmed {
 			c.Reasons = append([]string{"unknown: tmux-ai cannot confirm it created this directory (no tmux-ai marker inside; an older checkout has none, and a directory at a reused path or one that is not tmux-ai's does not either); do not remove it unless you recognize it"}, c.Reasons...)
 		} else if len(c.Reasons) == 0 {
-			if len(c.Launch) == 0 {
-				c.Reasons = append(c.Reasons, "unknown: no launch record and no pane inside it, so tmux-ai cannot say why it is here or whether anything uses it")
-			} else {
-				c.Reasons = append(c.Reasons, "unknown: no saved launch needs it and no pane is inside it, but tmux-ai cannot say whether anything else uses it")
-			}
+			c.Reasons = append(c.Reasons, "unknown: no pane is inside it, and tmux-ai cannot say why it is here or whether anything uses it")
 		}
 		list = append(list, c)
 	}
@@ -217,7 +206,7 @@ func listManagedCheckoutsTo(ctx context.Context, ex tmux.Executor, out io.Writer
 			created = "unknown (no tmux-ai marker inside)"
 		}
 		fmt.Fprintf(w, "Created by tmux-ai:\t%s\n", created)
-		launches := "none"
+		launches := "none matched"
 		if len(c.Launch) > 0 {
 			launches = strings.Join(c.Launch, ", ")
 		}
@@ -227,16 +216,19 @@ func listManagedCheckoutsTo(ctx context.Context, ex tmux.Executor, out io.Writer
 				launches = strings.Join(c.Launch, ", ") + "; others unknown (" + c.LaunchesUnknown + ")"
 			}
 		}
-		fmt.Fprintf(w, "Launches:\t%s\n", launches)
+		fmt.Fprintf(w, "Launches by path (not verified):\t%s\n", launches)
 		panes := "no"
 		if c.PanesUnknown != "" {
 			panes = "unknown (" + c.PanesUnknown + ")"
 		} else if len(c.Panes) > 0 {
 			panes = "yes: " + strings.Join(c.Panes, ", ")
 		}
-		fmt.Fprintf(w, "Runner using it:\t%s\n", c.RunnerUse)
+		fmt.Fprintf(w, "Runner using it:\tunknown (this list does not look for a running pr-loop or issue-loop, and a launch record matched by path is not verified)\n")
 		fmt.Fprintf(w, "Pane inside:\t%s\n", panes)
 		fmt.Fprintf(w, "Why it is here:\t%s\n", strings.Join(c.Reasons, "; "))
+		if len(c.Related) > 0 {
+			fmt.Fprintf(w, "Possibly related records (matched by path, not verified):\t%s\n", strings.Join(c.Related, "; "))
+		}
 		if err := w.Flush(); err != nil {
 			return err
 		}
