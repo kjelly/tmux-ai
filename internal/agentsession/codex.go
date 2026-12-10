@@ -199,20 +199,24 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 	if err != nil {
 		return nil, err
 	}
-	turns := map[string]map[string]bool{}
+	// turns holds, per thread, the turns the launch reported and when.
+	turns := map[string]map[string]time.Time{}
 	for _, event := range events {
 		if turns[event.SessionID] == nil {
-			turns[event.SessionID] = map[string]bool{}
+			turns[event.SessionID] = map[string]time.Time{}
 		}
 		if event.TurnID != "" {
-			turns[event.SessionID][event.TurnID] = true
+			turns[event.SessionID][event.TurnID] = event.Time
 		}
 	}
 	type candidate struct {
 		session Session
 		parents []string
+		created time.Time
 		first   string
 		owned   bool
+		// runs are the intervals of the turns the launch ran in this thread.
+		runs []codexRun
 	}
 	seen := map[string]bool{}
 	var candidates []*candidate
@@ -258,11 +262,17 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 			session: Session{ID: id, Source: path},
 			parents: meta.parents(),
 			first:   first,
-			owned:   first != "" && turns[id][first],
+			created: meta.Timestamp,
+			owned:   first != "" && !turns[id][first].IsZero(),
+			runs:    codexRuns(path, turns[id]),
 		})
 	}
 	// A thread that the launch's thread forked or spawned as a sub-agent
 	// belongs to the launch, even though its first turn ran under the parent.
+	byID := map[string]*candidate{}
+	for _, c := range candidates {
+		byID[c.session.ID] = c
+	}
 	owned := map[string]bool{}
 	for _, c := range candidates {
 		if c.owned {
@@ -276,7 +286,10 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 				continue
 			}
 			for _, parent := range c.parents {
-				if owned[parent] {
+				// Another Codex process can fork an owned thread and the
+				// agent can resume the fork, so the fork counts only when it
+				// was created during a turn the launch ran in its parent.
+				if owned[parent] && codexRunsContain(byID[parent].runs, c.created) {
 					c.owned, changed = true, true
 					owned[c.session.ID] = true
 					break
@@ -331,4 +344,55 @@ func (codexAdapter) Resume(rec *Record, s Session, dir string) [][]string {
 		return [][]string{resume} // already unarchived
 	}
 	return [][]string{{executable, "unarchive", s.ID}, resume}
+}
+
+// codexRun is the span of one turn the launch ran, from the turn's start in
+// the rollout to the launch's report of its completion.
+type codexRun struct{ start, end time.Time }
+
+// codexRunSlack absorbs clock and timestamp rounding between Codex and the
+// launch's hook.
+const codexRunSlack = time.Second
+
+func codexRunsContain(runs []codexRun, at time.Time) bool {
+	for _, r := range runs {
+		if !at.Before(r.start.Add(-codexRunSlack)) && !at.After(r.end.Add(codexRunSlack)) {
+			return true
+		}
+	}
+	return false
+}
+
+// codexRuns returns the spans of the reported turns saved in a rollout.
+// reported maps each turn the launch reported to when it reported it.
+func codexRuns(path string, reported map[string]time.Time) []codexRun {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	var runs []codexRun
+	reader := bufio.NewReaderSize(f, 1<<20)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			var entry struct {
+				Timestamp time.Time `json:"timestamp"`
+				Type      string    `json:"type"`
+				Payload   struct {
+					Type   string `json:"type"`
+					TurnID string `json:"turn_id"`
+				} `json:"payload"`
+			}
+			if json.Unmarshal(line, &entry) == nil && entry.Type == "event_msg" &&
+				entry.Payload.Type == "task_started" && !entry.Timestamp.IsZero() {
+				if end, ok := reported[entry.Payload.TurnID]; ok {
+					runs = append(runs, codexRun{start: entry.Timestamp, end: end})
+				}
+			}
+		}
+		if err != nil {
+			return runs
+		}
+	}
 }
