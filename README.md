@@ -1526,6 +1526,12 @@ tmux-ai pr-loop 333 --draft-agent claude --ready-agent codex \
 
 這四個接點也有 [合成測試資料](examples/systemone-loop-advice-cases.json)，每個 suite 對應一種 runner 送出的 `state` 和 `questions`。
 
+兩份資料都可以用 [評估腳本](examples/run-systemone-eval.py) 送到指定的模型，列出各接點的正確率、延遲和答錯的案例。
+
+```bash
+examples/run-systemone-eval.py --host http://rog:11434 --model tev1:4b
+```
+
 這些建議會將上述摘錄送到 `--host` 設定的 Ollama 服務。模型錯誤或逾時會略過建議，
 原有驗證和派工規則繼續生效。個別流程分析最多等 10 秒。使用 `--diagnose-idle-after 0`
 可啟用流程建議和收件逾時判斷，並停用閒置畫面診斷。`--dry-run` 不呼叫模型。舊的 `--diagnose-systemone-model` 保留原本的
