@@ -88,6 +88,6 @@ func newPRSystemOneDiagnoser(host, model string) prSystemOneDiagnoser {
 		if err != nil {
 			return prPaneDiagnosis{}, err
 		}
-		return prPaneDiagnosis{State: answer.Choice, Summary: fmt.Sprintf("model confidence %.2f", *answer.Confidence)}, nil
+		return prPaneDiagnosis{State: answer.Choice, Summary: fmt.Sprintf("model confidence %.0f%%", *answer.Confidence*100)}, nil
 	}
 }
