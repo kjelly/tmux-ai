@@ -151,6 +151,11 @@ Example:
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
+			// Before any checkout is created or adopted (also with
+			// --observe), so checkouts --remove sees this runner.
+			if err := acquireLoopRunnerLock(ctx); err != nil {
+				return err
+			}
 			out := cmd.OutOrStdout()
 			var issueBatch *issueLoop
 			if issues {

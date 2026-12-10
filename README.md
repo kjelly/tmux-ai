@@ -390,7 +390,7 @@ agent 是否已結束，會拒絕封存；請先關閉該 agent 的 pane，再�
 
 1. 目錄內現存 tmux-ai 標記（clone 完成後寫入 `.git/tmux-ai-managed`）；路徑、舊的啟動紀錄與 `.git` 都不算證明，
    所以名稱相符的外部 repository、路徑被重用的目錄，以及標記導入前保留下來的舊 clone 都不列出也會被拒絕，需自行確認後手動刪除。
-2. 目前沒有任何 tmux-ai `pr-loop`／`issue-loop` 程序在執行（依程序清單判斷，不看啟動紀錄，含 `--observe` 接手中的 runner；無法列出程序時也拒絕）。清理前請先停掉所有 loop。
+2. 目前沒有 `pr-loop`／`issue-loop` runner 在執行：runner 一啟動（建立或接手任何 checkout、含 `--observe` 之前）就對 state 目錄的 `loop-runner.lock` 取得 shared flock、持有到程序結束；`--remove` 以非阻塞方式取得 exclusive flock，取不到就拒絕，檢查與刪除都在持有鎖時完成，期間新啟動的 runner 會等待。與執行檔名稱或路徑無關；不支援 flock 的平台一律拒絕。清理前請先停掉所有 loop。
 3. 沒有 pane 的目前目錄在 clone 內（tmux 無法回答時也拒絕，沒有 tmux server 除外）。
 
 ---

@@ -7,11 +7,9 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"text/tabwriter"
 
@@ -51,41 +49,6 @@ func writeCheckoutMarker(checkout string) error {
 func hasCheckoutMarker(checkout string) bool {
 	info, err := os.Lstat(checkoutMarkerPath(checkout))
 	return err == nil && info.Mode().IsRegular()
-}
-
-// listLoopProcesses returns the command lines of the running processes.
-// Tests replace it.
-var listLoopProcesses = func(ctx context.Context) ([]string, error) {
-	out, err := exec.CommandContext(ctx, "ps", "-axo", "pid=,args=").Output()
-	if err != nil {
-		return nil, err
-	}
-	return strings.Split(string(out), "\n"), nil
-}
-
-// runningLoopProcess returns the first other tmux-ai pr-loop or issue-loop
-// process in the current process list, as "PID command".
-func runningLoopProcess(ctx context.Context) (string, error) {
-	lines, err := listLoopProcesses(ctx)
-	if err != nil {
-		return "", err
-	}
-	for _, line := range lines {
-		fields := strings.Fields(line)
-		if len(fields) < 2 || fields[0] == strconv.Itoa(os.Getpid()) {
-			continue
-		}
-		args := fields[1:]
-		if filepath.Base(args[0]) != "tmux-ai" {
-			continue
-		}
-		for _, arg := range args[1:] {
-			if arg == "pr-loop" || arg == "issue-loop" {
-				return line, nil
-			}
-		}
-	}
-	return "", nil
 }
 
 // managedCheckout is one dedicated clone with what is known about its use.
@@ -279,19 +242,17 @@ func removeManagedCheckout(ctx context.Context, ex tmux.Executor, out io.Writer,
 	if !info.IsDir() {
 		return fmt.Errorf("refusing to remove: %s is not a directory (a symbolic link is not followed)", abs)
 	}
+	// 2. No pr-loop or issue-loop runs. Each holds a shared lock from its
+	// start; the exclusive lock is taken without waiting and kept until the
+	// clone is gone, so a runner that starts now waits for the deletion.
+	unlock, err := lockNoLoopRunners()
+	if err != nil {
+		return fmt.Errorf("refusing to remove %s: %w", abs, err)
+	}
+	defer unlock()
 	// 1. The directory carries the marker tmux-ai wrote when it cloned.
 	if !hasCheckoutMarker(abs) {
 		return fmt.Errorf("refusing to remove %s: it has no tmux-ai marker (%s), so tmux-ai did not create it", abs, checkoutMarkerPath(abs))
-	}
-	// 2. No pr-loop or issue-loop process is running, from the process list
-	// and not from launch records, so a runner that took over with --observe,
-	// or has no record yet, is covered. Stop every loop before cleaning up.
-	loop, err := runningLoopProcess(ctx)
-	if err != nil {
-		return fmt.Errorf("refusing to remove %s: cannot list processes to check for a running pr-loop or issue-loop: %w", abs, err)
-	}
-	if loop != "" {
-		return fmt.Errorf("refusing to remove %s: a tmux-ai loop is running (%s); stop every pr-loop and issue-loop first", abs, loop)
 	}
 	// 3. No tmux pane works in the clone.
 	panes, err := panesInCheckout(ctx, ex, abs)
@@ -324,7 +285,7 @@ size, saved launches, whether a pane is working in it, and why it was kept.
 
 --remove PATH deletes the one clone you name, only when tmux-ai created it
 (a pr-loop-N or issue-loop-N directory in the tmux-ai cache that has the tmux-ai
-marker inside it), no tmux-ai pr-loop or issue-loop process is running, and no
+marker inside it), no tmux-ai pr-loop or issue-loop runner holds the loop lock, and no
 tmux pane works in it. It never removes anything in bulk.`,
 		Args:        cobra.NoArgs,
 		Annotations: map[string]string{noLLMAnnotation: "true"},

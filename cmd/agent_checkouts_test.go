@@ -6,7 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/llmore/tmux-ai/internal/agentsession"
 	"github.com/llmore/tmux-ai/internal/tmux"
@@ -20,10 +23,6 @@ func checkoutsEnv(t *testing.T) string {
 	t.Setenv("XDG_CACHE_HOME", cache)
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	root := filepath.Join(cache, "tmux-ai")
-	loops := []string(nil)
-	orig := listLoopProcesses
-	listLoopProcesses = func(context.Context) ([]string, error) { return loops, nil }
-	t.Cleanup(func() { listLoopProcesses = orig })
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -231,51 +230,86 @@ func TestCheckoutsRemoveRefusesReusedPath(t *testing.T) {
 	}
 }
 
-func TestCheckoutsRemoveRefusesRunningLoop(t *testing.T) {
-	root := checkoutsEnv(t)
-	dir := fakeClone(t, root, "pr-loop-1")
-	markOwned(t, dir)
-	saveLaunch(t, dir, agentsession.StatusFailed, deadPID(t))
-	orig := listLoopProcesses
-	t.Cleanup(func() { listLoopProcesses = orig })
-	for name, line := range map[string]string{
-		"pr-loop":    " 4242 /usr/local/bin/tmux-ai pr-loop --observe 12",
-		"issue-loop": "4243 tmux-ai issue-loop 7",
-	} {
-		listLoopProcesses = func(context.Context) ([]string, error) {
-			return []string{"1 /sbin/init", "5 vim tmux-ai.md", line}, nil
-		}
-		err := removeManagedCheckout(context.Background(), tmux.NewFakeExecutor(), &bytes.Buffer{}, dir)
-		if err == nil || !strings.Contains(err.Error(), "a tmux-ai loop is running") {
-			t.Fatalf("%s: err = %v", name, err)
-		}
-		if _, statErr := os.Stat(dir); statErr != nil {
-			t.Fatalf("%s: %v", name, statErr)
-		}
-	}
-	// Other tmux-ai commands and other programs do not count.
-	listLoopProcesses = func(context.Context) ([]string, error) {
-		return []string{"7 tmux-ai agent-sessions checkouts", "8 less pr-loop.log"}, nil
-	}
-	ex := tmux.NewFakeExecutor()
-	ex.ExecResult["list-panes -a -F "+checkoutPanesFormat] = ""
-	if err := removeManagedCheckout(context.Background(), ex, &bytes.Buffer{}, dir); err != nil {
+// holdSharedLoopLock plays a running pr-loop or issue-loop: its own open
+// file description holds the shared lock until the test releases it.
+func holdSharedLoopLock(t *testing.T) (release func()) {
+	t.Helper()
+	f, err := openLoopLock()
+	if err != nil {
 		t.Fatal(err)
 	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	release = func() { once.Do(func() { f.Close() }) }
+	t.Cleanup(release)
+	return release
 }
 
-func TestCheckoutsRemoveRefusesWhenProcessesUnknown(t *testing.T) {
+func TestCheckoutsRemoveRefusesWhileRunnerHoldsLock(t *testing.T) {
 	root := checkoutsEnv(t)
 	dir := fakeClone(t, root, "pr-loop-1")
 	markOwned(t, dir)
-	orig := listLoopProcesses
-	t.Cleanup(func() { listLoopProcesses = orig })
-	listLoopProcesses = func(context.Context) ([]string, error) { return nil, os.ErrPermission }
-	err := removeManagedCheckout(context.Background(), tmux.NewFakeExecutor(), &bytes.Buffer{}, dir)
-	if err == nil || !strings.Contains(err.Error(), "cannot list processes") {
+	release := holdSharedLoopLock(t)
+	ex := tmux.NewFakeExecutor()
+	ex.ExecResult["list-panes -a -F "+checkoutPanesFormat] = ""
+	err := removeManagedCheckout(context.Background(), ex, &bytes.Buffer{}, dir)
+	if err == nil || !strings.Contains(err.Error(), "pr-loop or issue-loop is running") {
 		t.Fatalf("err = %v", err)
 	}
 	if _, statErr := os.Stat(dir); statErr != nil {
 		t.Fatal(statErr)
+	}
+	release() // the runner exits; the lock goes with it
+	if err := removeManagedCheckout(context.Background(), ex, &bytes.Buffer{}, dir); err != nil {
+		t.Fatalf("no runner, still refused: %v", err)
+	}
+}
+
+// A runner that starts during --remove waits for the lock, so it never
+// meets a clone that is being deleted.
+func TestLoopRunnerWaitsForRemoval(t *testing.T) {
+	checkoutsEnv(t)
+	unlock, err := lockNoLoopRunners()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- acquireLoopRunnerLock(context.Background()) }()
+	select {
+	case err := <-done:
+		t.Fatalf("runner started during removal: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	unlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner still waiting after removal ended")
+	}
+	if _, err := lockNoLoopRunners(); err == nil {
+		t.Fatal("exclusive lock granted to --remove while the runner holds its lock")
+	}
+	for _, f := range loopLockHeld {
+		f.Close()
+	}
+	loopLockHeld = nil
+}
+
+func TestLoopRunnerWaitStopsWithContext(t *testing.T) {
+	checkoutsEnv(t)
+	unlock, err := lockNoLoopRunners()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := acquireLoopRunnerLock(ctx); err == nil {
+		t.Fatal("acquired during removal")
 	}
 }
