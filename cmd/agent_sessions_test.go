@@ -292,14 +292,17 @@ func TestFinishPRArchivesBeforeClosingPane(t *testing.T) {
 	}
 }
 
-func TestFinishPRKeepsBusyOrUnsupportedAgentPane(t *testing.T) {
+// A busy agent keeps its pane for a retry. An agent without a session adapter
+// has nothing to archive, so its pane closes as it did before archiving.
+func TestFinishPRKeepsBusyPaneAndClosesUnsupportedAgent(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	fakeCodexForArchive(t)
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name, program, screen, want string
+		closed                      bool
 	}{
-		{name: "unsupported agent", program: "agy --dangerously-skip-permissions", want: `no session adapter for "agy"`},
+		{name: "unsupported agent", program: "agy --dangerously-skip-permissions", want: `Session archive skipped for PR #8 ready agent`, closed: true},
 		{name: "busy agent", program: "codex", screen: "• Working (3s • esc to interrupt)\n", want: "not at its input prompt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -326,7 +329,11 @@ func TestFinishPRKeepsBusyOrUnsupportedAgentPane(t *testing.T) {
 			if err := agents.finishPR(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if *exited || countCalls(ex, "kill-pane", "%4") != 0 || !strings.Contains(out.String(), tc.want) {
+			kills := 0
+			if tc.closed {
+				kills = 1
+			}
+			if *exited || countCalls(ex, "kill-pane", "%4") != kills || !strings.Contains(out.String(), tc.want) {
 				t.Fatalf("exited %t, kill-pane %d, output:\n%s", *exited, countCalls(ex, "kill-pane", "%4"), out.String())
 			}
 		})
@@ -723,18 +730,24 @@ func TestCheckoutCleanupNeedsThePaneList(t *testing.T) {
 
 // A runner restarted with --observe knows earlier launches in its checkout
 // only from their saved records. An unarchived or unreadable one keeps the
-// checkout, even when its pane works outside it.
+// checkout, even when its pane works outside it. A launch without a session
+// adapter never archives, so it does not keep the checkout.
 func TestRunnerCleanupKeepsCheckoutForSavedLaunches(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	fakeCodexForArchive(t)
 	checkout := ownedCheckoutFixture(t)
 	ctx := context.Background()
-	earlier, _, err := prepareAgentSession(ctx, "agy", checkout, true, "PR #19 ready agent")
+	earlier, _, err := prepareAgentSession(ctx, "codex", checkout, true, "PR #19 ready agent")
 	if err != nil {
 		t.Fatal(err)
 	}
 	earlier.Pane, earlier.RunnerPID = "%8", deadPID(t)
-	if err := earlier.Fail(errors.New(`no session adapter for "agy"`)); err != nil {
+	if err := earlier.Fail(errors.New("archive failed")); err != nil {
 		t.Fatal(err)
+	}
+	unsupported, _, err := prepareAgentSession(ctx, "agy", checkout, true, "PR #19 draft agent")
+	if err != nil || unsupported.Unsupported == "" {
+		t.Fatalf("agy launch = %+v, %v", unsupported, err)
 	}
 	// A failed launch in another checkout does not keep this one.
 	elsewhere, _, err := prepareAgentSession(ctx, "agy", t.TempDir(), true, "PR #20 ready agent")
@@ -752,7 +765,7 @@ func TestRunnerCleanupKeepsCheckoutForSavedLaunches(t *testing.T) {
 		agents.cleanupCheckout(ctx)
 		return out.String()
 	}
-	if out := cleanup(); !strings.Contains(out, "launch "+earlier.ID+" has not archived its session") {
+	if out := cleanup(); !strings.Contains(out, "launch "+earlier.ID+" has not archived its session") || strings.Contains(out, unsupported.ID) {
 		t.Fatalf("checkout not retained for the failed launch:\n%s", out)
 	}
 

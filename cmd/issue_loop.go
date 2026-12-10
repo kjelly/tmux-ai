@@ -262,23 +262,10 @@ func (l *issueLoop) verifyPR(pr issueLoopPR, issue int) error {
 	if pr.State != "OPEN" {
 		return fmt.Errorf("candidate PR %s is %s while issue #%d is open", pr.URL, pr.State, issue)
 	}
-	if pr.Closes.TotalCount > len(pr.Closes.Nodes) {
-		return fmt.Errorf("too many issue links on %s", pr.URL)
-	}
-	linked := false
-	for _, ref := range pr.Closes.Nodes {
-		if ref.Repository.ID != l.repo.ID {
-			continue
-		}
-		if ref.Number == issue {
-			linked = true
-		} else if slices.Contains(l.numbers, ref.Number) {
-			return fmt.Errorf("PR %s links both queued issues #%d and #%d", pr.URL, issue, ref.Number)
-		}
-	}
-	if !linked {
-		return fmt.Errorf("candidate PR %s lacks a verified closing link to issue #%d", pr.URL, issue)
-	}
+	// The candidate came from the issue's closing references or from the
+	// issue's branch in this repository; either identifies it. A closing
+	// keyword, the number of linked issues, or one PR closing several queued
+	// issues is the repository's business.
 	return nil
 }
 
@@ -299,6 +286,9 @@ func (l *issueLoop) verifyHandoff(ctx context.Context, issue, number int) error 
 	return nil
 }
 
+// waitForIssueClosure reports whether GitHub closed the issue with the merged
+// PR. The merge is the outcome that counts: an issue left open, closed by
+// another PR or unverifiable only earns a warning, and the batch continues.
 func (l *issueLoop) waitForIssueClosure(ctx context.Context, issue, number int) error {
 	waitCtx, cancel := context.WithTimeout(ctx, issueMergeVerificationTimeout)
 	defer cancel()
@@ -309,25 +299,23 @@ func (l *issueLoop) waitForIssueClosure(ctx context.Context, issue, number int) 
 			break
 		}
 		if err != nil {
-			return err
-		}
-		switch status.Issue.State {
-		case "OPEN":
-			pending = fmt.Errorf("PR #%d merged but issue #%d is OPEN", number, issue)
-		case "CLOSED":
-			pr, err := l.selectPR(status)
-			if err == nil {
-				if pr.Number != number {
-					return fmt.Errorf("issue #%d was closed by PR #%d; expected merged PR #%d", issue, pr.Number, number)
+			pending = err
+		} else {
+			switch status.Issue.State {
+			case "OPEN":
+				pending = fmt.Errorf("PR #%d merged but issue #%d is OPEN", number, issue)
+			case "CLOSED":
+				pr, err := l.selectPR(status)
+				if err == nil {
+					if pr.Number != number {
+						fmt.Fprintf(l.out, "Warning: issue #%d was closed by PR #%d, not merged PR #%d; continuing.\n", issue, pr.Number, number)
+					}
+					return nil
 				}
-				return nil
+				pending = fmt.Errorf("PR #%d merged but issue #%d closure could not be verified: %w", number, issue, err)
+			default:
+				pending = fmt.Errorf("unexpected issue state %q", status.Issue.State)
 			}
-			if !errors.Is(err, errIssueClosureUnverified) {
-				return err
-			}
-			pending = fmt.Errorf("PR #%d merged but issue #%d closure could not be verified: %w", number, issue, err)
-		default:
-			return fmt.Errorf("unexpected issue state %q", status.Issue.State)
 		}
 		if err := waitPRPoll(waitCtx, min(l.options.PollInterval, time.Second)); err != nil {
 			break
@@ -337,9 +325,10 @@ func (l *issueLoop) waitForIssueClosure(ctx context.Context, issue, number int) 
 		return ctx.Err()
 	}
 	if pending == nil {
-		return fmt.Errorf("timed out verifying issue #%d closure after PR #%d merged", issue, number)
+		pending = fmt.Errorf("could not verify issue #%d after PR #%d merged", issue, number)
 	}
-	return fmt.Errorf("%w after waiting %s; verify the issue before continuing", pending, issueMergeVerificationTimeout)
+	fmt.Fprintf(l.out, "Warning: %v after waiting %s; check the issue by hand. Continuing with the next issue.\n", pending, issueMergeVerificationTimeout)
+	return nil
 }
 
 // resolve runs for just the current batch item. Zero means that no PR work is

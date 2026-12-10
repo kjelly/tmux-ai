@@ -34,10 +34,10 @@ func TestIssueLoopSelectPR(t *testing.T) {
 			"pullRequests":{"totalCount":1,"nodes":[` + strings.Replace(linked, `"baseRepository"`, `"headRepository":{"id":"repo"},"baseRepository"`, 1) + `]}}`, "", 40},
 		{"multiple PRs", `{"issue":{"number":12,"state":"OPEN","closedByPullRequestsReferences":{"totalCount":2,"nodes":[` + linked + `,` +
 			strings.ReplaceAll(linked, "40", "41") + `]}}}`, "multiple candidate PRs", 0},
-		{"shared PR", `{"issue":{"number":12,"state":"OPEN","closedByPullRequestsReferences":{"totalCount":1,"nodes":[` +
-			strings.Replace(linked, `"totalCount":1,"nodes":[`, `"totalCount":2,"nodes":[{"number":15,"repository":{"id":"repo"}},`, 1) + `]}}}`, "links both queued issues #12 and #15", 0},
-		{"missing link", `{"issue":{"number":12,"state":"OPEN"},"pullRequests":{"totalCount":1,"nodes":[{"number":40,
-			"url":"https://github.com/owner/repo/pull/40","state":"OPEN","headRepository":{"id":"repo"},"baseRepository":{"id":"repo"}}]}}`, "lacks a verified closing link", 0},
+		{"PR shared with another queued issue", `{"issue":{"number":12,"state":"OPEN","closedByPullRequestsReferences":{"totalCount":1,"nodes":[` +
+			strings.Replace(linked, `"totalCount":1,"nodes":[`, `"totalCount":2,"nodes":[{"number":15,"repository":{"id":"repo"}},`, 1) + `]}}}`, "", 40},
+		{"branch PR without a closing keyword", `{"issue":{"number":12,"state":"OPEN"},"pullRequests":{"totalCount":1,"nodes":[{"number":40,
+			"url":"https://github.com/owner/repo/pull/40","state":"OPEN","headRepository":{"id":"repo"},"baseRepository":{"id":"repo"}}]}}`, "", 40},
 		{"closed PR", `{"issue":{"number":12,"state":"OPEN"},"pullRequests":{"totalCount":1,"nodes":[{"number":40,
 			"url":"https://github.com/owner/repo/pull/40","state":"CLOSED","headRepository":{"id":"repo"},"baseRepository":{"id":"repo"}}]}}`, "is CLOSED while issue #12 is open", 0},
 		{"merged issue", `{"issue":{"number":12,"state":"CLOSED","timelineItems":{"nodes":[{"closer":` + merged + `}]}}}`, "", 40},
@@ -301,7 +301,8 @@ elif action == ["api", "graphql"]:
     if n == 15:
         (root / "second-issue-queried").touch()
         assert (root / "merge-confirmed").exists(), "queried next issue before first PR merged"
-        assert (root / "first-closure-verified").exists(), "queried next issue before first Issue closure"
+        # An issue left open after its merge only earns a warning.
+        assert mode == "merged-without-closing" or (root / "first-closure-verified").exists(), "queried next issue before first Issue closure"
         if (root / "second-merge-confirmed").exists():
             issue.update(state="CLOSED", timelineItems=dict(nodes=[dict(closer=pr(41, 15, "MERGED"))]))
         else:
@@ -412,7 +413,12 @@ input("> ")
 	if mode != "success-current" {
 		args = append(args, "--isolated-checkout")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	timeout := 20 * time.Second
+	if mode == "merged-without-closing" {
+		// The open issue is rechecked for issueMergeVerificationTimeout first.
+		timeout += issueMergeVerificationTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	command := newIssueLoopCommand()
 	command.SetContext(ctx)
@@ -420,11 +426,8 @@ input("> ")
 	var out bytes.Buffer
 	command.SetOut(&out)
 	err = command.Execute()
-	if !strings.HasPrefix(mode, "success") {
+	if !strings.HasPrefix(mode, "success") && mode != "merged-without-closing" {
 		want := "could not verify OPEN PR #40 for issue #12"
-		if mode == "merged-without-closing" {
-			want = "PR #40 merged but issue #12 is OPEN"
-		}
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("expected %q, got %v\n%s", want, err, &out)
 		}
@@ -445,6 +448,9 @@ input("> ")
 		}
 		t.Fatalf("issue loop: %v\n%s", err, &out)
 	}
+	if mode == "merged-without-closing" && !strings.Contains(out.String(), "Warning: PR #40 merged but issue #12 is OPEN") {
+		t.Fatalf("an issue left open after its merge was not reported:\n%s", &out)
+	}
 	if !strings.Contains(out.String(), "PR #40 is in the merge train") ||
 		!strings.Contains(out.String(), "Issue #15 -> existing PR https://github.com/owner/repo/pull/41") {
 		t.Fatalf("missing PR phase or next issue:\n%s", &out)
@@ -457,6 +463,10 @@ input("> ")
 		if got := checkoutGit(t, current, "rev-parse", "refs/remotes/origin/unrelated"); got != checkoutGit(t, source, "rev-parse", "main") {
 			t.Fatalf("unrelated origin ref changed to %q", got)
 		}
+	}
+	if mode == "merged-without-closing" {
+		// Issue #12 stays open here, so a restart would not skip it.
+		return
 	}
 	command = newIssueLoopCommand()
 	command.SetContext(ctx)
