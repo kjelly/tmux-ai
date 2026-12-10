@@ -800,3 +800,16 @@ func TestAgentTaskPutsReceiptFirst(t *testing.T) {
 		}
 	}
 }
+
+// Agents must not treat unreadable branch protection settings as missing
+// evidence: a token without admin access gets 403 there, and the runner reads
+// the base branch's required checks itself.
+func TestBuiltInPromptsSkipBranchProtection(t *testing.T) {
+	for name, prompt := range map[string]string{
+		"draft": genericDraftPRPrompt, "ready": genericReadyPRPrompt, "label ready": genericLabelReadyPRPrompt,
+	} {
+		if !strings.Contains(prompt, branchProtectionNotice) || strings.Contains(prompt, "branch rules") {
+			t.Fatalf("%s prompt still asks for branch rules: %q", name, prompt)
+		}
+	}
+}

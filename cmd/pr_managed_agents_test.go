@@ -526,6 +526,7 @@ while True:
             time.sleep(0.5)
         receipt.mkdir()
         if prompt.startswith("Independently review Draft PR "):
+            assert "Do not query branch protection settings" in prompt and "repository rules" not in prompt
             head, base = re.findall(r"[a-f0-9]{40}", prompt)[:2]
             verdict = pathlib.Path(json.loads(prompt.split("Atomically write ", 1)[1].split(" as ", 1)[0]))
             temp = verdict.with_suffix(".tmp")
