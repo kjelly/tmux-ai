@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -48,6 +49,52 @@ type managedPRAgents struct {
 var errPRAgentStartup = errors.New("agent startup failed; PR prompt was not sent")
 var errPRPromptPreparation = errors.New("prepare PR task; prompt was not sent")
 var errPRPromptDelivery = errors.New("deliver PR task")
+
+// errPRAgentNeedsConfirmation reports a folder trust prompt (or a similar
+// startup menu) that only a person can answer. The runner keeps the pane and
+// does not send the task.
+var errPRAgentNeedsConfirmation = errors.New("agent is waiting for a manual confirmation (folder trust prompt); the pane was kept and the PR prompt was not sent")
+
+// prStartupStable is how long an input prompt must stay up, without a trust
+// prompt, before the task is sent. Codex draws its input prompt about a second
+// before its folder trust prompt, so the window must outlast that gap.
+var prStartupStable = 2 * time.Second
+
+// prStartupTrustPrompt matches the folder trust prompts of Claude Code ("Do you
+// trust this folder?", "❯ No, exit") and Codex ("Trust this folder?", "Trust
+// and continue").
+var prStartupTrustPrompt = regexp.MustCompile(`(?i)\btrust (?:the files in )?this (?:folder|directory)\b|\btrust and continue\b|^[›❯>]` + prHorizontalSpace + `*(?:[0-9]+[.)]` + prHorizontalSpace + `*)?(?:yes, i trust|no, exit)\b`)
+
+// managedPRStartupTrustPrompt reports whether the bottom of the screen shows a
+// trust prompt. It applies only during startup, where no transcript exists yet.
+func managedPRStartupTrustPrompt(screen string) bool {
+	lines := strings.Split(strings.TrimRight(screen, " \t\r\n"), "\n")
+	for _, line := range lines[max(0, len(lines)-20):] {
+		if prStartupTrustPrompt.MatchString(strings.TrimSpace(line)) {
+			return true
+		}
+	}
+	return false
+}
+
+// prStartupGate turns screens into a startup decision. Readiness needs
+// positive evidence: an input prompt that stayed up for prStartupStable
+// without any trust prompt.
+type prStartupGate struct{ promptSince time.Time }
+
+func (g *prStartupGate) observe(screen string, now time.Time) (bool, error) {
+	if managedPRStartupTrustPrompt(screen) {
+		return false, errPRAgentNeedsConfirmation
+	}
+	if !managedPRStartupReady(screen) {
+		g.promptSince = time.Time{}
+		return false, nil
+	}
+	if g.promptSince.IsZero() {
+		g.promptSince = now
+	}
+	return now.Sub(g.promptSince) >= prStartupStable, nil
+}
 
 func managedPRStartupReady(screen string) bool {
 	activity, _ := inspectPRPaneScreen(screen)
@@ -532,7 +579,7 @@ func (a *managedPRAgents) waitForStartup(ctx context.Context, pane string) error
 	ctx, cancel := context.WithTimeout(ctx, a.options.AgentStartTimeout)
 	defer cancel()
 	poll := min(a.options.PollInterval, 250*time.Millisecond)
-	var promptSince time.Time
+	var gate prStartupGate
 	for ctx.Err() == nil {
 		state := readPaneStateContext(ctx, a.executor, pane)
 		if ctx.Err() != nil {
@@ -541,25 +588,20 @@ func (a *managedPRAgents) waitForStartup(ctx context.Context, pane string) error
 		if !state.Known || state.Dead {
 			return fmt.Errorf("agent in pane %s exited or became unavailable during startup", pane)
 		}
-		ready := false
 		if state.Command != "" && !state.InMode && !isShellCommand(state.Command) {
 			screen, err := a.executor.CaptureScreenCleanContext(ctx, pane)
 			if err != nil {
 				return fmt.Errorf("read agent startup in pane %s: %w", pane, err)
 			}
-			ready = managedPRStartupReady(screen)
-		}
-		if ready {
-			// A newly drawn prompt can still be starting up. Let generic agents
-			// get through startup notifications before pasting the task.
-			if !a.options.GenericPrompts || !promptSince.IsZero() && time.Since(promptSince) >= time.Second {
+			ready, err := gate.observe(screen, time.Now())
+			if err != nil {
+				return fmt.Errorf("pane %s: %w", pane, err)
+			}
+			if ready {
 				return nil
 			}
-			if promptSince.IsZero() {
-				promptSince = time.Now()
-			}
 		} else {
-			promptSince = time.Time{}
+			gate = prStartupGate{}
 		}
 		if err := waitPRPoll(ctx, poll); err != nil {
 			break

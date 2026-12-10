@@ -207,6 +207,7 @@ func TestPRLoopManagedCurrentCheckoutReadyHandoff(t *testing.T) {
 				}
 				return "%2", true, nil
 			}
+			shortenPRStartupStable(t)
 			opts := testPRLoopOptions()
 			opts.Repo, opts.ReadyAgent = "owner/repo", "test-reviewer"
 			opts.AgentStartTimeout = time.Second
@@ -924,4 +925,54 @@ while True:
 	if branch := checkoutGit(t, repo, "branch", "--show-current"); branch != "main" {
 		t.Fatalf("caller branch after batch = %q, want main", branch)
 	}
+}
+
+func TestPRStartupGateTrustPrompts(t *testing.T) {
+	const claudeTrust = "Quick safety check\n Do you trust this folder?\n ❯ Yes, I trust this folder\n   No, exit\n Enter to confirm"
+	const claudeExitSelected = "Quick safety check\n Do you trust this folder?\n   Yes, I trust this folder\n ❯ No, exit\n Enter to confirm"
+	const codexPrompt = "OpenAI Codex\n\n› Ask Codex to do anything\n"
+	const codexTrust = "Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No, quit\n\nTrust this folder?\n  Trust and continue"
+	start := time.Unix(1000, 0)
+
+	for _, tc := range []struct{ name, screen string }{{"claude", claudeTrust}, {"claude exit selected", claudeExitSelected}, {"codex", codexTrust}} {
+		var gate prStartupGate
+		if ready, err := gate.observe(tc.screen, start); ready || !errors.Is(err, errPRAgentNeedsConfirmation) {
+			t.Fatalf("%s trust prompt: ready=%t err=%v", tc.name, ready, err)
+		}
+	}
+
+	// Codex draws its input prompt first and the trust prompt a second later.
+	var gate prStartupGate
+	if ready, err := gate.observe(codexPrompt, start); ready || err != nil {
+		t.Fatalf("fresh prompt: ready=%t err=%v", ready, err)
+	}
+	if ready, err := gate.observe(codexPrompt, start.Add(time.Second)); ready || err != nil {
+		t.Fatalf("prompt after 1s: ready=%t err=%v", ready, err)
+	}
+	if ready, err := gate.observe(codexTrust, start.Add(1100*time.Millisecond)); ready || !errors.Is(err, errPRAgentNeedsConfirmation) {
+		t.Fatalf("trust after prompt: ready=%t err=%v", ready, err)
+	}
+
+	// A trusted directory is ready once the prompt has been stable.
+	gate = prStartupGate{}
+	_, _ = gate.observe(codexPrompt, start)
+	if ready, err := gate.observe(codexPrompt, start.Add(prStartupStable)); !ready || err != nil {
+		t.Fatalf("stable prompt: ready=%t err=%v", ready, err)
+	}
+	// A busy screen resets the window.
+	gate = prStartupGate{}
+	_, _ = gate.observe(codexPrompt, start)
+	_, _ = gate.observe("Loading…", start.Add(time.Second))
+	if ready, _ := gate.observe(codexPrompt, start.Add(prStartupStable)); ready {
+		t.Fatal("window was not reset by a non-prompt screen")
+	}
+}
+
+// shortenPRStartupStable keeps fake-pane tests fast; the stable window itself
+// is checked by TestPRStartupGateTrustPrompts.
+func shortenPRStartupStable(t *testing.T) {
+	t.Helper()
+	old := prStartupStable
+	prStartupStable = 0
+	t.Cleanup(func() { prStartupStable = old })
 }

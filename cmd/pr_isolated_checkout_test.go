@@ -53,6 +53,7 @@ func TestPRLoopIsolatedCheckoutFollowsRewrittenForkHead(t *testing.T) {
 					return "", false, nil
 				}
 			}
+			shortenPRStartupStable(t)
 			opts := testPRLoopOptions()
 			opts.Repo, opts.DraftAgent, opts.ReadyAgent = "owner/repo", "test-draft", "test-ready"
 			opts.AgentStartTimeout, opts.IsolatedCheckout = time.Second, true
