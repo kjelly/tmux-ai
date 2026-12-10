@@ -142,17 +142,30 @@ func (piAdapter) Resume(rec *Record, s Session, _ string) [][]string {
 func piLastTurn(f *os.File, path string) (Turn, error) {
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 64<<20)
+	type piEntry struct {
+		ID       string `json:"id"`
+		ParentID string `json:"parentId"`
+		Type     string `json:"type"`
+		Message  struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"message"`
+	}
+	var entries []piEntry
+	for scanner.Scan() {
+		var entry piEntry
+		if json.Unmarshal(scanner.Bytes(), &entry) == nil {
+			entries = append(entries, entry)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return Turn{}, err
+	}
+	entries = piActiveBranch(entries, func(e piEntry) (string, string) { return e.ID, e.ParentID })
 	var turn Turn
 	var assistant []string
-	for scanner.Scan() {
-		var entry struct {
-			Type    string `json:"type"`
-			Message struct {
-				Role    string          `json:"role"`
-				Content json.RawMessage `json:"content"`
-			} `json:"message"`
-		}
-		if json.Unmarshal(scanner.Bytes(), &entry) != nil || entry.Type != "message" {
+	for _, entry := range entries {
+		if entry.Type != "message" {
 			continue
 		}
 		switch text := texts(entry.Message.Content, "text"); {
@@ -163,12 +176,49 @@ func piLastTurn(f *os.File, path string) (Turn, error) {
 			assistant = append(assistant, text)
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return Turn{}, err
-	}
 	if turn.User == "" {
 		return Turn{}, fmt.Errorf("no user prompt found in %s", path)
 	}
 	turn.Assistant = strings.Join(assistant, "\n")
 	return turn, nil
+}
+
+// piActiveBranch returns the entries on the path from the session's root to its
+// current leaf, in order. Pi stores a tree: /tree moves the leaf to an earlier
+// entry and later entries hang off it, so the file's append order also holds
+// abandoned branches. The leaf is the last entry written. A file whose entries
+// carry no parentId (older format) is returned unchanged.
+func piActiveBranch[T any](entries []T, link func(T) (id, parent string)) []T {
+	byID := map[string]int{}
+	linked := false
+	leaf := -1
+	for i, e := range entries {
+		id, parent := link(e)
+		if parent != "" {
+			linked = true
+		}
+		if id != "" {
+			byID[id] = i
+			leaf = i
+		}
+	}
+	if !linked || leaf < 0 {
+		return entries
+	}
+	var chain []T
+	seen := map[int]bool{}
+	for i := leaf; !seen[i]; {
+		seen[i] = true
+		chain = append(chain, entries[i])
+		_, parent := link(entries[i])
+		next, ok := byID[parent]
+		if !ok {
+			break
+		}
+		i = next
+	}
+	for l, r := 0, len(chain)-1; l < r; l, r = l+1, r-1 {
+		chain[l], chain[r] = chain[r], chain[l]
+	}
+	return chain
 }

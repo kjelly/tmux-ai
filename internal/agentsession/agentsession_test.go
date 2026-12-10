@@ -732,3 +732,37 @@ func TestPiBindsArchivesAndResumesItsOwnSession(t *testing.T) {
 		t.Fatalf("resume = %q", resume)
 	}
 }
+
+// After /tree moves back to an earlier turn, the abandoned branch's later
+// messages stay in the file but are not the conversation being resumed.
+func TestPiLastTurnFollowsTheActiveBranch(t *testing.T) {
+	msg := func(id, parent, role, text string) string {
+		return fmt.Sprintf(`{"type":"message","id":%q,"parentId":%q,"message":{"role":%q,"content":[{"type":"text","text":%q}]}}`, id, parent, role, text)
+	}
+	lines := []string{
+		`{"type":"session","version":3,"id":"s","cwd":"/work"}`,
+		msg("u1", "", "user", "first"),
+		msg("a1", "u1", "assistant", "first reply"),
+		msg("u2", "a1", "user", "abandoned prompt"),
+		msg("a2", "u2", "assistant", "abandoned reply"),
+		`{"type":"branch_summary","id":"bs","parentId":"a1","summary":"x"}`,
+		msg("u3", "bs", "user", "resumed prompt"),
+		msg("a3", "u3", "assistant", "resumed reply"),
+	}
+	path := filepath.Join(t.TempDir(), "s.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := LastTurn("pi", path)
+	if err != nil || turn.User != "resumed prompt" || turn.Assistant != "resumed reply" {
+		t.Fatalf("LastTurn = %+v, %v", turn, err)
+	}
+	// Leaf moved back to an earlier turn with nothing after it.
+	lines = lines[:5]
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if turn, err = LastTurn("pi", path); err != nil || turn.User != "abandoned prompt" {
+		t.Fatalf("LastTurn = %+v, %v", turn, err)
+	}
+}
