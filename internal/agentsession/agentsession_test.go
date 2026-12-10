@@ -257,7 +257,7 @@ func (f fakeCodex) rollout(t *testing.T, id, cwd string, created time.Time, prom
 // forked_from_id. Like a real forked rollout, it begins with the parent's
 // copied history, whose turn has no parent_turn_id, followed by the thread's
 // own first turn, spawned by parentTurn.
-func (f fakeCodex) childRollout(t *testing.T, id, cwd string, created time.Time, extra, turn, parentTurn string) {
+func (f fakeCodex) childRollout(t *testing.T, id, cwd string, created time.Time, extra, turn, parentTurn string, inherited ...string) {
 	t.Helper()
 	dir := filepath.Join(f.home, "sessions", "2026", "12", "09")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -267,8 +267,13 @@ func (f fakeCodex) childRollout(t *testing.T, id, cwd string, created time.Time,
 		fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"timestamp":%q,"cwd":%q,%s}}`, id, created.UTC().Format(time.RFC3339Nano), cwd, extra),
 		`{"type":"session_meta","payload":{"id":"copied-parent","source":"vscode"}}`,
 		`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-copied","turn_attribution":{"turn_id":"turn-copied","parent_turn_id":null}}}`,
-		fmt.Sprintf(`{"type":"event_msg","payload":{"type":"task_started","turn_id":%q,"turn_attribution":{"turn_id":%q,"parent_turn_id":%q}}}`, turn, turn, parentTurn),
 	}
+	// Copied history of a nested sub-agent holds its ancestors' creation turns,
+	// attributed to turns of the ancestors' own parents.
+	for _, ancestorTurn := range inherited {
+		lines = append(lines, fmt.Sprintf(`{"type":"event_msg","payload":{"type":"task_started","turn_id":"copied-%s","turn_attribution":{"turn_id":"copied-%s","parent_turn_id":%q}}}`, ancestorTurn, ancestorTurn, ancestorTurn))
+	}
+	lines = append(lines, fmt.Sprintf(`{"type":"event_msg","payload":{"type":"task_started","turn_id":%q,"turn_attribution":{"turn_id":%q,"parent_turn_id":%q}}}`, turn, turn, parentTurn))
 	name := fmt.Sprintf("rollout-2026-12-09T11-17-50-%s.jsonl", id)
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -362,7 +367,7 @@ func TestCodexArchivesSubagentThreadsOfTheLaunch(t *testing.T) {
 	codex.rollout(t, main, work, at, "task")
 	// A sub-agent is reported before its own sub-agent's parent is known to
 	// be owned, so ownership must follow the chain, not the report order.
-	codex.childRollout(t, sub, work, at, `"source":{"subagent":{"thread_spawn":{"parent_thread_id":"`+fork+`","agent_path":"/root/review"}}}`, "turn-sub-first", "turn-fork")
+	codex.childRollout(t, sub, work, at, `"source":{"subagent":{"thread_spawn":{"parent_thread_id":"`+fork+`","agent_path":"/root/review"}}}`, "turn-sub-first", "turn-fork", "turn-"+main)
 	codex.childRollout(t, fork, work, at, `"forked_from_id":"`+main+`"`, "turn-fork-first", "turn-"+main)
 	hook(t, rec, map[string]string{"thread-id": sub, "turn-id": "turn-sub"})
 	hook(t, rec, map[string]string{"thread-id": fork, "turn-id": "turn-fork"})

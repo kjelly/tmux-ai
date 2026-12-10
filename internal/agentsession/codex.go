@@ -172,17 +172,19 @@ func codexFirstTurn(path string) (string, error) {
 	}
 }
 
-// codexSpawnTurn returns the turn that spawned a sub-agent thread. Codex
-// records it as parent_turn_id when the agent starts the thread; a forked
-// rollout begins with the parent's copied history, whose turns have none, so
-// the first turn with a parent_turn_id is the one that created the thread. A
-// thread forked by another process has no such turn until it spawns its own.
-func codexSpawnTurn(path string) (string, error) {
+// codexSpawnTurns returns the parent_turn_id of every turn in a rollout that
+// has one. Codex records it on the turn an agent starts in a thread it spawned.
+// A forked rollout begins with its parent's copied history, so it also holds
+// the turns that created its ancestors, but those name turns of strict
+// ancestors, never of the thread's own parent. A thread forked by another
+// process names none of the launch's turns.
+func codexSpawnTurns(path string) (map[string]bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer f.Close()
+	spawned := map[string]bool{}
 	reader := bufio.NewReaderSize(f, 1<<20)
 	for {
 		line, err := reader.ReadBytes('\n')
@@ -198,14 +200,14 @@ func codexSpawnTurn(path string) (string, error) {
 			}
 			if json.Unmarshal(line, &entry) == nil && entry.Type == "event_msg" &&
 				entry.Payload.Type == "task_started" && entry.Payload.Attribution.ParentTurnID != "" {
-				return entry.Payload.Attribution.ParentTurnID, nil
+				spawned[entry.Payload.Attribution.ParentTurnID] = true
 			}
 		}
 		if errors.Is(err, io.EOF) {
-			return "", nil
+			return spawned, nil
 		}
 		if err != nil {
-			return "", fmt.Errorf("read %s: %w", path, err)
+			return nil, fmt.Errorf("read %s: %w", path, err)
 		}
 	}
 }
@@ -250,8 +252,8 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 		session Session
 		parents []string
 		first   string
-		// spawnedBy is the turn that spawned the thread, per its rollout.
-		spawnedBy string
+		// spawnedBy holds the turns its rollout names as spawning a turn in it.
+		spawnedBy map[string]bool
 		owned     bool
 	}
 	seen := map[string]bool{}
@@ -301,7 +303,7 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 			owned:   first != "" && turns[id][first],
 		}
 		if !c.owned && len(c.parents) > 0 {
-			if c.spawnedBy, err = codexSpawnTurn(path); err != nil {
+			if c.spawnedBy, err = codexSpawnTurns(path); err != nil {
 				return nil, err
 			}
 		}
@@ -325,7 +327,7 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 				// A thread forked by another Codex process after the launch,
 				// then resumed here, names no turn of this launch as its
 				// spawner, so a parent link alone is not enough.
-				if owned[parent] && c.spawnedBy != "" && turns[parent][c.spawnedBy] {
+				if owned[parent] && spawnedByTurnOf(c.spawnedBy, turns[parent]) {
 					c.owned, changed = true, true
 					owned[c.session.ID] = true
 					break
@@ -380,4 +382,13 @@ func (codexAdapter) Resume(rec *Record, s Session, dir string) [][]string {
 		return [][]string{resume} // already unarchived
 	}
 	return [][]string{{executable, "unarchive", s.ID}, resume}
+}
+
+func spawnedByTurnOf(spawnedBy, reported map[string]bool) bool {
+	for turn := range spawnedBy {
+		if reported[turn] {
+			return true
+		}
+	}
+	return false
 }
