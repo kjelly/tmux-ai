@@ -335,7 +335,7 @@ func TestPRPaneSystemOneDiagnosisFollowsVisibleProgress(t *testing.T) {
 			case <-ctx.Done():
 				return prPaneDiagnosis{}, ctx.Err()
 			case <-release:
-				return prPaneDiagnosis{State: "working", Summary: "model confidence 0.80"}, nil
+				return prPaneDiagnosis{State: "working", Summary: "model confidence 80%"}, nil
 			}
 		}}
 	t.Cleanup(watch.resetSystemOne)
@@ -384,7 +384,7 @@ func TestPRPaneSystemOneDiagnosisFollowsVisibleProgress(t *testing.T) {
 	}
 	poll(62, late)
 	poll(130, late)
-	if !strings.Contains(out.String(), "System One diagnostic (working): model confidence 0.80") ||
+	if !strings.Contains(out.String(), "System One diagnostic (working): model confidence 80%") ||
 		watch.systemOneResult != nil || len(ex.SendLinesCalls) != 0 {
 		t.Fatalf("unexpected repeated or non-advisory diagnosis: %s", &out)
 	}
