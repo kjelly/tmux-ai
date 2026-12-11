@@ -138,6 +138,47 @@ func TestRunRejectsUsageErrors(t *testing.T) {
 	}
 }
 
+func TestRunKeepsHostSecretsOutOfItsOutput(t *testing.T) {
+	server, requests := provider(t, 200, "a", 0)
+	address := strings.TrimPrefix(server.URL, "http://")
+	secretHost := "http://dummyuser:dummypass@" + address + "/?token=dummytoken#dummyfragment"
+	file := caseFile(t, suiteFile(`{"advice":"a"}`))
+	for name, test := range map[string]struct {
+		args    []string
+		envHost string
+		status  int
+	}{
+		"host from the environment":     {[]string{"--model", "m", file}, secretHost, 0},
+		"host from the flag":            {[]string{"--model", "m", "--host", secretHost, file}, "", 0},
+		"rejected reply":                {[]string{"--model", "m", "--timeout", "1ns", file}, secretHost, 0},
+		"usage error":                   {[]string{"--repeat", "0"}, secretHost, 2},
+		"help":                          {[]string{"-h"}, secretHost, 2},
+		"unusable case file":            {[]string{"--model", "m", caseFile(t, `{`)}, secretHost, 1},
+		"unparsable host is not echoed": {[]string{"--model", "m", "--host", "http://dummyuser:dummypass@%zz", file}, "", 0},
+		"host without a scheme":         {[]string{"--model", "m", "--host", "dummyuser:dummypass@" + address, file}, "", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			if status := run(test.args, test.envHost, &out, &errOut); status != test.status {
+				t.Errorf("exit status %d, want %d", status, test.status)
+			}
+			for _, secret := range []string{"dummyuser", "dummypass", "dummytoken", "dummyfragment"} {
+				if strings.Contains(out.String()+errOut.String(), secret) {
+					t.Errorf("output contains %q:\n%s%s", secret, out.String(), errOut.String())
+				}
+			}
+		})
+	}
+	if requests.Load() == 0 {
+		t.Error("no request reached the provider")
+	}
+	var out, errOut bytes.Buffer
+	run([]string{"--model", "m", file}, secretHost, &out, &errOut)
+	if want := "model m at http://" + address + "\n"; !strings.HasPrefix(out.String(), want) {
+		t.Errorf("output starts with %q, want %q", strings.SplitN(out.String(), "\n", 2)[0], want)
+	}
+}
+
 func TestRepositoryCaseFilesAreUsable(t *testing.T) {
 	for _, name := range []string{"systemone-pane-status-cases.json", "systemone-loop-advice-cases.json"} {
 		suites, err := loadSuites(filepath.Join("..", name))

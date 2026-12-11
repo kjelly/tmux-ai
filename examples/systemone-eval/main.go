@@ -27,6 +27,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -309,19 +310,28 @@ func evaluate(out io.Writer, s suite, client *ollama.SystemOneClient, repeat int
 	return correct, total, nil
 }
 
+// displayHost names the host in the output without the parts of its URL that
+// can hold secrets: userinfo, path, query and fragment.
+func displayHost(host string) string {
+	u, err := url.Parse(host)
+	if err != nil || u.Host == "" {
+		return "the configured host"
+	}
+	return u.Scheme + "://" + u.Host
+}
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Getenv("OLLAMA_HOST"), os.Stdout, os.Stderr))
 }
 
 // run returns the exit status: 0 after scoring, 1 for a case file it cannot
 // use, 2 for a usage error.
-func run(args []string, host string, out, errOut io.Writer) int {
-	if host == "" {
-		host = "http://localhost:11434"
-	}
+func run(args []string, envHost string, out, errOut io.Writer) int {
 	flags := flag.NewFlagSet("systemone-eval", flag.ContinueOnError)
 	flags.SetOutput(errOut)
-	flags.StringVar(&host, "host", host, "Ollama host")
+	// The environment's host is not the flag's default: usage would print it,
+	// and it may hold credentials.
+	host := flags.String("host", "", "Ollama host (default: OLLAMA_HOST, or http://localhost:11434)")
 	model := flags.String("model", "", "Ollama decision model, for example tev1:4b (required)")
 	repeat := flags.Int("repeat", 1, "requests per case")
 	lookup := flags.Duration("lookup", 3*time.Second, "assumed time the runner spends collecting evidence, taken off its 10s loop advice limit; scores depend on it")
@@ -356,8 +366,14 @@ func run(args []string, host string, out, errOut io.Writer) int {
 		}
 		suites = append(suites, loaded...)
 	}
-	fmt.Fprintf(out, "model %s at %s\n", *model, host)
-	client := ollama.NewSystemOneClient(host, *model)
+	if *host == "" {
+		*host = envHost
+	}
+	if *host == "" {
+		*host = "http://localhost:11434"
+	}
+	fmt.Fprintf(out, "model %s at %s\n", *model, displayHost(*host))
+	client := ollama.NewSystemOneClient(*host, *model)
 	correct, total := 0, 0
 	for _, s := range suites {
 		right, count, err := evaluate(out, s, client, *repeat, *timeout, *lookup)
