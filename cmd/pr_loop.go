@@ -307,6 +307,14 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		}
 	}()
 	paneForPhase := func(ctx context.Context, phase prPhase) (string, error) {
+		// A server job checks its submitted panes here, when the runner is
+		// about to use one, and not when it reads GitHub: reading the reports
+		// of a restored Ready task, a queued PR and a merged PR need no pane.
+		if options.verifyJobTargets != nil {
+			if err := options.verifyJobTargets(ctx); err != nil {
+				return "", err
+			}
+		}
 		if draftPane == "" {
 			draft, ready, err := resolvePRLoopTargets(ctx, ex, aliases.Resolve, runOptions.DraftPane, runOptions.ReadyPane, os.Getenv("TMUX_PANE"))
 			if err != nil {
@@ -699,6 +707,10 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				}
 				return "", nil
 			}
+			if phase != prDraft && genericTask.leavesPaneAlone() {
+				// Only the reports of the restored Ready task are read.
+				return "", nil
+			}
 			pane, err := paneForPhase(ctx, phase)
 			if err != nil {
 				return "", err
@@ -800,8 +812,10 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			readPhase := query
 			query = func(ctx context.Context, repo string, number int) (prPhase, error) {
 				phase, err := readPhase(ctx, repo, number)
-				if err == nil && (phase == prDraft || phase == prReady) && options.verifyJobTargets != nil {
-					// A queued or merged PR needs no pane.
+				if err == nil && (phase == prDraft || phase == prReady && !genericTask.leavesPaneAlone()) && options.verifyJobTargets != nil {
+					// Check the submitted panes before announcing a dispatch. A
+					// queued or merged PR needs no pane, and neither does a Ready
+					// PR whose restored task is read for its reports only.
 					if err := options.verifyJobTargets(ctx); err != nil {
 						return "", err
 					}

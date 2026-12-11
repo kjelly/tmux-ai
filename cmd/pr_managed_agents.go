@@ -495,6 +495,11 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	if a.options.verifyJobTargets != nil {
+		if err := a.options.verifyJobTargets(ctx); err != nil {
+			return "", err
+		}
+	}
 	kind := "PR"
 	switch phase {
 	case issueImplementation:

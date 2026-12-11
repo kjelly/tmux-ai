@@ -659,3 +659,73 @@ esac
 		t.Fatalf("the Ready task was dropped: %v, %+v", statErr, progress.Ready)
 	}
 }
+
+// The retained Ready agent reported a blocker and the Draft pane was closed.
+// Reading the reports needs no Draft pane, so the job must report the blocker
+// and not the missing pane.
+func TestLoopWorkerReadsReadyReportsWithoutDraftPane(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	bin := t.TempDir()
+	const gh = `#!/bin/sh
+case "$*" in
+  *'--json number,url,headRefName'*) printf '%s' '{"number":42,"url":"https://github.com/owner/repo/pull/42","headRefName":"fix"}';;
+  *'--json number,state,isDraft,labels'*) printf '{"number":42,"state":"OPEN","isDraft":false,"labels":[],"headRefOid":"%s","url":"https://github.com/owner/repo/pull/42"}' "$TMUXAI_TEST_HEAD";;
+  'api --hostname github.com graphql '*) printf '{"data":{"resource":{"number":42,"state":"OPEN","isDraft":false,"isInMergeQueue":false,"headRefOid":"%s","labels":{"nodes":[]}}}}' "$TMUXAI_TEST_HEAD";;
+  *) exit 42;;
+esac
+`
+	const tmuxShim = `#!/bin/sh
+case "$*" in
+  *'-t %6'*) echo "can't find pane: %6" >&2; exit 1;;
+  'display-message -p -t '*' #{pane_id}') printf '%s\n' "$4";;
+  'display-message -p -t '*'#{socket_path}'*) printf '/tmp/tmux/socket\t100\t401\n';;
+  'display-message -p -t '*) printf '0|0||claude\n';;
+  'display-message -p '*) printf '/tmp/tmux/socket\t100\n';;
+  'capture-pane '*) printf 'working\n';;
+  *) exit 1;;
+esac
+`
+	for name, script := range map[string]string{"gh": gh, "tmux": tmuxShim} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMUXAI_TEST_HEAD", head)
+	t.Setenv("TMPDIR", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	previousModel, previousHost := model, ollamaHost
+	t.Cleanup(func() { model, ollamaHost = previousModel, previousHost })
+	const id = "0000000000000001"
+	dir := t.TempDir()
+	options := testPRLoopOptions()
+	options.Repo, options.GenericPrompts, options.StablePolls = "owner/repo", true, 1
+	options.DraftPane, options.ReadyPane = "%6", "%7"
+	options.PollInterval, options.PhaseTimeout = 10*time.Millisecond, 3*time.Second
+	job := loopJob{ID: id, State: jobRunning, Resume: "observe", Spec: loopJobSpec{Kind: "pr-loop", Dir: dir, Numbers: []int{42},
+		Options: options, DraftIdentity: "/tmp/tmux/socket\t100\t400", ReadyIdentity: "/tmp/tmux/socket\t100\t401"}}
+	if err := saveLoopJSON(loopJobPath(dir, id, ".job.json"), job); err != nil {
+		t.Fatal(err)
+	}
+	task, err := newGenericPRTask(42, prReady, "https://github.com/owner/repo/pull/42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(task.dir, "received"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	report := `{"pr":42,"head_sha":"` + head + `","reason":"required check failed"}`
+	if err := os.WriteFile(filepath.Join(task.dir, "blocker.json"), []byte(report), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	progress := loopProgress{Item: 42, PR: 42, Phase: "ready",
+		Ready: &loopReadyTask{PR: 42, Dir: task.dir, Pane: "%7", Identity: "/tmp/tmux/socket\t100\t401"}}
+	if err := saveLoopJSON(loopJobPath(dir, id, ".progress.json"), progress); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	err = runLoopWorker(context.Background(), &out, dir, id)
+	if err == nil || !strings.Contains(err.Error(), "reported a blocker") || !strings.Contains(err.Error(), "required check failed") || strings.Contains(err.Error(), "%6") {
+		t.Fatalf("worker = %v\n%s", err, &out)
+	}
+}
