@@ -2,7 +2,9 @@
 """Evaluate an Ollama decision model against the System One case files.
 
 Each case's state is sent to /v1/systemone with its questions, as the pr-loop
-and issue-loop runners do. Expected labels and reasons stay local.
+and issue-loop runners do. Expected labels and reasons stay local. A reply the
+runner would reject (wrong type, a choice outside the criteria, or a confidence
+that is not a number in [0,1] for any question) scores as wrong.
 
     examples/run-systemone-eval.py --host http://localhost:11434 --model tev1:4b
 """
@@ -27,13 +29,53 @@ def load_suites(path):
     return {pathlib.Path(path).stem: {"questions": data["questions"], "cases": data["cases"]}}
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+MAX_RESPONSE_BYTES = 16 << 10
+
+
+def validate(data, questions):
+    """Return the answers, or raise ValueError for a reply the runner rejects.
+
+    Mirrors SystemOneClient.ChooseMany in internal/ollama/system_one.go: one
+    invalid answer rejects the whole reply, so none of its questions score.
+    """
+    if len(data) > MAX_RESPONSE_BYTES:
+        raise ValueError("response too large")
+    try:
+        answers = json.loads(data)["answers"]
+    except (ValueError, KeyError, TypeError):
+        raise ValueError("invalid response")
+    if not isinstance(answers, dict):
+        raise ValueError("invalid response")
+    for key, question in questions.items():
+        answer = answers.get(key)
+        if not isinstance(answer, dict):
+            raise ValueError(f"missing {key} answer")
+        if answer.get("type") != "choice":
+            raise ValueError(f"{key} type is not choice")
+        choice = answer.get("choice")
+        if not isinstance(choice, str) or choice not in question["criteria"]:
+            raise ValueError(f"{key} choice is not allowed")
+        confidence = answer.get("confidence")
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
+            raise ValueError(f"{key} confidence is not a number in [0,1]")
+    return answers
+
+
 def ask(host, model, state, questions, timeout):
     body = json.dumps({"model": model, "state": state, "questions": questions}).encode()
     request = urllib.request.Request(host.rstrip("/") + "/v1/systemone", body, {"Content-Type": "application/json"})
     started = time.monotonic()
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            answers = json.load(response).get("answers") or {}
+        with OPENER.open(request, timeout=timeout) as response:
+            answers = validate(response.read(MAX_RESPONSE_BYTES + 1), questions)
+    except ValueError as err:  # the runner would discard this reply
+        answers = {key: {"choice": "REJECTED: " + str(err)} for key in questions}
     except Exception as err:  # report the failure as a wrong answer
         answers = {key: {"choice": "ERROR: " + str(err)[:60]} for key in questions}
     return answers, time.monotonic() - started
