@@ -240,3 +240,81 @@ esac
 		}
 	})
 }
+
+// An issue-loop job finds the issue already closed by its merged PR. It must
+// still hand that PR to the PR loop when the job retained a Ready task for it.
+func TestIssueLoopJobChecksReadyReportsWhenResumedPRIsMerged(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	bin := t.TempDir()
+	const gh = `#!/bin/sh
+case "$1 $2" in
+  'api graphql') printf '%s' '{"data":{"node":{"issue":{"number":12,"url":"https://github.com/owner/repo/issues/12","state":"CLOSED",
+    "timelineItems":{"nodes":[{"closer":{"__typename":"PullRequest","number":40,"url":"https://github.com/owner/repo/pull/40","state":"MERGED","baseRepository":{"id":"repo"}}}]}}}}}';;
+  'pr view')
+    case "$*" in
+      *'--json number,url,headRefName'*) printf '%s' '{"number":40,"url":"https://github.com/owner/repo/pull/40","headRefName":"tmux-ai/issue-12"}';;
+      *'--json number,state,isDraft,labels,headRefOid,url'*) printf '{"number":40,"state":"MERGED","isDraft":false,"labels":[],"headRefOid":"%s","url":"https://github.com/owner/repo/pull/40"}' "$TMUXAI_TEST_HEAD";;
+      *'--json number,state,isDraft,labels'*) printf '%s' '{"number":40,"state":"MERGED","isDraft":false,"labels":[]}';;
+      *) exit 42;;
+    esac;;
+  *) exit 42;;
+esac
+`
+	for name, script := range map[string]string{"gh": gh, "tmux": "#!/bin/sh\nexit 1\n"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMUXAI_TEST_HEAD", head)
+	run := func(t *testing.T, retained, blocker bool) (*loopProgress, string, error) {
+		t.Helper()
+		t.Setenv("TMPDIR", t.TempDir())
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		progress := &loopProgress{Item: 12, PR: 40}
+		if retained {
+			task, err := newGenericPRTask(40, prReady, "https://github.com/owner/repo/pull/40")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(task.dir, "received"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if blocker {
+				report := `{"pr":40,"head_sha":"` + head + `","reason":"required check failed"}`
+				if err := os.WriteFile(filepath.Join(task.dir, "blocker.json"), []byte(report), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			progress.Ready = &loopReadyTask{PR: 40, Dir: task.dir, Pane: "%7", Identity: "/tmp/tmux/socket\t100\t401"}
+		}
+		options := testPRLoopOptions()
+		options.Repo = "github.com/owner/repo"
+		options.GenericPrompts, options.Observe, options.jobObserving = true, true, true
+		options.StablePolls = 1
+		options.jobProgress, options.saveJobProgress = progress, func() error { return nil }
+		var out bytes.Buffer
+		issues := &issueLoop{repo: issueLoopRepository{ID: "repo", URL: "https://github.com/owner/repo", host: "github.com", path: "owner/repo"},
+			numbers: []int{12}, options: options, out: &out}
+		err := runPRBatch(context.Background(), options, []int{12}, issues, &out)
+		return progress, out.String(), err
+	}
+	t.Run("an unresolved blocker stops the job", func(t *testing.T) {
+		progress, out, err := run(t, true, true)
+		if err == nil || !strings.Contains(err.Error(), "unresolved Ready report blocker.json") || !strings.Contains(err.Error(), "required check failed") ||
+			progress.Phase == "no PR work needed" {
+			t.Fatalf("merged issue PR hid the retained Ready blocker: %v (phase %q)\n%s", err, progress.Phase, out)
+		}
+	})
+	t.Run("a merge without reports completes", func(t *testing.T) {
+		if _, out, err := run(t, true, false); err != nil || !strings.Contains(out, "merged; stopped") {
+			t.Fatalf("run = %v\n%s", err, out)
+		}
+	})
+	t.Run("an issue without a retained Ready task is skipped", func(t *testing.T) {
+		progress, out, err := run(t, false, false)
+		if err != nil || progress.Phase != "no PR work needed" || !strings.Contains(out, "resolved by merged PR #40; skipping") {
+			t.Fatalf("run = %v (phase %q)\n%s", err, progress.Phase, out)
+		}
+	})
+}

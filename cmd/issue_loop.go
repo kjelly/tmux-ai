@@ -343,6 +343,12 @@ func (l *issueLoop) resolve(ctx context.Context, number int) (int, error) {
 		return 0, err
 	}
 	if pr.State == "MERGED" {
+		if p := l.options.jobProgress; l.options.jobObserving && p != nil && p.Ready != nil && p.Ready.PR == pr.Number {
+			// The PR merged while the job was stopped. The PR loop checks the
+			// reports of its retained Ready agent before accepting the merge.
+			fmt.Fprintf(l.out, "Issue #%d -> merged PR #%d; checking its saved Ready task.\n", number, pr.Number)
+			return pr.Number, nil
+		}
 		fmt.Fprintf(l.out, "Issue #%d was resolved by merged PR #%d; skipping.\n", number, pr.Number)
 		return 0, nil
 	}
