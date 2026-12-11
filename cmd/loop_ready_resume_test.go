@@ -532,3 +532,69 @@ func TestGenericPRTaskLeavesPaneAlone(t *testing.T) {
 		t.Fatal("only a task restored for its reports leaves its pane alone")
 	}
 }
+
+// GitHub reports Ready on the first read of an observe resume and Draft on the
+// next one. The loop would observe that Draft with the Ready task restored,
+// skip the Draft recovery and wait with no Draft task until the timeout.
+func TestLoopJobStopsWhenResumedReadyPRReturnsToDraft(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	bin := t.TempDir()
+	const gh = `#!/bin/sh
+case "$*" in
+  *'--json number,url,headRefName'*) printf '%s' '{"number":42,"url":"https://github.com/owner/repo/pull/42","headRefName":"fix"}';;
+  *'--json number,state,isDraft,labels'*)
+    draft=true
+    if [ -e "$TMUXAI_TEST_READY_ONCE" ]; then
+      rm "$TMUXAI_TEST_READY_ONCE"
+      draft=false
+    fi
+    printf '{"number":42,"state":"OPEN","isDraft":%s,"labels":[],"headRefOid":"%s","url":"https://github.com/owner/repo/pull/42"}' "$draft" "$TMUXAI_TEST_HEAD";;
+  *) exit 42;;
+esac
+`
+	const tmuxShim = `#!/bin/sh
+case "$*" in
+  'display-message -p -t '*' #{pane_id}') printf '%s\n' "$4";;
+  'display-message -p -t '*'#{socket_path}'*) printf '/tmp/tmux/socket\t100\t401\n';;
+  'display-message -p -t '*) printf '0|0||python3\n';;
+  'capture-pane '*) printf 'launcher is running without an agent\n';;
+  *) exit 1;;
+esac
+`
+	for name, script := range map[string]string{"gh": gh, "tmux": tmuxShim} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMUXAI_TEST_HEAD", head)
+	readyOnce := filepath.Join(bin, "ready-once")
+	t.Setenv("TMUXAI_TEST_READY_ONCE", readyOnce)
+	if err := os.WriteFile(readyOnce, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	task, err := newGenericPRTask(42, prReady, "https://github.com/owner/repo/pull/42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(task.dir, "received"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	progress := &loopProgress{Item: 42, PR: 42, Ready: &loopReadyTask{PR: 42, Dir: task.dir, Pane: "%7", Identity: "/tmp/tmux/socket\t100\t401"}}
+	options := testPRLoopOptions()
+	options.DraftPane, options.ReadyPane = "%6", "%7"
+	options.GenericPrompts, options.Observe, options.jobObserving = true, true, true
+	options.StablePolls, options.PollInterval, options.PhaseTimeout = 1, 10*time.Millisecond, 3*time.Second
+	options.jobProgress, options.saveJobProgress = progress, func() error { return nil }
+	var out bytes.Buffer
+	err = runPRBatch(context.Background(), options, []int{42}, nil, &out)
+	if err == nil || !strings.Contains(err.Error(), "returned to Draft while its Ready task was being resumed") || !strings.Contains(err.Error(), "--retry") {
+		t.Fatalf("run = %v\n%s", err, &out)
+	}
+	// The reports stay available for the user and for the retry.
+	if _, statErr := os.Stat(task.dir); statErr != nil || progress.Ready == nil {
+		t.Fatalf("the Ready task was dropped: %v, %+v", statErr, progress.Ready)
+	}
+}

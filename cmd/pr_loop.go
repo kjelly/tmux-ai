@@ -578,6 +578,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			diagnoseAfter: runOptions.DiagnoseIdleAfter, diagnose: diagnose, systemOne: systemOne, systemOneContext: ctx}
 		var guard *prDraftHandBack
 		readyResumeChecked := false
+		// readyRegistered: the loop observed this PR in Ready or in the queue
+		// with the restored Ready task, so a later Draft is a hand-back.
+		readyRegistered := false
 		checkPane := func(ctx context.Context, phase prPhase) (string, error) {
 			if guard != nil {
 				if phase == prDraft {
@@ -587,6 +590,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				}
 			}
 			prActive = true
+			if phase == prReady {
+				readyRegistered = true
+			}
 			if phase == prDraft && runOptions.Observe && draftGate != nil && genericTask == nil {
 				var pane string
 				var err error
@@ -766,16 +772,27 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				}
 			}
 			phase, err := read()
-			if err != nil || genericTask != nil {
-				return phase, err
+			if err == nil && genericTask == nil {
+				// GitHub can leave Draft between the two reads above. Do not
+				// return a phase that was read without the task.
+				if err := resumeReady(phase); err != nil {
+					return "", err
+				}
+				if genericTask != nil {
+					phase, err = read()
+				}
 			}
-			// GitHub can leave Draft between the two reads above. Do not return a
-			// phase that was read without the task.
-			if err := resumeReady(phase); err != nil || genericTask == nil {
-				return phase, err
-			}
-			if phase, err = read(); err == nil && phase == prDraft {
-				err = fmt.Errorf("PR #%d returned to Draft while its Ready task was being resumed; resume the job again", pr)
+			if err == nil && genericTask.leavesPaneAlone() && genericTask.number == pr {
+				switch {
+				case phase == prQueued:
+					readyRegistered = true
+				case phase == prDraft && !readyRegistered:
+					// The loop has not taken Ready as its starting point yet, so
+					// it would observe this Draft, skip the dispatch and wait
+					// with no Draft task. Once it has, a return to Draft is an
+					// ordinary hand-back.
+					err = fmt.Errorf("PR #%d returned to Draft while its Ready task was being resumed; check what the Ready agent in pane %s reported, then use jobs resume --confirmed --retry to dispatch the Draft task", pr, genericTask.pane)
+				}
 			}
 			return phase, err
 		})
