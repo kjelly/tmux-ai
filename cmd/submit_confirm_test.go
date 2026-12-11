@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -473,6 +474,78 @@ func TestParsePaneStateMetadata(t *testing.T) {
 			if got.HasLastOutputTime || got.HasDimensions || got.HasAlternateOn {
 				t.Fatalf("raw %q accepted invalid fields: %+v", raw, got)
 			}
+		}
+	})
+}
+
+// Canceling copy mode refreshes the pane state for the diagnostic baseline. A
+// refresh that fails must leave the baseline unknown without erasing what the
+// first read established about the pane.
+func TestSendToPaneCopyModeRefreshFailure(t *testing.T) {
+	run := func(t *testing.T, command string) (*tmux.FakeExecutor, submitResult, error) {
+		t.Helper()
+		fastSubmit(t)
+		ex := tmux.NewFakeExecutor()
+		reads := 0
+		ex.ExecHook = func(args []string) (string, bool, error) {
+			if len(args) != 5 || args[4] != paneStateFormat {
+				return "", false, nil
+			}
+			reads++
+			if reads == 1 {
+				return "1|0|copy-mode|" + command + "\t5\t1765422000\t0\t0\t120\t40\t0\t77", true, nil
+			}
+			return "", true, errors.New("tmux server did not answer")
+		}
+		result, err := sendToPane(context.Background(), ex, "%42", "run the tests", "")
+		return ex, result, err
+	}
+
+	t.Run("known shell is still refused", func(t *testing.T) {
+		ex, _, err := run(t, "bash")
+		if err == nil || !strings.Contains(err.Error(), "--allow-shell-pane") {
+			t.Fatalf("sendToPane() error = %v", err)
+		}
+		if len(ex.SendLinesCalls) != 0 || len(ex.SendKeysCalls) != 0 {
+			t.Fatalf("shell pane received input: paste=%#v keys=%#v", ex.SendLinesCalls, ex.SendKeysCalls)
+		}
+		for _, call := range ex.ExecCalls {
+			if len(call) > 0 && call[0] == "send-keys" && call[len(call)-1] == "Enter" {
+				t.Fatalf("shell pane received Enter: %#v", call)
+			}
+		}
+	})
+
+	t.Run("agent pane is sent to with an unknown baseline", func(t *testing.T) {
+		ex, result, err := run(t, "claude")
+		if err != nil {
+			t.Fatalf("sendToPane() error = %v", err)
+		}
+		if len(ex.SendLinesCalls) != 1 {
+			t.Fatalf("paste calls = %#v", ex.SendLinesCalls)
+		}
+		if result.PaneBefore.Known || result.PaneBefore.HasOutputGeneration {
+			t.Fatalf("baseline should be unknown after a failed refresh: %+v", result.PaneBefore)
+		}
+	})
+
+	t.Run("successful refresh becomes the baseline", func(t *testing.T) {
+		fastSubmit(t)
+		ex := tmux.NewFakeExecutor()
+		reads := 0
+		ex.ExecHook = func(args []string) (string, bool, error) {
+			if len(args) != 5 || args[4] != paneStateFormat {
+				return "", false, nil
+			}
+			reads++
+			if reads == 1 {
+				return "1|0|copy-mode|claude\t5\t1765422000\t0\t0\t120\t40\t0\t77", true, nil
+			}
+			return "0|0||claude\t6\t1765422000\t0\t0\t120\t40\t0\t77", true, nil
+		}
+		result, err := sendToPane(context.Background(), ex, "%42", "run the tests", "")
+		if err != nil || !result.PaneBefore.Known || result.PaneBefore.OutputGeneration != 6 {
+			t.Fatalf("err = %v baseline = %+v", err, result.PaneBefore)
 		}
 	})
 }

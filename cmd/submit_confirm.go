@@ -177,6 +177,7 @@ func paneStateBeforeInput(ex tmux.Executor, paneID string) (paneState, error) {
 	if state.Dead {
 		return state, fmt.Errorf("pane %s 的程序已結束（pane_dead=1），不送出任何內容", paneID)
 	}
+	baseline := state
 	if state.InMode {
 		mode := ifEmpty(state.Mode, "copy-mode")
 		if _, err := ex.Exec("send-keys", "-X", "-t", paneID, "cancel"); err != nil {
@@ -187,12 +188,15 @@ func paneStateBeforeInput(ex tmux.Executor, paneID string) (paneState, error) {
 			return after, fmt.Errorf("pane %s 仍在 %s，送出的內容會被 tmux 丟棄", paneID, ifEmpty(after.Mode, mode))
 		}
 		fmt.Printf("⚠️ Pane %s 原本在 %s，送出前已取消；該模式期間送出的任何內容都會被 tmux 直接丟棄\n", paneID, mode)
-		state = after
+		// The refresh only replaces the diagnostic baseline. The guards below
+		// keep judging the state that was actually read: a refresh that fails
+		// comes back unknown, and must not erase a known shell.
+		baseline = after
 	}
 	if !ppAllowShellPane && isShellCommand(state.Command) {
-		return state, fmt.Errorf("pane %s 的前景程序是 shell（%s），agent 並未在等待輸入；prompt 會被 shell 當成指令執行。請確認該 pane，或加上 --allow-shell-pane 明確允許", paneID, state.Command)
+		return baseline, fmt.Errorf("pane %s 的前景程序是 shell（%s），agent 並未在等待輸入；prompt 會被 shell 當成指令執行。請確認該 pane，或加上 --allow-shell-pane 明確允許", paneID, state.Command)
 	}
-	return state, nil
+	return baseline, nil
 }
 
 // isShellCommand reports whether a pane's foreground process is a plain shell.
