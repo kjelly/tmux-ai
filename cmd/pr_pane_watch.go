@@ -207,7 +207,9 @@ func inspectPRPaneRows(screen string) (activity prPaneActivity, output string, e
 			evidence[row] = progress
 		case row >= firstControlRow && prWorkingLine.MatchString(trimmed):
 			working = true
-			evidence[row] = workingLineEvidence(line)
+			if !continuesPromptRow(lines, row) {
+				evidence[row] = workingLineEvidence(line)
+			}
 		case pi == prPaneUnknown && row >= firstPromptRow && prPromptLine.MatchString(trimmed):
 			prompt = true
 		default:
@@ -235,32 +237,53 @@ var (
 	prEvidenceRule     = regexp.MustCompile(`─{2,}`)
 	prEvidenceSpace    = regexp.MustCompile(`[ \t]{2,}`)
 	prInterruptHint    = regexp.MustCompile(`(?i)(?:esc|ctrl\+c) to interrupt`)
+	// prIndicatorFields is the inside of a busy indicator's parenthesis up to
+	// the interrupt hint: zero or more time or token fields, each followed by
+	// a separator.
+	prIndicatorFields = regexp.MustCompile(`^\((?:[ ]*(?:[0-9]+(?:\.[0-9]+)?[ ]?(?:ms|s|m|h)(?:[ ]?[0-9]+(?:\.[0-9]+)?[ ]?(?:ms|s|m|h))*|[↑↓][ ]?[0-9]+(?:[.,][0-9]+)*[kKmM]?(?: tokens)?)[ ]*[·•][ ]*)*$`)
 )
 
-// workingLineEvidence normalizes the busy indicator of a working line: the
-// spinner frame it starts with, and the elapsed time and token counters inside
-// the parenthesis that holds the interrupt hint, as in
-// "✻ Thinking… (12s · ↓ 1.2k tokens · esc to interrupt)". Text outside that
-// parenthesis is not part of the indicator and stays as it is. A row that
-// starts as a prompt holds input, whatever it ends with, and is not touched.
+// continuesPromptRow reports whether a row belongs to a block of text that
+// starts at a prompt row above it: the continuation of wrapped or multi-line
+// input. A blank row or a horizontal rule ends the block.
+func continuesPromptRow(lines []string, row int) bool {
+	for above := row - 1; above >= 0; above-- {
+		trimmed := strings.TrimSpace(lines[above])
+		if trimmed == "" || prHorizontalRule.MatchString(trimmed) {
+			return false
+		}
+		if prPromptLine.MatchString(trimmed) {
+			return true
+		}
+	}
+	return false
+}
+
+// workingLineEvidence normalizes the busy indicator of a working line, which is
+// recognized by its exact format and nothing looser: a parenthesis that ends in
+// the interrupt hint and before it holds only elapsed time and token counters,
+// separated by "·" or "•", as in "• Working (1m 05s • esc to interrupt)" and
+// "✻ Thinking… (12s · ↓ 1.2k tokens · esc to interrupt)". The spinner frame the
+// row starts with is dropped with it. A parenthesis holding anything else, such
+// as "(wait 12s before retrying • esc to interrupt)", is text and the row is
+// returned as it is; so is a row that starts as a prompt.
 func workingLineEvidence(line string) string {
 	line = strings.TrimRight(line, " \t\r")
 	if prPromptLine.MatchString(strings.TrimSpace(line)) {
 		return line
 	}
-	line = prEvidenceSpinner.ReplaceAllString(line, "$1$2")
 	hint := prInterruptHint.FindAllStringIndex(line, -1)
 	if hint == nil {
 		return line
 	}
 	end := hint[len(hint)-1][0]
 	open := strings.LastIndex(line[:end], "(")
-	if open < 0 || strings.Contains(line[open:end], ")") {
+	if open < 0 || !prIndicatorFields.MatchString(line[open:end]) {
 		return line
 	}
 	indicator := prEvidenceDuration.ReplaceAllString(line[open:end], "<t>")
 	indicator = prEvidenceTokens.ReplaceAllString(indicator, "$1<n>")
-	return line[:open] + indicator + line[end:]
+	return prEvidenceSpinner.ReplaceAllString(line[:open], "$1$2") + indicator + line[end:]
 }
 
 // openCodeFooterEvidence normalizes OpenCode's working footer, which is the
