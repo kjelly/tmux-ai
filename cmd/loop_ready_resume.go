@@ -21,7 +21,8 @@ type loopReadyTask struct {
 	PR                  int
 	Dir, Pane, Identity string
 	// Foreground identifies the agent: every process in the pane's foreground
-	// process group at dispatch, with its start time and program image. A pane
+	// process group at dispatch, with its start time and program image. See
+	// loopForegroundRetained for how a resume compares it. A pane
 	// started from a shell keeps its identity after the agent exits, and a
 	// process that execs another program keeps its PID, group and start time.
 	Foreground        string
@@ -135,8 +136,8 @@ func resumeLoopReadyTask(ctx context.Context, ex tmux.Executor, options prLoopOp
 }
 
 // loopForegroundProcess identifies every process in the foreground process
-// group of the pane with the given identity, one per line: its PID, start time
-// and program image (see loopProcessIdentity). The agent is not always the
+// group of the pane with the given identity, one per line and the leader first:
+// its PID, start time and program image (see loopProcessIdentity). The agent is not always the
 // group leader: a launcher such as "sh -c" can lead the group and keep running
 // while its agent child exits or execs another program. It needs Linux procfs;
 // without it a Ready task cannot be tied to its agent. Tests replace it.
@@ -152,8 +153,13 @@ var loopForegroundProcess = func(ctx context.Context, identity string) (string, 
 	return loopGroupProcesses(group)
 }
 
-// loopGroupProcesses identifies the processes of one process group.
+// loopGroupProcesses identifies the processes of one process group, its leader
+// first.
 func loopGroupProcesses(group int) (string, error) {
+	_, leader, err := loopProcessIdentity(group)
+	if err != nil {
+		return "", err
+	}
 	entries, err := os.ReadDir(draftProcRoot)
 	if err != nil {
 		return "", err
@@ -161,24 +167,17 @@ func loopGroupProcesses(group int) (string, error) {
 	var members []string
 	for _, entry := range entries {
 		member, err := strconv.Atoi(entry.Name())
-		if err != nil {
+		if err != nil || member == group {
 			continue
 		}
 		// A process can exit during the scan, and another user's process cannot
-		// be read. Only the group leader must be identified.
-		pgrp, process, err := loopProcessIdentity(member)
-		if err != nil && member == group {
-			return "", err
-		}
-		if err == nil && pgrp == group {
+		// be read.
+		if pgrp, process, err := loopProcessIdentity(member); err == nil && pgrp == group {
 			members = append(members, process)
 		}
 	}
-	if len(members) == 0 {
-		return "", fmt.Errorf("foreground process group %d has no readable process", group)
-	}
 	slices.Sort(members)
-	return strings.Join(members, "\n"), nil
+	return strings.Join(append([]string{leader}, members...), "\n"), nil
 }
 
 // loopProcessIdentity returns the process group of pid and what stays fixed
@@ -207,15 +206,27 @@ func loopProcessIdentity(pid int) (int, string, error) {
 	return pgrp, fmt.Sprintf("%d %s %x", pid, fields[19], sha256.Sum256([]byte(image))), nil
 }
 
-// loopForegroundRetained reports whether every process recorded with the task
-// still runs the same program. The agent may have started helpers since.
+// loopForegroundRetained reports whether the processes recorded with the task
+// still are the agent that received it. The leader of the group must still run
+// the same program. So must every other recorded process that is still alive:
+// an agent started by a launcher is one of them, and it keeps its PID and start
+// time when it execs a replacement. A recorded process that has exited is not
+// a replacement: an agent's helpers come and go while it works.
 func loopForegroundRetained(saved, current string) bool {
 	if saved == "" {
 		return false
 	}
 	running := strings.Split(current, "\n")
-	for _, process := range strings.Split(saved, "\n") {
-		if !slices.Contains(running, process) {
+	for index, process := range strings.Split(saved, "\n") {
+		if slices.Contains(running, process) {
+			continue
+		}
+		if index == 0 {
+			return false
+		}
+		// PID and start time name the process; the rest is its program image.
+		image := strings.LastIndexByte(process, ' ')
+		if image < 0 || slices.ContainsFunc(running, func(other string) bool { return strings.HasPrefix(other, process[:image+1]) }) {
 			return false
 		}
 	}
