@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -83,6 +84,19 @@ func blockingStreak(rounds []reviewRound) []reviewRound {
 	return streak
 }
 
+// blockingCount returns the consecutive blocking rounds as of the latest saved
+// round. The saved count outlives the trimmed history; rounds saved before it
+// existed are counted from the history that remains.
+func blockingCount(rounds []reviewRound) int {
+	if len(rounds) == 0 {
+		return 0
+	}
+	if last := rounds[len(rounds)-1].BlockingRounds; last != nil {
+		return *last
+	}
+	return len(blockingStreak(rounds))
+}
+
 // reviewEscalation stops the runner: the review loop is not converging and a
 // person decides how the PR continues. It is not a draftReadyRejection, so the
 // runner sends no further repair task.
@@ -91,12 +105,23 @@ type reviewEscalation struct {
 	rounds int
 	cause  string
 	record string
+	// limit says the review round limit stopped the runner; a rerun stops
+	// again until the limit is raised.
+	limit bool
 }
 
 func (e *reviewEscalation) Error() string {
-	return fmt.Sprintf("PR #%d needs a person: %s after %d consecutive blocking review rounds, so the runner stopped repairing it. "+
-		"Read %s, then narrow the scope, change the approach or merge by hand; rerun with a higher --max-review-rounds (0 disables the limit) to continue the loop",
-		e.pr, e.cause, e.rounds, e.record)
+	return fmt.Sprintf("PR #%d needs a person: %s after %d consecutive blocking review rounds, so the runner stopped repairing it. %s",
+		e.pr, e.cause, e.rounds, e.next())
+}
+
+// next is the human takeover recorded as the round's next action.
+func (e *reviewEscalation) next() string {
+	resume := "rerun pr-loop to continue the loop once you decide it should"
+	if e.limit {
+		resume = "rerun with a higher --max-review-rounds (0 disables the limit) to continue the loop; a rerun at this limit stops again"
+	}
+	return fmt.Sprintf("A person takes over: read %s, then narrow the scope, change the approach or merge by hand; %s.", e.record, resume)
 }
 
 // reviewRoundsExhausted stops before another review once the limit is used.
@@ -108,8 +133,12 @@ func (g *draftReadyGate) reviewRoundsExhausted() error {
 	if err != nil {
 		return err
 	}
-	if streak := len(blockingStreak(rounds)); streak >= g.maxReviewRounds {
-		return &reviewEscalation{pr: g.number, rounds: streak, record: g.reviewRoundsPath(),
+	return g.limitReached(blockingCount(rounds))
+}
+
+func (g *draftReadyGate) limitReached(count int) error {
+	if g.maxReviewRounds > 0 && count >= g.maxReviewRounds {
+		return &reviewEscalation{pr: g.number, rounds: count, record: g.reviewRoundsPath(), limit: true,
 			cause: fmt.Sprintf("--max-review-rounds %d is reached", g.maxReviewRounds)}
 	}
 	return nil
@@ -124,30 +153,33 @@ const (
 	maxConvergenceRounds        = 6
 )
 
-// escalate runs after a blocking round is recorded. It stops the loop when the
-// round limit is reached, or when System One judges the rounds as drifting
-// into edge cases or repeating the same code.
-func (g *draftReadyGate) escalate(ctx context.Context) error {
-	if err := g.reviewRoundsExhausted(); err != nil {
-		return err
-	}
-	if g.convergence == nil {
-		return nil
-	}
+// escalation decides, before a blocking round is recorded, whether that round
+// stops the loop for a person: the round limit is reached, or System One
+// judges the rounds as drifting into edge cases or repeating the same code.
+// Deciding first lets the round record the takeover as its next action.
+func (g *draftReadyGate) escalation(ctx context.Context, round reviewRound) (*reviewEscalation, error) {
 	rounds, err := g.reviewRounds()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	streak := blockingStreak(rounds)
-	if len(streak) < minConvergenceRounds {
-		return nil
+	count := blockingCount(rounds) + 1
+	var escalation *reviewEscalation
+	if errors.As(g.limitReached(count), &escalation) {
+		return escalation, nil
 	}
-	advice := g.convergence(ctx, streak)
+	if g.convergence == nil || count < minConvergenceRounds {
+		return nil, nil
+	}
+	round.Outcome, round.Round = reviewNeedsFix, 1
+	if len(rounds) > 0 {
+		round.Round = rounds[len(rounds)-1].Round + 1
+	}
+	advice := g.convergence(ctx, append(blockingStreak(rounds), round), count)
 	if (advice.choice == "edge_case_drift" || advice.choice == "repeating") && advice.confidence >= reviewConvergenceConfidence {
-		return &reviewEscalation{pr: g.number, rounds: len(streak), record: g.reviewRoundsPath(),
-			cause: fmt.Sprintf("System One judged the review rounds as %s (%.2f): %s", advice.choice, advice.confidence, advice.text)}
+		return &reviewEscalation{pr: g.number, rounds: count, record: g.reviewRoundsPath(),
+			cause: fmt.Sprintf("System One judged the review rounds as %s (%.2f): %s", advice.choice, advice.confidence, advice.text)}, nil
 	}
-	return nil
+	return nil, nil
 }
 
 // repairHint asks the Draft agent to reconsider its approach when the last
@@ -167,7 +199,7 @@ func (g *draftReadyGate) repairHint() (string, error) {
 	}
 	return fmt.Sprintf("\n\nThe last %d independent reviews each found a new defect in the same code (%s). Before another case-by-case repair, "+
 		"check whether the approach itself is wrong, for example state that is inferred instead of recorded, or whether the PR should narrow to what its linked issue asks and leave the rest to a follow-up issue.",
-		len(blockingStreak(rounds)), strings.Join(shared, ", ")), nil
+		blockingCount(rounds), strings.Join(shared, ", ")), nil
 }
 
 type convergenceRound struct {
@@ -190,9 +222,9 @@ var convergenceCriteria = map[string]string{
 const convergenceInstructions = "Judge whether this pull request's independent review rounds are converging. " +
 	"Each round is a review that held the Draft candidate; the Draft agent repaired it and the next review held it again."
 
-// convergenceEvidence keeps the latest rounds of a blocking streak.
-func convergenceEvidence(streak []reviewRound) any {
-	total := len(streak)
+// convergenceEvidence keeps the latest rounds of a blocking streak of total
+// rounds.
+func convergenceEvidence(streak []reviewRound, total int) any {
 	if len(streak) > maxConvergenceRounds {
 		streak = streak[len(streak)-maxConvergenceRounds:]
 	}
@@ -212,10 +244,10 @@ func convergenceEvidence(streak []reviewRound) any {
 
 // convergence asks System One how the blocking rounds trend and prints its
 // advice. A model error or timeout returns no advice.
-func (a *loopSystemOne) convergence(ctx context.Context, streak []reviewRound) loopAdvice {
+func (a *loopSystemOne) convergence(ctx context.Context, streak []reviewRound, total int) loopAdvice {
 	ctx, cancel := context.WithTimeout(ctx, loopAdviceTimeout)
 	defer cancel()
-	advice := a.advise(ctx, convergenceEvidence(streak), convergenceInstructions, convergenceCriteria)
+	advice := a.advise(ctx, convergenceEvidence(streak, total), convergenceInstructions, convergenceCriteria)
 	if len(streak) > 0 {
 		a.print(fmt.Sprintf("PR review rounds %d-%d:", streak[0].Round, streak[len(streak)-1].Round), advice)
 	}

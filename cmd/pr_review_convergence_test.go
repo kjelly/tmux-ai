@@ -115,6 +115,31 @@ func TestBlockingStreak(t *testing.T) {
 	}
 }
 
+func TestBlockingCount(t *testing.T) {
+	counted := func(n int, outcome reviewOutcome, count int) reviewRound {
+		return reviewRound{Round: n, Outcome: outcome, BlockingRounds: &count}
+	}
+	legacy := func(n int, outcome reviewOutcome) reviewRound { return reviewRound{Round: n, Outcome: outcome} }
+	for _, tc := range []struct {
+		name   string
+		rounds []reviewRound
+		want   int
+	}{
+		{"empty", nil, 0},
+		{"the saved count outlives trimmed rounds", []reviewRound{counted(60, reviewNeedsFix, 60)}, 60},
+		{"an aborted round carries the count", []reviewRound{counted(7, reviewNeedsFix, 7), counted(8, reviewAborted, 7)}, 7},
+		{"a passed round resets it", []reviewRound{counted(7, reviewNeedsFix, 7), counted(8, reviewPassed, 0)}, 0},
+		{"rounds saved before the count are counted from history",
+			[]reviewRound{legacy(1, reviewNeedsFix), legacy(2, reviewAborted), legacy(3, reviewNeedsFix)}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := blockingCount(tc.rounds); got != tc.want {
+				t.Fatalf("blockingCount = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestConvergenceAdviceSendsBoundedRounds(t *testing.T) {
 	var streak []reviewRound
 	for i := 1; i <= maxConvergenceRounds+2; i++ {
@@ -131,7 +156,7 @@ func TestConvergenceAdviceSendsBoundedRounds(t *testing.T) {
 		confidence := 0.9
 		return map[string]ollama.ChoiceAnswer{"advice": {Choice: "repeating", Confidence: &confidence}}, nil
 	}}
-	advice := advisor.convergence(context.Background(), streak)
+	advice := advisor.convergence(context.Background(), streak, len(streak))
 	if advice.choice != "repeating" || advice.confidence != 0.9 || !deadline {
 		t.Fatalf("advice = %+v, deadline = %v", advice, deadline)
 	}
@@ -166,7 +191,7 @@ func TestConvergenceAdviceIgnoresModelFailure(t *testing.T) {
 	}}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if advice := advisor.convergence(ctx, []reviewRound{{Round: 1}}); advice != (loopAdvice{}) {
+	if advice := advisor.convergence(ctx, []reviewRound{{Round: 1}}, 1); advice != (loopAdvice{}) {
 		t.Fatalf("advice = %+v", advice)
 	}
 }

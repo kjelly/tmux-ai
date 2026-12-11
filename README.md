@@ -1224,6 +1224,9 @@ crash，或破壞 live base 上可用的行為）、`major`（沒有達成關聯
 連續阻擋的審查輪數（從上一次通過算起；`aborted` 與 `revision_changed` 不計入，也不會中斷計數）達到
 `--max-review-rounds` 時，runner 會停止修正迴圈並以錯誤結束，請你決定縮小範圍、改變做法或手動合併。
 重跑時若次數仍達上限，runner 不會再派送 Draft 修正任務（包括 CI 失敗後的修正），也不會再啟動 reviewer；提高 `--max-review-rounds` 或設為 `0` 可繼續。
+每輪記錄都存有當時的連續阻擋輪數，所以即使紀錄只保留最近 50 輪，大於 50 的上限仍會生效。
+上限或 System One 讓 runner 停下時，觸發的那一輪會標上 `escalated`，`next_action` 記為交給人處理，
+不會再指示 Draft agent 修正。System One 的停止只作用於當次執行，你決定繼續時重跑即可。
 連續兩輪阻擋的發現提到相同檔案時，runner 在下一個 Draft 任務提醒 agent 先檢查做法本身或範圍是否需要調整，
 再逐案修正。
 
@@ -1239,6 +1242,7 @@ HEAD、live base、結論與下一個具體動作，並分開記錄 checks：`re
 `repeated`，提示改為檢查做法或範圍。退回的記錄另含 reviewer 的 `severity` 與 `scope`；
 帶有非阻擋發現的輪次標上 `follow_up`，發現內容另存在 `follow_up_finding`；即使該輪之後因 checks
 未通過或查詢失敗而 `aborted`，`reason` 改記中止原因，發現也不會遺失，重跑時的摘要仍會列出。
+`blocking_rounds` 記錄到該輪為止的連續阻擋輪數；`escalated` 標記讓 runner 停下並交給人的輪次。
 
 Runner 每次啟動時，第一次讀到 GitHub 版本後會列出最近五輪，並對照 live HEAD 與 base 標示證據狀態：
 `reusable` 表示在相同版本驗過，可以沿用；`re-verify` 表示通過的版本已被新的 HEAD 或 base 取代，

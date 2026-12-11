@@ -87,7 +87,7 @@ type draftReadyGate struct {
 	maxReviewRounds int
 	// convergence, when set, asks System One whether the blocking rounds are
 	// converging.
-	convergence func(context.Context, []reviewRound) loopAdvice
+	convergence func(ctx context.Context, streak []reviewRound, total int) loopAdvice
 }
 
 func newDraftReadyGate(prURL string, number int) (*draftReadyGate, error) {
@@ -728,16 +728,25 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	if !*result.Approved {
 		round.Severity, round.Scope = result.Severity, result.Scope
 		if result.blocking() {
+			blocked := round
+			blocked.Reason = result.Reason
+			escalation, err := g.escalation(ctx, blocked)
+			if err != nil {
+				return false, err
+			}
 			if err := g.recordFinding(genericPRBlocker{PR: g.number, Head: candidate.Head, Reason: result.Reason}); err != nil {
 				return false, err
 			}
 			rejection := &draftReadyRejection{draftReadyCandidate: candidate, draftEvent: draftEvent, reason: result.Reason}
-			if err := end(reviewNeedsFix, result.Reason, "",
-				"The Draft agent resolves or disproves the finding, then submits a new candidate for independent review.", rejection); err != rejection {
+			next := "The Draft agent resolves or disproves the finding, then submits a new candidate for independent review."
+			if escalation != nil {
+				round.Escalated, next = true, escalation.next()
+			}
+			if err := end(reviewNeedsFix, result.Reason, "", next, rejection); err != rejection {
 				return false, err
 			}
-			if err := g.escalate(ctx); err != nil {
-				return false, err
+			if escalation != nil {
+				return false, escalation
 			}
 			return false, rejection
 		}

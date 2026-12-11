@@ -2880,8 +2880,16 @@ exit 1
 		if !errors.As(err, &escalation) || reviewed {
 			t.Fatalf("a used-up limit started another review: reviewed = %v, err = %v", reviewed, err)
 		}
-		if rounds, err := gate.reviewRounds(); err != nil || len(rounds) != 2 {
-			t.Fatalf("rounds = %+v, %v", rounds, err)
+		rounds, err := gate.reviewRounds()
+		if err != nil || len(rounds) != 2 || rounds[0].Escalated || !rounds[1].Escalated ||
+			!strings.Contains(rounds[0].Next, "The Draft agent resolves") ||
+			!strings.HasPrefix(rounds[1].Next, "A person takes over") || strings.Contains(rounds[1].Next, "Draft agent") ||
+			!strings.Contains(rounds[1].Next, "a rerun at this limit stops again") {
+			t.Fatalf("the stopping round did not record the takeover: %+v, %v", rounds, err)
+		}
+		if summary := rounds[1].summary(head, base); !strings.Contains(summary, "next: A person takes over") ||
+			!strings.Contains(summary, "[a person takes over at this HEAD]") {
+			t.Fatalf("summary = %q", summary)
 		}
 		gate.maxReviewRounds = 0
 		if ok, err := gate.accept(ctx, task, classified(true, "verified", "", ""), io.Discard); !ok || err != nil {
@@ -2889,6 +2897,46 @@ exit 1
 		}
 		if _, err := os.Stat(log); err != nil {
 			t.Fatalf("Ready mutation: %v", err)
+		}
+	})
+	// The saved history keeps maxReviewRounds entries; a larger limit must
+	// still be reached from the count each round carries.
+	t.Run("the review round limit outlives the trimmed history", func(t *testing.T) {
+		gate, task, _ := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		limit := maxReviewRounds + 1
+		gate.maxReviewRounds = limit
+		for i := 1; i < limit; i++ {
+			if err := gate.recordReviewRound(reviewRound{Head: head, Base: base, Outcome: reviewNeedsFix, Reason: fmt.Sprintf("finding %d", i), Next: "fix"}, nil); err != nil {
+				t.Fatal(err)
+			}
+			if i%10 == 0 {
+				// Aborted rounds neither count nor end the streak.
+				if err := gate.recordReviewRound(reviewRound{Head: head, Base: base, Outcome: reviewAborted, Reason: "pane closed", Missing: "verdict", Next: "rerun"}, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		rounds, err := gate.reviewRounds()
+		if err != nil || len(rounds) != maxReviewRounds || blockingCount(rounds) != limit-1 || len(blockingStreak(rounds)) >= limit-1 {
+			t.Fatalf("saved %d rounds, count %d, %v", len(rounds), blockingCount(rounds), err)
+		}
+		_, err = gate.accept(ctx, task, classified(false, "finding at the limit", reviewMajor, reviewInScope), io.Discard)
+		var escalation *reviewEscalation
+		if !errors.As(err, &escalation) || !strings.Contains(err.Error(), fmt.Sprintf("--max-review-rounds %d is reached after %d consecutive", limit, limit)) {
+			t.Fatalf("limit %d never escalated: %v", limit, err)
+		}
+		if err := gate.reviewRoundsExhausted(); !errors.As(err, &escalation) {
+			t.Fatalf("a rerun at the limit continued: %v", err)
+		}
+		// A passed round ends the streak and resets the saved count.
+		if err := gate.recordReviewRound(reviewRound{Head: head, Base: base, Outcome: reviewPassed, Reason: "ok", Next: "ready"}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if rounds, err := gate.reviewRounds(); err != nil || blockingCount(rounds) != 0 || gate.reviewRoundsExhausted() != nil {
+			t.Fatalf("a passed round did not reset the count: %v", err)
 		}
 	})
 	t.Run("an unclassified rejection still blocks", func(t *testing.T) {
@@ -2923,7 +2971,10 @@ exit 1
 					t.Fatal(err)
 				}
 				var asked [][]reviewRound
-				gate.convergence = func(_ context.Context, streak []reviewRound) loopAdvice {
+				gate.convergence = func(_ context.Context, streak []reviewRound, total int) loopAdvice {
+					if total != len(streak) {
+						t.Errorf("total = %d for %d rounds", total, len(streak))
+					}
 					asked = append(asked, streak)
 					return loopAdvice{choice: tc.choice, confidence: tc.confidence, text: convergenceCriteria[tc.choice]}
 				}
@@ -2955,9 +3006,17 @@ exit 1
 					t.Fatalf("err = %v", err)
 				}
 				rounds, rerr := gate.reviewRounds()
-				if rerr != nil || len(rounds) != 3 || rounds[1].Repeated != true || rounds[2].Repeated != true ||
-					!strings.Contains(rounds[2].Next, "same code (internal/inspect/attempts.go)") {
+				if rerr != nil || len(rounds) != 3 || rounds[1].Repeated != true || rounds[2].Repeated != true || rounds[2].Escalated != tc.escalate {
 					t.Fatalf("rounds = %+v, %v", rounds, rerr)
+				}
+				if tc.escalate {
+					// The stopping round records the takeover, not another repair.
+					if !strings.HasPrefix(rounds[2].Next, "A person takes over") || strings.Contains(rounds[2].Next, "case-by-case repair") ||
+						strings.Contains(rounds[2].Next, "Draft agent") || strings.Contains(rounds[2].Next, "--max-review-rounds") {
+						t.Fatalf("next = %q", rounds[2].Next)
+					}
+				} else if !strings.Contains(rounds[2].Next, "same code (internal/inspect/attempts.go)") {
+					t.Fatalf("next = %q", rounds[2].Next)
 				}
 				if !strings.Contains(out.String(), "review rounds 2 and 3 found defects in the same code (internal/inspect/attempts.go)") {
 					t.Fatalf("same-code rounds not reported: %q", &out)

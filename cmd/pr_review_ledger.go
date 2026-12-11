@@ -66,6 +66,13 @@ type reviewRound struct {
 	// later aborts or changes revision still records it.
 	FollowUp        bool   `json:"follow_up,omitempty"`
 	FollowUpFinding string `json:"follow_up_finding,omitempty"`
+	// BlockingRounds counts the consecutive blocking rounds up to and
+	// including this one, so the count survives the trimmed history. Rounds
+	// saved before it existed leave it nil.
+	BlockingRounds *int `json:"blocking_rounds,omitempty"`
+	// Escalated marks a blocking round that stopped the runner for a person;
+	// Next records the takeover instead of another repair.
+	Escalated bool `json:"escalated,omitempty"`
 	// Repeated marks a failed round whose failure class matches the round
 	// before it. Two in a row point at the shared handoff flow first; for
 	// needs_fix rounds it means both findings name the same files.
@@ -132,18 +139,32 @@ func (g *draftReadyGate) recordReviewRound(round reviewRound, out io.Writer) err
 	round.Reason = singleLine(round.Reason)
 	round.Missing = singleLine(round.Missing)
 	round.FollowUpFinding = singleLine(round.FollowUpFinding)
+	blocking := blockingCount(rounds)
+	switch round.Outcome {
+	case reviewPassed:
+		blocking = 0
+	case reviewNeedsFix:
+		blocking++
+	}
+	round.BlockingRounds = &blocking
 	var sharedCode []string
 	if len(rounds) > 0 {
 		last := rounds[len(rounds)-1]
 		round.Round = last.Round + 1
 		if round.Outcome == reviewNeedsFix && last.Outcome == reviewNeedsFix {
+			// An escalated round already hands the PR to a person, so it
+			// carries no repair advice.
 			if shared := sharedFindingFiles(last.Reason, round.Reason); len(shared) > 0 {
 				sharedCode = shared
 				round.Repeated = true
-				round.Next = fmt.Sprintf("Consecutive findings hit the same code (%s): check whether the approach or its scope must change before another case-by-case repair. Then: ", strings.Join(shared, ", ")) + round.Next
+				if !round.Escalated {
+					round.Next = fmt.Sprintf("Consecutive findings hit the same code (%s): check whether the approach or its scope must change before another case-by-case repair. Then: ", strings.Join(shared, ", ")) + round.Next
+				}
 			} else if round.Reason == last.Reason {
 				round.Repeated = true
-				round.Next = "Check the shared handoff flow (task receipt, pane ownership, CI handoff and GitHub revision checks) before choosing the next fix scope. Then: " + round.Next
+				if !round.Escalated {
+					round.Next = "Check the shared handoff flow (task receipt, pane ownership, CI handoff and GitHub revision checks) before choosing the next fix scope. Then: " + round.Next
+				}
 			}
 		} else if class := round.failureClass(); class != "" && class == last.failureClass() {
 			round.Repeated = true
@@ -200,6 +221,8 @@ func (r reviewRound) evidenceStatus(head, base string) string {
 		return "superseded: " + strings.Join(moved, ", ")
 	case r.Outcome == reviewPassed:
 		return "reusable: same HEAD and live base"
+	case r.Outcome == reviewNeedsFix && r.Escalated:
+		return "a person takes over at this HEAD"
 	case r.Outcome == reviewNeedsFix:
 		return "fix required at this HEAD"
 	case r.Outcome == reviewAborted:
