@@ -68,6 +68,19 @@ func readPaneStateContext(ctx context.Context, ex tmux.Executor, paneID string) 
 	return parsePaneState(out)
 }
 
+// stallPaneStateTimeout bounds the one pane-state read a timed-out round makes
+// for its diagnosis. The round is already over; a tmux server that does not
+// answer must not hold the error back.
+const stallPaneStateTimeout = 2 * time.Second
+
+// readPaneStateBounded reads the pane state but gives up after timeout, and
+// then reports an unknown state like any other failed read.
+func readPaneStateBounded(ctx context.Context, ex tmux.Executor, paneID string, timeout time.Duration) paneState {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return readPaneStateContext(ctx, ex, paneID)
+}
+
 func parsePaneState(out string) paneState {
 	// Keep trailing tabs intact so empty metadata fields from older tmux
 	// versions are not dropped before splitting.
@@ -149,27 +162,37 @@ func parseUint64Field(raw string) (uint64, bool) {
 // copy-mode, which makes this the most ordinary way for a whole round to go
 // missing, and it leaves no trace in the pane for the round to diagnose later.
 func ensurePaneAcceptsInput(ex tmux.Executor, paneID string) error {
+	_, err := paneStateBeforeInput(ex, paneID)
+	return err
+}
+
+// paneStateBeforeInput is ensurePaneAcceptsInput that also returns the state it
+// read, so the send step can keep it as the round's pre-submit baseline without
+// asking tmux a second time.
+func paneStateBeforeInput(ex tmux.Executor, paneID string) (paneState, error) {
 	state := readPaneState(ex, paneID)
 	if !state.Known {
-		return nil
+		return state, nil
 	}
 	if state.Dead {
-		return fmt.Errorf("pane %s 的程序已結束（pane_dead=1），不送出任何內容", paneID)
+		return state, fmt.Errorf("pane %s 的程序已結束（pane_dead=1），不送出任何內容", paneID)
 	}
 	if state.InMode {
 		mode := ifEmpty(state.Mode, "copy-mode")
 		if _, err := ex.Exec("send-keys", "-X", "-t", paneID, "cancel"); err != nil {
-			return fmt.Errorf("pane %s 目前在 %s，送出的內容會被 tmux 丟棄，且無法取消該模式：%w", paneID, mode, err)
+			return state, fmt.Errorf("pane %s 目前在 %s，送出的內容會被 tmux 丟棄，且無法取消該模式：%w", paneID, mode, err)
 		}
-		if after := readPaneState(ex, paneID); after.InMode {
-			return fmt.Errorf("pane %s 仍在 %s，送出的內容會被 tmux 丟棄", paneID, ifEmpty(after.Mode, mode))
+		after := readPaneState(ex, paneID)
+		if after.InMode {
+			return after, fmt.Errorf("pane %s 仍在 %s，送出的內容會被 tmux 丟棄", paneID, ifEmpty(after.Mode, mode))
 		}
 		fmt.Printf("⚠️ Pane %s 原本在 %s，送出前已取消；該模式期間送出的任何內容都會被 tmux 直接丟棄\n", paneID, mode)
+		state = after
 	}
 	if !ppAllowShellPane && isShellCommand(state.Command) {
-		return fmt.Errorf("pane %s 的前景程序是 shell（%s），agent 並未在等待輸入；prompt 會被 shell 當成指令執行。請確認該 pane，或加上 --allow-shell-pane 明確允許", paneID, state.Command)
+		return state, fmt.Errorf("pane %s 的前景程序是 shell（%s），agent 並未在等待輸入；prompt 會被 shell 當成指令執行。請確認該 pane，或加上 --allow-shell-pane 明確允許", paneID, state.Command)
 	}
-	return nil
+	return state, nil
 }
 
 // isShellCommand reports whether a pane's foreground process is a plain shell.
@@ -285,6 +308,11 @@ type submitResult struct {
 	PendingScreen string
 	Confirmed     bool
 	Attempts      int
+	// PaneBefore is the pane state read before the paste. It is the baseline
+	// for the round's PTY and history diagnosis: sampling after submission
+	// would miss whatever the pane printed while the prompt was being sent.
+	// Unknown when the round did not go through sendToPane.
+	PaneBefore paneState
 }
 
 // submitObservation is one Enter attempt's evidence.

@@ -238,8 +238,8 @@ func TestWaitForCompletionCommitsValidFileReceiptBeforePaneMarker(t *testing.T) 
 	if err != nil || stopped || selected {
 		t.Fatalf("output=%q stopped=%t selected=%t err=%v", output, stopped, selected, err)
 	}
-	if !strings.Contains(output, p.StatusMarker) || len(ex.CaptureCalls) != 0 {
-		t.Fatalf("output=%q capture calls=%#v", output, ex.CaptureCalls)
+	if !strings.Contains(output, p.StatusMarker) || len(ex.CaptureCalls) != 0 || len(ex.ExecCalls) != 0 {
+		t.Fatalf("output=%q capture calls=%#v exec calls=%#v", output, ex.CaptureCalls, ex.ExecCalls)
 	}
 }
 

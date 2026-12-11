@@ -1126,7 +1126,6 @@ func waitForCompletionWithFallback(ctx context.Context, ex tmux.Executor, paneID
 	var receiptWaitAnnounced bool
 	var completionSettle completionSettleState
 	var stall roundStallDiagnosis
-	startState := readPaneStateContext(ctx, ex, paneID)
 	pending := newPendingInputWatch(submit, time.Now())
 
 	// commitCompletion validates a detected completion marker and holds it in
@@ -1204,8 +1203,10 @@ func waitForCompletionWithFallback(ctx context.Context, ex tmux.Executor, paneID
 			if !stableChangedAt.IsZero() {
 				stall.stableFor = now.Sub(stableChangedAt)
 			}
-			endState := readPaneStateContext(ctx, ex, paneID)
-			stall.notePaneStates(startState, endState, now)
+			// The only pane-state read this function makes, and a bounded one:
+			// the pre-submit baseline came with the send step.
+			endState := readPaneStateBounded(ctx, ex, paneID, stallPaneStateTimeout)
+			stall.notePaneStates(submit.PaneBefore, endState, now)
 			return "", false, false, stall.err(paneID, protocol, ppRoundTimeout, rawScreen)
 		}
 
@@ -1661,9 +1662,11 @@ func sendToPane(ctx context.Context, ex tmux.Executor, paneID, content, echo str
 	}
 	// Check before pasting, not after: a pane in copy-mode discards the paste
 	// itself, so afterwards there is nothing left to recover or diagnose.
-	if err := ensurePaneAcceptsInput(ex, paneID); err != nil {
+	before, err := paneStateBeforeInput(ex, paneID)
+	if err != nil {
 		return result, err
 	}
+	result.PaneBefore = before
 	if ppInputEchoCheck == inputEchoOff {
 		echo = ""
 	}

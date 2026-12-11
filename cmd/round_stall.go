@@ -30,7 +30,8 @@ type roundStallDiagnosis struct {
 	// the round ran out of time.
 	stableFor time.Duration
 
-	ptyGenKnown  bool
+	// ptySilent means the pane's output generation did not move between the
+	// pre-submit baseline and the timeout: not even the pasted prompt echoed.
 	ptySilent    bool
 	ptyIdleKnown bool
 	ptyIdleFor   time.Duration
@@ -81,9 +82,13 @@ func (d *roundStallDiagnosis) noteValidatedEnvelope() {
 
 func (d *roundStallDiagnosis) noteGoalClearPending() { d.goalClearPending = true }
 
+// notePaneStates compares the pane state read before this round's prompt was
+// pasted with the one read at the timeout. A baseline taken any later would
+// call a pane silent that had answered while the prompt was being submitted.
+// The process must be the same one: respawn-pane restarts the counters.
 func (d *roundStallDiagnosis) notePaneStates(start, end paneState, now time.Time) {
-	if start.HasOutputGeneration && end.HasOutputGeneration {
-		d.ptyGenKnown = true
+	sameProcess := start.Known && end.Known && (!start.HasPID || !end.HasPID || start.PID == end.PID)
+	if sameProcess && start.HasOutputGeneration && end.HasOutputGeneration {
 		d.ptySilent = end.OutputGeneration == start.OutputGeneration
 	}
 	if end.HasLastOutputTime {
@@ -93,6 +98,9 @@ func (d *roundStallDiagnosis) notePaneStates(start, end paneState, now time.Time
 		}
 		d.ptyIdleKnown = true
 		d.ptyIdleFor = idle
+	}
+	if !sameProcess {
+		return
 	}
 	if (start.HasHistoryGeneration && end.HasHistoryGeneration && end.HistoryGeneration != start.HistoryGeneration) ||
 		(start.HasHistoryCollected && end.HasHistoryCollected && end.HistoryCollected > start.HistoryCollected) {
@@ -131,16 +139,18 @@ func (d *roundStallDiagnosis) err(paneID string, p roundControlProtocol, timeout
 	if !d.completionMarker && d.stableFor >= stallIdleNote {
 		err = fmt.Errorf("%w（畫面已連續 %s 沒有非 chrome 變化，agent 可能在等待人工確認或已停住）", err, d.stableFor.Round(time.Second))
 	}
-	if d.ptyGenKnown && d.ptySilent {
-		if d.ptyIdleKnown && d.ptyIdleFor >= stallIdleNote {
-			err = fmt.Errorf("%w（本輪期間 PTY 完全沒有輸出，最後 PTY 輸出距今約 %s）", err, d.ptyIdleFor.Round(time.Second))
-		} else {
-			err = fmt.Errorf("%w（本輪期間 PTY 完全沒有輸出）", err)
-		}
-	} else if d.ptyGenKnown && !d.ptySilent && !d.completionMarker && d.stableFor >= stallIdleNote {
-		err = fmt.Errorf("%w（期間 PTY 仍有輸出但畫面語意內容未變，可能僅為重繪或狀態列更新）", err)
-	} else if !d.ptyGenKnown && d.ptyIdleKnown && d.ptyIdleFor >= stallIdleNote && !d.completionMarker {
+	switch {
+	case d.ptySilent && d.ptyIdleKnown && d.ptyIdleFor >= stallIdleNote:
+		err = fmt.Errorf("%w（自送出本輪 prompt 前起 PTY 完全沒有輸出，連 prompt 回顯都沒有；最後 PTY 輸出距今約 %s）", err, d.ptyIdleFor.Round(time.Second))
+	case d.ptySilent:
+		err = fmt.Errorf("%w（自送出本輪 prompt 前起 PTY 完全沒有輸出，連 prompt 回顯都沒有）", err)
+	case d.completionMarker || !d.ptyIdleKnown:
+	case d.ptyIdleFor >= stallIdleNote:
 		err = fmt.Errorf("%w（最後 PTY 輸出距今約 %s）", err, d.ptyIdleFor.Round(time.Second))
+	case d.stableFor >= stallIdleNote:
+		// Output within the last few seconds while the filtered screen has
+		// not moved: the bytes are repaints, not progress.
+		err = fmt.Errorf("%w（PTY 在最近 %s 內仍有輸出但畫面語意內容未變，可能僅為重繪或狀態列更新）", err, stallIdleNote)
 	}
 	if d.historyGap {
 		err = fmt.Errorf("%w（期間曾發生 history 清除或捲出 scrollback 上限，部分輸出可能已離開歷史區）", err)
