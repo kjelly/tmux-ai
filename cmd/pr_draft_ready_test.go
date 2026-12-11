@@ -3111,13 +3111,16 @@ exit 1
 				t.Fatalf("the repair task cannot be sent: %v", err)
 			}
 		})
-		// Round 7 of #83: a reviewer approval that met a newer finding is
-		// recorded as needs_fix, but it never rejected the submission.
+		// Rounds 7 and 8 of #83: a reviewer approval that met a newer finding
+		// never rejected the submission. It is not reused as a rejection on
+		// resume and does not count toward the review round limit, even at a
+		// limit of 1.
 		t.Run("a newer finding after an approval is not reused as a rejection", func(t *testing.T) {
 			gate, task, log := seed(t)
 			if err := gate.beginDraft(); err != nil {
 				t.Fatal(err)
 			}
+			gate.maxReviewRounds = 1
 			reviews = 0
 			_, err := gate.accept(ctx, task, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
 				reviews++
@@ -3131,13 +3134,15 @@ exit 1
 				t.Fatalf("approval with a newer finding: reviews = %d, err = %v", reviews, err)
 			}
 			rounds, err := gate.reviewRounds()
-			if err != nil || len(rounds) != 1 || rounds[0].Outcome != reviewNeedsFix || rounds[0].ReviewerRejected || rounds[0].FindingsDigest != "" {
+			if err != nil || len(rounds) != 1 || rounds[0].Outcome != reviewFindingsChanged || rounds[0].ReviewerRejected ||
+				rounds[0].FindingsDigest != "" || blockingCount(rounds) != 0 {
 				t.Fatalf("rounds = %+v, %v", rounds, err)
 			}
 			restarted, err := newDraftReadyGate(prURL, 104)
 			if err != nil {
 				t.Fatal(err)
 			}
+			restarted.maxReviewRounds = 1
 			restored := &genericPRTask{dir: task.dir, phase: prDraft, number: 104, pane: task.pane}
 			if ok, err := restarted.accept(ctx, restored, verdict(true), io.Discard); !ok || err != nil || reviews != 2 {
 				t.Fatalf("the restored submission was not reviewed again: accept = %v, reviews = %d, err = %v", ok, reviews, err)

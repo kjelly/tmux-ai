@@ -1216,7 +1216,7 @@ runner 若在退回後、送出修正任務前結束，以 `--observe` 接續時
 最後一輪若是獨立 reviewer 以阻擋發現退回同一次提交（同一個 Draft 任務的同一份候選回報，且 HEAD、live base 與 Draft 指派相同），
 而且保存的發現與該次退回時記下的相同，runner 不再啟動 reviewer，也不記錄新的審查輪次，直接送出該次退回的修正任務。
 退回之後若又保存了新的發現，或該輪沒有記下發現的快照，runner 會照常重新審查。reviewer 核准後才發現較新發現的
-`needs_fix` 輪次不是對該次提交的退回，接續時也會重新審查。
+`findings_changed` 輪次不是對該次提交的退回，接續時也會重新審查。
 
 獨立 reviewer 退回時要依兩個面向分類最嚴重的發現。`severity` 分為 `blocker`（資料遺失、安全外洩、
 crash，或破壞 live base 上可用的行為）、`major`（沒有達成關聯 issue 的要求，或在專案實際會遇到的輸入上出錯）
@@ -1226,7 +1226,7 @@ crash，或破壞 live base 上可用的行為）、`major`（沒有達成關聯
 發現，runner 照常核對 checks 並轉 Ready，同時在該輪記錄中標上 `follow_up`、把發現存在 `follow_up_finding` 並印出內容，供你另外追蹤。
 沒有分類或分類值無效的退回一律視為阻擋，舊版 reviewer 的行為不變。
 
-連續阻擋的審查輪數（從上一次通過算起；`aborted` 與 `revision_changed` 不計入，也不會中斷計數）達到
+連續阻擋的審查輪數（從上一次通過算起；`aborted`、`revision_changed` 與 `findings_changed` 不計入，也不會中斷計數）達到
 `--max-review-rounds` 時，runner 會停止修正迴圈並以錯誤結束，請你決定縮小範圍、改變做法或手動合併。
 重跑時若次數仍達上限，runner 不會再派送 Draft 修正任務（包括 CI 失敗後的修正），也不會再啟動 reviewer；提高 `--max-review-rounds` 或設為 `0` 可繼續。
 每輪記錄都存有當時的連續阻擋輪數，所以即使紀錄只保留最近 50 輪，大於 50 的上限仍會生效。
@@ -1238,7 +1238,8 @@ crash，或破壞 live base 上可用的行為）、`major`（沒有達成關聯
 每輪獨立審查的結果會寫入同一目錄的 `review-rounds.json`，保留最近 50 輪。每筆記錄受審的
 HEAD、live base、結論與下一個具體動作，以及受審的候選回報識別碼 `submission`（reviewer 退回的 `needs_fix` 輪次另記 `reviewer_rejected` 與保存發現的快照 `findings_digest`），並分開記錄 checks：`reported_checks` 是 reviewer 列出的名稱，
 僅代表其說法；`verified_checks` 只在該輪通過、runner 已在 GitHub 核實這些 checks 在受審版本通過時寫入。結論分為
-`passed`（通過且 checks 已核實）、`needs_fix`（reviewer 退回或有較新的發現）、
+`passed`（通過且 checks 已核實）、`needs_fix`（獨立 reviewer 以阻擋發現退回）、
+`findings_changed`（reviewer 核准後才有較新的發現，核准不適用，處理該發現後須重新審查；不算阻擋輪次，也不中斷連續阻擋的計數）、
 `revision_changed`（審查期間 HEAD、live base 或 Draft 指派改變）和 `aborted`
 （沒有可用的結論或證據，例如 reviewer 中斷、結論格式不符、checks 未通過或查詢失敗）。
 審查中止時，runner 會立即印出受影響的 HEAD、base 和缺少的證據。連續兩輪以相同方式失敗時，

@@ -30,8 +30,15 @@ type reviewOutcome string
 const (
 	// reviewPassed: the reviewer approved and the runner verified the checks.
 	reviewPassed reviewOutcome = "passed"
-	// reviewNeedsFix: the reviewer rejected the candidate with a finding.
+	// reviewNeedsFix: the independent reviewer rejected the candidate with a
+	// blocking finding. Only these rounds count as blocking reviews.
 	reviewNeedsFix reviewOutcome = "needs_fix"
+	// reviewFindingsChanged: the reviewer approved, but a finding saved after
+	// the review started invalidated the approval. The candidate was never
+	// rejected: the Draft agent addresses the newer finding and the
+	// submission is reviewed again. It neither counts as a blocking round nor
+	// ends the streak.
+	reviewFindingsChanged reviewOutcome = "findings_changed"
 	// reviewRevisionChanged: the PR HEAD, live base or Draft assignment moved
 	// while the round ran, so its evidence does not apply to the live revision.
 	reviewRevisionChanged reviewOutcome = "revision_changed"
@@ -100,7 +107,7 @@ func (r reviewRound) failureClass() string {
 		return string(r.Outcome) + "\x00" + r.Reason
 	case reviewAborted:
 		return string(r.Outcome) + "\x00" + r.Missing
-	case reviewRevisionChanged:
+	case reviewRevisionChanged, reviewFindingsChanged:
 		return string(r.Outcome)
 	}
 	return ""
@@ -238,6 +245,8 @@ func (r reviewRound) evidenceStatus(head, base string) string {
 		return "a person takes over at this HEAD"
 	case r.Outcome == reviewNeedsFix:
 		return "fix required at this HEAD"
+	case r.Outcome == reviewFindingsChanged:
+		return "review this HEAD again with the newer finding; the approval does not apply"
 	case r.Outcome == reviewAborted:
 		return "not verified: review this HEAD again; missing evidence: " + r.Missing
 	}

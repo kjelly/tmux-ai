@@ -131,6 +131,9 @@ func TestBlockingCount(t *testing.T) {
 		{"a passed round resets it", []reviewRound{counted(7, reviewNeedsFix, 7), counted(8, reviewPassed, 0)}, 0},
 		{"rounds saved before the count are counted from history",
 			[]reviewRound{legacy(1, reviewNeedsFix), legacy(2, reviewAborted), legacy(3, reviewNeedsFix)}, 2},
+		{"a changed finding carries the count", []reviewRound{counted(7, reviewNeedsFix, 7), counted(8, reviewFindingsChanged, 7)}, 7},
+		{"history counts no changed finding",
+			[]reviewRound{legacy(1, reviewNeedsFix), legacy(2, reviewFindingsChanged), legacy(3, reviewNeedsFix)}, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := blockingCount(tc.rounds); got != tc.want {
@@ -247,5 +250,82 @@ func TestConvergenceEvalCasesMatchRunnerQuestion(t *testing.T) {
 		if !seen[choice] {
 			t.Errorf("no case expects %q", choice)
 		}
+	}
+}
+
+// Rounds 6 to 8 of #83: an approval invalidated by a newer finding is not a
+// blocking review. Every reader of the review rounds must treat it so, not
+// only the one a finding happened to name.
+func TestFindingsChangedIsNotABlockingReview(t *testing.T) {
+	const head, base = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	rejected := func(reason string) reviewRound {
+		return reviewRound{Head: head, Base: base, Outcome: reviewNeedsFix, ReviewerRejected: true, Reason: reason, Next: "fix"}
+	}
+	changed := reviewRound{Head: head, Base: base, Outcome: reviewFindingsChanged,
+		Reason: "PR #104 has findings newer than its reviewed Draft candidate; cmd/a.go", Next: "address the newer finding"}
+	for _, tc := range []struct {
+		name         string
+		rounds       []reviewRound
+		wantCount    int
+		wantStreak   int
+		wantRepeated bool
+		wantHint     bool
+	}{
+		{name: "a changed finding alone", rounds: []reviewRound{changed}},
+		{name: "a changed finding between rejections keeps the streak",
+			rounds: []reviewRound{rejected("cmd/a.go:1 one"), changed, rejected("cmd/b.go:2 two")}, wantCount: 2, wantStreak: 2},
+		{name: "a changed finding after a rejection is no repeat of its code",
+			rounds: []reviewRound{rejected("cmd/a.go:1 one"), changed}, wantCount: 1, wantStreak: 1},
+		{name: "two changed findings in a row are no blocking streak",
+			rounds: []reviewRound{changed, changed}, wantRepeated: true},
+		{name: "rejections in the same code still repeat",
+			rounds: []reviewRound{rejected("cmd/a.go:1 one"), rejected("cmd/a.go:9 two")}, wantCount: 2, wantStreak: 2, wantRepeated: true, wantHint: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			gate, err := newDraftReadyGate("https://github.com/owner/repo/pull/104", 104)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, round := range tc.rounds {
+				if err := gate.recordReviewRound(round, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rounds, err := gate.reviewRounds()
+			if err != nil {
+				t.Fatal(err)
+			}
+			last := rounds[len(rounds)-1]
+			if got := blockingCount(rounds); got != tc.wantCount {
+				t.Errorf("blockingCount = %d, want %d", got, tc.wantCount)
+			}
+			if got := len(blockingStreak(rounds)); got != tc.wantStreak {
+				t.Errorf("streak = %d, want %d", got, tc.wantStreak)
+			}
+			if last.Repeated != tc.wantRepeated {
+				t.Errorf("repeated = %v, want %v", last.Repeated, tc.wantRepeated)
+			}
+			if last.Outcome == reviewFindingsChanged && strings.Contains(last.Next, "same code") {
+				t.Errorf("a changed finding got repair advice: %q", last.Next)
+			}
+			hint, err := gate.repairHint()
+			if err != nil || (hint != "") != tc.wantHint {
+				t.Errorf("repair hint = %q, %v; want hint %v", hint, err, tc.wantHint)
+			}
+			gate.maxReviewRounds = 1
+			if exhausted := gate.reviewRoundsExhausted() != nil; exhausted != (tc.wantCount >= 1) {
+				t.Errorf("limit 1 exhausted = %v with %d blocking rounds", exhausted, tc.wantCount)
+			}
+			if last.Outcome == reviewFindingsChanged {
+				if status := last.evidenceStatus(head, base); !strings.Contains(status, "review this HEAD again") {
+					t.Errorf("status = %q", status)
+				}
+				submission, err := gate.rejectedSubmission(draftReadyCandidate{PR: 104, Head: head, Base: base}, "", last.Submission, [32]byte{})
+				if err != nil || submission != nil {
+					t.Errorf("a changed finding was reused as a rejection: %+v, %v", submission, err)
+				}
+			}
+		})
 	}
 }

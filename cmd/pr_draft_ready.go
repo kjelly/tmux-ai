@@ -798,7 +798,7 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	}
 	if currentDigest != digest {
 		err := fmt.Errorf("PR #%d has findings newer than its reviewed Draft candidate", g.number)
-		return false, end(reviewNeedsFix, err.Error(), "",
+		return false, end(reviewFindingsChanged, err.Error(), "",
 			"The Draft agent addresses the newer finding, then submits a candidate for a fresh independent review.", err)
 	}
 	// verifyDraftReadyChecks confirmed these names for this HEAD and live base.
