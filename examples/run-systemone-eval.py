@@ -3,8 +3,9 @@
 
 Each case's state is sent to /v1/systemone with its questions, as the pr-loop
 and issue-loop runners do. Expected labels and reasons stay local. A reply the
-runner would reject (wrong type, a choice outside the criteria, or a confidence
-that is not a number in [0,1] for any question) scores as wrong.
+runner would reject scores as wrong: a status other than 200, a body its typed
+decoder refuses, or for any question a wrong type, a choice outside the
+criteria, or a confidence that is not a number in [0,1].
 
     examples/run-systemone-eval.py --host http://localhost:11434 --model tev1:4b
 """
@@ -12,9 +13,11 @@ that is not a number in [0,1] for any question) scores as wrong.
 import argparse
 import collections
 import json
+import math
 import os
 import pathlib
 import time
+import urllib.error
 import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -38,31 +41,87 @@ OPENER = urllib.request.build_opener(NoRedirect)
 MAX_RESPONSE_BYTES = 16 << 10
 
 
+class JSONObject(list):
+    """A decoded JSON object as (key, value) pairs, keeping duplicate keys."""
+
+
+def reject_constant(name):
+    raise ValueError(name)
+
+
+def field(key):
+    # encoding/json matches struct field names case-insensitively.
+    key = key.translate({0x17F: "s", 0x212A: "k"})
+    return key.lower() if key.isascii() else key
+
+
+def decode_answer(entry):
+    answer = {"type": "", "choice": "", "confidence": None}
+    if entry is None:
+        return answer
+    if not isinstance(entry, JSONObject):
+        raise ValueError("invalid response")
+    for key, value in entry:
+        name = field(key)
+        if name in ("type", "choice"):
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise ValueError("invalid response")
+            answer[name] = value
+        elif name == "confidence":
+            if value is None:
+                answer[name] = None
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError("invalid response")
+            try:
+                value = float(value)
+            except OverflowError:
+                raise ValueError("invalid response")
+            if not math.isfinite(value):
+                raise ValueError("invalid response")
+            answer[name] = value
+    return answer
+
+
 def validate(data, questions):
     """Return the answers, or raise ValueError for a reply the runner rejects.
 
-    Mirrors SystemOneClient.ChooseMany in internal/ollama/system_one.go: one
-    invalid answer rejects the whole reply, so none of its questions score.
+    Mirrors SystemOneClient.ChooseMany in internal/ollama/system_one.go. The
+    whole body is decoded as Go's encoding/json decodes it into the runner's
+    typed struct, so a wrongly typed field in any answer entry, asked for or
+    not, rejects the reply. One invalid answer also rejects the whole reply,
+    so none of its questions score.
     """
     if len(data) > MAX_RESPONSE_BYTES:
         raise ValueError("response too large")
     try:
-        answers = json.loads(data)["answers"]
-    except (ValueError, KeyError, TypeError):
+        document = json.loads(data.decode("utf-8", "replace"), object_pairs_hook=JSONObject, parse_constant=reject_constant)
+    except (ValueError, RecursionError):
         raise ValueError("invalid response")
-    if not isinstance(answers, dict):
+    if document is not None and not isinstance(document, JSONObject):
         raise ValueError("invalid response")
+    answers = None
+    for key, value in document or ():
+        if field(key) != "answers":
+            continue
+        if value is None:
+            answers = None
+            continue
+        if not isinstance(value, JSONObject):
+            raise ValueError("invalid response")
+        answers = answers or {}
+        for name, entry in value:
+            answers[name] = decode_answer(entry)
+    answers = answers or {}
     for key, question in questions.items():
-        answer = answers.get(key)
-        if not isinstance(answer, dict):
-            raise ValueError(f"missing {key} answer")
-        if answer.get("type") != "choice":
+        answer = answers.get(key) or decode_answer(None)
+        if answer["type"] != "choice":
             raise ValueError(f"{key} type is not choice")
-        choice = answer.get("choice")
-        if not isinstance(choice, str) or choice not in question["criteria"]:
+        if answer["choice"] not in question["criteria"]:
             raise ValueError(f"{key} choice is not allowed")
-        confidence = answer.get("confidence")
-        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
+        if answer["confidence"] is None or not 0 <= answer["confidence"] <= 1:
             raise ValueError(f"{key} confidence is not a number in [0,1]")
     return answers
 
@@ -72,8 +131,14 @@ def ask(host, model, state, questions, timeout):
     request = urllib.request.Request(host.rstrip("/") + "/v1/systemone", body, {"Content-Type": "application/json"})
     started = time.monotonic()
     try:
-        with OPENER.open(request, timeout=timeout) as response:
-            answers = validate(response.read(MAX_RESPONSE_BYTES + 1), questions)
+        try:
+            with OPENER.open(request, timeout=timeout) as response:
+                status, data = response.status, response.read(MAX_RESPONSE_BYTES + 1)
+        except urllib.error.HTTPError as err:
+            status = err.code
+        if status != 200:
+            raise ValueError(f"HTTP {status}")
+        answers = validate(data, questions)
     except ValueError as err:  # the runner would discard this reply
         answers = {key: {"choice": "REJECTED: " + str(err)} for key in questions}
     except Exception as err:  # report the failure as a wrong answer
