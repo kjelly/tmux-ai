@@ -357,6 +357,11 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 	// a pane or starts an agent.
 	options.verifyJobTargets = verifyTargets
 	if progress.Item != 0 && job.Resume != "" {
+		if job.Resume == "observe" {
+			if err := retainedReadyTaskError(progress); err != nil {
+				return err
+			}
+		}
 		options.Observe = job.Resume == "observe"
 		options.jobObserving = options.Observe
 	}

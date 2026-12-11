@@ -37,10 +37,6 @@ type genericPRTask struct {
 	readyDraftEvent  string
 	resumeReceipt    string
 	resumeDraftEvent string
-	// reportsOnly marks a Ready task a resumed server job restored to read its
-	// reports. The runner does not know that the agent in pane is still the
-	// one that received it, so it never waits for that pane.
-	reportsOnly bool
 	// Repair handoff state; see pr_generic_repair.go.
 	repair, pendingRepair, staleRepair *genericPRBlocker
 	repairSince                        time.Time
@@ -122,10 +118,6 @@ func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt
 	}
 	return err
 }
-
-// leavesPaneAlone reports whether the runner must not wait for the task's
-// pane: see reportsOnly.
-func (t *genericPRTask) leavesPaneAlone() bool { return t != nil && t.reportsOnly }
 
 func (t *genericPRTask) draftApprovalSuperseded(draftEvent string) bool {
 	return t != nil && t.phase == prDraft && t.readyAccepted && t.readyDraftEvent != draftEvent

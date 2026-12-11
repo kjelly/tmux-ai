@@ -304,8 +304,8 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		}
 		if p := options.jobProgress; runErr != nil && genericTask != nil && p != nil && p.Ready != nil && p.Ready.Dir == genericTask.dir {
 			// The stopped job still refers to this task. Its reports are the
-			// evidence for the failure and for the next resume.
-			fmt.Fprintf(out, "PR #%d: kept Ready task directory %q for the job; resuming the job reads its reports again.\n", genericTask.number, genericTask.dir)
+			// evidence the user checks before resuming the job.
+			fmt.Fprintf(out, "PR #%d: kept Ready task directory %q; check its reports before resuming the job.\n", genericTask.number, genericTask.dir)
 			return
 		}
 		genericTask.cleanup(out)
@@ -315,8 +315,8 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	}()
 	paneForPhase := func(ctx context.Context, phase prPhase) (string, error) {
 		// A server job checks its submitted panes here, when the runner is
-		// about to use one, and not when it reads GitHub: reading the reports
-		// of a restored Ready task, a queued PR and a merged PR need no pane.
+		// about to use one, and not when it reads GitHub: a queued or merged
+		// PR needs no pane.
 		if options.verifyJobTargets != nil {
 			if err := options.verifyJobTargets(ctx, phase); err != nil {
 				return "", err
@@ -560,7 +560,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 								return fmt.Errorf("verify rejected Draft assignment before retry: %w", err)
 							}
 						}
-						if err := recordLoopReadyTask(ctx, ex, options, next, pane); err != nil {
+						if err := recordLoopReadyTask(options, next, pane); err != nil {
 							return err
 						}
 						if saveReceipt != nil {
@@ -624,10 +624,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		watch := prPaneWatch{executor: ex, number: number, out: out, quiet: !runOptions.WatchPane,
 			diagnoseAfter: runOptions.DiagnoseIdleAfter, diagnose: diagnose, systemOne: systemOne, systemOneContext: ctx}
 		var guard *prDraftHandBack
-		readyResumeChecked := false
-		// readyRegistered: the loop observed this PR in Ready or in the queue
-		// with the restored Ready task, so a later Draft is a hand-back.
-		readyRegistered := false
 		checkPane := func(ctx context.Context, phase prPhase) (string, error) {
 			if guard != nil {
 				if phase == prDraft {
@@ -637,9 +633,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				}
 			}
 			prActive = true
-			if phase == prReady {
-				readyRegistered = true
-			}
 			if phase == prDraft && runOptions.Observe && draftGate != nil && genericTask == nil {
 				var pane string
 				var err error
@@ -679,9 +672,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				verifyMergeApproval = draftGate.verifyManualMergeApproval
 			}
 			waitReadyPrompt := func(ctx context.Context) error {
-				if genericTask.leavesPaneAlone() {
-					return nil
-				}
 				return waitForPRPanePrompt(ctx, ex, genericTask.pane, runOptions, out)
 			}
 			if err := genericTask.checkReadyToMerge(ctx, phase, runOptions.ReadyToMergeLabel, waitReadyPrompt, verifyMergeApproval, out); err != nil {
@@ -746,10 +736,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				}
 				return "", nil
 			}
-			if phase != prDraft && genericTask.leavesPaneAlone() {
-				// Only the reports of the restored Ready task are read.
-				return "", nil
-			}
 			pane, err := paneForPhase(ctx, phase)
 			if err != nil {
 				return "", err
@@ -779,86 +765,37 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					return genericTask.verifyReadyOutcome(pr, string(phase), head)
 				}
 			}
-			read := func() (prPhase, error) {
-				readyDispatched := genericTask != nil && genericTask.number == pr && genericTask.phase == prReady
-				tracked, err := draftGate.tracked()
-				if err != nil {
-					return "", err
-				}
-				if !tracked {
-					var phase prPhase
-					if readyDispatched {
-						var view prWorkflowView
-						view, err = readPRWorkflowView(ctx, repo, pr)
-						phase = view.phase
-						if err == nil && (phase == prQueued || phase == prMerged) {
-							err = draftGate.verifyReadyReports(phase, view.Head)
-						}
-					} else {
-						phase, err = queryPRPhase(ctx, repo, pr)
+			readyDispatched := genericTask != nil && genericTask.number == pr && genericTask.phase == prReady
+			tracked, err := draftGate.tracked()
+			if err != nil {
+				return "", err
+			}
+			if !tracked {
+				var phase prPhase
+				if readyDispatched {
+					var view prWorkflowView
+					view, err = readPRWorkflowView(ctx, repo, pr)
+					phase = view.phase
+					if err == nil && (phase == prQueued || phase == prMerged) {
+						err = draftGate.verifyReadyReports(phase, view.Head)
 					}
-					if err == nil && phase == prDraft {
-						err = draftGate.beginDraft()
-					}
-					return phase, err
+				} else {
+					phase, err = queryPRPhase(ctx, repo, pr)
 				}
-				return draftGate.poll(ctx, readyDispatched)
+				if err == nil && phase == prDraft {
+					err = draftGate.beginDraft()
+				}
+				return phase, err
 			}
-			// A job resumed in observe mode restores its Ready task before a
-			// phase other than Draft is acted on: a PR that merged or entered the
-			// queue while the job was stopped ends the loop on that query, and
-			// its Ready reports must be checked first.
-			resumeReady := func(phase prPhase) error {
-				if !options.jobObserving || index != 0 || genericTask != nil || readyResumeChecked || phase == prDraft {
-					return nil
-				}
-				var err error
-				genericTask, err = resumeLoopReadyTask(ctx, ex, options, pr, phase, draftGate, out)
-				readyResumeChecked = err == nil
-				return err
-			}
-			if options.jobObserving && index == 0 && genericTask == nil && !readyResumeChecked {
-				phase, err := queryPRPhase(ctx, repo, pr)
-				if err != nil {
-					return "", err
-				}
-				if err := resumeReady(phase); err != nil {
-					return "", err
-				}
-			}
-			phase, err := read()
-			if err == nil && genericTask == nil {
-				// GitHub can leave Draft between the two reads above. Do not
-				// return a phase that was read without the task.
-				if err := resumeReady(phase); err != nil {
-					return "", err
-				}
-				if genericTask != nil {
-					phase, err = read()
-				}
-			}
-			if err == nil && genericTask.leavesPaneAlone() && genericTask.number == pr {
-				switch {
-				case phase == prQueued:
-					readyRegistered = true
-				case phase == prDraft && !readyRegistered:
-					// The loop has not taken Ready as its starting point yet, so
-					// it would observe this Draft, skip the dispatch and wait
-					// with no Draft task. Once it has, a return to Draft is an
-					// ordinary hand-back.
-					err = fmt.Errorf("PR #%d returned to Draft while its Ready task was being resumed; check what the Ready agent in pane %s reported, then use jobs resume --confirmed --retry to dispatch the Draft task", pr, genericTask.pane)
-				}
-			}
-			return phase, err
+			return draftGate.poll(ctx, readyDispatched)
 		})
 		if p := options.jobProgress; p != nil {
 			readPhase := query
 			query = func(ctx context.Context, repo string, number int) (prPhase, error) {
 				phase, err := readPhase(ctx, repo, number)
-				if err == nil && (phase == prDraft || phase == prReady && !genericTask.leavesPaneAlone()) && options.verifyJobTargets != nil {
+				if err == nil && (phase == prDraft || phase == prReady) && options.verifyJobTargets != nil {
 					// Check the pane this phase uses before announcing a dispatch.
-					// A queued or merged PR needs no pane, and neither does a
-					// Ready PR whose restored task is read for its reports only.
+					// A queued or merged PR needs no pane.
 					if err := options.verifyJobTargets(ctx, phase); err != nil {
 						return "", err
 					}
@@ -900,9 +837,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				guard.waitIdle = managed.waitForIdleAgent
 			} else {
 				guard.waitIdle = func(ctx context.Context) (bool, error) {
-					if genericTask.leavesPaneAlone() {
-						return false, nil
-					}
 					pane, err := paneForPhase(ctx, prReady)
 					if err != nil {
 						return false, err
@@ -949,8 +883,8 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		if p := options.jobProgress; p != nil && !runOptions.DryRun {
 			// The item is complete and its Ready reports were checked. Record
 			// that before the task directory is removed: a job whose result is
-			// lost is resumed from this record and must not look for the
-			// reports again.
+			// lost is resumed after this item and must not stop for its Ready
+			// task.
 			ready := p.Ready
 			p.Done, p.Ready = true, nil
 			if err := options.saveJobProgress(); err != nil {
@@ -966,10 +900,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				}
 				return fmt.Errorf("after PR #%d: %w", number, err)
 			}
-		} else if resetPanes && prActive && !genericTask.leavesPaneAlone() {
-			// A task restored for its reports means that this runner sent
-			// nothing to the panes for this PR, so no agent of its own is still
-			// finishing there. The next PR's delivery checks the pane it uses.
+		} else if resetPanes && prActive {
 			draft, err := paneForPhase(ctx, prDraft)
 			if err != nil {
 				return fmt.Errorf("after PR #%d: %w", number, err)
