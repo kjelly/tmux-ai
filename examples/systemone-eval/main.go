@@ -22,8 +22,10 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -56,8 +58,11 @@ type suite struct {
 
 type row struct {
 	id, key, want, got string
+	rejected           bool // the runner would discard the reply; got holds the reason
 	confidence         *float64
 }
+
+func (r row) correct() bool { return !r.rejected && r.want == r.got }
 
 func loadSuites(path string) ([]suite, error) {
 	data, err := os.ReadFile(path)
@@ -76,6 +81,9 @@ func loadSuites(path string) ([]suite, error) {
 		file.name, file.timeout = strings.TrimSuffix(filepath.Base(path), ".json"), paneTimeout
 		return []suite{file.suite}, nil
 	}
+	if len(file.Suites) == 0 {
+		return nil, fmt.Errorf("%s: suites is empty", path)
+	}
 	var names []string
 	for name := range file.Suites {
 		names = append(names, name)
@@ -83,6 +91,9 @@ func loadSuites(path string) ([]suite, error) {
 	sort.Strings(names)
 	var suites []suite
 	for _, name := range names {
+		if file.Suites[name] == nil {
+			return nil, fmt.Errorf("%s: suite %q must be an object", path, name)
+		}
 		file.Suites[name].name, file.Suites[name].timeout, file.Suites[name].shared = name, adviceTimeout, true
 		suites = append(suites, *file.Suites[name])
 	}
@@ -131,8 +142,13 @@ func (s suite) validate() error {
 	if len(s.Cases) == 0 {
 		return fmt.Errorf("suite %q has no cases", s.name)
 	}
-	for _, c := range s.Cases {
-		if len(c.State) == 0 || len(s.questions(c)) == 0 {
+	ids := map[string]bool{}
+	for i, c := range s.Cases {
+		if c.ID == "" || ids[c.ID] {
+			return fmt.Errorf("suite %q case %d: id %q must be set and unique within the suite", s.name, i, c.ID)
+		}
+		ids[c.ID] = true
+		if len(c.State) == 0 || string(c.State) == "null" || len(s.questions(c)) == 0 {
 			return fmt.Errorf("suite %q case %q: state and questions are required", s.name, c.ID)
 		}
 		if _, err := c.expected(s.questions(c)); err != nil {
@@ -150,7 +166,7 @@ func group(key string) string {
 	return key
 }
 
-func evaluate(s suite, client *ollama.SystemOneClient, repeat int, timeout, lookup time.Duration) (correct, total int, err error) {
+func evaluate(out io.Writer, s suite, client *ollama.SystemOneClient, repeat int, timeout, lookup time.Duration) (correct, total int, err error) {
 	limit := "limit " + timeout.String()
 	if timeout <= 0 {
 		timeout, limit = s.timeout, "limit "+s.timeout.String()
@@ -182,7 +198,7 @@ func evaluate(s suite, client *ollama.SystemOneClient, repeat int, timeout, look
 				r := row{id: c.ID, key: key, want: want[key]}
 				if err != nil {
 					// The runner discards the whole reply.
-					r.got = "REJECTED: " + err.Error()
+					r.rejected, r.got = true, "REJECTED: "+err.Error()
 				} else {
 					r.got, r.confidence = answers[key].Choice, answers[key].Confidence
 				}
@@ -194,7 +210,7 @@ func evaluate(s suite, client *ollama.SystemOneClient, repeat int, timeout, look
 		return 0, 0, nil
 	}
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-	fmt.Printf("\n=== %s: %d cases, latency p50 %.2fs max %.2fs (%s)\n", s.name, len(s.Cases),
+	fmt.Fprintf(out, "\n=== %s: %d cases, latency p50 %.2fs max %.2fs (%s)\n", s.name, len(s.Cases),
 		latencies[len(latencies)/2].Seconds(), latencies[len(latencies)-1].Seconds(), limit)
 	var kinds []string
 	byKind := map[string][]row{}
@@ -211,7 +227,7 @@ func evaluate(s suite, client *ollama.SystemOneClient, repeat int, timeout, look
 		var sums, counts [2]float64
 		for _, r := range selected {
 			outcome := 1
-			if r.want == r.got {
+			if r.correct() {
 				right, outcome = right+1, 0
 			}
 			if r.confidence != nil {
@@ -219,82 +235,93 @@ func evaluate(s suite, client *ollama.SystemOneClient, repeat int, timeout, look
 			}
 		}
 		total, correct = total+len(selected), correct+right
-		fmt.Printf("[%s] %d/%d correct (%.0f%%)\n", kind, right, len(selected), 100*float64(right)/float64(len(selected)))
+		fmt.Fprintf(out, "[%s] %d/%d correct (%.0f%%)\n", kind, right, len(selected), 100*float64(right)/float64(len(selected)))
 		for outcome, title := range []string{"correct", "wrong"} {
 			if counts[outcome] > 0 {
-				fmt.Printf("  mean confidence when %s: %.2f\n", title, sums[outcome]/counts[outcome])
+				fmt.Fprintf(out, "  mean confidence when %s: %.2f\n", title, sums[outcome]/counts[outcome])
 			}
 		}
 	}
 	// One line per missed question, with each distinct answer seen for it.
-	var misses []string
-	got := map[string][]string{}
+	type question struct{ id, key string }
+	var misses []row
+	got := map[question][]string{}
 	for _, r := range rows {
-		if r.want == r.got {
+		if r.correct() {
 			continue
 		}
-		miss := fmt.Sprintf("%s[%s] expected %s", r.id, r.key, r.want)
+		miss := question{r.id, r.key}
 		if got[miss] == nil {
-			misses = append(misses, miss)
+			misses = append(misses, r)
 		}
-		if !strings.Contains("\x00"+strings.Join(got[miss], "\x00")+"\x00", "\x00"+r.got+"\x00") {
+		if !slices.Contains(got[miss], r.got) {
 			got[miss] = append(got[miss], r.got)
 		}
 	}
-	for _, miss := range misses {
-		fmt.Printf("  MISS %s, got %s\n", miss, strings.Join(got[miss], ", "))
+	for _, r := range misses {
+		fmt.Fprintf(out, "  MISS %s[%s] expected %s, got %s\n", r.id, r.key, r.want, strings.Join(got[question{r.id, r.key}], ", "))
 	}
 	return correct, total, nil
 }
 
 func main() {
-	host := os.Getenv("OLLAMA_HOST")
+	os.Exit(run(os.Args[1:], os.Getenv("OLLAMA_HOST"), os.Stdout, os.Stderr))
+}
+
+// run returns the exit status: 0 after scoring, 1 for a case file it cannot
+// use, 2 for a usage error.
+func run(args []string, host string, out, errOut io.Writer) int {
 	if host == "" {
 		host = "http://localhost:11434"
 	}
-	flag.StringVar(&host, "host", host, "Ollama host")
-	model := flag.String("model", "", "Ollama decision model, for example tev1:4b (required)")
-	repeat := flag.Int("repeat", 1, "requests per case")
-	lookup := flag.Duration("lookup", 3*time.Second, "time the runner spends collecting evidence, taken off its 10s loop advice limit")
-	timeout := flag.Duration("timeout", 0, "limit per request, replacing the default (30s for pane status, 10s less --lookup for loop advice)")
-	flag.Usage = func() {
-		fmt.Fprintln(flag.CommandLine.Output(), "usage: go run ./examples/systemone-eval --model MODEL [flags] [case files]\n\nWithout case files, run from the repository root to use both files in examples/.")
-		flag.PrintDefaults()
+	flags := flag.NewFlagSet("systemone-eval", flag.ContinueOnError)
+	flags.SetOutput(errOut)
+	flags.StringVar(&host, "host", host, "Ollama host")
+	model := flags.String("model", "", "Ollama decision model, for example tev1:4b (required)")
+	repeat := flags.Int("repeat", 1, "requests per case")
+	lookup := flags.Duration("lookup", 3*time.Second, "time the runner spends collecting evidence, taken off its 10s loop advice limit")
+	timeout := flags.Duration("timeout", 0, "limit per request, replacing the default (30s for pane status, 10s less --lookup for loop advice)")
+	flags.Usage = func() {
+		fmt.Fprintln(errOut, "usage: go run ./examples/systemone-eval --model MODEL [flags] [case files]\n\nWithout case files, run from the repository root to use both files in examples/.")
+		flags.PrintDefaults()
 	}
-	flag.Parse()
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
 	if *model == "" || *repeat < 1 || *timeout < 0 || *lookup < 0 || *lookup >= adviceTimeout {
-		flag.Usage()
-		os.Exit(2)
+		flags.Usage()
+		return 2
 	}
-	files := flag.Args()
+	files := flags.Args()
 	if len(files) == 0 {
 		files = []string{"examples/systemone-pane-status-cases.json", "examples/systemone-loop-advice-cases.json"}
 	}
-	fmt.Printf("model %s at %s\n", *model, host)
-	client := ollama.NewSystemOneClient(host, *model)
 	var suites []suite
 	for _, path := range files {
 		loaded, err := loadSuites(path)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			fmt.Fprintln(errOut, err)
+			return 1
 		}
 		for _, s := range loaded {
 			if err := s.validate(); err != nil {
-				fmt.Fprintf(os.Stderr, "%s: %v\n", path, err)
-				os.Exit(1)
+				fmt.Fprintf(errOut, "%s: %v\n", path, err)
+				return 1
 			}
 		}
 		suites = append(suites, loaded...)
 	}
+	fmt.Fprintf(out, "model %s at %s\n", *model, host)
+	client := ollama.NewSystemOneClient(host, *model)
 	correct, total := 0, 0
 	for _, s := range suites {
-		right, count, err := evaluate(s, client, *repeat, *timeout, *lookup)
+		right, count, err := evaluate(out, s, client, *repeat, *timeout, *lookup)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			fmt.Fprintln(errOut, err)
+			return 1
 		}
 		correct, total = correct+right, total+count
 	}
-	fmt.Printf("\ntotal: %d/%d correct\n", correct, total)
+	fmt.Fprintf(out, "\ntotal: %d/%d correct\n", correct, total)
+	return 0
 }

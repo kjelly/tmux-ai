@@ -1,0 +1,144 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const rejectedLabel = "REJECTED: System One returned HTTP 201"
+
+// provider answers every question with choice after delay and counts requests.
+func provider(t *testing.T, status int, choice string, delay time.Duration) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		var request struct{ Questions map[string]any }
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+		}
+		time.Sleep(delay)
+		answers := map[string]any{}
+		for key := range request.Questions {
+			answers[key] = map[string]any{"type": "choice", "choice": choice, "confidence": 0.9}
+		}
+		w.WriteHeader(status)
+		json.NewEncoder(w).Encode(map[string]any{"answers": answers})
+	}))
+	t.Cleanup(server.Close)
+	return server, &requests
+}
+
+func caseFile(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "cases.json")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func suiteFile(expected string) string {
+	return `{"suites":{"s":{"questions":{"advice":{"type":"choice","instructions":"x","criteria":{"a":"A","` + rejectedLabel + `":"B"}}},
+		"cases":[{"id":"c","expected":` + expected + `,"state":{"x":1}}]}}}`
+}
+
+func TestRunScoresOnlyRepliesTheRunnerAccepts(t *testing.T) {
+	paneFile := `{"questions":{"status":{"type":"choice","instructions":"x","criteria":{"a":"A"}}},"cases":[{"id":"c","expected":"a","state":{"x":1}}]}`
+	for name, test := range map[string]struct {
+		file, choice string
+		status       int
+		delay        time.Duration
+		args         []string
+		want         string
+	}{
+		"accepted reply":                {suiteFile(`{"advice":"a"}`), "a", 200, 0, nil, "total: 1/1 correct"},
+		"wrong choice":                  {suiteFile(`{"advice":"a"}`), rejectedLabel, 200, 0, nil, "total: 0/1 correct"},
+		"single label":                  {suiteFile(`"a"`), "a", 200, 0, nil, "total: 1/1 correct"},
+		"rejected status":               {suiteFile(`{"advice":"a"}`), "a", 201, 0, nil, "total: 0/1 correct"},
+		"label equal to the rejection":  {suiteFile(`{"advice":"` + rejectedLabel + `"}`), rejectedLabel, 201, 0, nil, "total: 0/1 correct"},
+		"reply within the advice limit": {suiteFile(`{"advice":"a"}`), "a", 200, 300 * time.Millisecond, []string{"--lookup", "9s"}, "total: 1/1 correct"},
+		"reply after the advice limit":  {suiteFile(`{"advice":"a"}`), "a", 200, 300 * time.Millisecond, []string{"--lookup", "9900ms"}, "total: 0/1 correct"},
+		"pane limit ignores lookup":     {paneFile, "a", 200, 300 * time.Millisecond, []string{"--lookup", "9900ms"}, "total: 1/1 correct"},
+		"reply after --timeout":         {paneFile, "a", 200, 300 * time.Millisecond, []string{"--timeout", "100ms"}, "total: 0/1 correct"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, _ := provider(t, test.status, test.choice, test.delay)
+			var out, errOut bytes.Buffer
+			args := append([]string{"--model", "m", "--host", server.URL}, test.args...)
+			if status := run(append(args, caseFile(t, test.file)), "", &out, &errOut); status != 0 {
+				t.Fatalf("exit status %d: %s", status, errOut.String())
+			}
+			if !strings.Contains(out.String(), test.want) {
+				t.Errorf("output lacks %q:\n%s", test.want, out.String())
+			}
+		})
+	}
+}
+
+func TestRunRejectsUnusableCaseFilesBeforeAnyRequest(t *testing.T) {
+	question := `{"advice":{"type":"choice","instructions":"x","criteria":{"a":"A"}}}`
+	one := func(c string) string { return `{"suites":{"s":{"questions":` + question + `,"cases":[` + c + `]}}}` }
+	for name, file := range map[string]string{
+		"not JSON":                  `{`,
+		"array":                     `[]`,
+		"null":                      `null`,
+		"empty suites":              `{"suites":{}}`,
+		"null suite":                `{"suites":{"custom":null}}`,
+		"suite without cases":       `{"suites":{"s":{"questions":` + question + `}}}`,
+		"null case":                 one(`null`),
+		"missing id":                one(`{"expected":{"advice":"a"},"state":{}}`),
+		"duplicate id":              one(`{"id":"c","expected":{"advice":"a"},"state":{}},{"id":"c","expected":{"advice":"a"},"state":{}}`),
+		"missing state":             one(`{"id":"c","expected":{"advice":"a"}}`),
+		"null state":                one(`{"id":"c","expected":{"advice":"a"},"state":null}`),
+		"no questions":              `{"suites":{"s":{"cases":[{"id":"c","expected":{"advice":"a"},"state":{}}]}}}`,
+		"missing expected":          one(`{"id":"c","state":{}}`),
+		"empty expected":            one(`{"id":"c","expected":{},"state":{}}`),
+		"unasked question":          one(`{"id":"c","expected":{"ghost":"a"},"state":{}}`),
+		"unasked with empty label":  one(`{"id":"c","expected":{"ghost":""},"state":{}}`),
+		"label outside the choices": one(`{"id":"c","expected":{"advice":"zzz"},"state":{}}`),
+		"empty label":               one(`{"id":"c","expected":{"advice":""},"state":{}}`),
+		"non-string label":          one(`{"id":"c","expected":{"advice":1},"state":{}}`),
+		"label for many questions":  `{"suites":{"s":{"questions":{"a":{"criteria":{"a":"A"}},"b":{"criteria":{"a":"A"}}},"cases":[{"id":"c","expected":"a","state":{}}]}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, requests := provider(t, 200, "a", 0)
+			var out, errOut bytes.Buffer
+			status := run([]string{"--model", "m", "--host", server.URL, caseFile(t, file)}, "", &out, &errOut)
+			if status != 1 || errOut.Len() == 0 || requests.Load() != 0 {
+				t.Errorf("exit status %d, %d requests, stderr %q, stdout %q", status, requests.Load(), errOut.String(), out.String())
+			}
+		})
+	}
+}
+
+func TestRunRejectsUsageErrors(t *testing.T) {
+	for _, args := range [][]string{{}, {"--model", "m", "--repeat", "0"}, {"--model", "m", "--lookup", "10s"}, {"--model", "m", "--timeout", "-1s"}, {"--nope"}} {
+		var out, errOut bytes.Buffer
+		if status := run(args, "", &out, &errOut); status != 2 {
+			t.Errorf("run(%q) exit status %d, want 2", args, status)
+		}
+	}
+}
+
+func TestRepositoryCaseFilesAreUsable(t *testing.T) {
+	for _, name := range []string{"systemone-pane-status-cases.json", "systemone-loop-advice-cases.json"} {
+		suites, err := loadSuites(filepath.Join("..", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range suites {
+			if err := s.validate(); err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
+	}
+}
