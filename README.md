@@ -1527,7 +1527,9 @@ tmux-ai pr-loop 333 --draft-agent claude --ready-agent codex \
 這四個接點也有 [合成測試資料](examples/systemone-loop-advice-cases.json)，每個 suite 對應一種 runner 送出的 `state` 和 `questions`。
 
 兩份資料都可以用 [評估程式](examples/systemone-eval/main.go) 送到指定的模型，列出各接點的正確率、延遲和答錯的案例。
-評估程式使用 runner 的 System One client 和等待上限，runner 會捨棄的回覆一律算錯。
+評估程式使用 runner 的 System One client，被 client 拒絕或超過等待上限的回覆一律算錯。
+流程建議的 10 秒上限在 runner 中還包含向 GitHub 和 git 蒐集依據的時間，所以 runner 留給模型的時間比評估程式少；
+請對照輸出的延遲，或用 `--timeout` 指定較短的上限。
 
 ```bash
 go run ./examples/systemone-eval --host http://rog:11434 --model tev1:4b

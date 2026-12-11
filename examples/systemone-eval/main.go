@@ -2,11 +2,17 @@
 // One case files.
 //
 // Each case's state and questions go through the client the pr-loop and
-// issue-loop runners use, so a reply the runner would discard (any status
-// other than 200, a truncated or oversized body, a wrongly typed answer, a
-// choice outside the criteria, a confidence outside [0,1], or a reply slower
-// than the runner's limit) scores as wrong. Expected labels and reasons stay
-// local.
+// issue-loop runners use, so a reply that client rejects (any status other
+// than 200, a truncated or oversized body, a wrongly typed answer, a choice
+// outside the criteria, or a confidence outside [0,1]) scores as wrong.
+// Expected labels and reasons stay local.
+//
+// A reply slower than the limit also scores as wrong. For pane status the
+// limit covers the request alone, as in the runner. For loop advice the
+// runner's 10s also covers collecting the evidence from GitHub and git before
+// the request, which the case files replace, so the runner leaves the model
+// less time than this program does. Compare the reported latencies with the
+// time your lookups take, or pass a shorter --timeout.
 //
 //	go run ./examples/systemone-eval --host http://localhost:11434 --model tev1:4b
 package main
@@ -25,8 +31,9 @@ import (
 	"github.com/llmore/tmux-ai/internal/ollama"
 )
 
-// The runner's limits: pane status in cmd/pr_pane_watch.go and loop
-// advice in cmd/loop_system_one.go.
+// The runner's limits: pane status in cmd/pr_pane_watch.go (the request
+// alone) and loop advice in cmd/loop_system_one.go (evidence collection and
+// the request together).
 const (
 	paneTimeout   = 30 * time.Second
 	adviceTimeout = 10 * time.Second
@@ -42,6 +49,7 @@ type testCase struct {
 type suite struct {
 	name      string
 	timeout   time.Duration
+	shared    bool                             // the runner spends part of the limit collecting evidence
 	Questions map[string]ollama.ChoiceQuestion `json:"questions"`
 	Cases     []testCase                       `json:"cases"`
 }
@@ -75,7 +83,7 @@ func loadSuites(path string) ([]suite, error) {
 	sort.Strings(names)
 	var suites []suite
 	for _, name := range names {
-		file.Suites[name].name, file.Suites[name].timeout = name, adviceTimeout
+		file.Suites[name].name, file.Suites[name].timeout, file.Suites[name].shared = name, adviceTimeout, true
 		suites = append(suites, *file.Suites[name])
 	}
 	return suites, nil
@@ -106,8 +114,12 @@ func group(key string) string {
 }
 
 func evaluate(s suite, client *ollama.SystemOneClient, repeat int, timeout time.Duration) (correct, total int, err error) {
+	limit := "limit " + timeout.String()
 	if timeout <= 0 {
-		timeout = s.timeout
+		timeout, limit = s.timeout, "limit "+s.timeout.String()
+		if s.shared {
+			limit += ", which in the runner also covers evidence collection"
+		}
 	}
 	var rows []row
 	var latencies []time.Duration
@@ -147,8 +159,8 @@ func evaluate(s suite, client *ollama.SystemOneClient, repeat int, timeout time.
 		return 0, 0, nil
 	}
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-	fmt.Printf("\n=== %s: %d cases, latency p50 %.2fs max %.2fs (limit %s)\n", s.name, len(s.Cases),
-		latencies[len(latencies)/2].Seconds(), latencies[len(latencies)-1].Seconds(), timeout)
+	fmt.Printf("\n=== %s: %d cases, latency p50 %.2fs max %.2fs (%s)\n", s.name, len(s.Cases),
+		latencies[len(latencies)/2].Seconds(), latencies[len(latencies)-1].Seconds(), limit)
 	var kinds []string
 	byKind := map[string][]row{}
 	for _, r := range rows {
@@ -208,7 +220,7 @@ func main() {
 	flag.StringVar(&host, "host", host, "Ollama host")
 	model := flag.String("model", "", "Ollama decision model, for example tev1:4b (required)")
 	repeat := flag.Int("repeat", 1, "requests per case")
-	timeout := flag.Duration("timeout", 0, "limit per request (default: the runner's limit, 30s for pane status and 10s for loop advice)")
+	timeout := flag.Duration("timeout", 0, "limit per request (default: 30s for pane status and 10s for loop advice; the runner's 10s also covers evidence collection)")
 	flag.Usage = func() {
 		fmt.Fprintln(flag.CommandLine.Output(), "usage: go run ./examples/systemone-eval --model MODEL [flags] [case files]\n\nWithout case files, run from the repository root to use both files in examples/.")
 		flag.PrintDefaults()
