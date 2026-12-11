@@ -181,6 +181,7 @@ func inspectPRPaneRows(screen string) (activity prPaneActivity, output string, e
 	working := openCode == prPaneWorking || pi == prPaneWorking || agyWorking || claudeHasBackgroundTasks(lines)
 	needsInput := openCode == prPaneNeedsInput || pi == prPaneNeedsInput
 	prompt := openCode == prPanePrompt || pi == prPanePrompt
+	composer := composerRows(lines)
 	kept := make([]string, 0, len(lines))
 	for row, line := range lines {
 		evidence[row] = strings.TrimRight(line, " \t\r")
@@ -207,7 +208,7 @@ func inspectPRPaneRows(screen string) (activity prPaneActivity, output string, e
 			evidence[row] = progress
 		case row >= firstControlRow && prWorkingLine.MatchString(trimmed):
 			working = true
-			if !continuesPromptRow(lines, row) {
+			if !composer[row] {
 				evidence[row] = workingLineEvidence(line)
 			}
 		case pi == prPaneUnknown && row >= firstPromptRow && prPromptLine.MatchString(trimmed):
@@ -243,20 +244,50 @@ var (
 	prIndicatorFields = regexp.MustCompile(`^\((?:[ ]*(?:[0-9]+(?:\.[0-9]+)?[ ]?(?:ms|s|m|h)(?:[ ]?[0-9]+(?:\.[0-9]+)?[ ]?(?:ms|s|m|h))*|[↑↓][ ]?[0-9]+(?:[.,][0-9]+)*[kKmM]?(?: tokens)?)[ ]*[·•][ ]*)*$`)
 )
 
-// continuesPromptRow reports whether a row belongs to a block of text that
-// starts at a prompt row above it: the continuation of wrapped or multi-line
-// input. A blank row or a horizontal rule ends the block.
-func continuesPromptRow(lines []string, row int) bool {
-	for above := row - 1; above >= 0; above-- {
-		trimmed := strings.TrimSpace(lines[above])
-		if trimmed == "" || prHorizontalRule.MatchString(trimmed) {
-			return false
+// composerRows marks the rows that hold input rather than status, wherever
+// the composer can be told apart by its place on the screen:
+//
+//   - the prompt row lowest on the screen and every row under it, across blank
+//     rows, down to a horizontal rule or the end of the screen. Earlier prompt
+//     rows are transcript, and an agent draws its busy indicator above the
+//     prompt it is waiting at, not under it;
+//   - the rows boxed between the last two horizontal rules;
+//   - a row drawn inside OpenCode's composer border.
+//
+// Nothing on these rows is ever treated as a progress indicator, whatever the
+// text looks like.
+func composerRows(lines []string) []bool {
+	composer := make([]bool, len(lines))
+	rule := func(row int) bool { return prHorizontalRule.MatchString(strings.TrimSpace(lines[row])) }
+	for row := len(lines) - 1; row >= 0; row-- {
+		if !prPromptLine.MatchString(strings.TrimSpace(lines[row])) {
+			continue
 		}
-		if prPromptLine.MatchString(trimmed) {
-			return true
+		for under := row; under < len(lines) && !rule(under); under++ {
+			composer[under] = true
+		}
+		break
+	}
+	bottom := -1
+	for row := len(lines) - 1; row >= 0; row-- {
+		if !rule(row) {
+			continue
+		}
+		if bottom < 0 {
+			bottom = row
+			continue
+		}
+		for inside := row + 1; inside < bottom; inside++ {
+			composer[inside] = true
+		}
+		break
+	}
+	for row, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "┃") {
+			composer[row] = true
 		}
 	}
-	return false
+	return composer
 }
 
 // workingLineEvidence normalizes the busy indicator of a working line, which is
@@ -266,7 +297,7 @@ func continuesPromptRow(lines []string, row int) bool {
 // "✻ Thinking… (12s · ↓ 1.2k tokens · esc to interrupt)". The spinner frame the
 // row starts with is dropped with it. A parenthesis holding anything else, such
 // as "(wait 12s before retrying • esc to interrupt)", is text and the row is
-// returned as it is; so is a row that starts as a prompt.
+// returned as it is. Rows of the composer never get here; see composerRows.
 func workingLineEvidence(line string) string {
 	line = strings.TrimRight(line, " \t\r")
 	if prPromptLine.MatchString(strings.TrimSpace(line)) {
