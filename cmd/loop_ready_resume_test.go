@@ -3,30 +3,19 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
 
-// stubLoopForeground replaces the ps lookup of a pane's foreground process.
-func stubLoopForeground(t *testing.T, process *string) {
-	t.Helper()
-	previous := loopForegroundProcess
-	loopForegroundProcess = func(context.Context, tmux.Executor, string, string) (string, error) { return *process, nil }
-	t.Cleanup(func() { loopForegroundProcess = previous })
-}
-
 func TestLoopJobResumesRetainedReadyTask(t *testing.T) {
 	const identityQuery = "display-message -p -t %7 " + loopPaneIdentity
 	const stateQuery = "display-message -p -t %7 " + paneStateFormat
-	foreground := "500 100 image agent"
-	stubLoopForeground(t, &foreground)
 	const identity = "/tmp/tmux/socket\t100\t401"
 	const prURL = "https://github.com/owner/repo/pull/42"
 	ctx := context.Background()
@@ -40,12 +29,11 @@ func TestLoopJobResumesRetainedReadyTask(t *testing.T) {
 		ex := tmux.NewFakeExecutor()
 		ex.ExecResult[identityQuery] = identity + "\n"
 		ex.ExecResult[stateQuery] = "0|0||claude"
-		foreground = "500 100 image agent"
 		task, err := newGenericPRTask(42, prReady, prURL)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := recordLoopReadyTask(ctx, ex, options, task, "%7", nil); err != nil {
+		if err := recordLoopReadyTask(ctx, ex, options, task, "%7"); err != nil {
 			t.Fatal(err)
 		}
 		// A restarted worker reads the record back from the progress file.
@@ -53,7 +41,7 @@ func TestLoopJobResumesRetainedReadyTask(t *testing.T) {
 		if err := readLoopJSON(path, saved); err != nil {
 			t.Fatal(err)
 		}
-		if saved.Ready == nil || saved.Ready.Dir != task.dir || saved.Ready.Pane != "%7" || saved.Ready.Identity != identity || saved.Ready.Foreground != foreground {
+		if saved.Ready == nil || saved.Ready.Dir != task.dir || saved.Ready.Pane != "%7" || saved.Ready.Identity != identity {
 			t.Fatalf("saved Ready task = %+v", saved.Ready)
 		}
 		options.jobProgress = saved
@@ -74,15 +62,17 @@ func TestLoopJobResumesRetainedReadyTask(t *testing.T) {
 		options, _, ex, task, gate := seed(t)
 		receive(t, task)
 		var out bytes.Buffer
-		resumed, err := resumeLoopReadyTask(ctx, ex, options, 42, prReady, gate, nil, &out)
+		resumed, err := resumeLoopReadyTask(ctx, ex, options, 42, prReady, gate, &out)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if resumed == nil || resumed.dir != task.dir || resumed.pane != "%7" || resumed.phase != prReady || resumed.number != 42 || resumed.url != prURL {
 			t.Fatalf("resumed task = %+v", resumed)
 		}
-		if !strings.Contains(out.String(), "resumed Ready task from pane %7") {
-			t.Fatalf("output = %q", out.String())
+		// The runner cannot know that the pane still holds the agent that
+		// received the task, so it must never wait for that pane.
+		if !resumed.reportsOnly || !strings.Contains(out.String(), "leaves that pane alone") {
+			t.Fatalf("the task must be restored for its reports only: %+v\n%s", resumed, &out)
 		}
 		// The restored task is the one whose Ready reports gate a merge.
 		head := strings.Repeat("a", 40)
@@ -95,21 +85,7 @@ func TestLoopJobResumesRetainedReadyTask(t *testing.T) {
 			t.Fatalf("Ready blocker from the retained agent was ignored: %v", err)
 		}
 	})
-	t.Run("adopts the managed session and checkout", func(t *testing.T) {
-		options, saved, ex, task, gate := seed(t)
-		receive(t, task)
-		checkout := t.TempDir()
-		saved.Ready.Session, saved.Ready.Checkout, saved.Ready.CheckoutSequence = "$3", checkout, 2
-		managed := &managedPRAgents{executor: ex, out: &bytes.Buffer{}}
-		if _, err := resumeLoopReadyTask(ctx, ex, options, 42, prReady, gate, managed, &bytes.Buffer{}); err != nil {
-			t.Fatal(err)
-		}
-		if managed.session != "$3" || managed.activePane != "%7" || managed.panes[prReady] != "%7" ||
-			managed.checkout != checkout || managed.checkedOutPR != 42 || managed.checkoutSequence != 2 {
-			t.Fatalf("managed state = %+v", managed)
-		}
-	})
-	t.Run("refuses a task it can no longer follow", func(t *testing.T) {
+	t.Run("refuses a task whose agent is known to be gone", func(t *testing.T) {
 		for name, tc := range map[string]struct {
 			arrange func(*testing.T, *tmux.FakeExecutor, *genericPRTask)
 			want    string
@@ -123,49 +99,54 @@ func TestLoopJobResumesRetainedReadyTask(t *testing.T) {
 			"pane replaced": {func(t *testing.T, ex *tmux.FakeExecutor, task *genericPRTask) {
 				receive(t, task)
 				ex.ExecResult[identityQuery] = "/tmp/tmux/socket\t100\t999\n"
-			}, "no longer runs the recorded agent"},
+			}, "was replaced"},
+			"pane closed": {func(t *testing.T, ex *tmux.FakeExecutor, task *genericPRTask) {
+				receive(t, task)
+				delete(ex.ExecResult, identityQuery)
+				ex.ExecHook = func(args []string) (string, bool, error) {
+					if strings.Join(args, " ") == identityQuery {
+						return "", true, errors.New("can't find pane: %7")
+					}
+					return "", false, nil
+				}
+			}, "is unavailable"},
 			// The launch shell keeps the pane identity after its agent exits.
 			"agent exited to its shell": {func(t *testing.T, ex *tmux.FakeExecutor, task *genericPRTask) {
 				receive(t, task)
 				ex.ExecResult[stateQuery] = "0|0||bash"
-			}, "must have a live foreground agent"},
-			"another agent started in the same shell": {func(t *testing.T, _ *tmux.FakeExecutor, task *genericPRTask) {
+			}, "has no agent"},
+			"pane is dead": {func(t *testing.T, ex *tmux.FakeExecutor, task *genericPRTask) {
 				receive(t, task)
-				foreground = "731 200 image agent"
-			}, "not the recorded agent"},
+				ex.ExecResult[stateQuery] = "0|1||claude"
+			}, "has no agent"},
 		} {
 			t.Run(name, func(t *testing.T) {
 				options, _, ex, task, gate := seed(t)
 				tc.arrange(t, ex, task)
-				resumed, err := resumeLoopReadyTask(ctx, ex, options, 42, prReady, gate, nil, &bytes.Buffer{})
+				resumed, err := resumeLoopReadyTask(ctx, ex, options, 42, prReady, gate, &bytes.Buffer{})
 				if resumed != nil || err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "--retry") {
 					t.Fatalf("resume = %+v, %v; want error containing %q and the retry command", resumed, err, tc.want)
 				}
 			})
 		}
 	})
-	t.Run("a merged PR does not adopt a pane whose agent exited", func(t *testing.T) {
-		options, saved, ex, task, gate := seed(t)
-		saved.Ready.Session, saved.Ready.Checkout = "$3", t.TempDir()
-		ex.ExecResult[stateQuery] = "0|0||bash"
-		managed := &managedPRAgents{executor: ex}
-		resumed, err := resumeLoopReadyTask(ctx, ex, options, 42, prMerged, gate, managed, &bytes.Buffer{})
-		if err != nil || resumed == nil || resumed.dir != task.dir || resumed.pane != "" || managed.activePane != "" || managed.panes != nil {
-			t.Fatalf("resume = %+v, %v, managed %+v; want the reports without the pane", resumed, err, managed)
-		}
-	})
-	t.Run("a merged PR still checks the reports after the agent left", func(t *testing.T) {
-		options, _, ex, task, gate := seed(t)
-		ex.ExecResult[identityQuery] = "/tmp/tmux/socket\t100\t999\n"
-		resumed, err := resumeLoopReadyTask(ctx, ex, options, 42, prMerged, gate, &managedPRAgents{executor: ex}, &bytes.Buffer{})
-		if err != nil || resumed == nil || resumed.dir != task.dir || resumed.pane != "" {
-			t.Fatalf("resume = %+v, %v; want the task without its pane", resumed, err)
-		}
-		if err := os.RemoveAll(task.dir); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := resumeLoopReadyTask(ctx, ex, options, 42, prMerged, gate, nil, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "cannot be checked") {
-			t.Fatalf("merge accepted without the saved Ready reports: %v", err)
+	t.Run("a queued or merged PR needs no pane", func(t *testing.T) {
+		for _, phase := range []prPhase{prQueued, prMerged} {
+			options, _, ex, task, gate := seed(t)
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				t.Fatalf("%s: queried tmux for a pane the runner does not use: %v", phase, args)
+				return "", true, nil
+			}
+			resumed, err := resumeLoopReadyTask(ctx, ex, options, 42, phase, gate, &bytes.Buffer{})
+			if err != nil || resumed == nil || resumed.dir != task.dir || !resumed.reportsOnly {
+				t.Fatalf("%s: resume = %+v, %v; want the reports of the saved task", phase, resumed, err)
+			}
+			if err := os.RemoveAll(task.dir); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := resumeLoopReadyTask(ctx, ex, options, 42, phase, gate, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "cannot be checked") {
+				t.Fatalf("%s accepted without the saved Ready reports: %v", phase, err)
+			}
 		}
 	})
 	t.Run("reports when the job delivered no Ready task", func(t *testing.T) {
@@ -173,7 +154,7 @@ func TestLoopJobResumesRetainedReadyTask(t *testing.T) {
 		for name, record := range map[string]*loopReadyTask{"none": nil, "another PR": {PR: 41, Dir: saved.Ready.Dir, Pane: "%7", Identity: identity}} {
 			saved.Ready = record
 			var out bytes.Buffer
-			resumed, err := resumeLoopReadyTask(ctx, ex, options, 42, prReady, gate, nil, &out)
+			resumed, err := resumeLoopReadyTask(ctx, ex, options, 42, prReady, gate, &out)
 			if resumed != nil || err != nil || !strings.Contains(out.String(), "recorded no Ready task") {
 				t.Fatalf("%s: resume = %+v, %v, output %q", name, resumed, err, out.String())
 			}
@@ -181,7 +162,7 @@ func TestLoopJobResumesRetainedReadyTask(t *testing.T) {
 	})
 	t.Run("a Draft task replaces the record", func(t *testing.T) {
 		options, saved, ex, _, _ := seed(t)
-		if err := recordLoopReadyTask(ctx, ex, options, &genericPRTask{number: 42, phase: prDraft}, "%8", nil); err != nil {
+		if err := recordLoopReadyTask(ctx, ex, options, &genericPRTask{number: 42, phase: prDraft}, "%8"); err != nil {
 			t.Fatal(err)
 		}
 		if saved.Ready != nil {
@@ -219,6 +200,7 @@ esac
 	t.Setenv("TMUXAI_TEST_HEAD", head)
 	draftOnce := filepath.Join(bin, "draft-once")
 	t.Setenv("TMUXAI_TEST_DRAFT_ONCE", draftOnce)
+	managedAgents := false
 	run := func(t *testing.T, blocker bool) (string, string, error) {
 		t.Helper()
 		t.Setenv("TMPDIR", t.TempDir())
@@ -240,6 +222,10 @@ esac
 		options := testPRLoopOptions()
 		options.GenericPrompts, options.Observe, options.jobObserving = true, true, true
 		options.StablePolls = 1
+		if managedAgents {
+			options.DraftPane, options.ReadyPane = "", ""
+			options.DraftAgent, options.ReadyAgent = "claude", "codex"
+		}
 		options.jobProgress, options.saveJobProgress = progress, func() error { return nil }
 		var out bytes.Buffer
 		err = runPRBatch(context.Background(), options, []int{42}, nil, &out)
@@ -263,6 +249,27 @@ esac
 		}
 		if err == nil || !strings.Contains(err.Error(), "unresolved Ready report blocker.json") || strings.Contains(out, "merged; stopped") {
 			t.Fatalf("merge after a Draft read hid the retained Ready blocker: %v\n%s", err, out)
+		}
+	})
+	// The retained pane may hold only a launcher whose agent exited. A managed
+	// runner must not take that pane back and wait for a prompt there.
+	t.Run("a managed job finishes without waiting for the retained pane", func(t *testing.T) {
+		managedAgents = true
+		defer func() { managedAgents = false }()
+		done := make(chan struct{})
+		var out string
+		var err error
+		go func() {
+			defer close(done)
+			_, out, err = run(t, false)
+		}()
+		select {
+		case <-done:
+		case <-time.After(20 * time.Second):
+			t.Fatal("the runner is still waiting on the retained pane")
+		}
+		if err != nil || !strings.Contains(out, "merged; stopped") || !strings.Contains(out, "leaves that pane alone") {
+			t.Fatalf("run = %v\n%s", err, out)
 		}
 	})
 	t.Run("a merge without reports completes", func(t *testing.T) {
@@ -410,7 +417,7 @@ esac
 			}
 		}
 		progress := loopProgress{Item: 42, PR: 42, Phase: "ready",
-			Ready: &loopReadyTask{PR: 42, Dir: task.dir, Pane: "%7", Identity: "/tmp/tmux/socket\t100\t401", Foreground: "500 100 image agent"}}
+			Ready: &loopReadyTask{PR: 42, Dir: task.dir, Pane: "%7", Identity: "/tmp/tmux/socket\t100\t401"}}
 		if err := saveLoopJSON(loopJobPath(dir, id, ".progress.json"), progress); err != nil {
 			t.Fatal(err)
 		}
@@ -426,7 +433,7 @@ esac
 		if _, err := os.Stat(filepath.Join(taskDir, "blocker.json")); err != nil {
 			t.Fatalf("the failed job lost the Ready reports it still refers to: %v\n%s", err, out)
 		}
-		if !strings.Contains(out, "kept Ready task directory") {
+		if !strings.Contains(out, "kept") {
 			t.Fatalf("output = %q", out)
 		}
 	})
@@ -446,110 +453,4 @@ esac
 			t.Fatalf("worker = %v\n%s", err, out)
 		}
 	})
-}
-
-// A launcher can lead the foreground process group and keep running while the
-// agent it started exits or execs another program. Both must count as losing
-// the agent, while a helper that exits must not.
-func TestLoopGroupProcessesTellAgentFromHelper(t *testing.T) {
-	if _, err := os.Stat("/proc/self/auxv"); err != nil {
-		t.Skip("needs Linux procfs")
-	}
-	for name, agent := range map[string]string{
-		"the agent execs a replacement": `read line < "$0"; exec sleep 30`,
-		"the agent exits":               `read line < "$0"`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
-			agentFifo, helperFifo, terminal := filepath.Join(dir, "agent"), filepath.Join(dir, "helper"), filepath.Join(dir, "terminal")
-			for _, fifo := range []string{agentFifo, helperFifo} {
-				if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			// This file stands for the pane's terminal: the launcher and the
-			// agent read it as standard input, the helper does not.
-			input, err := os.Create(terminal)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer input.Close()
-			launcher := exec.Command("sh", "-c", `sh -c 'read line < "$0"' "$1" < /dev/null &
-sh -c "$3" "$0" < "$2" &
-wait
-sleep 30 < /dev/null`, agentFifo, helperFifo, terminal, agent)
-			launcher.Stdin = input
-			launcher.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-			if err := launcher.Start(); err != nil {
-				t.Fatal(err)
-			}
-			group := launcher.Process.Pid
-			t.Cleanup(func() { _ = syscall.Kill(-group, syscall.SIGKILL); _ = launcher.Wait() })
-			// Wait until the group has the wanted size and stays the same for a
-			// while: a forked child changes its image when it execs its program.
-			settle := func(what string, processes int) string {
-				t.Helper()
-				deadline := time.Now().Add(10 * time.Second)
-				last, stable := "", 0
-				for {
-					current, err := loopGroupProcesses(group, terminal)
-					if err == nil && strings.Count(current, "\n") == processes-1 && current == last {
-						if stable++; stable >= 10 {
-							return current
-						}
-					} else {
-						last, stable = current, 0
-					}
-					if time.Now().After(deadline) {
-						t.Fatalf("%s: %q, %v", what, current, err)
-					}
-					time.Sleep(20 * time.Millisecond)
-				}
-			}
-			tell := func(fifo string) {
-				t.Helper()
-				trigger, err := os.OpenFile(fifo, os.O_WRONLY, 0)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer trigger.Close()
-				if _, err := trigger.WriteString("\n"); err != nil {
-					t.Fatal(err)
-				}
-			}
-			dispatched := settle("launcher, agent and helper did not start", 3)
-			_, leader, err := loopProcessIdentity(group)
-			if err != nil || !strings.HasPrefix(dispatched, leader+" "+loopProcessAgent+"\n") {
-				t.Fatalf("the leader %q must come first as part of the agent: %q, %v", leader, dispatched, err)
-			}
-			if strings.Count(dispatched, " "+loopProcessAgent) != 2 || strings.Count(dispatched, " "+loopProcessHelper) != 1 {
-				t.Fatalf("want the launcher and its agent as the agent and one helper: %q", dispatched)
-			}
-			if !loopForegroundRetained(dispatched, dispatched) || !loopForegroundRetained(dispatched, dispatched+"\n999999 1 image helper") {
-				t.Fatal("an unchanged agent, or one with a new helper, looked replaced")
-			}
-
-			tell(helperFifo)
-			helperGone := settle("the helper did not exit", 2)
-			if !loopForegroundRetained(dispatched, helperGone) {
-				t.Fatalf("the agent looked replaced after a helper exited: %q -> %q", dispatched, helperGone)
-			}
-
-			tell(agentFifo)
-			// Either the agent runs another program, or the launcher runs on
-			// without it and has started something else.
-			agentGone := settle("the agent did not leave", 2)
-			if agentGone == helperGone || !strings.HasPrefix(agentGone, leader+" ") {
-				t.Fatalf("expected the same launcher without its agent: %q -> %q", helperGone, agentGone)
-			}
-			if loopForegroundRetained(dispatched, agentGone) {
-				t.Fatalf("the launcher alone passed for the recorded agent: %q -> %q", dispatched, agentGone)
-			}
-
-			_, withoutLeader, _ := strings.Cut(dispatched, "\n")
-			if loopForegroundRetained(dispatched, withoutLeader) || loopForegroundRetained("", dispatched) {
-				t.Fatal("a missing launcher or a task without a recorded agent was accepted")
-			}
-		})
-	}
 }

@@ -37,6 +37,10 @@ type genericPRTask struct {
 	readyDraftEvent  string
 	resumeReceipt    string
 	resumeDraftEvent string
+	// reportsOnly marks a Ready task a resumed server job restored to read its
+	// reports. The runner does not know that the agent in pane is still the
+	// one that received it, so it never waits for that pane.
+	reportsOnly bool
 	// Repair handoff state; see pr_generic_repair.go.
 	repair, pendingRepair, staleRepair *genericPRBlocker
 	repairSince                        time.Time

@@ -513,7 +513,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 								return fmt.Errorf("verify rejected Draft assignment before retry: %w", err)
 							}
 						}
-						if err := recordLoopReadyTask(ctx, ex, options, next, pane, managed); err != nil {
+						if err := recordLoopReadyTask(ctx, ex, options, next, pane); err != nil {
 							return err
 						}
 						if saveReceipt != nil {
@@ -626,6 +626,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				verifyMergeApproval = draftGate.verifyManualMergeApproval
 			}
 			waitReadyPrompt := func(ctx context.Context) error {
+				if genericTask.reportsOnly {
+					return nil
+				}
 				return waitForPRPanePrompt(ctx, ex, genericTask.pane, runOptions, out)
 			}
 			if err := genericTask.checkReadyToMerge(ctx, phase, runOptions.ReadyToMergeLabel, waitReadyPrompt, verifyMergeApproval, out); err != nil {
@@ -749,7 +752,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					return nil
 				}
 				var err error
-				genericTask, err = resumeLoopReadyTask(ctx, ex, options, pr, phase, draftGate, managed, out)
+				genericTask, err = resumeLoopReadyTask(ctx, ex, options, pr, phase, draftGate, out)
 				readyResumeChecked = err == nil
 				return err
 			}
