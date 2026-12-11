@@ -435,148 +435,45 @@ func TestPRPaneSystemOneDropsStaleDiagnosis(t *testing.T) {
 	}
 }
 
-func TestPRPaneWatchGenerationSkipsAndForceConditions(t *testing.T) {
+// tmux 3.8 pane metadata is evidence for a diagnosis, never a reason to skip a
+// capture: pane_output_generation only counts PTY output, and tmux can rewrite
+// the grid itself (send-keys -R, respawn-pane) with every sampled field
+// unchanged. So every poll that reads the screen captures it, with or without
+// metadata.
+func TestPRPaneWatchCapturesEveryPollWithUnchangedMetadata(t *testing.T) {
 	ex := tmux.NewFakeExecutor()
+	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||agy\t10\t995\t1\t0\t120\t40\t0\t77"
 	captures := 0
 	ex.CaptureHook = func(string, int) (string, error) {
 		captures++
 		return "⣟ Running command... 4s\n" + agyRunningFixture, nil
 	}
-
-	var seenEvidence prPaneEvidence
 	started := make(chan prPaneEvidence, 1)
 	watch := prPaneWatch{
-		executor:      ex,
-		number:        333,
-		out:           io.Discard,
-		quiet:         true,
-		diagnoseAfter: 30 * time.Second,
+		executor: ex, number: 333, out: io.Discard, quiet: true, diagnoseAfter: 30 * time.Second,
 		systemOne: func(_ context.Context, evidence prPaneEvidence) (prPaneDiagnosis, error) {
-			seenEvidence = evidence
 			started <- evidence
 			return prPaneDiagnosis{State: "working", Summary: "model confidence 80%"}, nil
 		},
 	}
 	t.Cleanup(watch.resetSystemOne)
-
-	setMeta := func(inMode bool, gen, lastOut int64, w, h, alt int) {
-		modeFlag, modeName := "0", ""
-		if inMode {
-			modeFlag, modeName = "1", "copy-mode"
-		}
-		ex.ExecResult["display-message -p -t %1 "+paneStateFormat] =
-			strings.Join([]string{
-				modeFlag + "|0|" + modeName + "|agy",
-				strconv.FormatInt(gen, 10),
-				strconv.FormatInt(lastOut, 10),
-				"1",
-				"0",
-				strconv.Itoa(w),
-				strconv.Itoa(h),
-				strconv.Itoa(alt),
-			}, "\t")
-	}
-
 	base := time.Unix(1000, 0)
-	// First poll always captures.
-	setMeta(false, 10, 995, 120, 40, 0)
-	if err := watch.poll(context.Background(), prDraft, "%1", base); err != nil {
-		t.Fatal(err)
-	}
-	if captures != 1 {
-		t.Fatalf("initial captures = %d, want 1", captures)
-	}
-
-	// Unchanged generation/dimensions/alternate_on within the resync interval
-	// skips capture while the pane shows a working indicator.
-	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(15*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if captures != 1 {
-		t.Fatalf("unchanged metadata triggered capture (%d != 1)", captures)
-	}
-	// A diagnosis never reads the cached screen: the poll that starts one
-	// captures first, and still passes PTYIdleSeconds to System One.
-	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(35*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if captures != 2 {
-		t.Fatalf("captures at diagnosis = %d, want 2", captures)
+	for i, after := range []time.Duration{0, 2 * time.Second, 15 * time.Second, 35 * time.Second, 37 * time.Second, 100 * time.Second} {
+		if err := watch.poll(context.Background(), prDraft, "%1", base.Add(after)); err != nil {
+			t.Fatal(err)
+		}
+		if captures != i+1 {
+			t.Fatalf("captures after poll %d = %d, want %d", i, captures, i+1)
+		}
 	}
 	select {
-	case <-started:
-		if seenEvidence.PTYIdleSeconds == nil || *seenEvidence.PTYIdleSeconds != 40 {
-			t.Fatalf("PTYIdleSeconds = %v, want 40", seenEvidence.PTYIdleSeconds)
+	case evidence := <-started:
+		// 1000+35 - 995: the metadata still reaches System One.
+		if evidence.PTYIdleSeconds == nil || *evidence.PTYIdleSeconds != 40 {
+			t.Fatalf("PTYIdleSeconds = %v, want 40", evidence.PTYIdleSeconds)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("systemOne did not trigger on time")
-	}
-	// While the request is in flight the screen is re-read, so its result is
-	// only published for a screen that is still there.
-	deadline := time.Now().Add(time.Second)
-	for len(watch.systemOneResult) == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(40*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if captures != 3 || watch.systemOneResult != nil {
-		t.Fatalf("publishing poll: captures = %d, want 3; pending = %v", captures, watch.systemOneResult != nil)
-	}
-	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(60*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if captures != 3 {
-		t.Fatalf("captures after diagnosis = %d, want 3", captures)
-	}
-
-	// Resync interval (60s since the last capture) forces a capture even when
-	// metadata is unchanged.
-	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(100*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if captures != 4 {
-		t.Fatalf("resync captures = %d, want 4", captures)
-	}
-
-	// Generation change forces a capture.
-	setMeta(false, 11, 1065, 120, 40, 0)
-	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(105*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if captures != 5 {
-		t.Fatalf("generation change captures = %d, want 5", captures)
-	}
-
-	// Resize forces a capture.
-	setMeta(false, 11, 1065, 100, 40, 0)
-	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(110*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if captures != 6 {
-		t.Fatalf("resize captures = %d, want 6", captures)
-	}
-
-	// Alternate screen change forces a capture.
-	setMeta(false, 11, 1065, 100, 40, 1)
-	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(115*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if captures != 7 {
-		t.Fatalf("alternate_on change captures = %d, want 7", captures)
-	}
-
-	// Entering and exiting copy-mode forces a capture upon return.
-	setMeta(true, 11, 1065, 100, 40, 1)
-	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(120*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	setMeta(false, 11, 1065, 100, 40, 1)
-	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(125*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if captures != 8 {
-		t.Fatalf("exiting copy-mode captures = %d, want 8", captures)
+		t.Fatal("System One did not start")
 	}
 }
 
@@ -593,7 +490,15 @@ func TestPRPaneWatchLegacyEmptyMetadataAlwaysCaptures(t *testing.T) {
 				captures++
 				return "› Ask anything", nil
 			}
-			watch := prPaneWatch{executor: ex, number: 333, out: io.Discard}
+			var evidence prPaneEvidence
+			started := make(chan struct{}, 1)
+			watch := prPaneWatch{executor: ex, number: 333, out: io.Discard, diagnoseAfter: 3 * time.Second,
+				systemOne: func(_ context.Context, e prPaneEvidence) (prPaneDiagnosis, error) {
+					evidence = e
+					started <- struct{}{}
+					return prPaneDiagnosis{State: "working"}, nil
+				}}
+			t.Cleanup(watch.resetSystemOne)
 			now := time.Unix(500, 0)
 			for i := 0; i < 3; i++ {
 				if err := watch.poll(context.Background(), prDraft, "%1", now.Add(time.Duration(i)*2*time.Second)); err != nil {
@@ -603,11 +508,56 @@ func TestPRPaneWatchLegacyEmptyMetadataAlwaysCaptures(t *testing.T) {
 			if captures != 3 {
 				t.Fatalf("legacy captures = %d, want 3", captures)
 			}
+			select {
+			case <-started:
+				if evidence.PTYIdleSeconds != nil {
+					t.Fatalf("PTYIdleSeconds = %d on a tmux without the field", *evidence.PTYIdleSeconds)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("System One did not start")
+			}
 		})
 	}
 }
 
-func TestPRPaneWatchRespawnResetsCachedObservations(t *testing.T) {
+// The watch reports a pane that keeps working, is cleared and redrawn by tmux
+// itself, and returns to a prompt, while pane_output_generation and every other
+// sampled field stay identical. Skipping captures on unchanged metadata lost
+// everything after the first line until a resync.
+func TestPRPaneWatchReportsTmuxResetWithUnchangedGeneration(t *testing.T) {
+	working := "Running tests\n• Working (1s • esc to interrupt)\n› Ask anything"
+	done := "Done\n› Ask anything"
+	ex := tmux.NewFakeExecutor()
+	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||codex\t7\t995\t0\t0\t120\t40\t0\t77"
+	screen := ""
+	ex.CaptureHook = func(string, int) (string, error) { return screen, nil }
+	var out strings.Builder
+	watch := prPaneWatch{executor: ex, number: 333, out: &out}
+	base := time.Unix(1000, 0)
+	for i, s := range []string{working, working, "", "", done, done} {
+		screen = s
+		if err := watch.poll(context.Background(), prDraft, "%1", base.Add(time.Duration(i)*2*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := out.String()
+	at := 0
+	for _, want := range []string{"running indicator", "no recognized agent status", "visible output changed", "returned to an input prompt"} {
+		next := strings.Index(got[at:], want)
+		if next < 0 {
+			t.Fatalf("missing %q (in order) in:\n%s", want, got)
+		}
+		at += next + len(want)
+	}
+	if lines := strings.Count(got, "\n"); lines != 4 {
+		t.Fatalf("printed %d lines, want 4:\n%s", lines, got)
+	}
+}
+
+// respawn-pane clears the grid under the same pane ID; only pane_pid changes.
+// The capture on that poll sees the cleared screen, so nothing observed from
+// the old process is diagnosed.
+func TestPRPaneWatchRespawnIsSeenByTheNextCapture(t *testing.T) {
 	ex := tmux.NewFakeExecutor()
 	screen := "⣟ Running command... 4s\n" + agyRunningFixture
 	captures := 0
@@ -617,11 +567,7 @@ func TestPRPaneWatchRespawnResetsCachedObservations(t *testing.T) {
 	}
 	evidence := make(chan prPaneEvidence, 2)
 	watch := prPaneWatch{
-		executor:      ex,
-		number:        333,
-		out:           io.Discard,
-		quiet:         true,
-		diagnoseAfter: 30 * time.Second,
+		executor: ex, number: 333, out: io.Discard, quiet: true, diagnoseAfter: 30 * time.Second,
 		systemOne: func(_ context.Context, e prPaneEvidence) (prPaneDiagnosis, error) {
 			evidence <- e
 			return prPaneDiagnosis{State: "working", Summary: "model confidence 80%"}, nil
@@ -644,19 +590,11 @@ func TestPRPaneWatchRespawnResetsCachedObservations(t *testing.T) {
 	setPID(100)
 	poll(0)
 	poll(10 * time.Second)
-	if captures != 1 {
-		t.Fatalf("captures before respawn = %d, want 1", captures)
-	}
-
 	setPID(200)
 	screen = ""
 	poll(20 * time.Second)
-	if captures != 2 {
-		t.Fatalf("respawn captures = %d, want 2", captures)
-	}
-	if watch.lastScreen != "" || watch.lastOutput != "" || watch.sawActivity || watch.systemOneFrame != "" {
-		t.Fatalf("stale observations survived respawn: screen=%q output=%q sawActivity=%v frame=%q",
-			watch.lastScreen, watch.lastOutput, watch.sawActivity, watch.systemOneFrame)
+	if captures != 3 || watch.lastOutput != "" || watch.lastActivity == prPaneWorking {
+		t.Fatalf("respawn not observed: captures=%d output=%q activity=%v", captures, watch.lastOutput, watch.lastActivity)
 	}
 	if !watch.lastProgress.Equal(base.Add(20 * time.Second)) {
 		t.Fatalf("lastProgress = %v, want the respawn poll", watch.lastProgress)
@@ -672,9 +610,8 @@ func TestPRPaneWatchRespawnResetsCachedObservations(t *testing.T) {
 }
 
 // tmux can clear the grid itself (send-keys -R) without any PTY output, so every
-// metadata field stays identical. A screen that raised an alert, or one a
-// diagnosis is about to read, must therefore come from a fresh capture.
-func TestPRPaneWatchDoesNotTrustCacheForAlertsOrDiagnosis(t *testing.T) {
+// metadata field stays identical. The next poll still sees the cleared screen.
+func TestPRPaneWatchSeesScreenClearedWithoutMetadataChange(t *testing.T) {
 	const meta = "0|0||codex\t1\t995\t0\t0\t120\t40\t0\t77"
 	base := time.Unix(1000, 0)
 
@@ -695,8 +632,8 @@ func TestPRPaneWatchDoesNotTrustCacheForAlertsOrDiagnosis(t *testing.T) {
 		if err := watch.poll(context.Background(), prDraft, "%1", base.Add(2*time.Second)); err != nil {
 			t.Fatal(err)
 		}
-		if watch.lastActivity == prPaneNeedsInput || watch.lastScreen != "" || watch.last == prPaneNeedsInput {
-			t.Fatalf("stale approval survived: activity=%v last=%v screen=%q", watch.lastActivity, watch.last, watch.lastScreen)
+		if watch.lastActivity == prPaneNeedsInput || watch.last == prPaneNeedsInput {
+			t.Fatalf("stale approval survived: activity=%v last=%v", watch.lastActivity, watch.last)
 		}
 	})
 
@@ -704,11 +641,7 @@ func TestPRPaneWatchDoesNotTrustCacheForAlertsOrDiagnosis(t *testing.T) {
 		ex := tmux.NewFakeExecutor()
 		ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = meta
 		screen := "⣟ Running command... 4s\n" + agyRunningFixture
-		captures := 0
-		ex.CaptureHook = func(string, int) (string, error) {
-			captures++
-			return screen, nil
-		}
+		ex.CaptureHook = func(string, int) (string, error) { return screen, nil }
 		var diagnosed []string
 		watch := prPaneWatch{
 			executor: ex, number: 333, out: io.Discard, quiet: true, diagnoseAfter: 30 * time.Second,
@@ -722,17 +655,14 @@ func TestPRPaneWatchDoesNotTrustCacheForAlertsOrDiagnosis(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if captures != 1 {
-			t.Fatalf("captures before diagnosis = %d, want 1", captures)
-		}
 		// The screen is cleared with no metadata change just before the
-		// diagnosis would fire: it must not be diagnosed from the cache.
+		// diagnosis would fire: the old screen must not be diagnosed.
 		screen = ""
 		if err := watch.poll(context.Background(), prDraft, "%1", base.Add(31*time.Second)); err != nil {
 			t.Fatal(err)
 		}
-		if captures != 2 || len(diagnosed) != 0 {
-			t.Fatalf("captures=%d diagnosed=%q", captures, diagnosed)
+		if len(diagnosed) != 0 {
+			t.Fatalf("diagnosed=%q", diagnosed)
 		}
 	})
 }
@@ -807,8 +737,7 @@ func TestPRPaneWatchDropsSystemOneResultForChangedScreen(t *testing.T) {
 	}
 }
 
-// A failed capture reports the pane unavailable. The next poll must look again
-// rather than announce the state it cached before the failure.
+// A failed capture reports the pane unavailable; the next poll looks again.
 func TestPRPaneWatchRecapturesAfterCaptureFailure(t *testing.T) {
 	ex := tmux.NewFakeExecutor()
 	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||agy\t1\t995\t0\t0\t120\t40\t0\t77"
@@ -827,37 +756,32 @@ func TestPRPaneWatchRecapturesAfterCaptureFailure(t *testing.T) {
 		}
 	}
 	poll(0)
-	poll(2 * time.Second)
-	if captures != 1 {
-		t.Fatalf("captures = %d, want 1", captures)
-	}
 	captureErr = errors.New("capture failed")
-	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||agy\t2\t995\t0\t0\t120\t40\t0\t77"
-	poll(4 * time.Second)
+	poll(2 * time.Second)
 	if captures != 2 || watch.last != prPaneUnavailable {
 		t.Fatalf("captures=%d last=%v", captures, watch.last)
 	}
 	captureErr = nil
-	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||agy\t1\t995\t0\t0\t120\t40\t0\t77"
-	poll(6 * time.Second)
+	poll(4 * time.Second)
 	if captures != 3 || watch.last != prPaneWorking {
 		t.Fatalf("after recovery: captures=%d last=%v", captures, watch.last)
 	}
 }
 
-// Capture skipping must not change what the watch prints. Each scenario is run
-// twice: once on a pane that reports no tmux 3.8 metadata, where every poll
-// captures exactly as before this feature existed, and once with metadata whose
-// output generation advances whenever the screen does. The printed output has
-// to be the same, and the metadata run must not capture more often.
+// Pane metadata must not change what the watch prints or how often it reads
+// the screen. Each scenario runs on a pane that reports no tmux 3.8 metadata,
+// on one whose output generation advances with the screen, and on one whose
+// metadata never changes at all (tmux rewriting the grid itself). All three
+// must print the same lines and capture on every poll.
 //
 // Whether a System One result should still be printed after a change the
 // activity tracking filters out (composer text, a retry notice on an interrupt
 // footer) is a question about the tracking itself, which this feature leaves
-// as it was; these scenarios only pin that both paths answer it alike.
-func TestPRPaneWatchMetadataPathMatchesLegacyPath(t *testing.T) {
+// as it is on main; these scenarios pin that metadata does not affect it.
+func TestPRPaneWatchOutputIsIndependentOfMetadata(t *testing.T) {
 	const transcript = "● Migration plan written to docs/plan.md\n\n"
 	const openCode = "Reply from the agent\n  ┃\n  ┃\n  ┃\n  ┃  Build · Local Test\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n"
+	const codexWorking = "Running tests\n• Working (1s • esc to interrupt)\n› Ask anything"
 	type step struct {
 		at     time.Duration
 		screen string
@@ -882,7 +806,7 @@ func TestPRPaneWatchMetadataPathMatchesLegacyPath(t *testing.T) {
 	}{
 		{"static working screen", hold("⣟ Running command... 4s\n"+agyRunningFixture, 0, 100*time.Second)},
 		{"output changes while a request is in flight", join(
-			hold("Running tests\n• Working (1s • esc to interrupt)\n› Ask anything", 0, 30*time.Second),
+			hold(codexWorking, 0, 30*time.Second),
 			hold("Tests passed\n• Working (1s • esc to interrupt)\n› Ask anything", 32*time.Second, 80*time.Second))},
 		{"composer text cleared while a request is in flight", join(
 			hold(transcript+"❯ Run the pending migration", 0, 30*time.Second),
@@ -894,16 +818,21 @@ func TestPRPaneWatchMetadataPathMatchesLegacyPath(t *testing.T) {
 			hold(openCode+"   ■■■⬝⬝⬝ esc interrupt                shift+tab agents  ctrl+p commands", 0, 30*time.Second),
 			hold(openCode+"   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt", 32*time.Second, 80*time.Second))},
 		{"busy timer ticks", join(
-			hold("Running tests\n• Working (1s • esc to interrupt)\n› Ask anything", 0, 30*time.Second),
+			hold(codexWorking, 0, 30*time.Second),
 			hold("Running tests\n• Working (33s • esc to interrupt)\n› Ask anything", 32*time.Second, 80*time.Second))},
 		{"approval prompt appears and is cleared", join(
-			hold("Running tests\n• Working (1s • esc to interrupt)\n› Ask anything", 0, 10*time.Second),
+			hold(codexWorking, 0, 10*time.Second),
 			hold("Would you like to run the following command?\n› 1. Yes, proceed (y)", 12*time.Second, 20*time.Second),
 			hold("", 22*time.Second, 30*time.Second),
 			hold("Done\n› Ask anything", 32*time.Second, 80*time.Second))},
+		{"working pane is cleared and redrawn", join(
+			hold(codexWorking, 0, 2*time.Second),
+			hold("", 4*time.Second, 6*time.Second),
+			hold("Done\n› Ask anything", 8*time.Second, 60*time.Second))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			run := func(metadata bool) (string, int) {
+			const none, advancing, frozen = 0, 1, 2
+			run := func(metadata int) (string, int) {
 				ex := tmux.NewFakeExecutor()
 				screen, generation, captures := "", 0, 0
 				ex.CaptureHook = func(string, int) (string, error) {
@@ -920,17 +849,17 @@ func TestPRPaneWatchMetadataPathMatchesLegacyPath(t *testing.T) {
 				t.Cleanup(watch.resetSystemOne)
 				base := time.Unix(1000, 0)
 				for _, s := range tc.steps {
-					if s.screen != screen {
+					if s.screen != screen && metadata == advancing {
 						generation++
 					}
 					screen = s.screen
 					state := "0|0||codex"
-					if metadata {
+					if metadata != none {
 						state += "\t" + strconv.Itoa(generation) + "\t995\t0\t0\t120\t40\t0\t77"
 					}
 					ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = state
 					// Let a request started by the previous poll finish, so
-					// both runs see its result on the same poll.
+					// every run sees its result on the same poll.
 					if pending := watch.systemOneResult; pending != nil {
 						deadline := time.Now().Add(time.Second)
 						for len(pending) == 0 && time.Now().Before(deadline) {
@@ -943,15 +872,20 @@ func TestPRPaneWatchMetadataPathMatchesLegacyPath(t *testing.T) {
 				}
 				return out.String(), captures
 			}
-			legacy, legacyCaptures := run(false)
-			withMetadata, metadataCaptures := run(true)
-			if legacy != withMetadata {
-				t.Fatalf("output differs\nlegacy:\n%s\nmetadata:\n%s", legacy, withMetadata)
+			legacy, legacyCaptures := run(none)
+			if legacyCaptures != len(tc.steps) {
+				t.Fatalf("legacy captures = %d, want %d", legacyCaptures, len(tc.steps))
 			}
-			if legacyCaptures != len(tc.steps) || metadataCaptures > legacyCaptures {
-				t.Fatalf("captures: legacy=%d (want %d) metadata=%d", legacyCaptures, len(tc.steps), metadataCaptures)
+			for name, metadata := range map[string]int{"advancing generation": advancing, "unchanged metadata": frozen} {
+				got, captures := run(metadata)
+				if got != legacy {
+					t.Errorf("%s: output differs\nlegacy:\n%s\ngot:\n%s", name, legacy, got)
+				}
+				if captures != legacyCaptures {
+					t.Errorf("%s: captures = %d, want %d", name, captures, legacyCaptures)
+				}
 			}
-			t.Logf("captures: legacy=%d metadata=%d\n%s", legacyCaptures, metadataCaptures, legacy)
+			t.Logf("captures=%d\n%s", legacyCaptures, legacy)
 		})
 	}
 }

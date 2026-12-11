@@ -239,71 +239,9 @@ type prPaneWatch struct {
 	diagnosed    bool
 	unavailable  int
 
-	lastMeta      paneState
-	lastCaptureAt time.Time
-	lastScreen    string
-	wasInMode     bool
-
 	systemOneFrame  string
 	systemOneCancel context.CancelFunc
 	systemOneResult <-chan prSystemOneResult
-}
-
-const prPaneResyncInterval = 60 * time.Second
-
-// shouldCapture decides whether this poll may reuse the previous capture.
-//
-// Unchanged metadata does not prove an unchanged screen: tmux can edit the grid
-// itself (send-keys -R, respawn-pane) without the pane writing a byte, and
-// pane_output_generation only counts PTY output. So the cached screen is never
-// evidence. It is reused only while it shows a state nobody acts on, and it is
-// refreshed before a diagnosis reads it; the resync interval bounds how long
-// such a quiet state can be out of date.
-//
-// Put differently: a poll may skip the capture only when it cannot print
-// anything. Every line this watch prints comes from report (a changed state),
-// from a diagnosis being started, or from a System One result being published,
-// and each of those has a rule below that forces the capture first.
-func (w *prPaneWatch) shouldCapture(state paneState, now time.Time) bool {
-	if !w.haveCapture || !state.HasOutputGeneration {
-		return true
-	}
-	// A state that asked the user to check the pane has to be re-read every
-	// poll, or a cleared approval prompt would keep being reported.
-	if w.lastActivity == prPaneNeedsInput || w.lastActivity == prPanePrompt && w.sawActivity {
-		return true
-	}
-	if (w.diagnose != nil || w.systemOne != nil) && !w.diagnosed && now.Sub(w.lastProgress) >= w.diagnoseAfter {
-		return true
-	}
-	// A System One request in flight will be published by one of the next
-	// polls. Keep reading the screen until then, so a result for a screen that
-	// has since changed is dropped instead of printed.
-	if w.systemOneResult != nil {
-		return true
-	}
-	// The last report did not come from the cached capture (a failed capture
-	// reported the pane unavailable), so reporting the cache now would announce
-	// a state nobody has just seen.
-	if !w.quiet && w.last != w.lastActivity {
-		return true
-	}
-	if state.OutputGeneration != w.lastMeta.OutputGeneration {
-		return true
-	}
-	if state.HasDimensions && (!w.lastMeta.HasDimensions || state.Width != w.lastMeta.Width || state.Height != w.lastMeta.Height) {
-		return true
-	}
-	if state.HasAlternateOn && (!w.lastMeta.HasAlternateOn || state.AlternateOn != w.lastMeta.AlternateOn) {
-		return true
-	}
-	if w.wasInMode {
-		return true
-	}
-	if w.lastCaptureAt.IsZero() || now.Sub(w.lastCaptureAt) >= prPaneResyncInterval {
-		return true
-	}
-	return w.systemOne != nil && w.systemOneFrame == ""
 }
 
 func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, now time.Time) error {
@@ -314,26 +252,10 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		w.haveCapture, w.sawActivity, w.diagnosed = false, false, false
 		w.unavailable = 0
 		w.lastProgress = now
-		w.lastMeta = paneState{}
-		w.lastCaptureAt = time.Time{}
-		w.lastScreen = ""
-		w.wasInMode = false
 	}
 	state := readPaneStateContext(ctx, w.executor, paneID)
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-	if w.haveCapture && state.HasPID && w.lastMeta.HasPID && state.PID != w.lastMeta.PID {
-		// respawn-pane replaced the process and cleared the grid under the
-		// same pane ID; nothing observed from the old process still applies.
-		w.resetSystemOne()
-		w.lastActivity, w.lastOutput = 0, ""
-		w.haveCapture, w.sawActivity, w.diagnosed = false, false, false
-		w.lastProgress = now
-		w.lastMeta = paneState{}
-		w.lastCaptureAt = time.Time{}
-		w.lastScreen = ""
-		w.wasInMode = false
 	}
 	var unavailable prPaneActivity
 	switch {
@@ -346,7 +268,6 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 	}
 	if unavailable != 0 {
 		w.resetSystemOne()
-		w.lastCaptureAt = time.Time{}
 		w.report(phase, paneID, unavailable)
 		w.unavailable++
 		// Recheck GitHub before treating an exit as fatal. A successful
@@ -359,43 +280,35 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 	w.unavailable = 0
 	if state.InMode {
 		w.resetSystemOne()
-		w.wasInMode = true
 		w.report(phase, paneID, prPaneInMode)
 		return nil
 	}
 	if w.quiet && w.diagnose == nil && w.systemOne == nil {
 		return nil
 	}
-	screen := w.lastScreen
-	activity := w.lastActivity
-	if w.shouldCapture(state, now) {
-		captured, err := w.executor.CaptureScreenCleanContext(ctx, paneID)
-		if cancelErr := ctx.Err(); cancelErr != nil {
-			return cancelErr
-		}
-		if err != nil {
-			w.resetSystemOne()
-			w.report(phase, paneID, prPaneUnavailable)
-			return nil
-		}
-		screen = captured
-		var output string
-		activity, output = inspectPRPaneScreen(screen)
-		changed := w.haveCapture && output != "" && output != w.lastOutput
-		if !w.haveCapture || output != w.lastOutput || activity != w.lastActivity || w.systemOne != nil && w.systemOneFrame == "" {
-			w.lastProgress, w.diagnosed = now, false
-			if w.systemOne != nil {
-				w.resetSystemOne()
-				w.systemOneFrame = boundedPRPaneScreen(screen)
-			}
-		}
-		w.haveCapture, w.lastActivity, w.lastOutput = true, activity, output
-		w.lastMeta, w.lastCaptureAt, w.lastScreen, w.wasInMode = state, now, screen, false
-		if changed && !w.quiet {
-			fmt.Fprintf(w.out, "%s pane %s: visible output changed.\n", w.label(phase), paneID)
-		}
-		w.sawActivity = w.sawActivity || changed || activity == prPaneWorking || activity == prPaneNeedsInput
+	screen, err := w.executor.CaptureScreenCleanContext(ctx, paneID)
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		return cancelErr
 	}
+	if err != nil {
+		w.resetSystemOne()
+		w.report(phase, paneID, prPaneUnavailable)
+		return nil
+	}
+	activity, output := inspectPRPaneScreen(screen)
+	changed := w.haveCapture && output != "" && output != w.lastOutput
+	if !w.haveCapture || output != w.lastOutput || activity != w.lastActivity || w.systemOne != nil && w.systemOneFrame == "" {
+		w.lastProgress, w.diagnosed = now, false
+		if w.systemOne != nil {
+			w.resetSystemOne()
+			w.systemOneFrame = boundedPRPaneScreen(screen)
+		}
+	}
+	w.haveCapture, w.lastActivity, w.lastOutput = true, activity, output
+	if changed && !w.quiet {
+		fmt.Fprintf(w.out, "%s pane %s: visible output changed.\n", w.label(phase), paneID)
+	}
+	w.sawActivity = w.sawActivity || changed || activity == prPaneWorking || activity == prPaneNeedsInput
 	if activity == prPanePrompt && w.sawActivity {
 		activity = prPaneReturnedToPrompt
 	}
@@ -444,6 +357,9 @@ func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen
 		return
 	}
 	w.diagnosed = true
+	// The screen is captured on every poll: tmux can rewrite the grid itself
+	// (send-keys -R, respawn-pane) without changing any pane metadata, so the
+	// metadata only adds evidence and never stands in for a capture.
 	var ptyIdleSeconds *int64
 	if state.HasLastOutputTime {
 		idle := int64(now.Sub(state.LastOutputTime) / time.Second)
