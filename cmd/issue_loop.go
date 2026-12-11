@@ -368,6 +368,11 @@ func (l *issueLoop) resolve(ctx context.Context, number int) (int, error) {
 	if l.options.jobObserving {
 		return 0, fmt.Errorf("Issue #%d has no linked PR yet. Verify the retained work, then use jobs resume --confirmed --retry to dispatch again", number)
 	}
+	if l.options.verifyJobTargets != nil {
+		if err := l.options.verifyJobTargets(ctx); err != nil {
+			return 0, err
+		}
+	}
 	pr, err = l.implement(ctx, number, status.Issue.URL)
 	if err != nil {
 		if pr.URL != "" {

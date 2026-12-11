@@ -314,14 +314,11 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 		verified = true
 		return nil
 	}
-	if progress.Item != 0 && job.Resume == "observe" && progress.Ready != nil {
-		// The saved Ready reports must be checked even after the PR merged and
-		// its pane or tmux server went away. The runner checks the targets
-		// before it uses a pane: see verifyJobTargets.
-		options.verifyJobTargets = verifyTargets
-	} else if err := verifyTargets(ctx); err != nil {
-		return err
-	}
+	// A queued or merged PR needs no pane, and its saved Ready reports must be
+	// checked, or a confirmed retry must accept the merge, even after the pane
+	// or tmux server went away. The runner checks the targets before it uses
+	// a pane or starts an agent.
+	options.verifyJobTargets = verifyTargets
 	if progress.Item != 0 && job.Resume != "" {
 		options.Observe = job.Resume == "observe"
 		options.jobObserving = options.Observe

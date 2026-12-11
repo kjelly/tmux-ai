@@ -56,8 +56,8 @@ type prLoopOptions struct {
 	jobObserving                     bool
 	jobStartIndex                    int
 	// verifyJobTargets checks the tmux server and panes a server job was
-	// submitted with. It is set when that check waits until the runner knows
-	// that the first item still needs a pane.
+	// submitted with. The runner calls it once it knows that an item needs a
+	// pane: the PR is in Draft or Ready, or an issue needs an agent.
 	verifyJobTargets func(context.Context) error
 }
 
@@ -321,11 +321,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		return pane, recordLoopPane(ctx, ex, runOptions, pane)
 	}
 	for index, item := range numbers {
-		if index > 0 && options.verifyJobTargets != nil {
-			if err := options.verifyJobTargets(ctx); err != nil {
-				return err
-			}
-		}
 		if p := options.jobProgress; p != nil {
 			p.Index = options.jobStartIndex + index
 			p.Item, p.PR, p.Phase = item, 0, "checking GitHub"

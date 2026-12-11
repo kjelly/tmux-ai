@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -21,8 +22,9 @@ type loopReadyTask struct {
 	PR                  int
 	Dir, Pane, Identity string
 	// Foreground identifies the agent process: the pane's foreground process
-	// group and its start time. A pane started from a shell keeps its identity
-	// after the agent exits, so the identity alone does not show a live agent.
+	// group, its start time and its program image. A pane started from a shell
+	// keeps its identity after the agent exits, and a process that execs
+	// another program keeps its PID, group and start time.
 	Foreground        string
 	Session, Checkout string
 	Isolated          bool
@@ -134,8 +136,9 @@ func resumeLoopReadyTask(ctx context.Context, ex tmux.Executor, options prLoopOp
 }
 
 // loopForegroundProcess identifies the process in the foreground of the pane
-// with the given identity: its process group and when its leader started.
-// Tests replace it.
+// with the given identity: its process group, when its leader started and the
+// program image the leader runs (see procExecImage). It needs Linux procfs;
+// without it a Ready task cannot be tied to its agent. Tests replace it.
 var loopForegroundProcess = func(ctx context.Context, identity string) (string, error) {
 	pid, err := strconv.Atoi(identity[strings.LastIndexByte(identity, '\t')+1:])
 	if err != nil || pid <= 0 {
@@ -145,6 +148,12 @@ var loopForegroundProcess = func(ctx context.Context, identity string) (string, 
 	if err != nil {
 		return "", err
 	}
+	return loopProcessIdentity(ctx, group)
+}
+
+// loopProcessIdentity returns what stays fixed for one program run in a
+// process and changes when the process exits or execs another program.
+func loopProcessIdentity(ctx context.Context, group int) (string, error) {
 	command := exec.CommandContext(ctx, "ps", "-o", "lstart=", "-p", strconv.Itoa(group))
 	command.WaitDelay = 100 * time.Millisecond
 	output, err := command.Output()
@@ -152,5 +161,9 @@ var loopForegroundProcess = func(ctx context.Context, identity string) (string, 
 	if err != nil || started == "" {
 		return "", fmt.Errorf("read start time of foreground process %d: %v", group, err)
 	}
-	return fmt.Sprintf("%d %s", group, started), nil
+	image, err := procExecImage(group)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d %s %x", group, started, sha256.Sum256([]byte(image))), nil
 }

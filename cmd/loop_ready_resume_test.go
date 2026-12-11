@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
@@ -360,8 +362,8 @@ func TestLoopWorkerChecksReadyReportsAfterMergeAndPaneClosure(t *testing.T) {
 	const gh = `#!/bin/sh
 case "$*" in
   *'--json number,url,headRefName'*) printf '%s' '{"number":42,"url":"https://github.com/owner/repo/pull/42","headRefName":"fix"}';;
-  *'--json number,state,isDraft,labels,headRefOid,url'*) printf '{"number":42,"state":"MERGED","isDraft":false,"labels":[],"headRefOid":"%s","url":"https://github.com/owner/repo/pull/42"}' "$TMUXAI_TEST_HEAD";;
-  *'--json number,state,isDraft,labels'*) printf '%s' '{"number":42,"state":"MERGED","isDraft":false,"labels":[]}';;
+  *'--json number,state,isDraft,labels,headRefOid,url'*) printf '{"number":42,"state":"%s","isDraft":false,"labels":[],"headRefOid":"%s","url":"https://github.com/owner/repo/pull/42"}' "$TMUXAI_TEST_STATE" "$TMUXAI_TEST_HEAD";;
+  *'--json number,state,isDraft,labels'*) printf '{"number":42,"state":"%s","isDraft":false,"labels":[]}' "$TMUXAI_TEST_STATE";;
   *) exit 42;;
 esac
 `
@@ -375,8 +377,9 @@ esac
 	previousModel, previousHost := model, ollamaHost
 	t.Cleanup(func() { model, ollamaHost = previousModel, previousHost })
 	const id = "0000000000000001"
-	run := func(t *testing.T, retained bool) (string, string, error) {
+	run := func(t *testing.T, state, resume string, keepTask bool) (string, string, error) {
 		t.Helper()
+		t.Setenv("TMUXAI_TEST_STATE", state)
 		t.Setenv("TMPDIR", t.TempDir())
 		t.Setenv("XDG_STATE_HOME", t.TempDir())
 		dir := t.TempDir()
@@ -384,7 +387,7 @@ esac
 		options.Repo = "owner/repo"
 		options.GenericPrompts, options.StablePolls = true, 1
 		options.DraftPane, options.ReadyPane = "%6", "%7"
-		job := loopJob{ID: id, State: jobRunning, Resume: "observe", Spec: loopJobSpec{Kind: "pr-loop", Dir: dir, Numbers: []int{42},
+		job := loopJob{ID: id, State: jobRunning, Resume: resume, Spec: loopJobSpec{Kind: "pr-loop", Dir: dir, Numbers: []int{42},
 			Options: options, DraftIdentity: "/tmp/tmux/socket\t100\t400", ReadyIdentity: "/tmp/tmux/socket\t100\t401"}}
 		if err := saveLoopJSON(loopJobPath(dir, id, ".job.json"), job); err != nil {
 			t.Fatal(err)
@@ -400,10 +403,13 @@ esac
 		if err := os.WriteFile(filepath.Join(task.dir, "blocker.json"), []byte(report), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		progress := loopProgress{Item: 42, PR: 42, Phase: "ready"}
-		if retained {
-			progress.Ready = &loopReadyTask{PR: 42, Dir: task.dir, Pane: "%7", Identity: "/tmp/tmux/socket\t100\t401", Foreground: "500 Fri Dec 11 10:00:00 2026"}
+		if !keepTask {
+			if err := os.RemoveAll(task.dir); err != nil {
+				t.Fatal(err)
+			}
 		}
+		progress := loopProgress{Item: 42, PR: 42, Phase: "ready",
+			Ready: &loopReadyTask{PR: 42, Dir: task.dir, Pane: "%7", Identity: "/tmp/tmux/socket\t100\t401", Foreground: "500 Fri Dec 11 10:00:00 2026 image"}}
 		if err := saveLoopJSON(loopJobPath(dir, id, ".progress.json"), progress); err != nil {
 			t.Fatal(err)
 		}
@@ -412,7 +418,7 @@ esac
 		return task.dir, out.String(), err
 	}
 	t.Run("the blocker stops the job and its reports are kept", func(t *testing.T) {
-		taskDir, out, err := run(t, true)
+		taskDir, out, err := run(t, "MERGED", "observe", true)
 		if err == nil || !strings.Contains(err.Error(), "unresolved Ready report blocker.json") || !strings.Contains(err.Error(), "required check failed") {
 			t.Fatalf("worker = %v\n%s", err, out)
 		}
@@ -423,9 +429,59 @@ esac
 			t.Fatalf("output = %q", out)
 		}
 	})
-	t.Run("a job without a Ready task still requires its panes first", func(t *testing.T) {
-		if _, out, err := run(t, false); err == nil || strings.Contains(err.Error(), "blocker") || strings.Contains(out, "merged; stopped") {
+	t.Run("a missing task directory stops an observe resume and advises a retry", func(t *testing.T) {
+		if _, out, err := run(t, "MERGED", "observe", false); err == nil || !strings.Contains(err.Error(), "cannot be checked") || !strings.Contains(err.Error(), "--retry") {
 			t.Fatalf("worker = %v\n%s", err, out)
 		}
 	})
+	t.Run("the advised retry accepts the merge without the task or the panes", func(t *testing.T) {
+		if _, out, err := run(t, "MERGED", "retry", false); err != nil || !strings.Contains(out, "merged; stopped") {
+			t.Fatalf("worker = %v\n%s", err, out)
+		}
+	})
+	t.Run("a retry that needs a pane still requires the submitted panes", func(t *testing.T) {
+		_, out, err := run(t, "OPEN", "retry", false)
+		if err == nil || !strings.Contains(err.Error(), "can't find pane") || strings.Contains(out, "->") {
+			t.Fatalf("worker = %v\n%s", err, out)
+		}
+	})
+}
+
+// A process that execs another program keeps its PID and start time. Its
+// identity must still change, or a replacement agent passes for the recorded one.
+func TestLoopProcessIdentityChangesOnExec(t *testing.T) {
+	if _, err := os.Stat("/proc/self/auxv"); err != nil {
+		t.Skip("needs Linux procfs")
+	}
+	child := exec.Command("sh", "-c", "read line; exec sleep 30")
+	stdin, err := child.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = child.Process.Kill(); _ = child.Wait() })
+	ctx := context.Background()
+	before, err := loopProcessIdentity(ctx, child.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := loopProcessIdentity(ctx, child.Process.Pid); err != nil || again != before {
+		t.Fatalf("identity of an unchanged process moved: %q -> %q, %v", before, again, err)
+	}
+	if _, err := stdin.Write([]byte("\n")); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		after, err := loopProcessIdentity(ctx, child.Process.Pid)
+		if err == nil && after != before {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("identity did not change after exec: %q, %v", after, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
