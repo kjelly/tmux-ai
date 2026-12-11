@@ -18,6 +18,7 @@ tmux-ai 是一人使用的工具：`pr-loop` 與 `issue-loop` 預設作者、審
   - [repl](#repl--互動式對話)
   - [popup](#popup--tmux-快捷鍵彈出視窗)
   - [list](#list--查看目前-tmux-狀態)
+  - [processes](#processes--找出執行中的-tmux-ai)
   - [sessions](#sessions--查看-loop-session-清理候選)
   - [agent-sessions](#agent-sessions--查閱與恢復受管理-agent-的原生對話)
   - [alias](#alias--pane-別名管理)
@@ -323,6 +324,23 @@ Session: github
 - `*` — 目前 active 的 pane
 - `[active]` — 目前 active 的 window
 - `[busy]` / `[idle]` — pane 是否在執行程式
+
+---
+
+### `processes` — 找出執行中的 tmux-ai
+
+```bash
+tmux-ai processes
+```
+
+掃描目前連線的 tmux server 中所有 session 的 pane，列出仍在執行的 `tmux-ai` 程序。
+每列顯示 session、window 編號與名稱、pane ID 和程序 PID。背景程序也會列出，查詢程序本身會略過。此指令可在 tmux 裡或外面執行，無需 Ollama。
+
+```text
+SESSION  WINDOW      PANE  PID
+sport    1 (review)  %24   18243
+github   3 (go)      %43   20781
+```
 
 ---
 

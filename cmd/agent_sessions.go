@@ -170,8 +170,7 @@ func panesInCheckout(ctx context.Context, ex tmux.Executor, dir string) ([]strin
 	if err != nil {
 		// Without a tmux server there is no pane to work in the checkout.
 		// Any other failure, such as a socket tmux may not open, could hide one.
-		if text := err.Error(); strings.Contains(text, "no server running on") ||
-			strings.Contains(text, "error connecting to") && (strings.Contains(text, "No such file or directory") || strings.Contains(text, "Connection refused")) {
+		if isTmuxServerAbsent(err) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("cannot list tmux panes: %w", err)
@@ -197,6 +196,12 @@ func panesInCheckout(ctx context.Context, ex tmux.Executor, dir string) ([]strin
 		}
 	}
 	return panes, nil
+}
+
+func isTmuxServerAbsent(err error) bool {
+	text := err.Error()
+	return strings.Contains(text, "no server running on") ||
+		strings.Contains(text, "error connecting to") && (strings.Contains(text, "No such file or directory") || strings.Contains(text, "Connection refused"))
 }
 
 // paneServer identifies the tmux server instance of a pane.
