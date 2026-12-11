@@ -568,6 +568,9 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 			return "", err
 		}
 	}
+	if err := recordLoopPane(ctx, a.executor, a.options, pane); err != nil {
+		return "", err
+	}
 	if err := a.waitForStartup(ctx, pane); err != nil {
 		return "", err
 	}

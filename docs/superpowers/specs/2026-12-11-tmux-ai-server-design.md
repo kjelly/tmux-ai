@@ -1,14 +1,12 @@
-# tmux-ai server 與任務管理設計提案
+# tmux-ai server 與任務管理
 
-終端上的 `pr-loop` 和 `issue-loop` 跟著啟動它們的 CLI 程序執行。需要離開終端時，使用者得另外維持 runner 的程序。要回頭檢查進度，也得先找出該 runner 與目前的 agent pane。提案把長時間任務交給同一位使用者的本機 server，讓 CLI 和 tmux 裡的任務管理介面可以從任何終端查看同一筆任務。
+終端上的 `pr-loop` 和 `issue-loop` 跟著啟動它們的 CLI 程序執行。需要離開終端時，使用者得另外維持 runner 的程序。要回頭檢查進度，也得先找出該 runner 與目前的 agent pane。背景模式把長時間任務交給同一位使用者的本機 server，讓 CLI 和 tmux 裡的任務管理介面可以從任何終端查看同一筆任務。
 
 ## 操作介面
 
-在瀏覽器開啟 [互動原型](2026-12-11-tmux-ai-server-preview.html)，可以用範例資料切換任務、建立一筆排隊中的任務、查看 pane 指令、停止派工和接續。正式介面由 `tmux-ai monitor` 開啟，讀取 server 上的任務與事件。
+執行 `tmux-ai monitor` 開啟終端介面。輸入 `r` 刷新任務清單，輸入 `show ID`、`logs ID` 或 `pane ID` 查進度、runner 輸出或 pane 位置。可直接輸入 `stop ID`，以及查看保留工作後輸入 `resume ID confirmed` 或 `release ID confirmed`。用 `q` 離開。
 
-- 任務清單顯示 ID、類型、目前的 PR 或 Issue，以及執行、等待、需要處理或完成等狀態。
-- 詳情顯示 repo、工作目錄、目前階段、等待原因、下一個動作、agent 的 session/window/pane，以及審查對應的 HEAD 和 live base。
-- 最近事件記錄派工、回執、CI、審查、交接和停止。進入 pane 前，用目前 tmux server 核對 pane 仍屬於該任務。
+任務清單顯示 ID、類型、狀態、目前項目、PR 階段與最近記錄的 pane。詳情另列 repo、工作目錄與停止原因。CI、審查及 HEAD 和 live base 的證據可從原有 runner 輸出或審查紀錄查看。
 
 ## 提交與追蹤
 
@@ -27,7 +25,7 @@ tmux-ai monitor
 
 ## 日常管理
 
-| 操作 | 提案指令 | 行為 |
+| 操作 | 指令 | 行為 |
 | --- | --- | --- |
 | 查服務狀態 | `tmux-ai server status` | 顯示 server 是否在線與目前的執行中任務。 |
 | 查任務 | `tmux-ai jobs list` | 顯示進度、阻塞原因與需人工確認的項目。 |
@@ -36,12 +34,15 @@ tmux-ai monitor
 | 停止派工 | `tmux-ai jobs stop J-42` | 停止派送後續工作，保留 pane 與 checkout，並標示已派出的 agent 是否仍在執行。 |
 | 接續 | `tmux-ai jobs resume J-42` | 重新核對 GitHub 和 tmux，從可確認的階段繼續。 |
 
-Server 透過目前使用者的 Unix socket 接收請求，將任務記錄和事件存到本機。派工前確認同一支 PR、pane 和可寫 checkout 的使用權，避免背景任務彼此衝突。前景 runner 若要共用資源，實作時應一併使用相同的互斥機制。
+Server 透過私有目錄下的 Unix socket 接收請求。任務、進度和 runner 輸出保存在 `${XDG_STATE_HOME:-~/.local/state}/tmux-ai/server`。會修改狀態的背景 loop 依序執行。背景工作取得獨占鎖前會等前景 loop 結束。多個前景 loop 可以同時執行。背景 runner 使用啟動 server 時的 `PATH`、GitHub 登入和其他環境設定，工作目錄、tmux 目標與 loop 選項則在提交時記錄。
 
-Server 重啟時把先前未結束的任務標為中斷，保留已有的 GitHub 與 agent 證據。使用者選擇接續時，先查是否已有 PR、目前 HEAD/live base 和 pane 是否仍相符，以及先前的 agent 是否還在執行。若有可能已送出提示詞但缺少回執，介面顯示需要人工確認，讓使用者檢查 pane 後再決定是否重送。
+Server 重啟後保留排隊項目，將尚未報告結果的工作標為中斷。Runner 已開始處理項目後，如果停止或失敗，先保留佇列供使用者檢查。用 `jobs release ID --confirmed` 釋放佇列，或用 `jobs resume ID --confirmed` 接續。一般接續會從保存的項目重新查 GitHub，且略過該 PR 的初始派送。若 Issue 仍無關聯 PR，接續會停下來。確認舊 agent 與保留的工作後，可用 `jobs resume ID --confirmed --retry` 允許重新派送目前項目。
 
-## 實作順序與驗收
+用 `tmux-ai server stop` 收尾背景服務，或用 `tmux-ai server serve` 在終端前景啟動服務。歷史任務與 log 存在同一個狀態目錄，目前由使用者管理保留時間。
 
-1. 提供本機 server、兩個 loop 的背景提交、任務清單、事件追蹤和停止派工。驗收離開原終端後仍可從另一終端查進度，以及兩個任務競爭相同 PR、pane 或 checkout 時不會同時取得使用權。
-2. 接上 monitor 和任務恢復。驗收 Issue 交接到既有 PR、server 重啟後接續，以及送出狀態不明時停在人工確認。
-3. 用現有的直接合併流程驗收。對照同一個 HEAD 與 live base 的 CI 和審查證據，確認前景與背景遵循相同的流程和判斷。
+## 驗收案例
+
+- 由同一 server 接收 PR 和 Issue 任務，離開提交端後仍可查詢輸出與進度。
+- 會修改狀態的背景任務等候前景 loop 結束後再執行。
+- 在目前項目中斷時保留進度與佇列，重啟後由使用者決定是否接續。
+- 接續過程核對 tmux server 與預先指定的 pane，並沿用現有 runner 的 GitHub 查詢、CI 與獨立審查。

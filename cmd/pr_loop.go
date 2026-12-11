@@ -51,6 +51,10 @@ type prLoopOptions struct {
 	WaitDraftCI                      bool
 	GenericPrompts, IsolatedCheckout bool
 	ArchiveSessions                  bool
+	jobProgress                      *loopProgress
+	saveJobProgress                  func() error
+	jobObserving                     bool
+	jobStartIndex                    int
 }
 
 func init() { rootCmd.AddCommand(newPRLoopCommand(), newIssueLoopCommand()) }
@@ -62,6 +66,7 @@ func newIssueLoopCommand() *cobra.Command { return newLoopCommand(true) }
 func newLoopCommand(issues bool) *cobra.Command {
 	var options prLoopOptions
 	var issueAgent, legacySystemOneModel string
+	var background bool
 	command := &cobra.Command{
 		Use:         "pr-loop <PR-number> [PR-number...]",
 		Short:       "Dispatch coding agents according to GitHub PR state",
@@ -152,20 +157,17 @@ Example:
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			out := cmd.OutOrStdout()
-			var issueBatch *issueLoop
-			if issues {
-				repo, err := queryIssueLoopRepository(ctx, runOptions.Repo)
+			if background {
+				return submitLoopJob(ctx, out, cmd.Name(), runOptions, numbers, issueAgent)
+			}
+			if !runOptions.DryRun {
+				lock, err := lockForegroundLoop()
 				if err != nil {
 					return err
 				}
-				runOptions.Repo = repo.selector()
-				agent := issueAgent
-				if agent == "" {
-					agent = runOptions.DraftAgent
-				}
-				issueBatch = &issueLoop{repo: repo, numbers: numbers, agent: agent, options: runOptions, out: out}
+				defer lock.Close()
 			}
-			return runPRBatch(ctx, runOptions, numbers, issueBatch, out)
+			return executeLoop(ctx, out, runOptions, numbers, issues, issueAgent)
 		},
 	}
 	if issues {
@@ -181,6 +183,7 @@ Use --isolated-checkout for dedicated clones in all stages.
 Use --dry-run to query GitHub and show the plan without launching agents.`
 	}
 	flags := command.Flags()
+	flags.BoolVar(&background, "background", false, "Submit this loop to the local tmux-ai server")
 	if issues {
 		flags.StringVar(&issueAgent, "issue-agent", "", "Shell command to launch for issue implementation (default: --draft-agent)")
 	} else {
@@ -224,6 +227,22 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 		flags.BoolVar(&options.DryRun, "dry-run", false, "Show the initial action for each PR without sending input or connecting to tmux")
 	}
 	return command
+}
+
+func executeLoop(ctx context.Context, out io.Writer, options prLoopOptions, numbers []int, issues bool, issueAgent string) error {
+	var issueBatch *issueLoop
+	if issues {
+		repo, err := queryIssueLoopRepository(ctx, options.Repo)
+		if err != nil {
+			return err
+		}
+		options.Repo = repo.selector()
+		if issueAgent == "" {
+			issueAgent = options.DraftAgent
+		}
+		issueBatch = &issueLoop{repo: repo, numbers: numbers, agent: issueAgent, options: options, out: out}
+	}
+	return runPRBatch(ctx, options, numbers, issueBatch, out)
 }
 
 func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issues *issueLoop, out io.Writer) (runErr error) {
@@ -285,23 +304,47 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			draftPane, readyPane = draft, ready
 		}
+		pane := readyPane
 		if phase == prDraft {
-			return draftPane, nil
+			pane = draftPane
 		}
-		return readyPane, nil
+		return pane, recordLoopPane(ctx, ex, runOptions, pane)
 	}
 	for index, item := range numbers {
+		if p := options.jobProgress; p != nil {
+			p.Index = options.jobStartIndex + index
+			p.Item, p.PR, p.Phase = item, 0, "checking GitHub"
+			if err := options.saveJobProgress(); err != nil {
+				return err
+			}
+		}
 		number := item
 		if issues != nil {
+			issues.options.jobObserving = options.jobObserving && index == 0
 			fmt.Fprintf(out, "[%d/%d] Issue #%d\n", index+1, len(numbers), number)
 			resolved, err := issues.resolve(ctx, item)
 			if err != nil {
 				return fmt.Errorf("Issue #%d [%d/%d]: %w", number, index+1, len(numbers), err)
 			}
 			if resolved == 0 {
+				if p := options.jobProgress; p != nil {
+					p.Phase = "no PR work needed"
+					if runOptions.DryRun {
+						p.Phase = "preview complete"
+					}
+					if err := options.saveJobProgress(); err != nil {
+						return err
+					}
+				}
 				continue
 			}
 			number = resolved
+		}
+		if p := options.jobProgress; p != nil {
+			p.PR = number
+			if err := options.saveJobProgress(); err != nil {
+				return err
+			}
 		}
 		runOptions.Number = number
 		runOptions.Observe = options.Observe && index == 0
@@ -682,6 +725,21 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			return draftGate.poll(ctx, readyDispatched)
 		})
+		if p := options.jobProgress; p != nil {
+			readPhase := query
+			query = func(ctx context.Context, repo string, number int) (prPhase, error) {
+				phase, err := readPhase(ctx, repo, number)
+				if err == nil && p.Phase != string(phase) {
+					previous := p.Phase
+					p.Phase = string(phase)
+					if err := options.saveJobProgress(); err != nil {
+						p.Phase = previous
+						return "", err
+					}
+				}
+				return phase, err
+			}
+		}
 		if issues != nil {
 			guardedQuery := query
 			query = func(ctx context.Context, repo string, pr int) (prPhase, error) {
