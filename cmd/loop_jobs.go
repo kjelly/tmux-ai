@@ -307,27 +307,34 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 	options.saveJobProgress = func() error { return saveLoopJSON(path, progress) }
 	options.legacyPaneDiagnostics = job.Spec.LegacyDiagnostics
 	model, ollamaHost = job.Spec.Model, job.Spec.Host
-	verified := false
-	verifyTargets := func(ctx context.Context) error {
-		if verified {
-			return nil
-		}
-		expected := job.Spec.Server
-		if progress.Identity != "" {
-			if index := strings.LastIndexByte(progress.Identity, '\t'); index >= 0 {
-				expected = progress.Identity[:index]
+	// verifyTargets checks the saved tmux server and the submitted pane that
+	// phase uses: the Draft pane for Draft, the Ready pane for Ready, and both
+	// for any other phase. A pane that the next action does not use may be gone.
+	serverVerified := false
+	verifiedPanes := map[string]bool{}
+	verifyTargets := func(ctx context.Context, phase prPhase) error {
+		if !serverVerified {
+			expected := job.Spec.Server
+			if progress.Identity != "" {
+				if index := strings.LastIndexByte(progress.Identity, '\t'); index >= 0 {
+					expected = progress.Identity[:index]
+				}
 			}
-		}
-		if expected != "" {
-			actual, err := tmux.NewExecutor().ExecContext(ctx, "display-message", "-p", tmuxServerFormat)
-			if err != nil || strings.TrimSpace(actual) != expected {
-				return fmt.Errorf("saved tmux server is unavailable or was replaced; inspect the retained work and submit a new job")
+			if expected != "" {
+				actual, err := tmux.NewExecutor().ExecContext(ctx, "display-message", "-p", tmuxServerFormat)
+				if err != nil || strings.TrimSpace(actual) != expected {
+					return fmt.Errorf("saved tmux server is unavailable or was replaced; inspect the retained work and submit a new job")
+				}
 			}
+			serverVerified = true
 		}
-		for _, target := range []struct{ pane, identity string }{
-			{options.DraftPane, job.Spec.DraftIdentity}, {options.ReadyPane, job.Spec.ReadyIdentity},
+		for _, target := range []struct {
+			phase          prPhase
+			pane, identity string
+		}{
+			{prDraft, options.DraftPane, job.Spec.DraftIdentity}, {prReady, options.ReadyPane, job.Spec.ReadyIdentity},
 		} {
-			if target.identity == "" {
+			if target.identity == "" || verifiedPanes[target.pane] || (phase == prDraft || phase == prReady) && phase != target.phase {
 				continue
 			}
 			actual, err := readLoopPaneIdentity(ctx, tmux.NewExecutor(), target.pane)
@@ -337,10 +344,13 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 			if actual != target.identity {
 				return fmt.Errorf("submitted pane %s was replaced; submit a new job with the intended targets", target.pane)
 			}
+			verifiedPanes[target.pane] = true
 		}
-		verified = true
 		return nil
 	}
+	// The server resolved both panes when the job was submitted, so the runner
+	// can use one of them without the other.
+	options.jobPinnedPanes = job.Spec.DraftIdentity != "" && job.Spec.ReadyIdentity != ""
 	// A queued or merged PR needs no pane, and its saved Ready reports must be
 	// checked, or a confirmed retry must accept the merge, even after the pane
 	// or tmux server went away. The runner checks the targets before it uses

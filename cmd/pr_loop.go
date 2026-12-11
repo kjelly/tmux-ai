@@ -58,7 +58,10 @@ type prLoopOptions struct {
 	// verifyJobTargets checks the tmux server and panes a server job was
 	// submitted with. The runner calls it once it knows that an item needs a
 	// pane: the PR is in Draft or Ready, or an issue needs an agent.
-	verifyJobTargets func(context.Context) error
+	verifyJobTargets func(context.Context, prPhase) error
+	// jobPinnedPanes: DraftPane and ReadyPane are the pane IDs a server job
+	// was submitted with, each checked by verifyJobTargets when it is used.
+	jobPinnedPanes bool
 }
 
 func init() { rootCmd.AddCommand(newPRLoopCommand(), newIssueLoopCommand()) }
@@ -311,9 +314,18 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		// about to use one, and not when it reads GitHub: reading the reports
 		// of a restored Ready task, a queued PR and a merged PR need no pane.
 		if options.verifyJobTargets != nil {
-			if err := options.verifyJobTargets(ctx); err != nil {
+			if err := options.verifyJobTargets(ctx, phase); err != nil {
 				return "", err
 			}
+		}
+		if options.jobPinnedPanes {
+			// Only the pane for this phase was checked; the other one may be
+			// gone and is not needed here.
+			pane := runOptions.ReadyPane
+			if phase == prDraft {
+				pane = runOptions.DraftPane
+			}
+			return pane, recordLoopPane(ctx, ex, runOptions, pane)
 		}
 		if draftPane == "" {
 			draft, ready, err := resolvePRLoopTargets(ctx, ex, aliases.Resolve, runOptions.DraftPane, runOptions.ReadyPane, os.Getenv("TMUX_PANE"))
@@ -813,10 +825,10 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			query = func(ctx context.Context, repo string, number int) (prPhase, error) {
 				phase, err := readPhase(ctx, repo, number)
 				if err == nil && (phase == prDraft || phase == prReady && !genericTask.leavesPaneAlone()) && options.verifyJobTargets != nil {
-					// Check the submitted panes before announcing a dispatch. A
-					// queued or merged PR needs no pane, and neither does a Ready
-					// PR whose restored task is read for its reports only.
-					if err := options.verifyJobTargets(ctx); err != nil {
+					// Check the pane this phase uses before announcing a dispatch.
+					// A queued or merged PR needs no pane, and neither does a
+					// Ready PR whose restored task is read for its reports only.
+					if err := options.verifyJobTargets(ctx, phase); err != nil {
 						return "", err
 					}
 				}
@@ -919,10 +931,15 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			// A task restored for its reports means that this runner sent
 			// nothing to the panes for this PR, so no agent of its own is still
 			// finishing there. The next PR's delivery checks the pane it uses.
-			if _, err := paneForPhase(ctx, prDraft); err != nil {
+			draft, err := paneForPhase(ctx, prDraft)
+			if err != nil {
 				return fmt.Errorf("after PR #%d: %w", number, err)
 			}
-			if err := resetPRPanes(ctx, ex, []string{draftPane, readyPane}, runOptions, out); err != nil {
+			ready, err := paneForPhase(ctx, prReady)
+			if err != nil {
+				return fmt.Errorf("after PR #%d: %w", number, err)
+			}
+			if err := resetPRPanes(ctx, ex, []string{draft, ready}, runOptions, out); err != nil {
 				return fmt.Errorf("after PR #%d: %w", number, err)
 			}
 		}

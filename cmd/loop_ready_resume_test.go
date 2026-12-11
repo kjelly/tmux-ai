@@ -729,3 +729,84 @@ esac
 		t.Fatalf("worker = %v\n%s", err, &out)
 	}
 }
+
+// The job observed the PR in Ready through its restored task. The PR then
+// returns to Draft after the Ready pane was closed. Handing the PR back needs
+// the Draft pane only.
+func TestLoopWorkerHandsBackToDraftWithoutReadyPane(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	bin := t.TempDir()
+	const gh = `#!/bin/sh
+draft=true
+count=$(cat "$TMUXAI_TEST_COUNT" 2>/dev/null || echo 0)
+case "$*" in
+  *'--json number,url,headRefName'*) printf '%s' '{"number":42,"url":"https://github.com/owner/repo/pull/42","headRefName":"fix"}';;
+  *'--json number,state,isDraft,labels'*)
+    echo $((count + 1)) > "$TMUXAI_TEST_COUNT"
+    if [ "$count" -lt 6 ]; then draft=false; else : > "$TMUXAI_TEST_CLOSED"; fi
+    printf '{"number":42,"state":"OPEN","isDraft":%s,"labels":[],"headRefOid":"%s","url":"https://github.com/owner/repo/pull/42"}' "$draft" "$TMUXAI_TEST_HEAD";;
+  *) exit 42;;
+esac
+`
+	const tmuxShim = `#!/bin/sh
+printf '%s\n' "$*" >> "$TMUXAI_TEST_TMUX_LOG"
+case "$*" in
+  *'-t %7'*) if [ -e "$TMUXAI_TEST_CLOSED" ]; then echo "can't find pane: %7" >&2; exit 1; fi;;
+esac
+case "$*" in
+  'display-message -p -t '*' #{pane_id}') printf '%s\n' "$4";;
+  'display-message -p -t %6 '*'#{socket_path}'*) printf '/tmp/tmux/socket\t100\t400\n';;
+  'display-message -p -t %7 '*'#{socket_path}'*) printf '/tmp/tmux/socket\t100\t401\n';;
+  'display-message -p -t '*) printf '0|0||claude\n';;
+  'display-message -p '*) printf '/tmp/tmux/socket\t100\n';;
+  'capture-pane '*) printf 'working\n';;
+  *) exit 1;;
+esac
+`
+	for name, script := range map[string]string{"gh": gh, "tmux": tmuxShim} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMUXAI_TEST_HEAD", head)
+	t.Setenv("TMUXAI_TEST_COUNT", filepath.Join(bin, "count"))
+	t.Setenv("TMUXAI_TEST_CLOSED", filepath.Join(bin, "closed"))
+	log := filepath.Join(bin, "tmux.log")
+	t.Setenv("TMUXAI_TEST_TMUX_LOG", log)
+	t.Setenv("TMPDIR", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	previousModel, previousHost := model, ollamaHost
+	t.Cleanup(func() { model, ollamaHost = previousModel, previousHost })
+	const id = "0000000000000001"
+	dir := t.TempDir()
+	options := testPRLoopOptions()
+	options.Repo, options.GenericPrompts, options.StablePolls = "owner/repo", true, 1
+	options.DraftPane, options.ReadyPane = "%6", "%7"
+	options.PollInterval, options.PhaseTimeout = 10*time.Millisecond, 3*time.Second
+	job := loopJob{ID: id, State: jobRunning, Resume: "observe", Spec: loopJobSpec{Kind: "pr-loop", Dir: dir, Numbers: []int{42},
+		Options: options, DraftIdentity: "/tmp/tmux/socket\t100\t400", ReadyIdentity: "/tmp/tmux/socket\t100\t401"}}
+	if err := saveLoopJSON(loopJobPath(dir, id, ".job.json"), job); err != nil {
+		t.Fatal(err)
+	}
+	task, err := newGenericPRTask(42, prReady, "https://github.com/owner/repo/pull/42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(task.dir, "received"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	progress := loopProgress{Item: 42, PR: 42, Phase: "ready",
+		Ready: &loopReadyTask{PR: 42, Dir: task.dir, Pane: "%7", Identity: "/tmp/tmux/socket\t100\t401"}}
+	if err := saveLoopJSON(loopJobPath(dir, id, ".progress.json"), progress); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	err = runLoopWorker(context.Background(), &out, dir, id)
+	calls, _ := os.ReadFile(log)
+	// The shim accepts no input, so the delivery itself fails; it must have
+	// been attempted on the Draft pane, and nothing may ask for the Ready pane.
+	if !strings.Contains(out.String(), "draft -> %6") || err == nil || strings.Contains(err.Error(), "%7") {
+		t.Fatalf("worker = %v\n%s\ntmux calls:\n%s", err, &out, calls)
+	}
+}

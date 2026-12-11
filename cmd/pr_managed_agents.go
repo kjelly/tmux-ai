@@ -496,7 +496,7 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 		return "", err
 	}
 	if a.options.verifyJobTargets != nil {
-		if err := a.options.verifyJobTargets(ctx); err != nil {
+		if err := a.options.verifyJobTargets(ctx, phase); err != nil {
 			return "", err
 		}
 	}
