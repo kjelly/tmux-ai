@@ -310,14 +310,16 @@ func evaluate(out io.Writer, s suite, client *ollama.SystemOneClient, repeat int
 	return correct, total, nil
 }
 
-// displayHost names the host in the output without the parts of its URL that
-// can hold secrets: userinfo, path, query and fragment.
-func displayHost(host string) string {
-	u, err := url.Parse(host)
-	if err != nil || u.Host == "" {
-		return "the configured host"
+// checkHost accepts the base URLs the runner's client can use. The client
+// appends /v1/systemone to the text of the URL, so a query or fragment would
+// swallow that path. It returns the host for the output without the parts
+// that can hold secrets: userinfo and path. Its error never quotes the URL.
+func checkHost(host string) (display string, err error) {
+	u, parseErr := url.Parse(host)
+	if parseErr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || strings.ContainsAny(host, "?#") {
+		return "", fmt.Errorf("the host from --host or OLLAMA_HOST must be an http or https URL with a host name and no query or fragment")
 	}
-	return u.Scheme + "://" + u.Host
+	return u.Scheme + "://" + u.Host, nil
 }
 
 func main() {
@@ -347,6 +349,17 @@ func run(args []string, envHost string, out, errOut io.Writer) int {
 		flags.Usage()
 		return 2
 	}
+	if *host == "" {
+		*host = envHost
+	}
+	if *host == "" {
+		*host = "http://localhost:11434"
+	}
+	shownHost, err := checkHost(*host)
+	if err != nil {
+		fmt.Fprintln(errOut, err)
+		return 2
+	}
 	files := flags.Args()
 	if len(files) == 0 {
 		files = []string{"examples/systemone-pane-status-cases.json", "examples/systemone-loop-advice-cases.json"}
@@ -366,13 +379,7 @@ func run(args []string, envHost string, out, errOut io.Writer) int {
 		}
 		suites = append(suites, loaded...)
 	}
-	if *host == "" {
-		*host = envHost
-	}
-	if *host == "" {
-		*host = "http://localhost:11434"
-	}
-	fmt.Fprintf(out, "model %s at %s\n", *model, displayHost(*host))
+	fmt.Fprintf(out, "model %s at %s\n", *model, shownHost)
 	client := ollama.NewSystemOneClient(*host, *model)
 	correct, total := 0, 0
 	for _, s := range suites {

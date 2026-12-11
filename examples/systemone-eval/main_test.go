@@ -15,12 +15,18 @@ import (
 
 const rejectedLabel = "REJECTED: System One returned HTTP 201"
 
-// provider answers every question with choice after delay and counts requests.
+// provider answers every question with choice after delay and counts
+// requests. It serves only the runner's endpoint, below an optional base path.
 func provider(t *testing.T, status int, choice string, delay time.Duration) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
+		if r.Method != http.MethodPost || (r.URL.Path != "/v1/systemone" && r.URL.Path != "/base/v1/systemone") || r.URL.RawQuery != "" {
+			t.Errorf("request %s %s, want POST /v1/systemone", r.Method, r.URL.RequestURI())
+			http.NotFound(w, r)
+			return
+		}
 		var request struct{ Questions map[string]any }
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Error(err)
@@ -141,26 +147,44 @@ func TestRunRejectsUsageErrors(t *testing.T) {
 func TestRunKeepsHostSecretsOutOfItsOutput(t *testing.T) {
 	server, requests := provider(t, 200, "a", 0)
 	address := strings.TrimPrefix(server.URL, "http://")
-	secretHost := "http://dummyuser:dummypass@" + address + "/?token=dummytoken#dummyfragment"
+	secretHost := "http://dummyuser:dummypass@" + address + "/"
 	file := caseFile(t, suiteFile(`{"advice":"a"}`))
 	for name, test := range map[string]struct {
 		args    []string
 		envHost string
 		status  int
 	}{
-		"host from the environment":     {[]string{"--model", "m", file}, secretHost, 0},
-		"host from the flag":            {[]string{"--model", "m", "--host", secretHost, file}, "", 0},
-		"rejected reply":                {[]string{"--model", "m", "--timeout", "1ns", file}, secretHost, 0},
-		"usage error":                   {[]string{"--repeat", "0"}, secretHost, 2},
-		"help":                          {[]string{"-h"}, secretHost, 2},
-		"unusable case file":            {[]string{"--model", "m", caseFile(t, `{`)}, secretHost, 1},
-		"unparsable host is not echoed": {[]string{"--model", "m", "--host", "http://dummyuser:dummypass@%zz", file}, "", 0},
-		"host without a scheme":         {[]string{"--model", "m", "--host", "dummyuser:dummypass@" + address, file}, "", 0},
+		"host from the environment":   {[]string{"--model", "m", file}, secretHost, 0},
+		"host from the flag":          {[]string{"--model", "m", "--host", secretHost, file}, "", 0},
+		"rejected reply":              {[]string{"--model", "m", "--timeout", "1ns", file}, secretHost, 0},
+		"usage error":                 {[]string{"--repeat", "0"}, secretHost, 2},
+		"help":                        {[]string{"-h"}, secretHost, 2},
+		"unusable case file":          {[]string{"--model", "m", caseFile(t, `{`)}, secretHost, 1},
+		"host with a base path":       {[]string{"--model", "m", "--host", "http://dummyuser:dummypass@" + address + "/base/", file}, "", 0},
+		"unparsable host":             {[]string{"--model", "m", "--host", "http://dummyuser:dummypass@%zz", file}, "", 2},
+		"host without a scheme":       {[]string{"--model", "m", "--host", "dummyuser:dummypass@" + address, file}, "", 2},
+		"host with another scheme":    {[]string{"--model", "m", "--host", "ftp://dummyuser:dummypass@" + address, file}, "", 2},
+		"host without a name":         {[]string{"--model", "m", "--host", "http://", file}, "", 2},
+		"host with a query":           {[]string{"--model", "m", "--host", secretHost + "?token=dummytoken", file}, "", 2},
+		"host with an empty query":    {[]string{"--model", "m", "--host", secretHost + "?", file}, "", 2},
+		"host with a fragment":        {[]string{"--model", "m", file}, secretHost + "#dummyfragment", 2},
+		"host with an empty fragment": {[]string{"--model", "m", file}, secretHost + "#", 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var out, errOut bytes.Buffer
-			if status := run(test.args, test.envHost, &out, &errOut); status != test.status {
+			before := requests.Load()
+			status := run(test.args, test.envHost, &out, &errOut)
+			if status != test.status {
 				t.Errorf("exit status %d, want %d", status, test.status)
+			}
+			if sent := requests.Load() - before; status != 0 && sent != 0 {
+				t.Errorf("%d requests sent before exit status %d", sent, status)
+			}
+			if status == 0 && !strings.Contains(out.String(), "total: ") {
+				t.Errorf("no score in the output:\n%s", out.String())
+			}
+			if name != "rejected reply" && status == 0 && !strings.Contains(out.String(), "total: 1/1 correct") {
+				t.Errorf("the reply did not score:\n%s", out.String())
 			}
 			for _, secret := range []string{"dummyuser", "dummypass", "dummytoken", "dummyfragment"} {
 				if strings.Contains(out.String()+errOut.String(), secret) {
