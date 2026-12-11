@@ -18,14 +18,14 @@ import (
 func stubLoopForeground(t *testing.T, process *string) {
 	t.Helper()
 	previous := loopForegroundProcess
-	loopForegroundProcess = func(context.Context, string) (string, error) { return *process, nil }
+	loopForegroundProcess = func(context.Context, tmux.Executor, string, string) (string, error) { return *process, nil }
 	t.Cleanup(func() { loopForegroundProcess = previous })
 }
 
 func TestLoopJobResumesRetainedReadyTask(t *testing.T) {
 	const identityQuery = "display-message -p -t %7 " + loopPaneIdentity
 	const stateQuery = "display-message -p -t %7 " + paneStateFormat
-	foreground := "500 Fri Dec 11 10:00:00 2026"
+	foreground := "500 100 image agent"
 	stubLoopForeground(t, &foreground)
 	const identity = "/tmp/tmux/socket\t100\t401"
 	const prURL = "https://github.com/owner/repo/pull/42"
@@ -40,7 +40,7 @@ func TestLoopJobResumesRetainedReadyTask(t *testing.T) {
 		ex := tmux.NewFakeExecutor()
 		ex.ExecResult[identityQuery] = identity + "\n"
 		ex.ExecResult[stateQuery] = "0|0||claude"
-		foreground = "500 Fri Dec 11 10:00:00 2026"
+		foreground = "500 100 image agent"
 		task, err := newGenericPRTask(42, prReady, prURL)
 		if err != nil {
 			t.Fatal(err)
@@ -131,7 +131,7 @@ func TestLoopJobResumesRetainedReadyTask(t *testing.T) {
 			}, "must have a live foreground agent"},
 			"another agent started in the same shell": {func(t *testing.T, _ *tmux.FakeExecutor, task *genericPRTask) {
 				receive(t, task)
-				foreground = "731 Fri Dec 11 11:30:00 2026"
+				foreground = "731 200 image agent"
 			}, "not the recorded agent"},
 		} {
 			t.Run(name, func(t *testing.T) {
@@ -410,7 +410,7 @@ esac
 			}
 		}
 		progress := loopProgress{Item: 42, PR: 42, Phase: "ready",
-			Ready: &loopReadyTask{PR: 42, Dir: task.dir, Pane: "%7", Identity: "/tmp/tmux/socket\t100\t401", Foreground: "500 Fri Dec 11 10:00:00 2026 image"}}
+			Ready: &loopReadyTask{PR: 42, Dir: task.dir, Pane: "%7", Identity: "/tmp/tmux/socket\t100\t401", Foreground: "500 100 image agent"}}
 		if err := saveLoopJSON(loopJobPath(dir, id, ".progress.json"), progress); err != nil {
 			t.Fatal(err)
 		}
@@ -448,89 +448,108 @@ esac
 	})
 }
 
-// A launcher can lead the foreground process group and keep running while its
-// agent child execs another program. The child keeps its PID and start time,
-// so the recorded identity must cover it and its program image. A helper that
-// was running at dispatch and exits later is not a replacement.
-func TestLoopGroupProcessesTellReplacedAgentFromExitedHelper(t *testing.T) {
+// A launcher can lead the foreground process group and keep running while the
+// agent it started exits or execs another program. Both must count as losing
+// the agent, while a helper that exits must not.
+func TestLoopGroupProcessesTellAgentFromHelper(t *testing.T) {
 	if _, err := os.Stat("/proc/self/auxv"); err != nil {
 		t.Skip("needs Linux procfs")
 	}
-	dir := t.TempDir()
-	agentFifo, helperFifo := filepath.Join(dir, "agent"), filepath.Join(dir, "helper")
-	for _, fifo := range []string{agentFifo, helperFifo} {
-		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// The launcher leads the group. One child stands for the agent and execs a
-	// replacement when told; the other stands for a helper and exits when told.
-	launcher := exec.Command("sh", "-c", `sh -c 'read line < "$0"' "$1" & sh -c 'read line < "$0"; exec sleep 30' "$0" & wait`, agentFifo, helperFifo)
-	launcher.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := launcher.Start(); err != nil {
-		t.Fatal(err)
-	}
-	group := launcher.Process.Pid
-	t.Cleanup(func() { _ = syscall.Kill(-group, syscall.SIGKILL); _ = launcher.Wait() })
-	// Wait until the group has the wanted size and stays the same for a while:
-	// a forked child changes its image once more when it execs its own program.
-	settle := func(what string, processes int) string {
-		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
-		last, stable := "", 0
-		for {
-			current, err := loopGroupProcesses(group)
-			if err == nil && strings.Count(current, "\n") == processes-1 && current == last {
-				if stable++; stable >= 10 {
-					return current
+	for name, agent := range map[string]string{
+		"the agent execs a replacement": `read line < "$0"; exec sleep 30`,
+		"the agent exits":               `read line < "$0"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			agentFifo, helperFifo, terminal := filepath.Join(dir, "agent"), filepath.Join(dir, "helper"), filepath.Join(dir, "terminal")
+			for _, fifo := range []string{agentFifo, helperFifo} {
+				if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+					t.Fatal(err)
 				}
-			} else {
-				last, stable = current, 0
 			}
-			if time.Now().After(deadline) {
-				t.Fatalf("%s: %q, %v", what, current, err)
+			// This file stands for the pane's terminal: the launcher and the
+			// agent read it as standard input, the helper does not.
+			input, err := os.Create(terminal)
+			if err != nil {
+				t.Fatal(err)
 			}
-			time.Sleep(20 * time.Millisecond)
-		}
-	}
-	tell := func(fifo string) {
-		t.Helper()
-		trigger, err := os.OpenFile(fifo, os.O_WRONLY, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer trigger.Close()
-		if _, err := trigger.WriteString("\n"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	dispatched := settle("launcher, agent and helper did not start", 3)
-	_, leader, err := loopProcessIdentity(group)
-	if err != nil || !strings.HasPrefix(dispatched, leader+"\n") {
-		t.Fatalf("the leader %q must come first: %q, %v", leader, dispatched, err)
-	}
-	if !loopForegroundRetained(dispatched, dispatched) || !loopForegroundRetained(dispatched, dispatched+"\n999999 1 helper") {
-		t.Fatal("an unchanged agent, or one with a new helper, looked replaced")
-	}
+			defer input.Close()
+			launcher := exec.Command("sh", "-c", `sh -c 'read line < "$0"' "$1" < /dev/null &
+sh -c "$3" "$0" < "$2" &
+wait
+sleep 30 < /dev/null`, agentFifo, helperFifo, terminal, agent)
+			launcher.Stdin = input
+			launcher.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			if err := launcher.Start(); err != nil {
+				t.Fatal(err)
+			}
+			group := launcher.Process.Pid
+			t.Cleanup(func() { _ = syscall.Kill(-group, syscall.SIGKILL); _ = launcher.Wait() })
+			// Wait until the group has the wanted size and stays the same for a
+			// while: a forked child changes its image when it execs its program.
+			settle := func(what string, processes int) string {
+				t.Helper()
+				deadline := time.Now().Add(10 * time.Second)
+				last, stable := "", 0
+				for {
+					current, err := loopGroupProcesses(group, terminal)
+					if err == nil && strings.Count(current, "\n") == processes-1 && current == last {
+						if stable++; stable >= 10 {
+							return current
+						}
+					} else {
+						last, stable = current, 0
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("%s: %q, %v", what, current, err)
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+			}
+			tell := func(fifo string) {
+				t.Helper()
+				trigger, err := os.OpenFile(fifo, os.O_WRONLY, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer trigger.Close()
+				if _, err := trigger.WriteString("\n"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dispatched := settle("launcher, agent and helper did not start", 3)
+			_, leader, err := loopProcessIdentity(group)
+			if err != nil || !strings.HasPrefix(dispatched, leader+" "+loopProcessAgent+"\n") {
+				t.Fatalf("the leader %q must come first as part of the agent: %q, %v", leader, dispatched, err)
+			}
+			if strings.Count(dispatched, " "+loopProcessAgent) != 2 || strings.Count(dispatched, " "+loopProcessHelper) != 1 {
+				t.Fatalf("want the launcher and its agent as the agent and one helper: %q", dispatched)
+			}
+			if !loopForegroundRetained(dispatched, dispatched) || !loopForegroundRetained(dispatched, dispatched+"\n999999 1 image helper") {
+				t.Fatal("an unchanged agent, or one with a new helper, looked replaced")
+			}
 
-	tell(helperFifo)
-	helperGone := settle("the helper did not exit", 2)
-	if !loopForegroundRetained(dispatched, helperGone) {
-		t.Fatalf("the agent looked replaced after a helper exited: %q -> %q", dispatched, helperGone)
-	}
+			tell(helperFifo)
+			helperGone := settle("the helper did not exit", 2)
+			if !loopForegroundRetained(dispatched, helperGone) {
+				t.Fatalf("the agent looked replaced after a helper exited: %q -> %q", dispatched, helperGone)
+			}
 
-	tell(agentFifo)
-	replaced := settle("the agent child did not exec", 2)
-	if replaced == helperGone || !strings.HasPrefix(replaced, leader+"\n") {
-		t.Fatalf("expected the same launcher with a replaced child: %q -> %q", helperGone, replaced)
-	}
-	if loopForegroundRetained(dispatched, replaced) {
-		t.Fatalf("a replaced agent child passed for the recorded agent: %q -> %q", dispatched, replaced)
-	}
+			tell(agentFifo)
+			// Either the agent runs another program, or the launcher runs on
+			// without it and has started something else.
+			agentGone := settle("the agent did not leave", 2)
+			if agentGone == helperGone || !strings.HasPrefix(agentGone, leader+" ") {
+				t.Fatalf("expected the same launcher without its agent: %q -> %q", helperGone, agentGone)
+			}
+			if loopForegroundRetained(dispatched, agentGone) {
+				t.Fatalf("the launcher alone passed for the recorded agent: %q -> %q", dispatched, agentGone)
+			}
 
-	// The launcher itself must remain: without it the pane is back at its shell.
-	_, withoutLeader, _ := strings.Cut(dispatched, "\n")
-	if loopForegroundRetained(dispatched, withoutLeader) || loopForegroundRetained("", dispatched) {
-		t.Fatal("a missing launcher or a task without a recorded agent was accepted")
+			_, withoutLeader, _ := strings.Cut(dispatched, "\n")
+			if loopForegroundRetained(dispatched, withoutLeader) || loopForegroundRetained("", dispatched) {
+				t.Fatal("a missing launcher or a task without a recorded agent was accepted")
+			}
+		})
 	}
 }

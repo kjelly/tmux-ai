@@ -21,8 +21,8 @@ type loopReadyTask struct {
 	PR                  int
 	Dir, Pane, Identity string
 	// Foreground identifies the agent: every process in the pane's foreground
-	// process group at dispatch, with its start time and program image. See
-	// loopForegroundRetained for how a resume compares it. A pane
+	// process group at dispatch, with its start time, program image and role.
+	// See loopForegroundRetained for how a resume compares it. A pane
 	// started from a shell keeps its identity after the agent exits, and a
 	// process that execs another program keeps its PID, group and start time.
 	Foreground        string
@@ -48,7 +48,7 @@ func recordLoopReadyTask(ctx context.Context, ex tmux.Executor, options prLoopOp
 		}
 		p.Ready = &loopReadyTask{PR: task.number, Dir: task.dir, Pane: pane, Identity: identity}
 		// Without it a resume cannot tell that the agent is alive and says so.
-		p.Ready.Foreground, _ = loopForegroundProcess(ctx, identity)
+		p.Ready.Foreground, _ = loopForegroundProcess(ctx, ex, pane, identity)
 		if managed != nil {
 			p.Ready.Session, p.Ready.Checkout = managed.session, managed.checkout
 			p.Ready.Isolated, p.Ready.CheckoutSequence = managed.ownedCheckout, managed.checkoutSequence
@@ -100,7 +100,7 @@ func resumeLoopReadyTask(ctx context.Context, ex tmux.Executor, options prLoopOp
 	}
 	if agentErr == nil {
 		var foreground string
-		if foreground, agentErr = loopForegroundProcess(ctx, identity); agentErr == nil && !loopForegroundRetained(saved.Foreground, foreground) {
+		if foreground, agentErr = loopForegroundProcess(ctx, ex, saved.Pane, identity); agentErr == nil && !loopForegroundRetained(saved.Foreground, foreground) {
 			agentErr = errors.New("its foreground processes are not the recorded agent")
 		}
 	}
@@ -136,26 +136,38 @@ func resumeLoopReadyTask(ctx context.Context, ex tmux.Executor, options prLoopOp
 }
 
 // loopForegroundProcess identifies every process in the foreground process
-// group of the pane with the given identity, one per line and the leader first:
-// its PID, start time and program image (see loopProcessIdentity). The agent is not always the
-// group leader: a launcher such as "sh -c" can lead the group and keep running
-// while its agent child exits or execs another program. It needs Linux procfs;
+// group of a pane, one per line and the group leader first: its PID, start
+// time, program image and role (see loopGroupProcesses). It needs Linux procfs;
 // without it a Ready task cannot be tied to its agent. Tests replace it.
-var loopForegroundProcess = func(ctx context.Context, identity string) (string, error) {
+var loopForegroundProcess = func(ctx context.Context, ex tmux.Executor, pane, identity string) (string, error) {
 	pid, err := strconv.Atoi(identity[strings.LastIndexByte(identity, '\t')+1:])
 	if err != nil || pid <= 0 {
 		return "", fmt.Errorf("invalid pane process ID in %q", identity)
+	}
+	terminal, err := ex.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{pane_tty}")
+	if err != nil {
+		return "", err
 	}
 	group, err := paneForegroundGroup(ctx, pid)
 	if err != nil {
 		return "", err
 	}
-	return loopGroupProcesses(group)
+	return loopGroupProcesses(group, strings.TrimSpace(terminal))
 }
 
+// The role of a recorded process. The agent reads what is typed into the pane,
+// so it has the pane's terminal as its standard input, and so does a launcher
+// that started it. A helper the agent started for its own use, such as a tool
+// server, talks to the agent instead: its standard input is something else.
+// A process that shares the terminal's input cannot be told from the agent.
+const (
+	loopProcessAgent  = "agent"
+	loopProcessHelper = "helper"
+)
+
 // loopGroupProcesses identifies the processes of one process group, its leader
-// first.
-func loopGroupProcesses(group int) (string, error) {
+// first. terminal is the path of the terminal the group runs in.
+func loopGroupProcesses(group int, terminal string) (string, error) {
 	_, leader, err := loopProcessIdentity(group)
 	if err != nil {
 		return "", err
@@ -172,12 +184,19 @@ func loopGroupProcesses(group int) (string, error) {
 		}
 		// A process can exit during the scan, and another user's process cannot
 		// be read.
-		if pgrp, process, err := loopProcessIdentity(member); err == nil && pgrp == group {
-			members = append(members, process)
+		pgrp, process, err := loopProcessIdentity(member)
+		if err != nil || pgrp != group {
+			continue
 		}
+		// Only a standard input known to be something else makes a helper.
+		role := loopProcessAgent
+		if input, err := os.Readlink(fmt.Sprintf("%s/%d/fd/0", draftProcRoot, member)); err == nil && terminal != "" && input != terminal {
+			role = loopProcessHelper
+		}
+		members = append(members, process+" "+role)
 	}
 	slices.Sort(members)
-	return strings.Join(append([]string{leader}, members...), "\n"), nil
+	return strings.Join(append([]string{leader + " " + loopProcessAgent}, members...), "\n"), nil
 }
 
 // loopProcessIdentity returns the process group of pid and what stays fixed
@@ -207,26 +226,34 @@ func loopProcessIdentity(pid int) (int, string, error) {
 }
 
 // loopForegroundRetained reports whether the processes recorded with the task
-// still are the agent that received it. The leader of the group must still run
-// the same program. So must every other recorded process that is still alive:
-// an agent started by a launcher is one of them, and it keeps its PID and start
-// time when it execs a replacement. A recorded process that has exited is not
-// a replacement: an agent's helpers come and go while it works.
+// still are the agent that received it.
+//
+// Every process recorded as the agent must still run the same program. That is
+// the group leader and every process that had the terminal as its standard
+// input: a launcher, and the agent it started. If one of them exited, the
+// agent is gone, even when its launcher stays in the foreground. If one execs
+// another program it keeps its PID and start time, so the image is compared.
+//
+// A recorded helper may have exited: an agent's helpers come and go while it
+// works. One that is still alive must not have changed its program either.
 func loopForegroundRetained(saved, current string) bool {
 	if saved == "" {
 		return false
 	}
-	running := strings.Split(current, "\n")
-	for index, process := range strings.Split(saved, "\n") {
-		if slices.Contains(running, process) {
-			continue
+	// PID and start time name a process; the program image follows them.
+	running := make(map[string]string)
+	for _, process := range strings.Split(current, "\n") {
+		if fields := strings.Fields(process); len(fields) == 4 {
+			running[fields[0]+" "+fields[1]] = fields[2]
 		}
-		if index == 0 {
+	}
+	for _, process := range strings.Split(saved, "\n") {
+		fields := strings.Fields(process)
+		if len(fields) != 4 {
 			return false
 		}
-		// PID and start time name the process; the rest is its program image.
-		image := strings.LastIndexByte(process, ' ')
-		if image < 0 || slices.ContainsFunc(running, func(other string) bool { return strings.HasPrefix(other, process[:image+1]) }) {
+		image, alive := running[fields[0]+" "+fields[1]]
+		if alive && image != fields[2] || !alive && fields[3] != loopProcessHelper {
 			return false
 		}
 	}
