@@ -50,6 +50,8 @@ type loopJob struct {
 type loopProgress struct {
 	Index, Item, PR       int
 	Phase, Pane, Identity string
+	// Ready is the Ready task last delivered for the current item.
+	Ready *loopReadyTask
 }
 
 type loopRequest struct {
@@ -173,7 +175,8 @@ func (s *loopServer) load() error {
 		}
 		if job.State == jobRunning || job.State == jobStopping {
 			next := *job
-			next.State, next.Detail, next.Hold = jobInterrupted, "Server exited before the runner reported its result. Inspect the log and pane before resuming.", true
+			// A preview dispatches nothing, so it leaves no work to inspect.
+			next.State, next.Detail, next.Hold = jobInterrupted, "Server exited before the runner reported its result. Inspect the log and pane before resuming.", !job.Spec.Options.DryRun
 			if err := s.persist(job, next); err != nil {
 				return err
 			}

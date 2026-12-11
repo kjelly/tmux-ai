@@ -103,3 +103,63 @@ func TestForegroundLoopRejectsHeldJob(t *testing.T) {
 		t.Fatal("another runner acquired the foreground runner's lock")
 	}
 }
+
+func TestLoopServerRestartDoesNotHoldInterruptedDryRun(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	dir, err := loopStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareLoopDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	s := &loopServer{dir: dir, wake: make(chan struct{}, 1)}
+	submit := func(dryRun bool) string {
+		t.Helper()
+		r, err := s.request(loopRequest{Action: "submit", Spec: &loopJobSpec{Kind: "pr-loop", Dir: dir, Numbers: []int{10},
+			Options: prLoopOptions{DryRun: dryRun}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.ID
+	}
+	preview, queued := submit(true), submit(false)
+	job, _, cancel, err := s.take(context.Background())
+	if cancel != nil {
+		defer cancel()
+	}
+	if err != nil || job.ID != preview {
+		t.Fatalf("take = %q, %v; want %q", job.ID, err, preview)
+	}
+	if err := saveLoopJSON(loopJobPath(dir, preview, ".progress.json"), loopProgress{Item: 10}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The server is killed while the preview runs and a new one loads its record.
+	s = &loopServer{dir: dir, wake: make(chan struct{}, 1)}
+	if err := s.load(); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.jobs[0]; got.ID != preview || got.State != jobInterrupted || got.Hold {
+		t.Fatalf("interrupted preview = %+v; want interrupted without holding the queue", got)
+	}
+	lock, err := lockForegroundLoop()
+	if err != nil {
+		t.Fatalf("interrupted preview blocks foreground loops: %v", err)
+	}
+	lock.Close()
+	job, _, cancel, err = s.take(context.Background())
+	if cancel != nil {
+		defer cancel()
+	}
+	if err != nil || job.ID != queued {
+		t.Fatalf("take after restart = %q, %v; want queued job %q", job.ID, err, queued)
+	}
+	// Nothing was dispatched, so the preview can be queued again as it is.
+	if _, err := s.request(loopRequest{Action: "resume", ID: preview}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.jobs[0]; got.State != jobQueued || got.Resume != "" {
+		t.Fatalf("resumed preview = %+v; want a plain queued job", got)
+	}
+}

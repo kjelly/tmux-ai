@@ -503,6 +503,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 								return fmt.Errorf("verify rejected Draft assignment before retry: %w", err)
 							}
 						}
+						if err := recordLoopReadyTask(ctx, ex, options, next, pane, managed); err != nil {
+							return err
+						}
 						if saveReceipt != nil {
 							if err := saveReceipt(); err != nil {
 								return err
@@ -564,6 +567,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		watch := prPaneWatch{executor: ex, number: number, out: out, quiet: !runOptions.WatchPane,
 			diagnoseAfter: runOptions.DiagnoseIdleAfter, diagnose: diagnose, systemOne: systemOne, systemOneContext: ctx}
 		var guard *prDraftHandBack
+		readyResumeChecked := false
 		checkPane := func(ctx context.Context, phase prPhase) (string, error) {
 			if guard != nil {
 				if phase == prDraft {
@@ -588,6 +592,14 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if err != nil {
 					return "", err
 				}
+			}
+			if phase == prReady && options.jobObserving && index == 0 && genericTask == nil && !readyResumeChecked {
+				var err error
+				genericTask, err = resumeLoopReadyTask(ctx, ex, options, number, draftGate, managed, out)
+				if err != nil {
+					return "", err
+				}
+				readyResumeChecked = true
 			}
 			if phase == prDraft && draftGate != nil && genericTask.draftApprovalSuperseded(draftGate.lastDraftEvent) {
 				return "GitHub reports a new return to Draft after the previous Ready approval. Verify the new Draft assignment and submit a fresh Ready candidate.", nil
