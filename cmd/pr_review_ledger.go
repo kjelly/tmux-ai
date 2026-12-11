@@ -137,7 +137,21 @@ func (g *draftReadyGate) reviewRounds() ([]reviewRound, error) {
 	if err := json.Unmarshal(data, &rounds); err != nil {
 		return nil, fmt.Errorf("invalid review round record %q: %w", path, err)
 	}
+	// Before findings_changed existed, an approval invalidated by a newer
+	// finding was saved as needs_fix with this exact reason. It never
+	// rejected the candidate, so read it as findings_changed.
+	for i, r := range rounds {
+		if r.Outcome == reviewNeedsFix && !r.ReviewerRejected && r.Reason == findingsChangedReason(r.PR) {
+			rounds[i].Outcome = reviewFindingsChanged
+		}
+	}
 	return rounds, nil
+}
+
+// findingsChangedReason is the reason saved for an approval that a newer
+// finding invalidated.
+func findingsChangedReason(pr int) string {
+	return fmt.Sprintf("PR #%d has findings newer than its reviewed Draft candidate", pr)
 }
 
 // recordReviewRound appends one round and reports it. An aborted round is

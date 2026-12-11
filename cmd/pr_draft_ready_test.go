@@ -2962,6 +2962,42 @@ exit 1
 			t.Fatalf("a passed round did not reset the count: %v", err)
 		}
 	})
+	// Round 9 of #83: the live base saved an approval invalidated by a newer
+	// finding as needs_fix. Such a row is read as findings_changed, while a
+	// reviewer rejection saved by the live base still counts.
+	t.Run("a live-base row for an invalidated approval is not a blocking review", func(t *testing.T) {
+		gate, task, log := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		write := func(reason string) {
+			t.Helper()
+			data := fmt.Sprintf(`[{"round":1,"time":"2026-12-01T00:00:00Z","pr":104,"head_sha":%q,"base_sha":%q,"outcome":"needs_fix","reason":%q,"next_action":"fix"}]`, head, base, reason)
+			if err := atomicReplaceFile(gate.reviewRoundsPath(), []byte(data)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		gate.maxReviewRounds = 1
+		write("PR #104 has findings newer than its reviewed Draft candidate")
+		rounds, err := gate.reviewRounds()
+		if err != nil || len(rounds) != 1 || rounds[0].Outcome != reviewFindingsChanged || blockingCount(rounds) != 0 {
+			t.Fatalf("rounds = %+v, %v", rounds, err)
+		}
+		reviewed := false
+		if ok, err := gate.accept(ctx, task, func(ctx context.Context, seen draftReadyCandidate, findings string) (draftReadyReview, error) {
+			reviewed = true
+			return classified(true, "verified", "", "")(ctx, seen, findings)
+		}, io.Discard); !ok || err != nil || !reviewed {
+			t.Fatalf("the old row forced a takeover: accept = %v, reviewed = %v, err = %v", ok, reviewed, err)
+		}
+		if _, err := os.Stat(log); err != nil {
+			t.Fatalf("Ready mutation: %v", err)
+		}
+		write("cmd/a.go drops a finding")
+		if err := gate.reviewRoundsExhausted(); err == nil {
+			t.Fatal("a reviewer rejection saved by the live base no longer counts")
+		}
+	})
 	t.Run("an unclassified rejection still blocks", func(t *testing.T) {
 		gate, task, _ := seed(t)
 		if err := gate.beginDraft(); err != nil {
