@@ -1214,7 +1214,8 @@ tmux 暫時查不到時保留交接供 `--observe` 恢復，pane 已換手則不
 `--max-actions`，runner 會停止。重跑時也會附上先前的發現。
 runner 若在退回後、送出修正任務前結束，以 `--observe` 接續時會恢復同一個 Draft 任務。
 最後一輪審查若已退回同一次提交（同一個 Draft 任務的同一份候選回報，且 HEAD、live base 與 Draft 指派相同），
-runner 不再啟動 reviewer，也不記錄新的審查輪次，直接送出該次退回的修正任務。
+而且保存的發現與該次退回時記下的相同，runner 不再啟動 reviewer，也不記錄新的審查輪次，直接送出該次退回的修正任務。
+退回之後若又保存了新的發現，或該輪沒有記下發現的快照，runner 會照常重新審查。
 
 獨立 reviewer 退回時要依兩個面向分類最嚴重的發現。`severity` 分為 `blocker`（資料遺失、安全外洩、
 crash，或破壞 live base 上可用的行為）、`major`（沒有達成關聯 issue 的要求，或在專案實際會遇到的輸入上出錯）
@@ -1234,7 +1235,7 @@ crash，或破壞 live base 上可用的行為）、`major`（沒有達成關聯
 再逐案修正。
 
 每輪獨立審查的結果會寫入同一目錄的 `review-rounds.json`，保留最近 50 輪。每筆記錄受審的
-HEAD、live base、結論與下一個具體動作，以及受審的候選回報識別碼 `submission`，並分開記錄 checks：`reported_checks` 是 reviewer 列出的名稱，
+HEAD、live base、結論與下一個具體動作，以及受審的候選回報識別碼 `submission`（`needs_fix` 輪次另記保存發現的快照 `findings_digest`），並分開記錄 checks：`reported_checks` 是 reviewer 列出的名稱，
 僅代表其說法；`verified_checks` 只在該輪通過、runner 已在 GitHub 核實這些 checks 在受審版本通過時寫入。結論分為
 `passed`（通過且 checks 已核實）、`needs_fix`（reviewer 退回或有較新的發現）、
 `revision_changed`（審查期間 HEAD、live base 或 Draft 指派改變）和 `aborted`

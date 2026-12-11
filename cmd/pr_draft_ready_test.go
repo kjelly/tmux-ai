@@ -3130,6 +3130,33 @@ exit 1
 				}
 				return task
 			}},
+			// Issue #84: a finding saved after the rejection needs a fresh
+			// review of the restored submission.
+			{name: "a newer finding was saved", change: func(t *testing.T, gate *draftReadyGate, task *genericPRTask) *genericPRTask {
+				rounds, err := gate.reviewRounds()
+				if err != nil || len(rounds) != 1 || rounds[0].FindingsDigest == "" {
+					t.Fatalf("the rejection saved no findings snapshot: %+v, %v", rounds, err)
+				}
+				if err := gate.recordFinding(genericPRBlocker{PR: 104, Head: head, Reason: "a distinct later finding"}); err != nil {
+					t.Fatal(err)
+				}
+				return &genericPRTask{dir: task.dir, phase: prDraft, number: 104, pane: task.pane}
+			}},
+			{name: "a rejection saved without a findings snapshot", change: func(t *testing.T, gate *draftReadyGate, task *genericPRTask) *genericPRTask {
+				rounds, err := gate.reviewRounds()
+				if err != nil || len(rounds) != 1 {
+					t.Fatalf("rounds = %+v, %v", rounds, err)
+				}
+				rounds[0].FindingsDigest = ""
+				data, err := json.Marshal(rounds)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := atomicReplaceFile(gate.reviewRoundsPath(), data); err != nil {
+					t.Fatal(err)
+				}
+				return &genericPRTask{dir: task.dir, phase: prDraft, number: 104, pane: task.pane}
+			}},
 			{name: "new Draft assignment", change: func(t *testing.T, _ *draftReadyGate, task *genericPRTask) *genericPRTask {
 				t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "new-draft-event")
 				return task

@@ -663,8 +663,12 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	if task.resumeReceipt != "" && task.resumeDraftEvent != draftEvent {
 		return false, fmt.Errorf("PR #%d Draft report belongs to an earlier assignment; rerun to send a fresh task", g.number)
 	}
+	findings, digest, err := g.findings()
+	if err != nil {
+		return false, err
+	}
 	submission := candidateSubmission(task.dir, data)
-	rejected, err := g.rejectedSubmission(candidate, draftEvent, submission)
+	rejected, err := g.rejectedSubmission(candidate, draftEvent, submission, digest)
 	if err != nil {
 		return false, err
 	}
@@ -675,10 +679,6 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 		fmt.Fprintf(out, "PR #%d: review round %d already rejected this Draft submission at HEAD %.12s; sending its repair task without another review.\n",
 			g.number, rejected.round, candidate.Head)
 		return false, rejected.rejection
-	}
-	findings, digest, err := g.findings()
-	if err != nil {
-		return false, err
 	}
 	history, err := g.reviewHistory(candidate.Head, candidate.Base, 5)
 	if err != nil {
@@ -697,6 +697,14 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	// record is saved.
 	end := func(outcome reviewOutcome, reason, missing, next string, err error) error {
 		round.Outcome, round.Reason, round.Missing, round.Next = outcome, reason, missing, next
+		if outcome == reviewNeedsFix {
+			// Snapshot the findings this rejection stands on, including the
+			// one just saved; without a snapshot the submission is reviewed
+			// again.
+			if _, sum, findingsErr := g.findings(); findingsErr == nil {
+				round.FindingsDigest = findingsDigest(sum)
+			}
+		}
 		if recordErr := g.recordReviewRound(round, out); recordErr != nil {
 			// Stop rather than continue a round nobody can take over from.
 			if err == nil {

@@ -77,6 +77,10 @@ type reviewRound struct {
 	// Submission identifies the Draft task report the round reviewed, so a
 	// rerun that restores the same task does not review it again.
 	Submission string `json:"submission,omitempty"`
+	// FindingsDigest snapshots the saved findings when a needs_fix round is
+	// recorded. A restored submission reuses the rejection only while the
+	// saved findings still match it; a newer finding needs a fresh review.
+	FindingsDigest string `json:"findings_digest,omitempty"`
 	// Repeated marks a failed round whose failure class matches the round
 	// before it. Two in a row point at the shared handoff flow first; for
 	// needs_fix rounds it means both findings name the same files.
@@ -334,16 +338,23 @@ type rejectedSubmission struct {
 	rejection *draftReadyRejection
 }
 
+// findingsDigest is the saved form of a findings digest.
+func findingsDigest(sum [32]byte) string {
+	return fmt.Sprintf("%x", sum)
+}
+
 // rejectedSubmission returns the rejection of the latest round when it
-// rejected this same submission for this HEAD, live base and Draft assignment.
-func (g *draftReadyGate) rejectedSubmission(candidate draftReadyCandidate, draftEvent, submission string) (*rejectedSubmission, error) {
+// rejected this same submission for this HEAD, live base and Draft assignment,
+// and the saved findings are those recorded with that rejection.
+func (g *draftReadyGate) rejectedSubmission(candidate draftReadyCandidate, draftEvent, submission string, findings [32]byte) (*rejectedSubmission, error) {
 	rounds, err := g.reviewRounds()
 	if err != nil || len(rounds) == 0 {
 		return nil, err
 	}
 	last := rounds[len(rounds)-1]
 	if last.Outcome != reviewNeedsFix || last.Submission == "" || last.Submission != submission ||
-		last.Head != candidate.Head || last.Base != candidate.Base || last.DraftEvent != draftEvent {
+		last.Head != candidate.Head || last.Base != candidate.Base || last.DraftEvent != draftEvent ||
+		last.FindingsDigest == "" || last.FindingsDigest != findingsDigest(findings) {
 		return nil, nil
 	}
 	return &rejectedSubmission{round: last.Round,
