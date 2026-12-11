@@ -224,6 +224,27 @@ func inspectPRPaneScreenControls(screen string) (prPaneActivity, string, string)
 	return activity, strings.TrimSpace(strings.Join(output, "\n")), strings.Join(controls, "\n")
 }
 
+var (
+	prEvidenceAnimation = regexp.MustCompile(`[⠀-⣿■⬝▪▫◼◻●○◐◑◒◓✢✳✶✻✽∗*·•]`)
+	prEvidenceDuration  = regexp.MustCompile(`\b[0-9]+(?::[0-9]{2}){1,2}\b|\b[0-9]+(?:\.[0-9]+)?[ ]?(?:ms|s|m|h)(?:[ ]?[0-9]+(?:\.[0-9]+)?[ ]?(?:ms|s|m|h))*\b`)
+	prEvidenceSpace     = regexp.MustCompile(`[ \t]+`)
+)
+
+// prPaneEvidenceKey is the screen a diagnosis was asked about, reduced to what
+// has to still be true for the answer to apply. Nothing is left out by row:
+// every row a model was shown can carry state (a retry notice shares its row
+// with the interrupt hint). Only what a stalled screen keeps repainting is
+// normalized, which is spinner frames and elapsed or remaining time.
+func prPaneEvidenceKey(screen string) string {
+	key := prEvidenceAnimation.ReplaceAllString(boundedPRPaneScreen(screen), "")
+	key = prEvidenceDuration.ReplaceAllString(key, "<t>")
+	lines := strings.Split(prEvidenceSpace.ReplaceAllString(key, " "), "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimSpace(line)
+	}
+	return strings.Join(lines, "\n")
+}
+
 type prPaneIdle struct {
 	screen string
 	since  time.Time
@@ -270,6 +291,7 @@ type prPaneWatch struct {
 	wasInMode     bool
 
 	systemOneFrame  string
+	systemOneSent   string // prPaneEvidenceKey of the screen the request in flight was asked about
 	systemOneCancel context.CancelFunc
 	systemOneResult <-chan prSystemOneResult
 }
@@ -453,7 +475,7 @@ func (w *prPaneWatch) resetSystemOne() {
 	if w.systemOneCancel != nil {
 		w.systemOneCancel()
 	}
-	w.systemOneCancel, w.systemOneResult, w.systemOneFrame = nil, nil, ""
+	w.systemOneCancel, w.systemOneResult, w.systemOneFrame, w.systemOneSent = nil, nil, "", ""
 }
 
 func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen string, now time.Time) {
@@ -461,6 +483,14 @@ func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen
 	case result := <-w.systemOneResult:
 		w.systemOneCancel()
 		w.systemOneCancel, w.systemOneResult = nil, nil
+		if prPaneEvidenceKey(screen) != w.systemOneSent {
+			// The answer is about a screen that is no longer there. The
+			// tracked output did not change, or the request would already
+			// have been canceled, so start the wait over from this screen.
+			w.lastProgress, w.diagnosed = now, false
+			w.systemOneFrame = boundedPRPaneScreen(screen)
+			return
+		}
 		if result.err != nil {
 			fmt.Fprintf(w.out, "%s pane %s: Ollama System One diagnostic unavailable: %v\n", w.label(w.phase), w.pane, result.err)
 		} else {
@@ -494,6 +524,7 @@ func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen
 	requestCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	result := make(chan prSystemOneResult, 1)
 	w.systemOneCancel, w.systemOneResult = cancel, result
+	w.systemOneSent = prPaneEvidenceKey(screen)
 	classify := w.systemOne
 	go func() {
 		defer cancel()

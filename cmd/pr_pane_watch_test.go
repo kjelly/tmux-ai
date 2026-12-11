@@ -848,6 +848,8 @@ func TestPRPaneWatchRecapturesAfterCaptureFailure(t *testing.T) {
 // The composer and prompt rows are filtered out of the tracked output, but a
 // diagnosis depends on them. A request in flight must not survive a change
 // there, while a ticking busy timer must not cancel it.
+const openCodeSessionFixture = "Reply from the agent\n  ┃\n  ┃\n  ┃\n  ┃  Build · Local Test\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n"
+
 func TestPRPaneWatchSystemOneResultFollowsControlRows(t *testing.T) {
 	const transcript = "● Migration plan written to docs/plan.md\n\n"
 	for _, tc := range []struct {
@@ -868,6 +870,31 @@ func TestPRPaneWatchSystemOneResultFollowsControlRows(t *testing.T) {
 			after:         "⣯ Running command... 9s\n" + agyRunningFixture,
 			wantPublished: true,
 			newOutput:     true,
+		},
+		{
+			name:      "OpenCode footer changed from working to retrying",
+			before:    openCodeSessionFixture + "   ■■■⬝⬝⬝ esc interrupt                shift+tab agents  ctrl+p commands",
+			after:     openCodeSessionFixture + "   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt",
+			newOutput: true,
+		},
+		{
+			name:          "OpenCode retry countdown and progress bar ticked",
+			before:        openCodeSessionFixture + "   ■■■⬝⬝⬝ [retrying in 12s attempt #1]    esc interrupt",
+			after:         openCodeSessionFixture + "   ■■■■⬝⬝ [retrying in 9s attempt #1]    esc interrupt",
+			wantPublished: true,
+			newOutput:     true,
+		},
+		{
+			name:      "OpenCode retry attempt advanced",
+			before:    openCodeSessionFixture + "   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt",
+			after:     openCodeSessionFixture + "   ■■■⬝⬝⬝ [retrying in 2s attempt #2]    esc interrupt",
+			newOutput: true,
+		},
+		{
+			name:      "working line gained a reconnect notice",
+			before:    "● Editing files\n\nWorking (12s • esc to interrupt)",
+			after:     "● Editing files\n\nReconnecting 3/5 (14s • esc to interrupt)",
+			newOutput: true,
 		},
 		{
 			name:          "nothing changed",
@@ -942,5 +969,96 @@ func TestInspectPRPaneScreenControlsKeepsPromptText(t *testing.T) {
 	_, _, tick2 := inspectPRPaneScreenControls("⣯ Running command... 9s\n" + agyRunningFixture)
 	if tick1 != tick2 {
 		t.Fatalf("progress rows leaked into controls: %q vs %q", tick1, tick2)
+	}
+}
+
+func TestPRPaneEvidenceKey(t *testing.T) {
+	same := [][2]string{
+		{"⣟ Running command... 4s", "⣯ Running command... 12s"},
+		{"Working (59s • esc to interrupt)", "Working (1m 02s • esc to interrupt)"},
+		{"● [08:15:21] 5m timer running", "● [08:15:24] 5m timer running"},
+		{"✻ Thinking… (1h 2m 3s)", "✶ Thinking… (1h 2m 9s)"},
+		{"took 350ms", "took 1.5s"},
+	}
+	for _, pair := range same {
+		if a, b := prPaneEvidenceKey(pair[0]), prPaneEvidenceKey(pair[1]); a != b {
+			t.Errorf("keys differ for repaint-only change: %q vs %q", a, b)
+		}
+	}
+	different := [][2]string{
+		{"esc interrupt", "[retrying in 2s attempt #1]    esc interrupt"},
+		{"[retrying in 2s attempt #1]", "[retrying in 2s attempt #2]"},
+		{"❯ Run the pending migration", "❯"},
+		{"12.4k tokens", "15.1k tokens"},
+		{"Allow command? (y/n)", ""},
+		{"step 3 of 5", "step 4 of 5"},
+	}
+	for _, pair := range different {
+		if a, b := prPaneEvidenceKey(pair[0]), prPaneEvidenceKey(pair[1]); a == b {
+			t.Errorf("state change lost: %q and %q both give %q", pair[0], pair[1], a)
+		}
+	}
+}
+
+// After a result is dropped the wait starts over from the current screen, and
+// the next diagnosis is asked about that screen.
+func TestPRPaneWatchRediagnosesAfterDroppedResult(t *testing.T) {
+	ex := tmux.NewFakeExecutor()
+	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||opencode\t1\t995\t0\t0\t120\t40\t0\t77"
+	screen := openCodeSessionFixture + "   ■■■⬝⬝⬝ esc interrupt                shift+tab agents  ctrl+p commands"
+	ex.CaptureHook = func(string, int) (string, error) { return screen, nil }
+	requests := make(chan prPaneEvidence, 4)
+	var out strings.Builder
+	watch := prPaneWatch{
+		executor: ex, number: 333, out: &out, quiet: true, diagnoseAfter: 30 * time.Second,
+		systemOne: func(_ context.Context, e prPaneEvidence) (prPaneDiagnosis, error) {
+			requests <- e
+			return prPaneDiagnosis{State: "still_working", Summary: "diagnosis " + strconv.Itoa(len(e.Observations[1].Pane))}, nil
+		},
+	}
+	t.Cleanup(watch.resetSystemOne)
+	base := time.Unix(1000, 0)
+	poll := func(after time.Duration) {
+		t.Helper()
+		if err := watch.poll(context.Background(), prDraft, "%1", base.Add(after)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitResult := func() {
+		t.Helper()
+		pending := watch.systemOneResult
+		deadline := time.Now().Add(time.Second)
+		for len(pending) == 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if len(pending) == 0 {
+			t.Fatal("System One result did not arrive")
+		}
+	}
+	poll(0)
+	poll(31 * time.Second)
+	waitResult()
+	screen = openCodeSessionFixture + "   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt"
+	poll(33 * time.Second)
+	if out.Len() != 0 || watch.diagnosed || !watch.lastProgress.Equal(base.Add(33*time.Second)) {
+		t.Fatalf("out=%q diagnosed=%v lastProgress=%v", out.String(), watch.diagnosed, watch.lastProgress)
+	}
+	poll(50 * time.Second)
+	if len(requests) != 1 {
+		t.Fatalf("requests before the new wait elapsed = %d, want 1", len(requests))
+	}
+	poll(64 * time.Second)
+	waitResult()
+	poll(66 * time.Second)
+	if len(requests) != 2 {
+		t.Fatalf("requests = %d, want 2", len(requests))
+	}
+	<-requests
+	second := <-requests
+	if !strings.Contains(second.Observations[0].Pane, "retrying") || !strings.Contains(second.Observations[1].Pane, "retrying") {
+		t.Fatalf("second diagnosis was not asked about the retry screen: %+v", second.Observations)
+	}
+	if strings.Count(out.String(), "System One diagnostic") != 1 {
+		t.Fatalf("out = %q", out.String())
 	}
 }
