@@ -1212,9 +1212,12 @@ Runner 在 `${XDG_STATE_HOME:-~/.local/state}/tmux-ai/draft-ready` 保留已收�
 指派、head 與 live base；發布 CI 結果前也會確認記錄的 agent 仍在原 pane 的前景，
 tmux 暫時查不到時保留交接供 `--observe` 恢復，pane 已換手則不發布。若同一候選經修正交接後再次收到相同發現，或已達
 `--max-actions`，runner 會停止。重跑時也會附上先前的發現。
+runner 若在退回後、送出修正任務前結束，以 `--observe` 接續時會恢復同一個 Draft 任務。
+最後一輪審查若已退回同一次提交（同一個 Draft 任務的同一份候選回報，且 HEAD、live base 與 Draft 指派相同），
+runner 不再啟動 reviewer，也不記錄新的審查輪次，直接送出該次退回的修正任務。
 
 每輪獨立審查的結果會寫入同一目錄的 `review-rounds.json`，保留最近 50 輪。每筆記錄受審的
-HEAD、live base、結論與下一個具體動作，並分開記錄 checks：`reported_checks` 是 reviewer 列出的名稱，
+HEAD、live base、結論與下一個具體動作，以及受審的候選回報識別碼 `submission`，並分開記錄 checks：`reported_checks` 是 reviewer 列出的名稱，
 僅代表其說法；`verified_checks` 只在該輪通過、runner 已在 GitHub 核實這些 checks 在受審版本通過時寫入。結論分為
 `passed`（通過且 checks 已核實）、`needs_fix`（reviewer 退回或有較新的發現）、
 `revision_changed`（審查期間 HEAD、live base 或 Draft 指派改變）和 `aborted`

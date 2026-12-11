@@ -2563,6 +2563,13 @@ esac
 		}); err == nil {
 			t.Fatal("rejection not reported")
 		}
+		// The repair task resubmits the candidate from its own task directory.
+		repair := &genericPRTask{dir: t.TempDir(), phase: prDraft, number: 104, pane: task.pane}
+		if err := os.WriteFile(filepath.Join(repair.dir, readyCandidateFile),
+			[]byte(fmt.Sprintf(`{"pr":104,"head_sha":%q,"base_sha":%q}`, head, base)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		task = repair
 		// Rounds 2 and 3: the review is interrupted twice the same way.
 		interrupted := errors.New("independent reviewer in pane %40 returned without a verdict")
 		out, err := round(t, func(_ context.Context, _ draftReadyCandidate, findings string) (draftReadyReview, error) {
@@ -2729,6 +2736,93 @@ esac
 		info, err := os.Stat(gate.reviewRoundsPath())
 		if err != nil || info.Mode().Perm() != 0o600 {
 			t.Fatalf("record mode = %v, %v", info, err)
+		}
+	})
+	// Issue #84: the runner stopped after a rejection but before the repair
+	// task was sent, and --observe restored the Draft task of the rejected
+	// candidate.
+	t.Run("a restored Draft task is not reviewed again after its rejection", func(t *testing.T) {
+		reviews := 0
+		verdict := func(approved bool) func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			return func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+				reviews++
+				return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: "the cap is checked after dispatch"}, nil
+			}
+		}
+		rejected := func(t *testing.T) (*draftReadyGate, *genericPRTask, string) {
+			t.Helper()
+			gate, task, log := seed(t)
+			if err := gate.beginDraft(); err != nil {
+				t.Fatal(err)
+			}
+			reviews = 0
+			var rejection *draftReadyRejection
+			if _, err := gate.accept(ctx, task, verdict(false), io.Discard); !errors.As(err, &rejection) || reviews != 1 {
+				t.Fatalf("first review: reviews = %d, err = %v", reviews, err)
+			}
+			return gate, task, log
+		}
+		t.Run("same submission", func(t *testing.T) {
+			gate, task, _ := rejected(t)
+			restarted, err := newDraftReadyGate(prURL, 104)
+			if err != nil {
+				t.Fatal(err)
+			}
+			restored := &genericPRTask{dir: task.dir, phase: prDraft, number: 104, pane: task.pane}
+			var out bytes.Buffer
+			ok, err := restarted.accept(ctx, restored, verdict(true), &out)
+			var rejection *draftReadyRejection
+			if ok || !errors.As(err, &rejection) || rejection.draftReadyCandidate != candidate ||
+				rejection.reason != "the cap is checked after dispatch" || reviews != 1 {
+				t.Fatalf("accept = %v, reviews = %d, err = %v", ok, reviews, err)
+			}
+			if !strings.Contains(out.String(), "review round 1 already rejected this Draft submission at HEAD eeeeeeeeeeee") {
+				t.Fatalf("skip not reported: %q", &out)
+			}
+			if rounds, err := gate.reviewRounds(); err != nil || len(rounds) != 1 {
+				t.Fatalf("the skip recorded a round: %+v, %v", rounds, err)
+			}
+			if err := rejection.verifyDraft(ctx, restarted); err != nil {
+				t.Fatalf("the repair task cannot be sent: %v", err)
+			}
+		})
+		for _, tc := range []struct {
+			name   string
+			change func(t *testing.T, gate *draftReadyGate, task *genericPRTask) *genericPRTask
+		}{
+			{name: "repair task resubmits the same candidate", change: func(t *testing.T, _ *draftReadyGate, task *genericPRTask) *genericPRTask {
+				data, err := os.ReadFile(filepath.Join(task.dir, readyCandidateFile))
+				if err != nil {
+					t.Fatal(err)
+				}
+				repair := &genericPRTask{dir: t.TempDir(), phase: prDraft, number: 104, pane: task.pane}
+				if err := os.WriteFile(filepath.Join(repair.dir, readyCandidateFile), data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return repair
+			}},
+			{name: "later round aborted", change: func(t *testing.T, gate *draftReadyGate, task *genericPRTask) *genericPRTask {
+				if err := gate.recordReviewRound(reviewRound{Head: head, Base: base, Outcome: reviewAborted, Reason: "interrupted",
+					Missing: "the independent review verdict", Next: "review again"}, nil); err != nil {
+					t.Fatal(err)
+				}
+				return task
+			}},
+			{name: "new Draft assignment", change: func(t *testing.T, _ *draftReadyGate, task *genericPRTask) *genericPRTask {
+				t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "new-draft-event")
+				return task
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				gate, task, log := rejected(t)
+				next := tc.change(t, gate, task)
+				if ok, err := gate.accept(ctx, next, verdict(true), io.Discard); !ok || err != nil || reviews != 2 {
+					t.Fatalf("accept = %v, reviews = %d, err = %v", ok, reviews, err)
+				}
+				if _, err := os.Stat(log); err != nil {
+					t.Fatalf("Ready mutation: %v", err)
+				}
+			})
 		}
 	})
 }
