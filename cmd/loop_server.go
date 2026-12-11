@@ -388,7 +388,14 @@ func (s *loopServer) run(ctx context.Context, job loopJob) error {
 	}
 	defer log.Close()
 	fmt.Fprintf(log, "\n%s %s %v\n", time.Now().Format(time.RFC3339), job.Spec.Kind, job.Spec.Numbers)
+	parentRead, parentWrite, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer parentWrite.Close()
+	defer parentRead.Close()
 	worker := exec.CommandContext(ctx, executable, "loop-worker", s.dir, job.ID)
+	worker.ExtraFiles = []*os.File{parentRead}
 	worker.Dir = job.Spec.Dir
 	worker.Env = append(os.Environ(), "TMUX="+job.Spec.TMUX, "TMUX_PANE="+job.Spec.TMUXPane)
 	worker.Stdout, worker.Stderr = log, log

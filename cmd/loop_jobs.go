@@ -28,6 +28,15 @@ func init() {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
+			// The server holds the write end. EOF also stops this runner if
+			// the server is killed without a chance to signal its child.
+			parent := os.NewFile(3, "loop server lifetime")
+			defer parent.Close()
+			syscall.CloseOnExec(3)
+			go func() {
+				_, _ = io.Copy(io.Discard, parent)
+				stop()
+			}()
 			return runLoopWorker(ctx, cmd.OutOrStdout(), args[0], args[1])
 		},
 	})
