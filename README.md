@@ -1223,7 +1223,7 @@ crash，或破壞 live base 上可用的行為）、`major`（沒有達成關聯
 
 連續阻擋的審查輪數（從上一次通過算起；`aborted` 與 `revision_changed` 不計入，也不會中斷計數）達到
 `--max-review-rounds` 時，runner 會停止修正迴圈並以錯誤結束，請你決定縮小範圍、改變做法或手動合併。
-重跑時若次數仍達上限，runner 不會再啟動 reviewer；提高 `--max-review-rounds` 或設為 `0` 可繼續。
+重跑時若次數仍達上限，runner 不會再派送 Draft 修正任務（包括 CI 失敗後的修正），也不會再啟動 reviewer；提高 `--max-review-rounds` 或設為 `0` 可繼續。
 連續兩輪阻擋的發現提到相同檔案時，runner 在下一個 Draft 任務提醒 agent 先檢查做法本身或範圍是否需要調整，
 再逐案修正。
 

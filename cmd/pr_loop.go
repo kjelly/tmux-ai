@@ -351,6 +351,14 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			return runDraftReadyReview(ctx, ex, pane, candidate, promptURL, findings, runOptions, out)
 		}
 		send := func(ctx context.Context, phase prPhase, text string) (sendErr error) {
+			// Every Draft task, first dispatch, repair or rerun alike, passes
+			// here: a PR that used its review rounds goes to a person before an
+			// agent can repair or push again.
+			if phase == prDraft && draftGate != nil {
+				if err := draftGate.reviewRoundsExhausted(); err != nil {
+					return err
+				}
+			}
 			rejection := draftReviewFollowup
 			draftReviewFollowup = nil
 			defer func() {
@@ -1131,7 +1139,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 							return nil
 						}
 						if err := send(ctx, phase, text); err != nil {
-							if errors.Is(err, errPRBranchPreparation) || errors.Is(err, errPRAgentStartup) || errors.Is(err, errIssuePRHandoff) || errors.Is(err, errPRReadyReviews) || errors.Is(err, errPRRepairDelivery) {
+							if errors.Is(err, errPRBranchPreparation) || errors.Is(err, errPRAgentStartup) || errors.Is(err, errIssuePRHandoff) || errors.Is(err, errPRReadyReviews) || errors.Is(err, errPRRepairDelivery) || errors.As(err, new(*reviewEscalation)) {
 								return err
 							}
 							return fmt.Errorf("PR prompt delivery failed; delivery may be partial, inspect pane before restarting: %w", err)
@@ -1163,7 +1171,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 				} else {
 					text := strings.ReplaceAll(o.DraftCommand, "{pr}", strconv.Itoa(o.Number))
 					err = send(checkCtx, prDraft, text+" "+followup)
-					if err != nil {
+					if err != nil && !errors.As(err, new(*reviewEscalation)) {
 						err = fmt.Errorf("dispatch Draft follow-up: %w", err)
 					}
 					actions++

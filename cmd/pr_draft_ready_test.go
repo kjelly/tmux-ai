@@ -2764,6 +2764,57 @@ esac
 			t.Fatalf("summary = %q", summary)
 		}
 	})
+	// A rerun at the persisted review cap must not hand the Draft back to an
+	// agent: the PR waits for a person before anyone can repair or push again.
+	t.Run("a rerun at the review round limit sends no Draft task", func(t *testing.T) {
+		for _, limit := range []int{2, 0} {
+			t.Run(fmt.Sprintf("limit %d", limit), func(t *testing.T) {
+				gate, _, _ := seed(t)
+				if err := gate.beginDraft(); err != nil {
+					t.Fatal(err)
+				}
+				for _, reason := range []string{"cmd/a.go drops a finding", "cmd/b.go drops another"} {
+					if err := gate.recordReviewRound(reviewRound{Head: head, Base: base, Outcome: reviewNeedsFix, Reason: reason, Next: "fix"}, nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+				bin := t.TempDir()
+				calls := filepath.Join(bin, "calls")
+				t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+				t.Setenv("TMUXAI_TEST_TMUX_CALLS", calls)
+				const shim = `#!/bin/sh
+printf '%s\n' "$*" >> "$TMUXAI_TEST_TMUX_CALLS"
+exit 1
+`
+				if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(shim), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				options := prLoopOptions{GenericPrompts: true, StablePolls: 1, PollInterval: time.Millisecond, MaxActions: 20,
+					DraftPane: "%137", ReadyPane: "%138", DraftCommand: "/pr-ready {pr}", ReadyCommand: "/pr-review {pr}",
+					TaskReceiptTimeout: 250 * time.Millisecond, MaxReviewRounds: limit}
+				var out bytes.Buffer
+				err := runPRBatch(ctx, options, []int{104}, nil, &out)
+				data, _ := os.ReadFile(calls)
+				var escalation *reviewEscalation
+				if limit == 0 {
+					// Without a limit the runner goes on to deliver the task;
+					// the fake tmux makes that delivery fail.
+					if errors.As(err, &escalation) || len(data) == 0 || !strings.Contains(out.String(), "draft -> %137") {
+						t.Fatalf("an unlimited rerun did not reach Draft delivery: %v\n%s", err, &out)
+					}
+					return
+				}
+				if !errors.As(err, &escalation) || !strings.Contains(err.Error(), "--max-review-rounds 2 is reached") {
+					t.Fatalf("runPRBatch = %v\n%s", err, &out)
+				}
+				// Delivery resolves the pane through tmux first, so no tmux call
+				// means no Draft task reached the agent.
+				if len(data) != 0 {
+					t.Fatalf("a Draft task was delivered at the review round limit: %s\n%s", data, &out)
+				}
+			})
+		}
+	})
 	// A follow-up must survive a round that aborts after the verdict, for
 	// example on a pending check, so the person who reruns still has it.
 	for _, tc := range []struct{ name, required, queryError string }{
