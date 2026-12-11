@@ -1155,11 +1155,11 @@
         {
           "id": "three-findings-mixed",
           "expected": {
-            "0": "likely_addressed",
-            "1": "unknown",
+            "0": "unknown",
+            "1": "likely_addressed",
             "2": "needs_review"
           },
-          "reason": "Negative durations are rejected; the docs concern is outside the diff; the zero-duration case is still accepted.",
+          "reason": "The docs concern is outside the diff; negative durations are rejected; the zero-duration case is still accepted.",
           "questions": {
             "0": {
               "type": "choice",
@@ -1195,14 +1195,14 @@
             "Diff": "diff --git a/cmd/timeout.go b/cmd/timeout.go\n--- a/cmd/timeout.go\n+++ b/cmd/timeout.go\n@@ -10,6 +10,9 @@ func parseTimeout(s string) (time.Duration, error) {\n \td, err := time.ParseDuration(s)\n \tif err != nil {\n \t\treturn 0, err\n \t}\n+\tif d < 0 {\n+\t\treturn 0, fmt.Errorf(\"timeout must not be negative: %s\", s)\n+\t}\n \treturn d, nil\n }\ndiff --git a/cmd/timeout_test.go b/cmd/timeout_test.go\n--- a/cmd/timeout_test.go\n+++ b/cmd/timeout_test.go\n@@ -20,3 +20,9 @@\n+func TestParseTimeoutRejectsNegative(t *testing.T) {\n+\tif _, err := parseTimeout(\"-5s\"); err == nil {\n+\t\tt.Fatal(\"expected an error for a negative timeout\")\n+\t}\n+}\n",
             "Findings": [
               {
-                "Source": "GitHub review 1 (oldest first)",
-                "ReviewedHead": "0f9e8d7c0f9e8d7c0f9e8d7c0f9e8d7c0f9e8d7c",
-                "Body": "parseTimeout accepts negative durations. Reject them."
-              },
-              {
                 "Source": "GitHub review 2 (oldest first)",
                 "ReviewedHead": "0f9e8d7c0f9e8d7c0f9e8d7c0f9e8d7c0f9e8d7c",
                 "Body": "Does docs/flags.md still describe the old default? I could not find it in this PR."
+              },
+              {
+                "Source": "GitHub review 1 (oldest first)",
+                "ReviewedHead": "0f9e8d7c0f9e8d7c0f9e8d7c0f9e8d7c0f9e8d7c",
+                "Body": "parseTimeout accepts negative durations. Reject them."
               },
               {
                 "Source": "GitHub inline comment discussion_r2004",
@@ -1608,7 +1608,7 @@
             "advice": "possible_duplicate",
             "source": "0"
           },
-          "reason": "A comment says an open pull request already implements the change, and a linked PR exists.",
+          "reason": "A comment says an open pull request already implements the change.",
           "questions": {
             "advice": {
               "type": "choice",
@@ -1637,8 +1637,8 @@
             "Comments": [
               "PR #140 already adds retry with backoff for gh API calls. Check whether anything is left to do here."
             ],
-            "LinkedPRs": 1,
-            "BranchPRs": 1
+            "LinkedPRs": 0,
+            "BranchPRs": 0
           }
         },
         {
@@ -2004,9 +2004,9 @@
           "expected": {
             "advice": "checkout"
           },
-          "reason": "Checkout preparation failed for an issue implementation that is still on main.",
+          "reason": "An issue run failed before any task was dispatched and the checkout is still on main.",
           "state": {
-            "LastDispatch": "issue",
+            "LastDispatch": "",
             "CanObserve": false,
             "HasCIHandoff": false,
             "HandoffHead": "",
@@ -2014,7 +2014,7 @@
             "LocalBranch": "main",
             "RemoteHead": "",
             "RemoteState": "",
-            "Failure": "checkout preparation",
+            "Failure": "other",
             "Draft": false,
             "Checks": null
           }
@@ -2071,13 +2071,13 @@
           }
         },
         {
-          "id": "prompt-not-delivered-issue",
+          "id": "issue-before-dispatch",
           "expected": {
-            "advice": "pane"
+            "advice": "unknown"
           },
-          "reason": "Prompt delivery to the issue implementer failed on the expected branch.",
+          "reason": "An issue run failed before any task was dispatched; the issue branch is checked out and nothing shows which step failed.",
           "state": {
-            "LastDispatch": "issue",
+            "LastDispatch": "",
             "CanObserve": false,
             "HasCIHandoff": false,
             "HandoffHead": "",
@@ -2085,7 +2085,7 @@
             "LocalBranch": "tmux-ai/issue-74",
             "RemoteHead": "",
             "RemoteState": "",
-            "Failure": "prompt delivery",
+            "Failure": "other",
             "Draft": false,
             "Checks": null
           }
@@ -2118,7 +2118,7 @@
           "reason": "The GitHub query failed during the ready phase.",
           "state": {
             "LastDispatch": "ready",
-            "CanObserve": true,
+            "CanObserve": false,
             "HasCIHandoff": false,
             "HandoffHead": "",
             "LocalHead": "",
