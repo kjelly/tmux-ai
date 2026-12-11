@@ -164,6 +164,14 @@ func lockForegroundLoop() (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Without a server no runner works on a record left Running, so it counts
+	// as the next server start would count it: only saved item progress means
+	// that work may have been dispatched.
+	serverless := false
+	if server, err := lockLoopFile(filepath.Join(dir, "server.lock"), syscall.LOCK_SH); err == nil {
+		serverless = true
+		server.Close()
+	}
 	entries, err := os.ReadDir(dir)
 	if err == nil {
 		for _, entry := range entries {
@@ -177,7 +185,13 @@ func lockForegroundLoop() (*os.File, error) {
 			}
 			// A preview dispatches nothing and takes no runner lock. Its record
 			// can stay Running after a server crash until the next start.
-			if !job.Spec.Options.DryRun && (job.Hold || job.State == jobRunning || job.State == jobStopping) {
+			active := job.State == jobRunning || job.State == jobStopping
+			if active && serverless {
+				var progress loopProgress
+				readErr := readLoopJSON(loopJobPath(dir, id, ".progress.json"), &progress)
+				active = progress.Item != 0 || (readErr != nil && !errors.Is(readErr, os.ErrNotExist))
+			}
+			if !job.Spec.Options.DryRun && (job.Hold || active) {
 				err = fmt.Errorf("job %s owns the loop runner; see tmux-ai jobs list", id)
 				break
 			}

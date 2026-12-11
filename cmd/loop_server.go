@@ -175,8 +175,12 @@ func (s *loopServer) load() error {
 		}
 		if job.State == jobRunning || job.State == jobStopping {
 			next := *job
-			// A preview dispatches nothing, so it leaves no work to inspect.
-			next.State, next.Detail, next.Hold = jobInterrupted, "Server exited before the runner reported its result. Inspect the log and pane before resuming.", !job.Spec.Options.DryRun
+			// Hold the queue only for work that may have been dispatched. A
+			// preview dispatches nothing, and a runner that saved no item was
+			// still waiting for its turn, for example behind a foreground loop.
+			p, err := s.progress(job)
+			next.State, next.Detail = jobInterrupted, "Server exited before the runner reported its result. Inspect the log and pane before resuming."
+			next.Hold = !job.Spec.Options.DryRun && (err != nil || p.Item != 0)
 			if err := s.persist(job, next); err != nil {
 				return err
 			}

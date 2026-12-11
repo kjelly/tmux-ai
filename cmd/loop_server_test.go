@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -165,7 +166,7 @@ func TestLoopServerRestartDoesNotHoldInterruptedDryRun(t *testing.T) {
 }
 
 // A server that is killed leaves its job record Running until the next start.
-func TestForegroundLoopIgnoresRunningDryRun(t *testing.T) {
+func TestForegroundLoopCountsStaleRunningRecords(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	dir, err := loopStateDir()
 	if err != nil {
@@ -176,23 +177,98 @@ func TestForegroundLoopIgnoresRunningDryRun(t *testing.T) {
 	}
 	id := "0000000000000001"
 	path := loopJobPath(dir, id, ".job.json")
+	allowed := func(t *testing.T, want bool, what string) {
+		t.Helper()
+		lock, err := lockForegroundLoop()
+		if err == nil {
+			lock.Close()
+		}
+		if (err == nil) != want {
+			t.Fatalf("%s: foreground loop allowed = %v (%v), want %v", what, err == nil, err, want)
+		}
+	}
 	for _, state := range []string{jobRunning, jobStopping} {
+		if err := os.Remove(loopJobPath(dir, id, ".progress.json")); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
 		job := loopJob{ID: id, State: state, Spec: loopJobSpec{Options: prLoopOptions{DryRun: true}}}
 		if err := saveLoopJSON(path, job); err != nil {
 			t.Fatal(err)
 		}
-		lock, err := lockForegroundLoop()
-		if err != nil {
-			t.Fatalf("a %s preview blocks foreground loops: %v", state, err)
-		}
-		lock.Close()
+		allowed(t, true, state+" preview")
 		job.Spec.Options.DryRun = false
 		if err := saveLoopJSON(path, job); err != nil {
 			t.Fatal(err)
 		}
-		if lock, err := lockForegroundLoop(); err == nil {
-			lock.Close()
-			t.Fatalf("foreground runner acquired the lock beside a %s job that dispatches", state)
+		// The runner was still waiting for its turn when the server died.
+		allowed(t, true, state+" job without item progress and without a server")
+		server, err := lockLoopFile(filepath.Join(dir, "server.lock"), syscall.LOCK_EX)
+		if err != nil {
+			t.Fatal(err)
 		}
+		allowed(t, false, state+" job of a running server")
+		server.Close()
+		if err := saveLoopJSON(loopJobPath(dir, id, ".progress.json"), loopProgress{Item: 10}); err != nil {
+			t.Fatal(err)
+		}
+		allowed(t, false, state+" job that saved item progress")
+	}
+}
+
+// The worker was waiting for a foreground loop to release the runner lock when
+// the server died. It dispatched nothing, so the restart must not hold the queue.
+func TestLoopServerRestartDoesNotHoldJobWithoutItemProgress(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	dir, err := loopStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareLoopDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	foreground, err := lockForegroundLoop()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer foreground.Close()
+	s := &loopServer{dir: dir, wake: make(chan struct{}, 1)}
+	submit := func() string {
+		t.Helper()
+		r, err := s.request(loopRequest{Action: "submit", Spec: &loopJobSpec{Kind: "pr-loop", Dir: dir, Numbers: []int{10}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.ID
+	}
+	waiting, queued := submit(), submit()
+	job, _, cancel, err := s.take(context.Background())
+	if cancel != nil {
+		defer cancel()
+	}
+	if err != nil || job.ID != waiting {
+		t.Fatalf("take = %q, %v; want %q", job.ID, err, waiting)
+	}
+
+	s = &loopServer{dir: dir, wake: make(chan struct{}, 1)}
+	if err := s.load(); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.jobs[0]; got.ID != waiting || got.State != jobInterrupted || got.Hold {
+		t.Fatalf("interrupted job = %+v; want interrupted without holding the queue", got)
+	}
+	if lock, err := lockForegroundLoop(); err != nil {
+		t.Fatalf("a job that dispatched nothing blocks foreground loops: %v", err)
+	} else {
+		lock.Close()
+	}
+	job, _, cancel, err = s.take(context.Background())
+	if cancel != nil {
+		defer cancel()
+	}
+	if err != nil || job.ID != queued {
+		t.Fatalf("take after restart = %q, %v; want queued job %q", job.ID, err, queued)
+	}
+	if _, err := s.request(loopRequest{Action: "resume", ID: waiting}); err != nil {
+		t.Fatalf("a job that dispatched nothing needs no confirmation: %v", err)
 	}
 }

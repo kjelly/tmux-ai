@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -447,41 +448,70 @@ esac
 	})
 }
 
-// A process that execs another program keeps its PID and start time. Its
-// identity must still change, or a replacement agent passes for the recorded one.
-func TestLoopProcessIdentityChangesOnExec(t *testing.T) {
+// A launcher can lead the foreground process group and keep running while its
+// agent child execs another program. The child keeps its PID and start time,
+// so the recorded identity must cover it and its program image.
+func TestLoopGroupProcessesDetectReplacedAgentChild(t *testing.T) {
 	if _, err := os.Stat("/proc/self/auxv"); err != nil {
 		t.Skip("needs Linux procfs")
 	}
-	child := exec.Command("sh", "-c", "read line; exec sleep 30")
-	stdin, err := child.StdinPipe()
+	fifo := filepath.Join(t.TempDir(), "go")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	launcher := exec.Command("sh", "-c", `sh -c 'read line < "$0"; exec sleep 30' "$0" & wait`, fifo)
+	launcher.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := launcher.Start(); err != nil {
+		t.Fatal(err)
+	}
+	group := launcher.Process.Pid
+	t.Cleanup(func() { _ = syscall.Kill(-group, syscall.SIGKILL); _ = launcher.Wait() })
+	wait := func(what string, done func(string) bool) string {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			processes, err := loopGroupProcesses(group)
+			if err == nil && done(processes) {
+				return processes
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: %q, %v", what, processes, err)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	// The child is forked first and then execs its own sh; wait for that image.
+	var before string
+	wait("launcher and agent child did not settle", func(processes string) bool {
+		settled := strings.Count(processes, "\n") == 1 && processes == before
+		before = processes
+		return settled
+	})
+	time.Sleep(200 * time.Millisecond)
+	before = wait("launcher and agent child did not appear", func(processes string) bool { return strings.Count(processes, "\n") == 1 })
+	if !loopForegroundRetained(before, before+"\n999999 1 helper") {
+		t.Fatal("a helper the agent started later made it look replaced")
+	}
+	_, leader, err := loopProcessIdentity(group)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := child.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = child.Process.Kill(); _ = child.Wait() })
-	ctx := context.Background()
-	before, err := loopProcessIdentity(ctx, child.Process.Pid)
+	trigger, err := os.OpenFile(fifo, os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again, err := loopProcessIdentity(ctx, child.Process.Pid); err != nil || again != before {
-		t.Fatalf("identity of an unchanged process moved: %q -> %q, %v", before, again, err)
-	}
-	if _, err := stdin.Write([]byte("\n")); err != nil {
+	if _, err := trigger.WriteString("\n"); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		after, err := loopProcessIdentity(ctx, child.Process.Pid)
-		if err == nil && after != before {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("identity did not change after exec: %q, %v", after, err)
-		}
-		time.Sleep(20 * time.Millisecond)
+	trigger.Close()
+	after := wait("the child did not exec", func(processes string) bool { return processes != before })
+	if !strings.Contains(after, leader) {
+		t.Fatalf("the launcher should be unchanged: %q -> %q", before, after)
+	}
+	if loopForegroundRetained(before, after) {
+		t.Fatalf("a replaced agent child passed for the recorded agent: %q -> %q", before, after)
+	}
+	if loopForegroundRetained("", after) {
+		t.Fatal("a task without a recorded agent was accepted")
 	}
 }

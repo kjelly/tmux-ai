@@ -7,11 +7,10 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
@@ -21,10 +20,10 @@ import (
 type loopReadyTask struct {
 	PR                  int
 	Dir, Pane, Identity string
-	// Foreground identifies the agent process: the pane's foreground process
-	// group, its start time and its program image. A pane started from a shell
-	// keeps its identity after the agent exits, and a process that execs
-	// another program keeps its PID, group and start time.
+	// Foreground identifies the agent: every process in the pane's foreground
+	// process group at dispatch, with its start time and program image. A pane
+	// started from a shell keeps its identity after the agent exits, and a
+	// process that execs another program keeps its PID, group and start time.
 	Foreground        string
 	Session, Checkout string
 	Isolated          bool
@@ -100,8 +99,8 @@ func resumeLoopReadyTask(ctx context.Context, ex tmux.Executor, options prLoopOp
 	}
 	if agentErr == nil {
 		var foreground string
-		if foreground, agentErr = loopForegroundProcess(ctx, identity); agentErr == nil && (saved.Foreground == "" || foreground != saved.Foreground) {
-			agentErr = errors.New("its foreground process is not the recorded agent")
+		if foreground, agentErr = loopForegroundProcess(ctx, identity); agentErr == nil && !loopForegroundRetained(saved.Foreground, foreground) {
+			agentErr = errors.New("its foreground processes are not the recorded agent")
 		}
 	}
 	live := agentErr == nil
@@ -135,9 +134,11 @@ func resumeLoopReadyTask(ctx context.Context, ex tmux.Executor, options prLoopOp
 	return task, nil
 }
 
-// loopForegroundProcess identifies the process in the foreground of the pane
-// with the given identity: its process group, when its leader started and the
-// program image the leader runs (see procExecImage). It needs Linux procfs;
+// loopForegroundProcess identifies every process in the foreground process
+// group of the pane with the given identity, one per line: its PID, start time
+// and program image (see loopProcessIdentity). The agent is not always the
+// group leader: a launcher such as "sh -c" can lead the group and keep running
+// while its agent child exits or execs another program. It needs Linux procfs;
 // without it a Ready task cannot be tied to its agent. Tests replace it.
 var loopForegroundProcess = func(ctx context.Context, identity string) (string, error) {
 	pid, err := strconv.Atoi(identity[strings.LastIndexByte(identity, '\t')+1:])
@@ -148,22 +149,75 @@ var loopForegroundProcess = func(ctx context.Context, identity string) (string, 
 	if err != nil {
 		return "", err
 	}
-	return loopProcessIdentity(ctx, group)
+	return loopGroupProcesses(group)
 }
 
-// loopProcessIdentity returns what stays fixed for one program run in a
-// process and changes when the process exits or execs another program.
-func loopProcessIdentity(ctx context.Context, group int) (string, error) {
-	command := exec.CommandContext(ctx, "ps", "-o", "lstart=", "-p", strconv.Itoa(group))
-	command.WaitDelay = 100 * time.Millisecond
-	output, err := command.Output()
-	started := strings.Join(strings.Fields(string(output)), " ")
-	if err != nil || started == "" {
-		return "", fmt.Errorf("read start time of foreground process %d: %v", group, err)
-	}
-	image, err := procExecImage(group)
+// loopGroupProcesses identifies the processes of one process group.
+func loopGroupProcesses(group int) (string, error) {
+	entries, err := os.ReadDir(draftProcRoot)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%d %s %x", group, started, sha256.Sum256([]byte(image))), nil
+	var members []string
+	for _, entry := range entries {
+		member, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		// A process can exit during the scan, and another user's process cannot
+		// be read. Only the group leader must be identified.
+		pgrp, process, err := loopProcessIdentity(member)
+		if err != nil && member == group {
+			return "", err
+		}
+		if err == nil && pgrp == group {
+			members = append(members, process)
+		}
+	}
+	if len(members) == 0 {
+		return "", fmt.Errorf("foreground process group %d has no readable process", group)
+	}
+	slices.Sort(members)
+	return strings.Join(members, "\n"), nil
+}
+
+// loopProcessIdentity returns the process group of pid and what stays fixed
+// for one program run in that process: it changes when the process exits or
+// execs another program.
+func loopProcessIdentity(pid int) (int, string, error) {
+	stat, err := os.ReadFile(fmt.Sprintf("%s/%d/stat", draftProcRoot, pid))
+	if err != nil {
+		return 0, "", fmt.Errorf("read process %d: %w", pid, err)
+	}
+	// comm may contain spaces; the fields after its closing parenthesis are
+	// numbered from 3: process group (5) and start time (22).
+	text := string(stat)
+	fields := strings.Fields(text[strings.LastIndexByte(text, ')')+1:])
+	if len(fields) < 20 {
+		return 0, "", fmt.Errorf("process %d is unreadable", pid)
+	}
+	pgrp, err := strconv.Atoi(fields[2])
+	if err != nil {
+		return 0, "", fmt.Errorf("process %d is unreadable", pid)
+	}
+	image, err := procExecImage(pid)
+	if err != nil {
+		return 0, "", err
+	}
+	return pgrp, fmt.Sprintf("%d %s %x", pid, fields[19], sha256.Sum256([]byte(image))), nil
+}
+
+// loopForegroundRetained reports whether every process recorded with the task
+// still runs the same program. The agent may have started helpers since.
+func loopForegroundRetained(saved, current string) bool {
+	if saved == "" {
+		return false
+	}
+	running := strings.Split(current, "\n")
+	for _, process := range strings.Split(saved, "\n") {
+		if !slices.Contains(running, process) {
+			return false
+		}
+	}
+	return true
 }
