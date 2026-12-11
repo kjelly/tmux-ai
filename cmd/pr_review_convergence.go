@@ -105,6 +105,8 @@ type reviewEscalation struct {
 	rounds int
 	cause  string
 	record string
+	// finding is the last blocking finding, shown to the person on the PR.
+	finding string
 	// limit says the review round limit stopped the runner; a rerun stops
 	// again until the limit is raised.
 	limit bool
@@ -133,12 +135,16 @@ func (g *draftReadyGate) reviewRoundsExhausted() error {
 	if err != nil {
 		return err
 	}
-	return g.limitReached(blockingCount(rounds))
+	finding := ""
+	if streak := blockingStreak(rounds); len(streak) > 0 {
+		finding = streak[len(streak)-1].Reason
+	}
+	return g.limitReached(blockingCount(rounds), finding)
 }
 
-func (g *draftReadyGate) limitReached(count int) error {
+func (g *draftReadyGate) limitReached(count int, finding string) error {
 	if g.maxReviewRounds > 0 && count >= g.maxReviewRounds {
-		return &reviewEscalation{pr: g.number, rounds: count, record: g.reviewRoundsPath(), limit: true,
+		return &reviewEscalation{pr: g.number, rounds: count, record: g.reviewRoundsPath(), limit: true, finding: finding,
 			cause: fmt.Sprintf("--max-review-rounds %d is reached", g.maxReviewRounds)}
 	}
 	return nil
@@ -164,7 +170,7 @@ func (g *draftReadyGate) escalation(ctx context.Context, round reviewRound) (*re
 	}
 	count := blockingCount(rounds) + 1
 	var escalation *reviewEscalation
-	if errors.As(g.limitReached(count), &escalation) {
+	if errors.As(g.limitReached(count, round.Reason), &escalation) {
 		return escalation, nil
 	}
 	if g.convergence == nil || count < minConvergenceRounds {
@@ -176,7 +182,7 @@ func (g *draftReadyGate) escalation(ctx context.Context, round reviewRound) (*re
 	}
 	advice := g.convergence(ctx, append(blockingStreak(rounds), round), count)
 	if (advice.choice == "edge_case_drift" || advice.choice == "repeating") && advice.confidence >= reviewConvergenceConfidence {
-		return &reviewEscalation{pr: g.number, rounds: count, record: g.reviewRoundsPath(),
+		return &reviewEscalation{pr: g.number, rounds: count, record: g.reviewRoundsPath(), finding: round.Reason,
 			cause: fmt.Sprintf("System One judged the review rounds as %s (%.2f): %s", advice.choice, advice.confidence, advice.text)}, nil
 	}
 	return nil, nil

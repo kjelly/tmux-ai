@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -99,8 +100,9 @@ fi
 				if tc.replacement {
 					wantQueries = 2
 				}
+				var stop personStop
 				if err == nil || !strings.Contains(err.Error(), label+" agent in pane %7") || !strings.Contains(err.Error(), reason) ||
-					queries != wantQueries || sends != 1 {
+					!errors.As(err, &stop) || queries != wantQueries || sends != 1 {
 					t.Fatalf("err = %v, queries = %d, sends = %d, output = %q", err, queries, sends, out.String())
 				}
 			} else if err != nil || queries != 2 || sends != 1 || !strings.Contains(out.String(), "merged; stopped") {
