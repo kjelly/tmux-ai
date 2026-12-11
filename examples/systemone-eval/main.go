@@ -10,9 +10,13 @@
 // A reply slower than the limit also scores as wrong. For pane status the
 // limit is the runner's 30s, which covers the request alone. For loop advice
 // the runner's 10s also covers collecting the evidence from GitHub and git
-// before the request. The case files replace that step, so --lookup (3s by
-// default, the longest single lookup the runner allows) is taken off the 10s.
-// Set --lookup to what your lookups take.
+// before the request. The case files replace that step, so --lookup is taken
+// off the 10s. Its default of 3s is an assumption of this benchmark, not a
+// runner limit: some lookups are capped at 2s or 3s, while others, such as
+// the PR view and diff for review triage, may use whatever is left of the
+// 10s. A reply that scores here still times out in the runner when its
+// lookups take longer than --lookup, so the default score depends on the
+// actual lookup time. Set --lookup to what your lookups take.
 //
 //	go run ./examples/systemone-eval --host http://localhost:11434 --model tev1:4b
 package main
@@ -213,7 +217,7 @@ func evaluate(out io.Writer, s suite, client *ollama.SystemOneClient, repeat int
 		timeout, limit = s.timeout, "limit "+s.timeout.String()
 		if s.shared {
 			timeout -= lookup
-			limit = fmt.Sprintf("limit %s: the runner's %s less %s for evidence lookups", timeout, s.timeout, lookup)
+			limit = fmt.Sprintf("limit %s: the runner's %s less an assumed %s for evidence lookups", timeout, s.timeout, lookup)
 		}
 	}
 	var rows []row
@@ -320,7 +324,7 @@ func run(args []string, host string, out, errOut io.Writer) int {
 	flags.StringVar(&host, "host", host, "Ollama host")
 	model := flags.String("model", "", "Ollama decision model, for example tev1:4b (required)")
 	repeat := flags.Int("repeat", 1, "requests per case")
-	lookup := flags.Duration("lookup", 3*time.Second, "time the runner spends collecting evidence, taken off its 10s loop advice limit")
+	lookup := flags.Duration("lookup", 3*time.Second, "assumed time the runner spends collecting evidence, taken off its 10s loop advice limit; scores depend on it")
 	timeout := flags.Duration("timeout", 0, "limit per request, replacing the default (30s for pane status, 10s less --lookup for loop advice)")
 	flags.Usage = func() {
 		fmt.Fprintln(errOut, "usage: go run ./examples/systemone-eval --model MODEL [flags] [case files]\n\nWithout case files, run from the repository root to use both files in examples/.")
