@@ -844,3 +844,103 @@ func TestPRPaneWatchRecapturesAfterCaptureFailure(t *testing.T) {
 		t.Fatalf("after recovery: captures=%d last=%v", captures, watch.last)
 	}
 }
+
+// The composer and prompt rows are filtered out of the tracked output, but a
+// diagnosis depends on them. A request in flight must not survive a change
+// there, while a ticking busy timer must not cancel it.
+func TestPRPaneWatchSystemOneResultFollowsControlRows(t *testing.T) {
+	const transcript = "● Migration plan written to docs/plan.md\n\n"
+	for _, tc := range []struct {
+		name          string
+		before, after string
+		wantPublished bool
+		newOutput     bool
+	}{
+		{
+			name:      "composer text cleared",
+			before:    transcript + "❯ Run the pending migration",
+			after:     transcript + "❯",
+			newOutput: true,
+		},
+		{
+			name:          "busy timer ticked",
+			before:        "⣟ Running command... 4s\n" + agyRunningFixture,
+			after:         "⣯ Running command... 9s\n" + agyRunningFixture,
+			wantPublished: true,
+			newOutput:     true,
+		},
+		{
+			name:          "nothing changed",
+			before:        transcript + "❯ Run the pending migration",
+			after:         transcript + "❯ Run the pending migration",
+			wantPublished: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := tmux.NewFakeExecutor()
+			setGen := func(gen int) {
+				ex.ExecResult["display-message -p -t %1 "+paneStateFormat] =
+					"0|0||claude\t" + strconv.Itoa(gen) + "\t995\t0\t0\t120\t40\t0\t77"
+			}
+			setGen(1)
+			screen := tc.before
+			ex.CaptureHook = func(string, int) (string, error) { return screen, nil }
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var out strings.Builder
+			watch := prPaneWatch{
+				executor: ex, number: 333, out: &out, quiet: true, diagnoseAfter: 30 * time.Second,
+				systemOne: func(ctx context.Context, _ prPaneEvidence) (prPaneDiagnosis, error) {
+					close(started)
+					select {
+					case <-release:
+						return prPaneDiagnosis{State: "needs_input", Summary: "old screen"}, nil
+					case <-ctx.Done():
+						return prPaneDiagnosis{}, ctx.Err()
+					}
+				},
+			}
+			t.Cleanup(watch.resetSystemOne)
+			base := time.Unix(1000, 0)
+			for _, after := range []time.Duration{0, 31 * time.Second} {
+				if err := watch.poll(context.Background(), prDraft, "%1", base.Add(after)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("System One did not start")
+			}
+			pending := watch.systemOneResult
+			close(release)
+			deadline := time.Now().Add(time.Second)
+			for len(pending) == 0 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			screen = tc.after
+			if tc.newOutput {
+				setGen(2)
+			}
+			if err := watch.poll(context.Background(), prDraft, "%1", base.Add(33*time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if published := strings.Contains(out.String(), "old screen"); published != tc.wantPublished {
+				t.Fatalf("published=%v want %v out=%q", published, tc.wantPublished, out.String())
+			}
+		})
+	}
+}
+
+func TestInspectPRPaneScreenControlsKeepsPromptText(t *testing.T) {
+	_, typedOutput, typed := inspectPRPaneScreenControls("● done\n\n❯ Run the pending migration")
+	_, emptyOutput, empty := inspectPRPaneScreenControls("● done\n\n❯")
+	if typedOutput != emptyOutput || typed == empty || !strings.Contains(typed, "Run the pending migration") {
+		t.Fatalf("output %q/%q controls %q/%q", typedOutput, emptyOutput, typed, empty)
+	}
+	_, _, tick1 := inspectPRPaneScreenControls("⣟ Running command... 4s\n" + agyRunningFixture)
+	_, _, tick2 := inspectPRPaneScreenControls("⣯ Running command... 9s\n" + agyRunningFixture)
+	if tick1 != tick2 {
+		t.Fatalf("progress rows leaked into controls: %q vs %q", tick1, tick2)
+	}
+}

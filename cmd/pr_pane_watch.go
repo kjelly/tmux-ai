@@ -156,6 +156,17 @@ func claudeHasBackgroundTasks(lines []string) bool {
 // text is less likely to be mistaken for a current prompt. Compare output
 // separately from recognizable control rows like the busy timer.
 func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
+	activity, output, _ := inspectPRPaneScreenControls(screen)
+	return activity, output
+}
+
+// inspectPRPaneScreenControls also returns the control rows that are kept out
+// of output but still say what the pane is asking for: the composer and prompt
+// rows with whatever is typed in them, approval questions and selections. Rows
+// that only show progress (busy timers, spinners, interrupt footers) are in
+// neither, because they change while nothing else does. Output and controls
+// together are what a diagnosis of the screen depends on.
+func inspectPRPaneScreenControls(screen string) (prPaneActivity, string, string) {
 	lines := strings.Split(strings.TrimRight(screen, " \t\r\n"), "\n")
 	firstControlRow := max(0, len(lines)-16)
 	firstPromptRow := max(0, len(lines)-6)
@@ -166,17 +177,29 @@ func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
 	needsInput := openCode == prPaneNeedsInput || pi == prPaneNeedsInput
 	prompt := openCode == prPanePrompt || pi == prPanePrompt
 	output := make([]string, 0, len(lines))
+	var controls []string
 	for row, line := range lines {
 		switch trimmed := strings.TrimSpace(line); {
 		case trimmed == "":
 		case openCodePalette.MatchString(trimmed):
 			needsInput = true
+			controls = append(controls, line)
 		case row >= composerStart && row < composerEnd:
+			// While working the range is only the interrupt footer.
+			if openCode != prPaneWorking {
+				controls = append(controls, line)
+			}
 		case row >= piStart && row < piEnd:
+			// While working the first row is the status that replaced the rule.
+			if pi != prPaneWorking || row != piStart {
+				controls = append(controls, line)
+			}
 		case row >= firstControlRow && prInputLine.MatchString(trimmed):
 			needsInput = true
+			controls = append(controls, line)
 		case row >= firstPromptRow && prNumberedSelection.MatchString(trimmed):
 			needsInput = true
+			controls = append(controls, line)
 		case row == len(lines)-1 && agyWorking:
 		case agyWorking && (agySpinner.MatchString(trimmed) || strings.HasPrefix(trimmed, "● Agent(")):
 			output = append(output, agyProgressAge.ReplaceAllString(agySpinner.ReplaceAllString(trimmed, ""), ""))
@@ -184,6 +207,7 @@ func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
 			working = true
 		case pi == prPaneUnknown && row >= firstPromptRow && prPromptLine.MatchString(trimmed):
 			prompt = true
+			controls = append(controls, line)
 		default:
 			output = append(output, line)
 		}
@@ -197,7 +221,7 @@ func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
 	case prompt:
 		activity = prPanePrompt
 	}
-	return activity, strings.TrimSpace(strings.Join(output, "\n"))
+	return activity, strings.TrimSpace(strings.Join(output, "\n")), strings.Join(controls, "\n")
 }
 
 type prPaneIdle struct {
@@ -233,6 +257,7 @@ type prPaneWatch struct {
 	last         prPaneActivity
 	lastActivity prPaneActivity
 	lastOutput   string
+	lastControls string
 	lastProgress time.Time
 	haveCapture  bool
 	sawActivity  bool
@@ -310,7 +335,7 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 	if w.phase != phase || w.pane != paneID {
 		w.resetSystemOne()
 		w.pane = paneID
-		w.phase, w.last, w.lastActivity, w.lastOutput = phase, 0, 0, ""
+		w.phase, w.last, w.lastActivity, w.lastOutput, w.lastControls = phase, 0, 0, "", ""
 		w.haveCapture, w.sawActivity, w.diagnosed = false, false, false
 		w.unavailable = 0
 		w.lastProgress = now
@@ -327,7 +352,7 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		// respawn-pane replaced the process and cleared the grid under the
 		// same pane ID; nothing observed from the old process still applies.
 		w.resetSystemOne()
-		w.lastActivity, w.lastOutput = 0, ""
+		w.lastActivity, w.lastOutput, w.lastControls = 0, "", ""
 		w.haveCapture, w.sawActivity, w.diagnosed = false, false, false
 		w.lastProgress = now
 		w.lastMeta = paneState{}
@@ -379,17 +404,20 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 			return nil
 		}
 		screen = captured
-		var output string
-		activity, output = inspectPRPaneScreen(screen)
+		var output, controls string
+		activity, output, controls = inspectPRPaneScreenControls(screen)
 		changed := w.haveCapture && output != "" && output != w.lastOutput
-		if !w.haveCapture || output != w.lastOutput || activity != w.lastActivity || w.systemOne != nil && w.systemOneFrame == "" {
+		// A change in the control rows restarts the wait and drops a System
+		// One request in flight just like changed output does: its result
+		// would describe a prompt or composer that is no longer on screen.
+		if !w.haveCapture || output != w.lastOutput || controls != w.lastControls || activity != w.lastActivity || w.systemOne != nil && w.systemOneFrame == "" {
 			w.lastProgress, w.diagnosed = now, false
 			if w.systemOne != nil {
 				w.resetSystemOne()
 				w.systemOneFrame = boundedPRPaneScreen(screen)
 			}
 		}
-		w.haveCapture, w.lastActivity, w.lastOutput = true, activity, output
+		w.haveCapture, w.lastActivity, w.lastOutput, w.lastControls = true, activity, output, controls
 		w.lastMeta, w.lastCaptureAt, w.lastScreen, w.wasInMode = state, now, screen, false
 		if changed && !w.quiet {
 			fmt.Fprintf(w.out, "%s pane %s: visible output changed.\n", w.label(phase), paneID)
