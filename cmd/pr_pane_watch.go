@@ -290,6 +290,18 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if w.haveCapture && state.HasPID && w.lastMeta.HasPID && state.PID != w.lastMeta.PID {
+		// respawn-pane replaced the process and cleared the grid under the
+		// same pane ID; nothing observed from the old process still applies.
+		w.resetSystemOne()
+		w.lastActivity, w.lastOutput = 0, ""
+		w.haveCapture, w.sawActivity, w.diagnosed = false, false, false
+		w.lastProgress = now
+		w.lastMeta = paneState{}
+		w.lastCaptureAt = time.Time{}
+		w.lastScreen = ""
+		w.wasInMode = false
+	}
 	var unavailable prPaneActivity
 	switch {
 	case paneID == "" || !state.Known || state.Command == "" && !state.Dead:

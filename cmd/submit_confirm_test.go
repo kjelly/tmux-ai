@@ -410,6 +410,22 @@ func TestParsePaneStateMetadata(t *testing.T) {
 		}
 	})
 
+	t.Run("pane pid is optional and fails closed", func(t *testing.T) {
+		if got := parsePaneState("0|0||claude\t42\t1765422000\t3\t12\t120\t40\t1\t4321\n"); !got.HasPID || got.PID != 4321 || !got.HasOutputGeneration {
+			t.Fatalf("pid = (%v, %d), state = %+v", got.HasPID, got.PID, got)
+		}
+		for _, raw := range []string{
+			"0|0||claude\t42\t1765422000\t3\t12\t120\t40\t1",
+			"0|0||claude\t42\t1765422000\t3\t12\t120\t40\t1\t",
+			"0|0||claude\t42\t1765422000\t3\t12\t120\t40\t1\t0",
+			"0|0||claude\t42\t1765422000\t3\t12\t120\t40\t1\tx",
+		} {
+			if got := parsePaneState(raw); got.HasPID || !got.HasOutputGeneration {
+				t.Fatalf("raw %q state = %+v", raw, got)
+			}
+		}
+	})
+
 	t.Run("legacy tmux empty 3.8 fields never default to zero", func(t *testing.T) {
 		for _, raw := range []string{
 			"0|0||claude\t\t\t\t\t120\t40\t0\n",

@@ -42,13 +42,17 @@ type paneState struct {
 	HasDimensions        bool
 	AlternateOn          bool
 	HasAlternateOn       bool
+	// PID identifies the pane's process: respawn-pane keeps the pane ID and can
+	// keep every other field while replacing the process and clearing the grid.
+	PID    int
+	HasPID bool
 }
 
 // Command is last in paneStateBaseFormat so a value containing "|" cannot shift
 // the fields parsed as flags; optional tmux 3.8+ metadata follows after "\t".
 const (
 	paneStateBaseFormat = "#{pane_in_mode}|#{pane_dead}|#{pane_mode}|#{pane_current_command}"
-	paneStateMetaFormat = "#{pane_output_generation}\t#{pane_last_output_time}\t#{history_generation}\t#{history_collected}\t#{pane_width}\t#{pane_height}\t#{alternate_on}"
+	paneStateMetaFormat = "#{pane_output_generation}\t#{pane_last_output_time}\t#{history_generation}\t#{history_collected}\t#{pane_width}\t#{pane_height}\t#{alternate_on}\t#{pane_pid}"
 	paneStateFormat     = paneStateBaseFormat + "\t" + paneStateMetaFormat
 )
 
@@ -84,8 +88,15 @@ func parsePaneState(out string) paneState {
 		return state
 	}
 	parts := strings.Split(meta, "\t")
-	if len(parts) != 7 {
+	// The trailing pane_pid is optional so 7-field output still parses.
+	if len(parts) != 7 && len(parts) != 8 {
 		return state
+	}
+	if len(parts) == 8 {
+		if pid, err := strconv.Atoi(parts[7]); err == nil && pid > 0 {
+			state.PID = pid
+			state.HasPID = true
+		}
 	}
 	if v, ok := parseUint64Field(parts[0]); ok {
 		state.OutputGeneration = v

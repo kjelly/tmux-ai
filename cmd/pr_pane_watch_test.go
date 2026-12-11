@@ -585,3 +585,67 @@ func TestPRPaneWatchLegacyEmptyMetadataAlwaysCaptures(t *testing.T) {
 		})
 	}
 }
+
+func TestPRPaneWatchRespawnResetsCachedObservations(t *testing.T) {
+	ex := tmux.NewFakeExecutor()
+	screen := "⣟ Running command... 4s\n" + agyRunningFixture
+	captures := 0
+	ex.CaptureHook = func(string, int) (string, error) {
+		captures++
+		return screen, nil
+	}
+	evidence := make(chan prPaneEvidence, 2)
+	watch := prPaneWatch{
+		executor:      ex,
+		number:        333,
+		out:           io.Discard,
+		quiet:         true,
+		diagnoseAfter: 30 * time.Second,
+		systemOne: func(_ context.Context, e prPaneEvidence) (prPaneDiagnosis, error) {
+			evidence <- e
+			return prPaneDiagnosis{State: "working", Summary: "model confidence 80%"}, nil
+		},
+	}
+	t.Cleanup(watch.resetSystemOne)
+	// Everything but pane_pid is identical before and after the respawn.
+	setPID := func(pid int) {
+		ex.ExecResult["display-message -p -t %1 "+paneStateFormat] =
+			"0|0||agy\t1\t995\t0\t0\t120\t40\t0\t" + strconv.Itoa(pid)
+	}
+	base := time.Unix(1000, 0)
+	poll := func(after time.Duration) {
+		t.Helper()
+		if err := watch.poll(context.Background(), prDraft, "%1", base.Add(after)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	setPID(100)
+	poll(0)
+	poll(10 * time.Second)
+	if captures != 1 {
+		t.Fatalf("captures before respawn = %d, want 1", captures)
+	}
+
+	setPID(200)
+	screen = ""
+	poll(20 * time.Second)
+	if captures != 2 {
+		t.Fatalf("respawn captures = %d, want 2", captures)
+	}
+	if watch.lastScreen != "" || watch.lastOutput != "" || watch.sawActivity || watch.systemOneFrame != "" {
+		t.Fatalf("stale observations survived respawn: screen=%q output=%q sawActivity=%v frame=%q",
+			watch.lastScreen, watch.lastOutput, watch.sawActivity, watch.systemOneFrame)
+	}
+	if !watch.lastProgress.Equal(base.Add(20 * time.Second)) {
+		t.Fatalf("lastProgress = %v, want the respawn poll", watch.lastProgress)
+	}
+	// 35s after the first capture but 15s after the respawn: no diagnosis may
+	// start from the old process's screen.
+	poll(35 * time.Second)
+	select {
+	case e := <-evidence:
+		t.Fatalf("diagnosis used stale evidence: %+v", e)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
