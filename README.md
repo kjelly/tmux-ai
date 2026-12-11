@@ -1248,9 +1248,9 @@ runner 因上限或 System One 停下時，會在 PR 留一則留言，寫明停
 issue-loop 會繼續處理下一個 issue。你決定好之後移除 label 再重跑即可繼續；若是上限讓 runner 停下，還需要提高
 `--max-review-rounds`。PR 已經帶有這個 label 時不會再留言。`--needs-human-label ""` 停用留言、label 與暫停。
 Draft 或 Ready agent 回報 blocker（`blocker.json`）時也一樣：runner 在 PR 留言貼出 blocker 內容與 HEAD，加上同一個
-label 並停下。請決定如何繼續，並把範圍決定或接受的限制寫進 PR 說明，讓獨立審查可以依據；之後移除 label 再重跑。
-Draft agent 的 blocker 用 `--observe` 接續已儲存的 Draft 任務；Ready agent 的 blocker 不要加 `--observe`，因為它只接回
-Draft 任務，會跳過 Ready 的初始派送，讓 runner 在沒有 agent 工作的情況下等到逾時。PR head 前進後，runner 就不再採用這個 blocker。
+label 並停下。請決定如何繼續，並把範圍決定或接受的限制寫進 PR 說明，讓獨立審查可以依據；之後移除 label，
+不加 `--observe` 重跑，讓 runner 派送新任務。`--observe` 接回的 Draft 任務會沿用原本的 `blocker.json`，在同一個 HEAD
+立刻再次停下；Ready PR 則會跳過初始派送，沒有 agent 工作。
 
 每輪獨立審查的結果會寫入同一目錄的 `review-rounds.json`，保留最近 50 輪。每筆記錄受審的
 HEAD、live base、結論與下一個具體動作，以及受審的候選回報識別碼 `submission`（reviewer 退回的 `needs_fix` 輪次另記 `reviewer_rejected` 與保存發現的快照 `findings_digest`），並分開記錄 checks：`reported_checks` 是 reviewer 列出的名稱，

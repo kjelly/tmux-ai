@@ -134,13 +134,10 @@ func (b *prAgentBlocker) personComment(label string) string {
 	fmt.Fprintf(&s, "**tmux-ai stopped PR #%d: the %s agent reported a blocker, and a person decides how the PR continues.**\n\n", b.pr, b.agent)
 	fmt.Fprintf(&s, "- HEAD: `%s`\n", b.head)
 	fmt.Fprintf(&s, "- Blocker: %s\n\n", quotedForPerson(b.reason))
-	// --observe resumes only a saved Draft task; on a Ready PR it skips the
-	// initial Ready dispatch and leaves no agent working.
-	rerun := "rerun pr-loop without `--observe`, so the runner sends the Ready agent a new task"
-	if b.agent == "Draft" {
-		rerun = "rerun pr-loop with `--observe` to resume the Draft agent's task"
-	}
+	// A new task, not --observe: a resumed Draft task rereads its retained
+	// blocker at the same HEAD and stops again, and --observe sends a Ready
+	// PR no task at all.
 	fmt.Fprintf(&s, "Decide how to proceed, and record a scope decision or accepted limitation in the PR description so the independent review can rely on it. "+
-		"Then remove the `%s` label and %s; the runner ignores this blocker once the PR head moves.\n", label, rerun)
+		"Then remove the `%s` label and rerun pr-loop without `--observe`, so the runner sends the agent a new task.\n", label)
 	return s.String()
 }
