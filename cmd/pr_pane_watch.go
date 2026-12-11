@@ -156,17 +156,6 @@ func claudeHasBackgroundTasks(lines []string) bool {
 // text is less likely to be mistaken for a current prompt. Compare output
 // separately from recognizable control rows like the busy timer.
 func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
-	activity, output, _ := inspectPRPaneScreenControls(screen)
-	return activity, output
-}
-
-// inspectPRPaneScreenControls also returns the control rows that are kept out
-// of output but still say what the pane is asking for: the composer and prompt
-// rows with whatever is typed in them, approval questions and selections. Rows
-// that only show progress (busy timers, spinners, interrupt footers) are in
-// neither, because they change while nothing else does. Output and controls
-// together are what a diagnosis of the screen depends on.
-func inspectPRPaneScreenControls(screen string) (prPaneActivity, string, string) {
 	lines := strings.Split(strings.TrimRight(screen, " \t\r\n"), "\n")
 	firstControlRow := max(0, len(lines)-16)
 	firstPromptRow := max(0, len(lines)-6)
@@ -177,29 +166,17 @@ func inspectPRPaneScreenControls(screen string) (prPaneActivity, string, string)
 	needsInput := openCode == prPaneNeedsInput || pi == prPaneNeedsInput
 	prompt := openCode == prPanePrompt || pi == prPanePrompt
 	output := make([]string, 0, len(lines))
-	var controls []string
 	for row, line := range lines {
 		switch trimmed := strings.TrimSpace(line); {
 		case trimmed == "":
 		case openCodePalette.MatchString(trimmed):
 			needsInput = true
-			controls = append(controls, line)
 		case row >= composerStart && row < composerEnd:
-			// While working the range is only the interrupt footer.
-			if openCode != prPaneWorking {
-				controls = append(controls, line)
-			}
 		case row >= piStart && row < piEnd:
-			// While working the first row is the status that replaced the rule.
-			if pi != prPaneWorking || row != piStart {
-				controls = append(controls, line)
-			}
 		case row >= firstControlRow && prInputLine.MatchString(trimmed):
 			needsInput = true
-			controls = append(controls, line)
 		case row >= firstPromptRow && prNumberedSelection.MatchString(trimmed):
 			needsInput = true
-			controls = append(controls, line)
 		case row == len(lines)-1 && agyWorking:
 		case agyWorking && (agySpinner.MatchString(trimmed) || strings.HasPrefix(trimmed, "● Agent(")):
 			output = append(output, agyProgressAge.ReplaceAllString(agySpinner.ReplaceAllString(trimmed, ""), ""))
@@ -207,7 +184,6 @@ func inspectPRPaneScreenControls(screen string) (prPaneActivity, string, string)
 			working = true
 		case pi == prPaneUnknown && row >= firstPromptRow && prPromptLine.MatchString(trimmed):
 			prompt = true
-			controls = append(controls, line)
 		default:
 			output = append(output, line)
 		}
@@ -221,24 +197,38 @@ func inspectPRPaneScreenControls(screen string) (prPaneActivity, string, string)
 	case prompt:
 		activity = prPanePrompt
 	}
-	return activity, strings.TrimSpace(strings.Join(output, "\n")), strings.Join(controls, "\n")
+	return activity, strings.TrimSpace(strings.Join(output, "\n"))
 }
 
 var (
 	prEvidenceAnimation = regexp.MustCompile(`[⠀-⣿■⬝▪▫◼◻●○◐◑◒◓✢✳✶✻✽∗*·•]`)
 	prEvidenceDuration  = regexp.MustCompile(`\b[0-9]+(?::[0-9]{2}){1,2}\b|\b[0-9]+(?:\.[0-9]+)?[ ]?(?:ms|s|m|h)(?:[ ]?[0-9]+(?:\.[0-9]+)?[ ]?(?:ms|s|m|h))*\b`)
+	prEvidenceNumber    = regexp.MustCompile(`[0-9]+(?:[.,][0-9]+)*`)
 	prEvidenceSpace     = regexp.MustCompile(`[ \t]+`)
 )
 
-// prPaneEvidenceKey is the screen a diagnosis was asked about, reduced to what
-// has to still be true for the answer to apply. Nothing is left out by row:
-// every row a model was shown can carry state (a retry notice shares its row
-// with the interrupt hint). Only what a stalled screen keeps repainting is
-// normalized, which is spinner frames and elapsed or remaining time.
+// prPaneEvidenceKey reduces the screen a diagnosis is asked about to what has
+// to still be true for the answer to apply. inspectPRPaneScreen leaves whole
+// rows out of the tracked output because they repaint, but those rows also
+// carry state: a retry notice shares its row with the interrupt hint. So no row
+// is dropped here. Only what a stalled screen keeps repainting is normalized:
+// spinner and progress-bar frames, elapsed or remaining time, counters, and the
+// length of a rule that is redrawn around them. Words are never touched.
 func prPaneEvidenceKey(screen string) string {
 	key := prEvidenceAnimation.ReplaceAllString(boundedPRPaneScreen(screen), "")
 	key = prEvidenceDuration.ReplaceAllString(key, "<t>")
-	lines := strings.Split(prEvidenceSpace.ReplaceAllString(key, " "), "\n")
+	key = prEvidenceNumber.ReplaceAllString(key, "<n>")
+	// A status that grows by a character takes it from the rule beside it.
+	var collapsed strings.Builder
+	var previous rune
+	for _, r := range key {
+		if r == previous && r >= 0x2500 && r <= 0x259F {
+			continue
+		}
+		collapsed.WriteRune(r)
+		previous = r
+	}
+	lines := strings.Split(prEvidenceSpace.ReplaceAllString(collapsed.String(), " "), "\n")
 	for i, line := range lines {
 		lines[i] = strings.TrimSpace(line)
 	}
@@ -278,11 +268,13 @@ type prPaneWatch struct {
 	last         prPaneActivity
 	lastActivity prPaneActivity
 	lastOutput   string
-	lastControls string
 	lastProgress time.Time
 	haveCapture  bool
 	sawActivity  bool
 	diagnosed    bool
+	// diagnosedKey is the prPaneEvidenceKey of the screen the diagnosis that
+	// set diagnosed was asked about.
+	diagnosedKey string
 	unavailable  int
 
 	lastMeta      paneState
@@ -291,7 +283,6 @@ type prPaneWatch struct {
 	wasInMode     bool
 
 	systemOneFrame  string
-	systemOneSent   string // prPaneEvidenceKey of the screen the request in flight was asked about
 	systemOneCancel context.CancelFunc
 	systemOneResult <-chan prSystemOneResult
 }
@@ -357,7 +348,7 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 	if w.phase != phase || w.pane != paneID {
 		w.resetSystemOne()
 		w.pane = paneID
-		w.phase, w.last, w.lastActivity, w.lastOutput, w.lastControls = phase, 0, 0, "", ""
+		w.phase, w.last, w.lastActivity, w.lastOutput = phase, 0, 0, ""
 		w.haveCapture, w.sawActivity, w.diagnosed = false, false, false
 		w.unavailable = 0
 		w.lastProgress = now
@@ -374,7 +365,7 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		// respawn-pane replaced the process and cleared the grid under the
 		// same pane ID; nothing observed from the old process still applies.
 		w.resetSystemOne()
-		w.lastActivity, w.lastOutput, w.lastControls = 0, "", ""
+		w.lastActivity, w.lastOutput = 0, ""
 		w.haveCapture, w.sawActivity, w.diagnosed = false, false, false
 		w.lastProgress = now
 		w.lastMeta = paneState{}
@@ -426,20 +417,23 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 			return nil
 		}
 		screen = captured
-		var output, controls string
-		activity, output, controls = inspectPRPaneScreenControls(screen)
+		var output string
+		activity, output = inspectPRPaneScreen(screen)
 		changed := w.haveCapture && output != "" && output != w.lastOutput
-		// A change in the control rows restarts the wait and drops a System
-		// One request in flight just like changed output does: its result
-		// would describe a prompt or composer that is no longer on screen.
-		if !w.haveCapture || output != w.lastOutput || controls != w.lastControls || activity != w.lastActivity || w.systemOne != nil && w.systemOneFrame == "" {
+		// A diagnosis answers for one screen. Once one has been requested, a
+		// change it would have been told about (not just a repaint) makes it
+		// out of date even when the tracked output is the same: a request in
+		// flight is dropped, a published one no longer stands, and the wait
+		// starts over so the new screen gets its own diagnosis.
+		outdated := w.diagnosed && prPaneEvidenceKey(screen) != w.diagnosedKey
+		if !w.haveCapture || output != w.lastOutput || activity != w.lastActivity || outdated || w.systemOne != nil && w.systemOneFrame == "" {
 			w.lastProgress, w.diagnosed = now, false
 			if w.systemOne != nil {
 				w.resetSystemOne()
 				w.systemOneFrame = boundedPRPaneScreen(screen)
 			}
 		}
-		w.haveCapture, w.lastActivity, w.lastOutput, w.lastControls = true, activity, output, controls
+		w.haveCapture, w.lastActivity, w.lastOutput = true, activity, output
 		w.lastMeta, w.lastCaptureAt, w.lastScreen, w.wasInMode = state, now, screen, false
 		if changed && !w.quiet {
 			fmt.Fprintf(w.out, "%s pane %s: visible output changed.\n", w.label(phase), paneID)
@@ -455,7 +449,7 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 	}
 	if w.diagnose != nil && !w.diagnosed && strings.TrimSpace(screen) != "" &&
 		now.Sub(w.lastProgress) >= w.diagnoseAfter && ctx.Err() == nil {
-		w.diagnosed = true
+		w.diagnosed, w.diagnosedKey = true, prPaneEvidenceKey(screen)
 		diagnosis, err := w.diagnose(ctx, screen)
 		if err != nil {
 			fmt.Fprintf(w.out, "PR #%d %s pane %s: Ollama diagnostic unavailable: %v\n", w.number, phase, paneID, err)
@@ -475,7 +469,7 @@ func (w *prPaneWatch) resetSystemOne() {
 	if w.systemOneCancel != nil {
 		w.systemOneCancel()
 	}
-	w.systemOneCancel, w.systemOneResult, w.systemOneFrame, w.systemOneSent = nil, nil, "", ""
+	w.systemOneCancel, w.systemOneResult, w.systemOneFrame = nil, nil, ""
 }
 
 func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen string, now time.Time) {
@@ -483,14 +477,6 @@ func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen
 	case result := <-w.systemOneResult:
 		w.systemOneCancel()
 		w.systemOneCancel, w.systemOneResult = nil, nil
-		if prPaneEvidenceKey(screen) != w.systemOneSent {
-			// The answer is about a screen that is no longer there. The
-			// tracked output did not change, or the request would already
-			// have been canceled, so start the wait over from this screen.
-			w.lastProgress, w.diagnosed = now, false
-			w.systemOneFrame = boundedPRPaneScreen(screen)
-			return
-		}
 		if result.err != nil {
 			fmt.Fprintf(w.out, "%s pane %s: Ollama System One diagnostic unavailable: %v\n", w.label(w.phase), w.pane, result.err)
 		} else {
@@ -501,7 +487,7 @@ func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen
 	if w.diagnosed || strings.TrimSpace(screen) == "" || now.Sub(w.lastProgress) < w.diagnoseAfter || ctx.Err() != nil {
 		return
 	}
-	w.diagnosed = true
+	w.diagnosed, w.diagnosedKey = true, prPaneEvidenceKey(screen)
 	var ptyIdleSeconds *int64
 	if state.HasLastOutputTime {
 		idle := int64(now.Sub(state.LastOutputTime) / time.Second)
@@ -524,7 +510,6 @@ func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen
 	requestCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	result := make(chan prSystemOneResult, 1)
 	w.systemOneCancel, w.systemOneResult = cancel, result
-	w.systemOneSent = prPaneEvidenceKey(screen)
 	classify := w.systemOne
 	go func() {
 		defer cancel()
