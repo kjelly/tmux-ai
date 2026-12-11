@@ -163,3 +163,36 @@ func TestLoopServerRestartDoesNotHoldInterruptedDryRun(t *testing.T) {
 		t.Fatalf("resumed preview = %+v; want a plain queued job", got)
 	}
 }
+
+// A server that is killed leaves its job record Running until the next start.
+func TestForegroundLoopIgnoresRunningDryRun(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	dir, err := loopStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareLoopDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	id := "0000000000000001"
+	path := loopJobPath(dir, id, ".job.json")
+	for _, state := range []string{jobRunning, jobStopping} {
+		job := loopJob{ID: id, State: state, Spec: loopJobSpec{Options: prLoopOptions{DryRun: true}}}
+		if err := saveLoopJSON(path, job); err != nil {
+			t.Fatal(err)
+		}
+		lock, err := lockForegroundLoop()
+		if err != nil {
+			t.Fatalf("a %s preview blocks foreground loops: %v", state, err)
+		}
+		lock.Close()
+		job.Spec.Options.DryRun = false
+		if err := saveLoopJSON(path, job); err != nil {
+			t.Fatal(err)
+		}
+		if lock, err := lockForegroundLoop(); err == nil {
+			lock.Close()
+			t.Fatalf("foreground runner acquired the lock beside a %s job that dispatches", state)
+		}
+	}
+}

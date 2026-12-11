@@ -705,45 +705,66 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					return genericTask.verifyReadyOutcome(pr, string(phase), head)
 				}
 			}
+			read := func() (prPhase, error) {
+				readyDispatched := genericTask != nil && genericTask.number == pr && genericTask.phase == prReady
+				tracked, err := draftGate.tracked()
+				if err != nil {
+					return "", err
+				}
+				if !tracked {
+					var phase prPhase
+					if readyDispatched {
+						var view prWorkflowView
+						view, err = readPRWorkflowView(ctx, repo, pr)
+						phase = view.phase
+						if err == nil && (phase == prQueued || phase == prMerged) {
+							err = draftGate.verifyReadyReports(phase, view.Head)
+						}
+					} else {
+						phase, err = queryPRPhase(ctx, repo, pr)
+					}
+					if err == nil && phase == prDraft {
+						err = draftGate.beginDraft()
+					}
+					return phase, err
+				}
+				return draftGate.poll(ctx, readyDispatched)
+			}
+			// A job resumed in observe mode restores its Ready task before a
+			// phase other than Draft is acted on: a PR that merged or entered the
+			// queue while the job was stopped ends the loop on that query, and
+			// its Ready reports must be checked first.
+			resumeReady := func(phase prPhase) error {
+				if !options.jobObserving || index != 0 || genericTask != nil || readyResumeChecked || phase == prDraft {
+					return nil
+				}
+				var err error
+				genericTask, err = resumeLoopReadyTask(ctx, ex, options, pr, phase, draftGate, managed, out)
+				readyResumeChecked = err == nil
+				return err
+			}
 			if options.jobObserving && index == 0 && genericTask == nil && !readyResumeChecked {
-				// Restore the Ready task before the phase is acted on: a PR that
-				// merged or entered the queue while the job was stopped ends the
-				// loop on this query, and its Ready reports must still be checked.
 				phase, err := queryPRPhase(ctx, repo, pr)
 				if err != nil {
 					return "", err
 				}
-				if phase != prDraft {
-					genericTask, err = resumeLoopReadyTask(ctx, ex, options, pr, phase, draftGate, managed, out)
-					if err != nil {
-						return "", err
-					}
-					readyResumeChecked = true
+				if err := resumeReady(phase); err != nil {
+					return "", err
 				}
 			}
-			readyDispatched := genericTask != nil && genericTask.number == pr && genericTask.phase == prReady
-			tracked, err := draftGate.tracked()
-			if err != nil {
-				return "", err
-			}
-			if !tracked {
-				var phase prPhase
-				if readyDispatched {
-					var view prWorkflowView
-					view, err = readPRWorkflowView(ctx, repo, pr)
-					phase = view.phase
-					if err == nil && (phase == prQueued || phase == prMerged) {
-						err = draftGate.verifyReadyReports(phase, view.Head)
-					}
-				} else {
-					phase, err = queryPRPhase(ctx, repo, pr)
-				}
-				if err == nil && phase == prDraft {
-					err = draftGate.beginDraft()
-				}
+			phase, err := read()
+			if err != nil || genericTask != nil {
 				return phase, err
 			}
-			return draftGate.poll(ctx, readyDispatched)
+			// GitHub can leave Draft between the two reads above. Do not return a
+			// phase that was read without the task.
+			if err := resumeReady(phase); err != nil || genericTask == nil {
+				return phase, err
+			}
+			if phase, err = read(); err == nil && phase == prDraft {
+				err = fmt.Errorf("PR #%d returned to Draft while its Ready task was being resumed; resume the job again", pr)
+			}
+			return phase, err
 		})
 		if p := options.jobProgress; p != nil {
 			readPhase := query

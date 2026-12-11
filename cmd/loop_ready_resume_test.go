@@ -165,7 +165,13 @@ func TestLoopJobChecksReadyReportsWhenResumedPRIsMerged(t *testing.T) {
 case "$*" in
   *'--json number,url,headRefName'*) printf '%s' '{"number":42,"url":"https://github.com/owner/repo/pull/42","headRefName":"fix"}';;
   *'--json number,state,isDraft,labels,headRefOid,url'*) printf '{"number":42,"state":"MERGED","isDraft":false,"labels":[],"headRefOid":"%s","url":"https://github.com/owner/repo/pull/42"}' "$TMUXAI_TEST_HEAD";;
-  *'--json number,state,isDraft,labels'*) printf '%s' '{"number":42,"state":"MERGED","isDraft":false,"labels":[]}';;
+  *'--json number,state,isDraft,labels'*)
+    if [ -e "$TMUXAI_TEST_DRAFT_ONCE" ]; then
+      rm "$TMUXAI_TEST_DRAFT_ONCE"
+      printf '%s' '{"number":42,"state":"OPEN","isDraft":true,"labels":[]}'
+    else
+      printf '%s' '{"number":42,"state":"MERGED","isDraft":false,"labels":[]}'
+    fi;;
   *) exit 42;;
 esac
 `
@@ -176,6 +182,8 @@ esac
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("TMUXAI_TEST_HEAD", head)
+	draftOnce := filepath.Join(bin, "draft-once")
+	t.Setenv("TMUXAI_TEST_DRAFT_ONCE", draftOnce)
 	run := func(t *testing.T, blocker bool) (string, string, error) {
 		t.Helper()
 		t.Setenv("TMPDIR", t.TempDir())
@@ -207,6 +215,19 @@ esac
 		if err == nil || !strings.Contains(err.Error(), "unresolved Ready report blocker.json") || !strings.Contains(err.Error(), "required check failed") ||
 			strings.Contains(out, "merged; stopped") {
 			t.Fatalf("merged PR hid the retained Ready blocker: %v\n%s", err, out)
+		}
+	})
+	t.Run("a merge right after a Draft read still checks the blocker", func(t *testing.T) {
+		// The resume read sees Draft and the next read of the same poll sees the merge.
+		if err := os.WriteFile(draftOnce, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, out, err := run(t, true)
+		if _, statErr := os.Stat(draftOnce); !os.IsNotExist(statErr) {
+			t.Fatalf("the Draft read was not consumed: %v", statErr)
+		}
+		if err == nil || !strings.Contains(err.Error(), "unresolved Ready report blocker.json") || strings.Contains(out, "merged; stopped") {
+			t.Fatalf("merge after a Draft read hid the retained Ready blocker: %v\n%s", err, out)
 		}
 	})
 	t.Run("a merge without reports completes", func(t *testing.T) {

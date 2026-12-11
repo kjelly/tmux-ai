@@ -175,7 +175,9 @@ func lockForegroundLoop() (*os.File, error) {
 			if err = readLoopJSON(filepath.Join(dir, entry.Name()), &job); err != nil {
 				break
 			}
-			if job.Hold || job.State == jobRunning || job.State == jobStopping {
+			// A preview dispatches nothing and takes no runner lock. Its record
+			// can stay Running after a server crash until the next start.
+			if !job.Spec.Options.DryRun && (job.Hold || job.State == jobRunning || job.State == jobStopping) {
 				err = fmt.Errorf("job %s owns the loop runner; see tmux-ai jobs list", id)
 				break
 			}
