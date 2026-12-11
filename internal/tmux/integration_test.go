@@ -160,3 +160,34 @@ func TestIsolatedTmuxRespawnChangesOnlyPanePID(t *testing.T) {
 		}
 	}
 }
+
+// send-keys -R resets the terminal and clears the grid from the tmux side, so
+// no PTY output happens and no metadata field moves. This is why unchanged
+// metadata cannot stand in for an unchanged screen.
+func TestIsolatedTmuxResetClearsScreenWithoutMetadataChange(t *testing.T) {
+	socket, paneID := startIsolatedTmuxServer(t)
+	runTmux(t, socket, "respawn-pane", "-k", "-t", paneID, "printf 'Allow command? (y/n)'; exec sleep 100")
+
+	var before []string
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		before = queryPaneMetadata(t, socket, paneID)
+		if strings.Contains(runTmux(t, socket, "capture-pane", "-p", "-t", paneID), "Allow command?") &&
+			strings.HasSuffix(before[0], "|sleep") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !strings.Contains(runTmux(t, socket, "capture-pane", "-p", "-t", paneID), "Allow command?") {
+		t.Fatal("pane never showed the prompt")
+	}
+
+	runTmux(t, socket, "send-keys", "-R", "-t", paneID)
+	if screen := runTmux(t, socket, "capture-pane", "-p", "-t", paneID); strings.Contains(screen, "Allow command?") {
+		t.Skipf("this tmux does not clear the grid on send-keys -R: %q", screen)
+	}
+	after := queryPaneMetadata(t, socket, paneID)
+	if strings.Join(before, "\t") != strings.Join(after, "\t") {
+		t.Logf("metadata moved across send-keys -R (a newer tmux may report it): %q -> %q", before, after)
+	}
+}

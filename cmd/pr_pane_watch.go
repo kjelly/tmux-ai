@@ -251,8 +251,24 @@ type prPaneWatch struct {
 
 const prPaneResyncInterval = 60 * time.Second
 
+// shouldCapture decides whether this poll may reuse the previous capture.
+//
+// Unchanged metadata does not prove an unchanged screen: tmux can edit the grid
+// itself (send-keys -R, respawn-pane) without the pane writing a byte, and
+// pane_output_generation only counts PTY output. So the cached screen is never
+// evidence. It is reused only while it shows a state nobody acts on, and it is
+// refreshed before a diagnosis reads it; the resync interval bounds how long
+// such a quiet state can be out of date.
 func (w *prPaneWatch) shouldCapture(state paneState, now time.Time) bool {
 	if !w.haveCapture || !state.HasOutputGeneration {
+		return true
+	}
+	// A state that asked the user to check the pane has to be re-read every
+	// poll, or a cleared approval prompt would keep being reported.
+	if w.lastActivity == prPaneNeedsInput || w.lastActivity == prPanePrompt && w.sawActivity {
+		return true
+	}
+	if (w.diagnose != nil || w.systemOne != nil) && !w.diagnosed && now.Sub(w.lastProgress) >= w.diagnoseAfter {
 		return true
 	}
 	if state.OutputGeneration != w.lastMeta.OutputGeneration {

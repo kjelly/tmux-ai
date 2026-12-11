@@ -487,19 +487,21 @@ func TestPRPaneWatchGenerationSkipsAndForceConditions(t *testing.T) {
 		t.Fatalf("initial captures = %d, want 1", captures)
 	}
 
-	// Unchanged generation/dimensions/alternate_on within resync interval skips capture,
-	// while still advancing diagnoseAfter and passing PTYIdleSeconds to System One.
+	// Unchanged generation/dimensions/alternate_on within the resync interval
+	// skips capture while the pane shows a working indicator.
 	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(15*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if captures != 1 {
 		t.Fatalf("unchanged metadata triggered capture (%d != 1)", captures)
 	}
+	// A diagnosis never reads the cached screen: the poll that starts one
+	// captures first, and still passes PTYIdleSeconds to System One.
 	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(35*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if captures != 1 {
-		t.Fatalf("diagnose poll triggered unexpected capture (%d != 1)", captures)
+	if captures != 2 {
+		t.Fatalf("captures at diagnosis = %d, want 2", captures)
 	}
 	select {
 	case <-started:
@@ -507,55 +509,62 @@ func TestPRPaneWatchGenerationSkipsAndForceConditions(t *testing.T) {
 			t.Fatalf("PTYIdleSeconds = %v, want 40", seenEvidence.PTYIdleSeconds)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("systemOne did not trigger on time when captures were skipped")
+		t.Fatal("systemOne did not trigger on time")
 	}
-
-	// Resync interval (60s) forces a capture even when metadata is unchanged.
 	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(60*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if captures != 2 {
-		t.Fatalf("resync captures = %d, want 2", captures)
+		t.Fatalf("captures after diagnosis = %d, want 2", captures)
+	}
+
+	// Resync interval (60s since the last capture) forces a capture even when
+	// metadata is unchanged.
+	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(95*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if captures != 3 {
+		t.Fatalf("resync captures = %d, want 3", captures)
 	}
 
 	// Generation change forces a capture.
 	setMeta(false, 11, 1065, 120, 40, 0)
-	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(65*time.Second)); err != nil {
+	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(100*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if captures != 3 {
-		t.Fatalf("generation change captures = %d, want 3", captures)
+	if captures != 4 {
+		t.Fatalf("generation change captures = %d, want 4", captures)
 	}
 
 	// Resize forces a capture.
 	setMeta(false, 11, 1065, 100, 40, 0)
-	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(70*time.Second)); err != nil {
+	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(105*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if captures != 4 {
-		t.Fatalf("resize captures = %d, want 4", captures)
+	if captures != 5 {
+		t.Fatalf("resize captures = %d, want 5", captures)
 	}
 
 	// Alternate screen change forces a capture.
 	setMeta(false, 11, 1065, 100, 40, 1)
-	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(75*time.Second)); err != nil {
+	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(110*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if captures != 5 {
-		t.Fatalf("alternate_on change captures = %d, want 5", captures)
+	if captures != 6 {
+		t.Fatalf("alternate_on change captures = %d, want 6", captures)
 	}
 
 	// Entering and exiting copy-mode forces a capture upon return.
 	setMeta(true, 11, 1065, 100, 40, 1)
-	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(80*time.Second)); err != nil {
+	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(115*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	setMeta(false, 11, 1065, 100, 40, 1)
-	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(85*time.Second)); err != nil {
+	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(120*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if captures != 6 {
-		t.Fatalf("exiting copy-mode captures = %d, want 6", captures)
+	if captures != 7 {
+		t.Fatalf("exiting copy-mode captures = %d, want 7", captures)
 	}
 }
 
@@ -648,4 +657,70 @@ func TestPRPaneWatchRespawnResetsCachedObservations(t *testing.T) {
 		t.Fatalf("diagnosis used stale evidence: %+v", e)
 	case <-time.After(50 * time.Millisecond):
 	}
+}
+
+// tmux can clear the grid itself (send-keys -R) without any PTY output, so every
+// metadata field stays identical. A screen that raised an alert, or one a
+// diagnosis is about to read, must therefore come from a fresh capture.
+func TestPRPaneWatchDoesNotTrustCacheForAlertsOrDiagnosis(t *testing.T) {
+	const meta = "0|0||codex\t1\t995\t0\t0\t120\t40\t0\t77"
+	base := time.Unix(1000, 0)
+
+	t.Run("cleared approval prompt is noticed on the next poll", func(t *testing.T) {
+		ex := tmux.NewFakeExecutor()
+		ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = meta
+		screen := "Would you like to run the following command?\n› 1. Yes, proceed (y)"
+		ex.CaptureHook = func(string, int) (string, error) { return screen, nil }
+		var out strings.Builder
+		watch := prPaneWatch{executor: ex, number: 333, out: &out}
+		if err := watch.poll(context.Background(), prDraft, "%1", base); err != nil {
+			t.Fatal(err)
+		}
+		if watch.lastActivity != prPaneNeedsInput || !strings.Contains(out.String(), "waiting for approval or input") {
+			t.Fatalf("activity=%v out=%q", watch.lastActivity, out.String())
+		}
+		screen = ""
+		if err := watch.poll(context.Background(), prDraft, "%1", base.Add(2*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if watch.lastActivity == prPaneNeedsInput || watch.lastScreen != "" || watch.last == prPaneNeedsInput {
+			t.Fatalf("stale approval survived: activity=%v last=%v screen=%q", watch.lastActivity, watch.last, watch.lastScreen)
+		}
+	})
+
+	t.Run("diagnosis reads a fresh capture", func(t *testing.T) {
+		ex := tmux.NewFakeExecutor()
+		ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = meta
+		screen := "⣟ Running command... 4s\n" + agyRunningFixture
+		captures := 0
+		ex.CaptureHook = func(string, int) (string, error) {
+			captures++
+			return screen, nil
+		}
+		var diagnosed []string
+		watch := prPaneWatch{
+			executor: ex, number: 333, out: io.Discard, quiet: true, diagnoseAfter: 30 * time.Second,
+			diagnose: func(_ context.Context, s string) (prPaneDiagnosis, error) {
+				diagnosed = append(diagnosed, s)
+				return prPaneDiagnosis{State: "working"}, nil
+			},
+		}
+		for _, after := range []time.Duration{0, 10 * time.Second, 20 * time.Second} {
+			if err := watch.poll(context.Background(), prDraft, "%1", base.Add(after)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if captures != 1 {
+			t.Fatalf("captures before diagnosis = %d, want 1", captures)
+		}
+		// The screen is cleared with no metadata change just before the
+		// diagnosis would fire: it must not be diagnosed from the cache.
+		screen = ""
+		if err := watch.poll(context.Background(), prDraft, "%1", base.Add(31*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if captures != 2 || len(diagnosed) != 0 {
+			t.Fatalf("captures=%d diagnosed=%q", captures, diagnosed)
+		}
+	})
 }
