@@ -875,6 +875,12 @@ func TestPRPaneWatchSystemOneResultFollowsControlRows(t *testing.T) {
 			newOutput:     true,
 		},
 		{
+			name:      "number in the composer edited",
+			before:    transcript + "❯ Run migration 12",
+			after:     transcript + "❯ Run migration 13",
+			newOutput: true,
+		},
+		{
 			name:      "OpenCode footer changed from working to retrying",
 			before:    openCodeSessionFixture + "   ■■■⬝⬝⬝ esc interrupt                shift+tab agents  ctrl+p commands",
 			after:     openCodeSessionFixture + "   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt",
@@ -969,33 +975,79 @@ func TestPRPaneWatchSystemOneResultFollowsControlRows(t *testing.T) {
 	}
 }
 
-func TestPRPaneEvidenceKey(t *testing.T) {
+func TestPRPaneProgressRowKey(t *testing.T) {
 	same := [][2]string{
 		{"⣟ Running command... 4s", "⣯ Running command... 12s"},
 		{"Working (59s • esc to interrupt)", "Working (1m 02s • esc to interrupt)"},
-		{"● [08:15:21] 5m timer running", "● [08:15:24] 5m timer running"},
-		{"✻ Thinking… (1h 2m 3s)", "✶ Thinking… (1h 2m 9s)"},
-		{"took 350ms", "took 1.5s"},
+		{"✻ Thinking… (1h 2m 3s · ↓ 12.4k tokens · esc to interrupt)", "✶ Thinking… (1h 2m 9s · ↓ 15.1k tokens · esc to interrupt)"},
 		{"── ⠋ Working… 9s (esc to interrupt) ──────", "── ⠙ Working… 10s (esc to interrupt) ─────"},
-		{"[retrying in 2s attempt #1]", "[retrying in 1s attempt #2]"},
-		{"↓ 12.4k tokens", "↓ 15.1k tokens"},
-		{"9,200 (3%)", "10,450 (4%)"},
+		{"   ■■■⬝⬝⬝ [retrying in 12s attempt #1]    esc interrupt", "   ■■■■⬝⬝ [retrying in 9s attempt #2]    esc interrupt"},
 	}
 	for _, pair := range same {
-		if a, b := prPaneEvidenceKey(pair[0]), prPaneEvidenceKey(pair[1]); a != b {
+		if a, b := prPaneProgressRowKey(pair[0]), prPaneProgressRowKey(pair[1]); a != b {
 			t.Errorf("keys differ for repaint-only change: %q vs %q", a, b)
 		}
 	}
 	different := [][2]string{
-		{"esc interrupt", "[retrying in 2s attempt #1]    esc interrupt"},
-		{"❯ Run the pending migration", "❯"},
-		{"Allow command? (y/n)", ""},
+		{"   ■■■⬝⬝⬝ esc interrupt", "   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt"},
 		{"── Working… 9s ──────", "── Retrying… 9s ─────"},
-		{"Build · Local Test", "Plan · Local Test"},
+		{"Working (12s • esc to interrupt)", "Reconnecting 3/5 (14s • esc to interrupt)"},
 	}
 	for _, pair := range different {
-		if a, b := prPaneEvidenceKey(pair[0]), prPaneEvidenceKey(pair[1]); a == b {
+		if a, b := prPaneProgressRowKey(pair[0]), prPaneProgressRowKey(pair[1]); a == b {
 			t.Errorf("state change lost: %q and %q both give %q", pair[0], pair[1], a)
+		}
+	}
+}
+
+// Only rows identified as progress rows are normalized. Everything else the
+// model is shown, the composer above all, is compared as it is.
+func TestPRPaneEvidenceKey(t *testing.T) {
+	piWorking := func(status string) string {
+		return "Reply from the agent\n" + status + "\n\n" + piRuleFixture + piFooterFixture
+	}
+	openCodeDraft := func(text string) string {
+		return strings.Replace(openCodeSessionFixture, "  ┃\n  ┃\n", "  ┃\n  ┃  "+text+"\n", 1) +
+			"  ~/hufu1                                  9.2K (0%)  ctrl+p commands          Sidebar"
+	}
+	for _, tc := range []struct {
+		name string
+		a, b string
+		same bool
+	}{
+		{name: "agy spinner and age", same: true,
+			a: "⣟ Running command... 4s\n" + agyRunningFixture, b: "⣯ Running command... 12s\n" + agyRunningFixture},
+		{name: "Pi status timer and rule", same: true,
+			a: piWorking("── ⠋ Working… 9s (esc to interrupt) ──────"), b: piWorking("── ⠙ Working… 10s (esc to interrupt) ─────")},
+		{name: "OpenCode retry countdown", same: true,
+			a: openCodeSessionFixture + "   ■■■⬝⬝⬝ [retrying in 12s attempt #1]    esc interrupt",
+			b: openCodeSessionFixture + "   ■■■■⬝⬝ [retrying in 9s attempt #1]    esc interrupt"},
+		{name: "working line timer and tokens", same: true,
+			a: "● Editing\n\n✻ Thinking… (12s · ↓ 1.2k tokens · esc to interrupt)",
+			b: "● Editing\n\n✶ Thinking… (15s · ↓ 1.9k tokens · esc to interrupt)"},
+
+		{name: "prompt line number edited",
+			a: "● done\n\n❯ Run migration 12", b: "● done\n\n❯ Run migration 13"},
+		{name: "prompt line cleared",
+			a: "● done\n\n❯ Run the pending migration", b: "● done\n\n❯"},
+		{name: "OpenCode draft number edited",
+			a: openCodeDraft("Run migration 12"), b: openCodeDraft("Run migration 13")},
+		{name: "Pi unsent input number edited",
+			a: piRuleFixture + "> Run migration 12\n" + piRuleFixture + piFooterFixture,
+			b: piRuleFixture + "> Run migration 13\n" + piRuleFixture + piFooterFixture},
+		{name: "numbered selection moved",
+			a: "Would you like to run the following command?\n› 1. Yes\n  2. No", b: "Would you like to run the following command?\n  1. Yes\n› 2. No"},
+		{name: "transcript number changed",
+			a: "step 3 of 5\n\n❯", b: "step 4 of 5\n\n❯"},
+		{name: "duration in a prompt is input, not a timer",
+			a: "● done\n\n❯ sleep 5s", b: "● done\n\n❯ sleep 9s"},
+		{name: "OpenCode working to retrying",
+			a: openCodeSessionFixture + "   ■■■⬝⬝⬝ esc interrupt                shift+tab agents  ctrl+p commands",
+			b: openCodeSessionFixture + "   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt"},
+		{name: "screen cleared", a: "Allow command? (y/n)", b: ""},
+	} {
+		if got := prPaneEvidenceKey(tc.a) == prPaneEvidenceKey(tc.b); got != tc.same {
+			t.Errorf("%s: same=%v, want %v\n%q\n%q", tc.name, got, tc.same, prPaneEvidenceKey(tc.a), prPaneEvidenceKey(tc.b))
 		}
 	}
 }
