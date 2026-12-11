@@ -851,6 +851,13 @@ func TestPRPaneWatchRecapturesAfterCaptureFailure(t *testing.T) {
 const piRuleFixture = "────────────────────────────────────────\n"
 const piFooterFixture = "~/project\n12.5%/200k"
 
+// openCodeFooterWithSidebar is the working footer with sidebar text on the same
+// row, past the composer's 75 columns.
+func openCodeFooterWithSidebar(sidebar string) string {
+	footer := []rune("   ■■■⬝⬝⬝ esc interrupt                shift+tab agents  ctrl+p commands")
+	return string(footer) + strings.Repeat(" ", 80-len(footer)) + sidebar
+}
+
 const openCodeSessionFixture = "Reply from the agent\n  ┃\n  ┃\n  ┃\n  ┃  Build · Local Test\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n"
 
 func TestPRPaneWatchSystemOneResultFollowsControlRows(t *testing.T) {
@@ -879,6 +886,31 @@ func TestPRPaneWatchSystemOneResultFollowsControlRows(t *testing.T) {
 			before:    transcript + "❯ Run migration 12",
 			after:     transcript + "❯ Run migration 13",
 			newOutput: true,
+		},
+		{
+			name:      "composer row ending like a working line, number edited",
+			before:    transcript + "❯ Run migration 12 (esc to interrupt)",
+			after:     transcript + "❯ Run migration 13 (esc to interrupt)",
+			newOutput: true,
+		},
+		{
+			name:      "unprefixed row ending like a working line, number edited",
+			before:    transcript + "Run migration 12 (esc to interrupt)",
+			after:     transcript + "Run migration 13 (esc to interrupt)",
+			newOutput: true,
+		},
+		{
+			name:      "OpenCode sidebar file name on the interrupt footer row",
+			before:    openCodeSessionFixture + openCodeFooterWithSidebar("migration-12.sql"),
+			after:     openCodeSessionFixture + openCodeFooterWithSidebar("migration-13.sql"),
+			newOutput: true,
+		},
+		{
+			name:          "OpenCode progress bar ticked beside a sidebar",
+			before:        openCodeSessionFixture + openCodeFooterWithSidebar("migration-12.sql"),
+			after:         openCodeSessionFixture + strings.Replace(openCodeFooterWithSidebar("migration-12.sql"), "■■■⬝⬝⬝", "■■■■⬝⬝", 1),
+			wantPublished: true,
+			newOutput:     true,
 		},
 		{
 			name:      "OpenCode footer changed from working to retrying",
@@ -975,33 +1007,41 @@ func TestPRPaneWatchSystemOneResultFollowsControlRows(t *testing.T) {
 	}
 }
 
-func TestPRPaneProgressRowKey(t *testing.T) {
-	same := [][2]string{
-		{"⣟ Running command... 4s", "⣯ Running command... 12s"},
-		{"Working (59s • esc to interrupt)", "Working (1m 02s • esc to interrupt)"},
-		{"✻ Thinking… (1h 2m 3s · ↓ 12.4k tokens · esc to interrupt)", "✶ Thinking… (1h 2m 9s · ↓ 15.1k tokens · esc to interrupt)"},
-		{"── ⠋ Working… 9s (esc to interrupt) ──────", "── ⠙ Working… 10s (esc to interrupt) ─────"},
-		{"   ■■■⬝⬝⬝ [retrying in 12s attempt #1]    esc interrupt", "   ■■■■⬝⬝ [retrying in 9s attempt #2]    esc interrupt"},
-	}
-	for _, pair := range same {
-		if a, b := prPaneProgressRowKey(pair[0]), prPaneProgressRowKey(pair[1]); a != b {
-			t.Errorf("keys differ for repaint-only change: %q vs %q", a, b)
+func TestPRPaneIndicatorEvidence(t *testing.T) {
+	for _, tc := range []struct{ name, a, b string }{
+		{"working line timer", workingLineEvidence("Working (59s • esc to interrupt)"), workingLineEvidence("Working (1m 02s • esc to interrupt)")},
+		{"working line spinner, timer and tokens",
+			workingLineEvidence("✻ Thinking… (1h 2m 3s · ↓ 12.4k tokens · esc to interrupt)"),
+			workingLineEvidence("✶ Thinking… (1h 2m 9s · ↓ 15.1k tokens · esc to interrupt)")},
+		{"Pi status", piStatusEvidence("── ⠋ Working… 9s (esc to interrupt) ──────"), piStatusEvidence("── ⠙ Working… 10s (esc to interrupt) ─────")},
+		{"OpenCode footer", openCodeFooterEvidence("   ■■■⬝⬝⬝ [retrying in 12s attempt #1]    esc interrupt", 2, 75),
+			openCodeFooterEvidence("   ■■■■⬝⬝ [retrying in 9s attempt #1]    esc interrupt", 2, 75)},
+	} {
+		if tc.a != tc.b {
+			t.Errorf("%s: repaint changed the evidence: %q vs %q", tc.name, tc.a, tc.b)
 		}
 	}
-	different := [][2]string{
-		{"   ■■■⬝⬝⬝ esc interrupt", "   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt"},
-		{"── Working… 9s ──────", "── Retrying… 9s ─────"},
-		{"Working (12s • esc to interrupt)", "Reconnecting 3/5 (14s • esc to interrupt)"},
-	}
-	for _, pair := range different {
-		if a, b := prPaneProgressRowKey(pair[0]), prPaneProgressRowKey(pair[1]); a == b {
-			t.Errorf("state change lost: %q and %q both give %q", pair[0], pair[1], a)
+	for _, tc := range []struct{ name, a, b string }{
+		{"text before the indicator", workingLineEvidence("Run migration 12 (esc to interrupt)"), workingLineEvidence("Run migration 13 (esc to interrupt)")},
+		{"duration before the indicator", workingLineEvidence("sleep 5s (12s • esc to interrupt)"), workingLineEvidence("sleep 9s (12s • esc to interrupt)")},
+		{"bare number in the indicator", workingLineEvidence("Working (3 esc to interrupt)"), workingLineEvidence("Working (4 esc to interrupt)")},
+		{"prompt row ending like an indicator", workingLineEvidence("❯ wait 5s (12s • esc to interrupt)"), workingLineEvidence("❯ wait 5s (15s • esc to interrupt)")},
+		{"working line state", workingLineEvidence("Working (12s • esc to interrupt)"), workingLineEvidence("Reconnecting 3/5 (14s • esc to interrupt)")},
+		{"Pi status state", piStatusEvidence("── Working… 9s ──────"), piStatusEvidence("── Retrying… 9s ─────")},
+		{"Pi status number", piStatusEvidence("── Step 3 of 5 ──────"), piStatusEvidence("── Step 4 of 5 ──────")},
+		{"OpenCode retry attempt", openCodeFooterEvidence("   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt", 2, 75),
+			openCodeFooterEvidence("   ■■■⬝⬝⬝ [retrying in 2s attempt #2]    esc interrupt", 2, 75)},
+		{"OpenCode sidebar beyond the composer", openCodeFooterEvidence("   ■■■⬝⬝⬝ esc interrupt   migration-12.sql 5s", 2, 24),
+			openCodeFooterEvidence("   ■■■⬝⬝⬝ esc interrupt   migration-13.sql 9s", 2, 24)},
+	} {
+		if tc.a == tc.b {
+			t.Errorf("%s: change lost, both give %q", tc.name, tc.a)
 		}
 	}
 }
 
-// Only rows identified as progress rows are normalized. Everything else the
-// model is shown, the composer above all, is compared as it is.
+// Only an identified progress indicator is normalized. Everything else the
+// model is shown, composer and sidebar text above all, is compared as it is.
 func TestPRPaneEvidenceKey(t *testing.T) {
 	piWorking := func(status string) string {
 		return "Reply from the agent\n" + status + "\n\n" + piRuleFixture + piFooterFixture
@@ -1044,6 +1084,18 @@ func TestPRPaneEvidenceKey(t *testing.T) {
 		{name: "OpenCode working to retrying",
 			a: openCodeSessionFixture + "   ■■■⬝⬝⬝ esc interrupt                shift+tab agents  ctrl+p commands",
 			b: openCodeSessionFixture + "   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt"},
+		{name: "prompt line ending like a working line",
+			a: "● done\n\n❯ Run migration 12 (esc to interrupt)", b: "● done\n\n❯ Run migration 13 (esc to interrupt)"},
+		{name: "unprefixed composer row ending like a working line",
+			a: "● done\n\nRun migration 12 (esc to interrupt)", b: "● done\n\nRun migration 13 (esc to interrupt)"},
+		{name: "OpenCode sidebar on the interrupt footer row",
+			a: openCodeSessionFixture + openCodeFooterWithSidebar("migration-12.sql"),
+			b: openCodeSessionFixture + openCodeFooterWithSidebar("migration-13.sql")},
+		{name: "OpenCode retry attempt advanced",
+			a: openCodeSessionFixture + "   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt",
+			b: openCodeSessionFixture + "   ■■■⬝⬝⬝ [retrying in 2s attempt #2]    esc interrupt"},
+		{name: "agy tool row file name",
+			a: "⣟ Reading migration-12.sql · 4s\n" + agyRunningFixture, b: "⣟ Reading migration-13.sql · 4s\n" + agyRunningFixture},
 		{name: "screen cleared", a: "Allow command? (y/n)", b: ""},
 	} {
 		if got := prPaneEvidenceKey(tc.a) == prPaneEvidenceKey(tc.b); got != tc.same {

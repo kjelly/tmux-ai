@@ -49,13 +49,20 @@ var (
 // bottom of the conversation. Use its border to find the input and shortcut
 // rows in either layout, including panes where a sidebar shares those rows.
 func inspectOpenCodeComposer(lines []string) (start, end int, activity prPaneActivity) {
+	start, end, _, _, activity = inspectOpenCodeComposerSpan(lines)
+	return start, end, activity
+}
+
+// inspectOpenCodeComposerSpan also returns the composer's columns, which is
+// where its footer sits on a row that a sidebar may share.
+func inspectOpenCodeComposerSpan(lines []string) (start, end, left, right int, activity prPaneActivity) {
 	for row := len(lines) - 2; row >= 4; row-- {
 		border := openCodeBorder.FindStringSubmatch(lines[row])
 		if border == nil {
 			continue
 		}
-		left := len(border[1])
-		right := left + 1 + len([]rune(border[2]))
+		left = len(border[1])
+		right = left + 1 + len([]rune(border[2]))
 		composerText := func(line string) string {
 			columns := []rune(line)
 			return string(columns[min(left, len(columns)):min(right, len(columns))])
@@ -66,7 +73,7 @@ func inspectOpenCodeComposer(lines []string) (start, end int, activity prPaneAct
 		}
 		footer := composerText(lines[row+1])
 		if openCodeInterrupt.MatchString(footer) {
-			return row + 1, row + 2, prPaneWorking
+			return row + 1, row + 2, left, right, prPaneWorking
 		}
 		if !openCodeCommands.MatchString(footer) {
 			continue
@@ -78,11 +85,11 @@ func inspectOpenCodeComposer(lines []string) (start, end int, activity prPaneAct
 		if bordered && strings.TrimSpace(composerText(lines[row-4])) == "┃" &&
 			strings.TrimSpace(composerText(lines[row-2])) == "┃" &&
 			(input == "" || strings.HasPrefix(input, "Ask anything…")) {
-			return row - 4, row + 2, prPanePrompt
+			return row - 4, row + 2, left, right, prPanePrompt
 		}
-		return 0, 0, prPaneNeedsInput
+		return 0, 0, 0, 0, prPaneNeedsInput
 	}
-	return 0, 0, prPaneUnknown
+	return 0, 0, 0, 0, prPaneUnknown
 }
 
 // Pi's default editor draws a blank input row between two horizontal rules.
@@ -156,21 +163,19 @@ func claudeHasBackgroundTasks(lines []string) bool {
 // text is less likely to be mistaken for a current prompt. Compare output
 // separately from recognizable control rows like the busy timer.
 func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
-	activity, output, _, _ := inspectPRPaneRows(screen)
+	activity, output, _ := inspectPRPaneRows(screen)
 	return activity, output
 }
 
-// inspectPRPaneRows also returns the screen's rows and, for each, whether it is
-// a progress row: one the agent repaints while it works (busy timer, spinner,
-// interrupt or cancel footer). Those are the rows kept out of output for that
-// reason, as opposed to the composer and prompt rows, which are kept out
-// because they hold input.
-func inspectPRPaneRows(screen string) (activity prPaneActivity, output string, lines []string, progress []bool) {
-	lines = strings.Split(strings.TrimRight(screen, " \t\r\n"), "\n")
-	progress = make([]bool, len(lines))
+// inspectPRPaneRows also returns every row as diagnosis evidence: the row as it
+// is, except that a progress indicator found on it has its repainting parts
+// normalized. See prPaneEvidenceKey.
+func inspectPRPaneRows(screen string) (activity prPaneActivity, output string, evidence []string) {
+	lines := strings.Split(strings.TrimRight(screen, " \t\r\n"), "\n")
+	evidence = make([]string, len(lines))
 	firstControlRow := max(0, len(lines)-16)
 	firstPromptRow := max(0, len(lines)-6)
-	composerStart, composerEnd, openCode := inspectOpenCodeComposer(lines)
+	composerStart, composerEnd, composerLeft, composerRight, openCode := inspectOpenCodeComposerSpan(lines)
 	piStart, piEnd, pi := inspectPiEditor(lines)
 	agyWorking := agyIsWorking(lines)
 	working := openCode == prPaneWorking || pi == prPaneWorking || agyWorking || claudeHasBackgroundTasks(lines)
@@ -178,28 +183,31 @@ func inspectPRPaneRows(screen string) (activity prPaneActivity, output string, l
 	prompt := openCode == prPanePrompt || pi == prPanePrompt
 	kept := make([]string, 0, len(lines))
 	for row, line := range lines {
+		evidence[row] = strings.TrimRight(line, " \t\r")
 		switch trimmed := strings.TrimSpace(line); {
 		case trimmed == "":
 		case openCodePalette.MatchString(trimmed):
 			needsInput = true
 		case row >= composerStart && row < composerEnd:
-			// While working the range is only the interrupt footer.
-			progress[row] = openCode == prPaneWorking
+			if openCode == prPaneWorking {
+				evidence[row] = openCodeFooterEvidence(line, composerLeft, composerRight)
+			}
 		case row >= piStart && row < piEnd:
-			// While working the first row is the status that replaced the rule.
-			progress[row] = pi == prPaneWorking && row == piStart
+			if pi == prPaneWorking && row == piStart {
+				evidence[row] = piStatusEvidence(line)
+			}
 		case row >= firstControlRow && prInputLine.MatchString(trimmed):
 			needsInput = true
 		case row >= firstPromptRow && prNumberedSelection.MatchString(trimmed):
 			needsInput = true
 		case row == len(lines)-1 && agyWorking:
-			progress[row] = true
 		case agyWorking && (agySpinner.MatchString(trimmed) || strings.HasPrefix(trimmed, "● Agent(")):
-			progress[row] = true
-			kept = append(kept, agyProgressAge.ReplaceAllString(agySpinner.ReplaceAllString(trimmed, ""), ""))
+			progress := agyProgressAge.ReplaceAllString(agySpinner.ReplaceAllString(trimmed, ""), "")
+			kept = append(kept, progress)
+			evidence[row] = progress
 		case row >= firstControlRow && prWorkingLine.MatchString(trimmed):
 			working = true
-			progress[row] = true
+			evidence[row] = workingLineEvidence(line)
 		case pi == prPaneUnknown && row >= firstPromptRow && prPromptLine.MatchString(trimmed):
 			prompt = true
 		default:
@@ -215,56 +223,77 @@ func inspectPRPaneRows(screen string) (activity prPaneActivity, output string, l
 	case prompt:
 		activity = prPanePrompt
 	}
-	return activity, strings.TrimSpace(strings.Join(kept, "\n")), lines, progress
+	return activity, strings.TrimSpace(strings.Join(kept, "\n")), evidence
 }
 
 var (
-	prProgressAnimation = regexp.MustCompile(`[⠀-⣿■⬝▪▫◼◻●○◐◑◒◓✢✳✶✻✽∗*·•]`)
-	prProgressDuration  = regexp.MustCompile(`\b[0-9]+(?::[0-9]{2}){1,2}\b|\b[0-9]+(?:\.[0-9]+)?[ ]?(?:ms|s|m|h)(?:[ ]?[0-9]+(?:\.[0-9]+)?[ ]?(?:ms|s|m|h))*\b`)
-	prProgressNumber    = regexp.MustCompile(`[0-9]+(?:[.,][0-9]+)*`)
-	prProgressSpace     = regexp.MustCompile(`[ \t]+`)
+	prEvidenceDuration = regexp.MustCompile(`\b[0-9]+(?:\.[0-9]+)?[ ]?(?:ms|s|m|h)(?:[ ]?[0-9]+(?:\.[0-9]+)?[ ]?(?:ms|s|m|h))*\b`)
+	prEvidenceTokens   = regexp.MustCompile(`([↑↓])[ ]?[0-9]+(?:[.,][0-9]+)*[kKmM]?`)
+	prEvidenceSpinner  = regexp.MustCompile(`^(\s*)[⠀-⣿✢✳✶✻✽∗*·•]+(\s)`)
+	prEvidenceBraille  = regexp.MustCompile(`[⠀-⣿]+`)
+	prEvidenceBar      = regexp.MustCompile(`[■⬝]+`)
+	prEvidenceRule     = regexp.MustCompile(`─{2,}`)
+	prEvidenceSpace    = regexp.MustCompile(`[ \t]{2,}`)
+	prInterruptHint    = regexp.MustCompile(`(?i)(?:esc|ctrl\+c) to interrupt`)
 )
 
-// prPaneProgressRowKey reduces a progress row to the state it reports. What the
-// agent repaints there while nothing happens is normalized: spinner and
-// progress-bar frames, elapsed or remaining time, counters, and the length of a
-// rule redrawn around them. Words stay, so "retrying" still reads as a change.
-func prPaneProgressRowKey(line string) string {
-	key := prProgressAnimation.ReplaceAllString(line, "")
-	key = prProgressDuration.ReplaceAllString(key, "<t>")
-	key = prProgressNumber.ReplaceAllString(key, "<n>")
-	// A status that grows by a character takes it from the rule beside it.
-	var collapsed strings.Builder
-	var previous rune
-	for _, r := range key {
-		if r == previous && r >= 0x2500 && r <= 0x259F {
-			continue
-		}
-		collapsed.WriteRune(r)
-		previous = r
+// workingLineEvidence normalizes the busy indicator of a working line: the
+// spinner frame it starts with, and the elapsed time and token counters inside
+// the parenthesis that holds the interrupt hint, as in
+// "✻ Thinking… (12s · ↓ 1.2k tokens · esc to interrupt)". Text outside that
+// parenthesis is not part of the indicator and stays as it is. A row that
+// starts as a prompt holds input, whatever it ends with, and is not touched.
+func workingLineEvidence(line string) string {
+	line = strings.TrimRight(line, " \t\r")
+	if prPromptLine.MatchString(strings.TrimSpace(line)) {
+		return line
 	}
-	return strings.TrimSpace(prProgressSpace.ReplaceAllString(collapsed.String(), " "))
+	line = prEvidenceSpinner.ReplaceAllString(line, "$1$2")
+	hint := prInterruptHint.FindAllStringIndex(line, -1)
+	if hint == nil {
+		return line
+	}
+	end := hint[len(hint)-1][0]
+	open := strings.LastIndex(line[:end], "(")
+	if open < 0 || strings.Contains(line[open:end], ")") {
+		return line
+	}
+	indicator := prEvidenceDuration.ReplaceAllString(line[open:end], "<t>")
+	indicator = prEvidenceTokens.ReplaceAllString(indicator, "$1<n>")
+	return line[:open] + indicator + line[end:]
+}
+
+// openCodeFooterEvidence normalizes OpenCode's working footer, which is the
+// part of the row inside the composer's columns: the progress bar and the
+// retry countdown. A sidebar sharing the row is outside those columns.
+func openCodeFooterEvidence(line string, left, right int) string {
+	columns := []rune(line)
+	left, right = min(left, len(columns)), min(right, len(columns))
+	footer := prEvidenceBar.ReplaceAllString(string(columns[left:right]), "")
+	footer = prEvidenceDuration.ReplaceAllString(footer, "<t>")
+	footer = strings.TrimSpace(prEvidenceSpace.ReplaceAllString(footer, " "))
+	return strings.TrimRight(string(columns[:left])+"\x00"+footer+"\x00"+string(columns[right:]), " \t\r")
+}
+
+// piStatusEvidence normalizes the status Pi draws in place of the editor's top
+// rule while it works: the spinner, the elapsed time, and the rule that is
+// redrawn shorter or longer around them.
+func piStatusEvidence(line string) string {
+	status := prEvidenceBraille.ReplaceAllString(line, "")
+	status = prEvidenceDuration.ReplaceAllString(status, "<t>")
+	status = prEvidenceRule.ReplaceAllString(status, "─")
+	return strings.TrimSpace(prEvidenceSpace.ReplaceAllString(status, " "))
 }
 
 // prPaneEvidenceKey reduces the screen a diagnosis is asked about to what has
 // to still be true for the answer to apply. It covers the rows the model is
-// shown. Every row is compared as it is, composer and prompt text included,
-// except the progress rows inspectPRPaneRows identified, which go through
-// prPaneProgressRowKey. Normalizing by row rather than across the screen is
-// what keeps "Run migration 12" distinct from "Run migration 13".
+// shown, each compared as it is: composer, prompt, sidebar and transcript text
+// are never altered. Only an identified progress indicator is normalized, and
+// only the part of the row it occupies; inspectPRPaneRows names the four kinds.
 func prPaneEvidenceKey(screen string) string {
-	_, _, lines, progress := inspectPRPaneRows(screen)
+	_, _, evidence := inspectPRPaneRows(screen)
 	const shown = 24 // boundedPRPaneScreen
-	first := max(0, len(lines)-shown)
-	key := make([]string, 0, len(lines)-first)
-	for row := first; row < len(lines); row++ {
-		if progress[row] {
-			key = append(key, "~"+prPaneProgressRowKey(lines[row]))
-			continue
-		}
-		key = append(key, " "+strings.TrimRight(lines[row], " \t\r"))
-	}
-	return strings.Join(key, "\n")
+	return strings.Join(evidence[max(0, len(evidence)-shown):], "\n")
 }
 
 type prPaneIdle struct {
