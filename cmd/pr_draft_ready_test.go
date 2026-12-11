@@ -2563,6 +2563,13 @@ esac
 		}); err == nil {
 			t.Fatal("rejection not reported")
 		}
+		// The repair task resubmits the candidate from its own task directory.
+		repair := &genericPRTask{dir: t.TempDir(), phase: prDraft, number: 104, pane: task.pane}
+		if err := os.WriteFile(filepath.Join(repair.dir, readyCandidateFile),
+			[]byte(fmt.Sprintf(`{"pr":104,"head_sha":%q,"base_sha":%q}`, head, base)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		task = repair
 		// Rounds 2 and 3: the review is interrupted twice the same way.
 		interrupted := errors.New("independent reviewer in pane %40 returned without a verdict")
 		out, err := round(t, func(_ context.Context, _ draftReadyCandidate, findings string) (draftReadyReview, error) {
@@ -2729,6 +2736,521 @@ esac
 		info, err := os.Stat(gate.reviewRoundsPath())
 		if err != nil || info.Mode().Perm() != 0o600 {
 			t.Fatalf("record mode = %v, %v", info, err)
+		}
+	})
+	classified := func(approved bool, reason string, severity reviewSeverity, scope reviewScope) func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+		return func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: reason, Severity: severity, Scope: scope}, nil
+		}
+	}
+	// repairTask models the repair task the runner sends after a rejection: it
+	// resubmits the candidate from its own task directory, so the next accept
+	// reviews a new submission instead of reusing the recorded rejection.
+	repairTask := func(t *testing.T, task *genericPRTask) *genericPRTask {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(task.dir, readyCandidateFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		next := &genericPRTask{dir: t.TempDir(), phase: prDraft, number: task.number, pane: task.pane}
+		if err := os.WriteFile(filepath.Join(next.dir, readyCandidateFile), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return next
+	}
+	t.Run("a non-blocking finding is recorded as a follow-up and does not hold the Draft", func(t *testing.T) {
+		gate, task, log := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		ok, err := gate.accept(ctx, task, classified(false, "800 percent signs per path inflate the list", reviewMinor, reviewEdgeCase), &out)
+		if !ok || err != nil {
+			t.Fatalf("accept = %v, %v", ok, err)
+		}
+		if _, err := os.Stat(log); err != nil {
+			t.Fatalf("Ready mutation: %v", err)
+		}
+		if !strings.Contains(out.String(), "non-blocking finding (minor, edge_case)") {
+			t.Fatalf("follow-up not reported: %q", &out)
+		}
+		rounds, err := gate.reviewRounds()
+		if err != nil || len(rounds) != 1 || rounds[0].Outcome != reviewPassed || !rounds[0].FollowUp ||
+			rounds[0].Severity != reviewMinor || rounds[0].Scope != reviewEdgeCase || !strings.Contains(rounds[0].Reason, "800 percent") {
+			t.Fatalf("rounds = %+v, %v", rounds, err)
+		}
+		if findings, _, err := gate.findings(); err != nil || findings != "" {
+			t.Fatalf("a follow-up was saved as a blocking finding: %q, %v", findings, err)
+		}
+		if summary := rounds[0].summary(head, base); !strings.Contains(summary, "passed with a non-blocking follow-up (minor, edge_case)") {
+			t.Fatalf("summary = %q", summary)
+		}
+	})
+	// A rerun at the persisted review cap must not hand the Draft back to an
+	// agent: the PR waits for a person before anyone can repair or push again.
+	t.Run("a rerun at the review round limit sends no Draft task", func(t *testing.T) {
+		for _, limit := range []int{2, 0} {
+			t.Run(fmt.Sprintf("limit %d", limit), func(t *testing.T) {
+				gate, _, _ := seed(t)
+				if err := gate.beginDraft(); err != nil {
+					t.Fatal(err)
+				}
+				for _, reason := range []string{"cmd/a.go drops a finding", "cmd/b.go drops another"} {
+					if err := gate.recordReviewRound(reviewRound{Head: head, Base: base, Outcome: reviewNeedsFix, Reason: reason, Next: "fix"}, nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+				bin := t.TempDir()
+				calls := filepath.Join(bin, "calls")
+				t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+				t.Setenv("TMUXAI_TEST_TMUX_CALLS", calls)
+				const shim = `#!/bin/sh
+printf '%s\n' "$*" >> "$TMUXAI_TEST_TMUX_CALLS"
+exit 1
+`
+				if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(shim), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				options := prLoopOptions{GenericPrompts: true, StablePolls: 1, PollInterval: time.Millisecond, MaxActions: 20,
+					DraftPane: "%137", ReadyPane: "%138", DraftCommand: "/pr-ready {pr}", ReadyCommand: "/pr-review {pr}",
+					TaskReceiptTimeout: 250 * time.Millisecond, MaxReviewRounds: limit}
+				var out bytes.Buffer
+				err := runPRBatch(ctx, options, []int{104}, nil, &out)
+				data, _ := os.ReadFile(calls)
+				var escalation *reviewEscalation
+				if limit == 0 {
+					// Without a limit the runner goes on to deliver the task;
+					// the fake tmux makes that delivery fail.
+					if errors.As(err, &escalation) || len(data) == 0 || !strings.Contains(out.String(), "draft -> %137") {
+						t.Fatalf("an unlimited rerun did not reach Draft delivery: %v\n%s", err, &out)
+					}
+					return
+				}
+				if !errors.As(err, &escalation) || !strings.Contains(err.Error(), "--max-review-rounds 2 is reached") {
+					t.Fatalf("runPRBatch = %v\n%s", err, &out)
+				}
+				// Delivery resolves the pane through tmux first, so no tmux call
+				// means no Draft task reached the agent.
+				if len(data) != 0 {
+					t.Fatalf("a Draft task was delivered at the review round limit: %s\n%s", data, &out)
+				}
+			})
+		}
+	})
+	// A follow-up must survive a round that aborts after the verdict, for
+	// example on a pending check, so the person who reruns still has it.
+	for _, tc := range []struct{ name, required, queryError string }{
+		{"pending", `[{"Name":"test","Bucket":"pending"}]`, ""},
+		{"query failure", "", "HTTP 502: Bad Gateway"},
+	} {
+		t.Run("a follow-up survives a Ready check "+tc.name, func(t *testing.T) {
+			gate, task, _ := seed(t)
+			if err := gate.beginDraft(); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("TMUXAI_GATE_REQUIRED", tc.required)
+			t.Setenv("TMUXAI_GATE_CHECKS_ERROR", tc.queryError)
+			finding := "800 percent signs per path inflate the list"
+			if ok, err := gate.accept(ctx, task, classified(false, finding, reviewMinor, reviewEdgeCase), io.Discard); ok || err == nil ||
+				!strings.Contains(err.Error(), "verify Ready checks") {
+				t.Fatalf("accept = %v, %v", ok, err)
+			}
+			rounds, err := gate.reviewRounds()
+			if err != nil || len(rounds) != 1 || rounds[0].Outcome != reviewAborted || !rounds[0].FollowUp ||
+				rounds[0].FollowUpFinding != finding || !strings.Contains(rounds[0].Reason, "verify Ready checks") {
+				t.Fatalf("rounds = %+v, %v", rounds, err)
+			}
+			data, err := os.ReadFile(gate.reviewRoundsPath())
+			if err != nil || !strings.Contains(string(data), `"follow_up_finding": "`+finding+`"`) {
+				t.Fatalf("record = %s, %v", data, err)
+			}
+			t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"test","Bucket":"pass"}]`)
+			t.Setenv("TMUXAI_GATE_CHECKS_ERROR", "")
+			ok, err := gate.accept(ctx, task, func(ctx context.Context, seen draftReadyCandidate, findings string) (draftReadyReview, error) {
+				if !strings.Contains(findings, "round 1 aborted with a non-blocking follow-up (minor, edge_case)") ||
+					!strings.Contains(findings, "follow-up finding: "+finding) {
+					t.Fatalf("rerun lost the follow-up: %q", findings)
+				}
+				return classified(true, "looks good", "", "")(ctx, seen, findings)
+			}, io.Discard)
+			if !ok || err != nil {
+				t.Fatalf("rerun accept = %v, %v", ok, err)
+			}
+		})
+	}
+	t.Run("the review round limit stops the loop for a person", func(t *testing.T) {
+		gate, task, log := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		gate.maxReviewRounds = 2
+		reject := classified(false, "the change drops a verified finding", reviewMajor, reviewInScope)
+		var rejection *draftReadyRejection
+		if _, err := gate.accept(ctx, task, reject, io.Discard); !errors.As(err, &rejection) {
+			t.Fatalf("first round: %v", err)
+		}
+		task = repairTask(t, task)
+		_, err := gate.accept(ctx, task, reject, io.Discard)
+		var escalation *reviewEscalation
+		if !errors.As(err, &escalation) || errors.As(err, &rejection) || !strings.Contains(err.Error(), "--max-review-rounds 2 is reached after 2 consecutive blocking review rounds") {
+			t.Fatalf("second round: %v", err)
+		}
+		reviewed := false
+		_, err = gate.accept(ctx, repairTask(t, task), func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			reviewed = true
+			return reject(ctx, candidate, "")
+		}, io.Discard)
+		if !errors.As(err, &escalation) || reviewed {
+			t.Fatalf("a used-up limit started another review: reviewed = %v, err = %v", reviewed, err)
+		}
+		rounds, err := gate.reviewRounds()
+		if err != nil || len(rounds) != 2 || rounds[0].Escalated || !rounds[1].Escalated ||
+			!strings.Contains(rounds[0].Next, "The Draft agent resolves") ||
+			!strings.HasPrefix(rounds[1].Next, "A person takes over") || strings.Contains(rounds[1].Next, "Draft agent") ||
+			!strings.Contains(rounds[1].Next, "a rerun at this limit stops again") {
+			t.Fatalf("the stopping round did not record the takeover: %+v, %v", rounds, err)
+		}
+		if summary := rounds[1].summary(head, base); !strings.Contains(summary, "next: A person takes over") ||
+			!strings.Contains(summary, "[a person takes over at this HEAD]") {
+			t.Fatalf("summary = %q", summary)
+		}
+		gate.maxReviewRounds = 0
+		if ok, err := gate.accept(ctx, repairTask(t, task), classified(true, "verified", "", ""), io.Discard); !ok || err != nil {
+			t.Fatalf("disabled limit: accept = %v, %v", ok, err)
+		}
+		if _, err := os.Stat(log); err != nil {
+			t.Fatalf("Ready mutation: %v", err)
+		}
+	})
+	// The saved history keeps maxReviewRounds entries; a larger limit must
+	// still be reached from the count each round carries.
+	t.Run("the review round limit outlives the trimmed history", func(t *testing.T) {
+		gate, task, _ := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		limit := maxReviewRounds + 1
+		gate.maxReviewRounds = limit
+		for i := 1; i < limit; i++ {
+			if err := gate.recordReviewRound(reviewRound{Head: head, Base: base, Outcome: reviewNeedsFix, Reason: fmt.Sprintf("finding %d", i), Next: "fix"}, nil); err != nil {
+				t.Fatal(err)
+			}
+			if i%10 == 0 {
+				// Aborted rounds neither count nor end the streak.
+				if err := gate.recordReviewRound(reviewRound{Head: head, Base: base, Outcome: reviewAborted, Reason: "pane closed", Missing: "verdict", Next: "rerun"}, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		rounds, err := gate.reviewRounds()
+		if err != nil || len(rounds) != maxReviewRounds || blockingCount(rounds) != limit-1 || len(blockingStreak(rounds)) >= limit-1 {
+			t.Fatalf("saved %d rounds, count %d, %v", len(rounds), blockingCount(rounds), err)
+		}
+		_, err = gate.accept(ctx, task, classified(false, "finding at the limit", reviewMajor, reviewInScope), io.Discard)
+		var escalation *reviewEscalation
+		if !errors.As(err, &escalation) || !strings.Contains(err.Error(), fmt.Sprintf("--max-review-rounds %d is reached after %d consecutive", limit, limit)) {
+			t.Fatalf("limit %d never escalated: %v", limit, err)
+		}
+		if err := gate.reviewRoundsExhausted(); !errors.As(err, &escalation) {
+			t.Fatalf("a rerun at the limit continued: %v", err)
+		}
+		// A passed round ends the streak and resets the saved count.
+		if err := gate.recordReviewRound(reviewRound{Head: head, Base: base, Outcome: reviewPassed, Reason: "ok", Next: "ready"}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if rounds, err := gate.reviewRounds(); err != nil || blockingCount(rounds) != 0 || gate.reviewRoundsExhausted() != nil {
+			t.Fatalf("a passed round did not reset the count: %v", err)
+		}
+	})
+	// Round 9 of #83: the live base saved an approval invalidated by a newer
+	// finding as needs_fix. Such a row is read as findings_changed, while a
+	// reviewer rejection saved by the live base still counts.
+	t.Run("a live-base row for an invalidated approval is not a blocking review", func(t *testing.T) {
+		gate, task, log := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		write := func(reason string) {
+			t.Helper()
+			data := fmt.Sprintf(`[{"round":1,"time":"2026-12-01T00:00:00Z","pr":104,"head_sha":%q,"base_sha":%q,"outcome":"needs_fix","reason":%q,"next_action":"fix"}]`, head, base, reason)
+			if err := atomicReplaceFile(gate.reviewRoundsPath(), []byte(data)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		gate.maxReviewRounds = 1
+		write("PR #104 has findings newer than its reviewed Draft candidate")
+		rounds, err := gate.reviewRounds()
+		if err != nil || len(rounds) != 1 || rounds[0].Outcome != reviewFindingsChanged || blockingCount(rounds) != 0 {
+			t.Fatalf("rounds = %+v, %v", rounds, err)
+		}
+		reviewed := false
+		if ok, err := gate.accept(ctx, task, func(ctx context.Context, seen draftReadyCandidate, findings string) (draftReadyReview, error) {
+			reviewed = true
+			return classified(true, "verified", "", "")(ctx, seen, findings)
+		}, io.Discard); !ok || err != nil || !reviewed {
+			t.Fatalf("the old row forced a takeover: accept = %v, reviewed = %v, err = %v", ok, reviewed, err)
+		}
+		if _, err := os.Stat(log); err != nil {
+			t.Fatalf("Ready mutation: %v", err)
+		}
+		write("cmd/a.go drops a finding")
+		if err := gate.reviewRoundsExhausted(); err == nil {
+			t.Fatal("a reviewer rejection saved by the live base no longer counts")
+		}
+	})
+	t.Run("an unclassified rejection still blocks", func(t *testing.T) {
+		gate, task, _ := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		var rejection *draftReadyRejection
+		if _, err := gate.accept(ctx, task, classified(false, "missing classification", "", ""), io.Discard); !errors.As(err, &rejection) {
+			t.Fatalf("accept: %v", err)
+		}
+		if _, err := gate.accept(ctx, repairTask(t, task), classified(false, "bad classification", reviewMinor, "cosmetic"), io.Discard); !errors.As(err, &rejection) {
+			t.Fatalf("accept: %v", err)
+		}
+	})
+	t.Run("System One stops a review loop that keeps hitting the same code", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			choice     string
+			confidence float64
+			escalate   bool
+		}{
+			{name: "repeating", choice: "repeating", confidence: 0.82, escalate: true},
+			{name: "edge case drift", choice: "edge_case_drift", confidence: 0.7, escalate: true},
+			{name: "low confidence", choice: "repeating", confidence: 0.69},
+			{name: "converging", choice: "converging", confidence: 0.95},
+			{name: "no advice", choice: ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				gate, task, _ := seed(t)
+				if err := gate.beginDraft(); err != nil {
+					t.Fatal(err)
+				}
+				var asked [][]reviewRound
+				gate.convergence = func(_ context.Context, streak []reviewRound, total int) loopAdvice {
+					if total != len(streak) {
+						t.Errorf("total = %d for %d rounds", total, len(streak))
+					}
+					asked = append(asked, streak)
+					return loopAdvice{choice: tc.choice, confidence: tc.confidence, text: convergenceCriteria[tc.choice]}
+				}
+				var out bytes.Buffer
+				var err error
+				for i, reason := range []string{
+					"internal/inspect/attempts.go:92-106 assigns the receipt to the paused dispatch",
+					"internal/inspect/workers.go:450 skips fanout receipts, so attempts.go:105 hides a dispatch",
+					"internal/inspect/attempts.go:46-56 drops the planning dispatch",
+				} {
+					out.Reset()
+					if i > 0 {
+						task = repairTask(t, task)
+					}
+					_, err = gate.accept(ctx, task, classified(false, reason, reviewMajor, reviewInScope), &out)
+					if i < 2 && len(asked) != 0 {
+						t.Fatalf("System One asked after %d rounds", i+1)
+					}
+				}
+				if len(asked) != 1 || len(asked[0]) != 3 {
+					t.Fatalf("System One input = %+v", asked)
+				}
+				var escalation *reviewEscalation
+				if tc.escalate != errors.As(err, &escalation) {
+					t.Fatalf("escalate = %v, err = %v", tc.escalate, err)
+				}
+				if tc.escalate && !strings.Contains(err.Error(), "System One judged the review rounds as "+tc.choice) {
+					t.Fatalf("err = %v", err)
+				}
+				var rejection *draftReadyRejection
+				if !tc.escalate && !errors.As(err, &rejection) {
+					t.Fatalf("err = %v", err)
+				}
+				rounds, rerr := gate.reviewRounds()
+				if rerr != nil || len(rounds) != 3 || rounds[1].Repeated != true || rounds[2].Repeated != true || rounds[2].Escalated != tc.escalate {
+					t.Fatalf("rounds = %+v, %v", rounds, rerr)
+				}
+				if tc.escalate {
+					// The stopping round records the takeover, not another repair.
+					if !strings.HasPrefix(rounds[2].Next, "A person takes over") || strings.Contains(rounds[2].Next, "case-by-case repair") ||
+						strings.Contains(rounds[2].Next, "Draft agent") || strings.Contains(rounds[2].Next, "--max-review-rounds") {
+						t.Fatalf("next = %q", rounds[2].Next)
+					}
+				} else if !strings.Contains(rounds[2].Next, "same code (internal/inspect/attempts.go)") {
+					t.Fatalf("next = %q", rounds[2].Next)
+				}
+				if !strings.Contains(out.String(), "review rounds 2 and 3 found defects in the same code (internal/inspect/attempts.go)") {
+					t.Fatalf("same-code rounds not reported: %q", &out)
+				}
+				hint, herr := gate.repairHint()
+				if herr != nil || !strings.Contains(hint, "last 3 independent reviews each found a new defect in the same code (internal/inspect/attempts.go)") {
+					t.Fatalf("repair hint = %q, %v", hint, herr)
+				}
+			})
+		}
+	})
+	// Issue #84: the runner stopped after a rejection but before the repair
+	// task was sent, and --observe restored the Draft task of the rejected
+	// candidate.
+	t.Run("a restored Draft task is not reviewed again after its rejection", func(t *testing.T) {
+		reviews := 0
+		verdict := func(approved bool) func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			return func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+				reviews++
+				return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: "the cap is checked after dispatch"}, nil
+			}
+		}
+		rejected := func(t *testing.T) (*draftReadyGate, *genericPRTask, string) {
+			t.Helper()
+			gate, task, log := seed(t)
+			if err := gate.beginDraft(); err != nil {
+				t.Fatal(err)
+			}
+			reviews = 0
+			var rejection *draftReadyRejection
+			if _, err := gate.accept(ctx, task, verdict(false), io.Discard); !errors.As(err, &rejection) || reviews != 1 {
+				t.Fatalf("first review: reviews = %d, err = %v", reviews, err)
+			}
+			if rounds, err := gate.reviewRounds(); err != nil || len(rounds) != 1 || !rounds[0].ReviewerRejected {
+				t.Fatalf("the reviewer rejection is not marked: %+v, %v", rounds, err)
+			}
+			return gate, task, log
+		}
+		t.Run("same submission", func(t *testing.T) {
+			gate, task, _ := rejected(t)
+			restarted, err := newDraftReadyGate(prURL, 104)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// With a limit of 2, the replay must not use up the second round
+			// before the repair task is sent.
+			restarted.maxReviewRounds = 2
+			restored := &genericPRTask{dir: task.dir, phase: prDraft, number: 104, pane: task.pane}
+			var out bytes.Buffer
+			ok, err := restarted.accept(ctx, restored, verdict(true), &out)
+			var rejection *draftReadyRejection
+			if ok || !errors.As(err, &rejection) || rejection.draftReadyCandidate != candidate ||
+				rejection.reason != "the cap is checked after dispatch" || reviews != 1 {
+				t.Fatalf("accept = %v, reviews = %d, err = %v", ok, reviews, err)
+			}
+			if !strings.Contains(out.String(), "review round 1 already rejected this Draft submission at HEAD eeeeeeeeeeee") {
+				t.Fatalf("skip not reported: %q", &out)
+			}
+			if rounds, err := gate.reviewRounds(); err != nil || len(rounds) != 1 {
+				t.Fatalf("the skip recorded a round: %+v, %v", rounds, err)
+			}
+			if err := restarted.reviewRoundsExhausted(); err != nil {
+				t.Fatalf("the replay counted toward the review round limit: %v", err)
+			}
+			if err := rejection.verifyDraft(ctx, restarted); err != nil {
+				t.Fatalf("the repair task cannot be sent: %v", err)
+			}
+		})
+		// Rounds 7 and 8 of #83: a reviewer approval that met a newer finding
+		// never rejected the submission. It is not reused as a rejection on
+		// resume and does not count toward the review round limit, even at a
+		// limit of 1.
+		t.Run("a newer finding after an approval is not reused as a rejection", func(t *testing.T) {
+			gate, task, log := seed(t)
+			if err := gate.beginDraft(); err != nil {
+				t.Fatal(err)
+			}
+			gate.maxReviewRounds = 1
+			reviews = 0
+			_, err := gate.accept(ctx, task, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+				reviews++
+				if err := gate.recordFinding(genericPRBlocker{PR: 104, Head: head, Reason: "a finding saved during the review"}); err != nil {
+					t.Fatal(err)
+				}
+				approved := true
+				return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: "verified"}, nil
+			}, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), "findings newer") || reviews != 1 {
+				t.Fatalf("approval with a newer finding: reviews = %d, err = %v", reviews, err)
+			}
+			rounds, err := gate.reviewRounds()
+			if err != nil || len(rounds) != 1 || rounds[0].Outcome != reviewFindingsChanged || rounds[0].ReviewerRejected ||
+				rounds[0].FindingsDigest != "" || blockingCount(rounds) != 0 {
+				t.Fatalf("rounds = %+v, %v", rounds, err)
+			}
+			restarted, err := newDraftReadyGate(prURL, 104)
+			if err != nil {
+				t.Fatal(err)
+			}
+			restarted.maxReviewRounds = 1
+			restored := &genericPRTask{dir: task.dir, phase: prDraft, number: 104, pane: task.pane}
+			if ok, err := restarted.accept(ctx, restored, verdict(true), io.Discard); !ok || err != nil || reviews != 2 {
+				t.Fatalf("the restored submission was not reviewed again: accept = %v, reviews = %d, err = %v", ok, reviews, err)
+			}
+			if _, err := os.Stat(log); err != nil {
+				t.Fatalf("Ready mutation: %v", err)
+			}
+		})
+		for _, tc := range []struct {
+			name   string
+			change func(t *testing.T, gate *draftReadyGate, task *genericPRTask) *genericPRTask
+		}{
+			{name: "repair task resubmits the same candidate", change: func(t *testing.T, _ *draftReadyGate, task *genericPRTask) *genericPRTask {
+				data, err := os.ReadFile(filepath.Join(task.dir, readyCandidateFile))
+				if err != nil {
+					t.Fatal(err)
+				}
+				repair := &genericPRTask{dir: t.TempDir(), phase: prDraft, number: 104, pane: task.pane}
+				if err := os.WriteFile(filepath.Join(repair.dir, readyCandidateFile), data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return repair
+			}},
+			{name: "later round aborted", change: func(t *testing.T, gate *draftReadyGate, task *genericPRTask) *genericPRTask {
+				if err := gate.recordReviewRound(reviewRound{Head: head, Base: base, Outcome: reviewAborted, Reason: "interrupted",
+					Missing: "the independent review verdict", Next: "review again"}, nil); err != nil {
+					t.Fatal(err)
+				}
+				return task
+			}},
+			// Issue #84: a finding saved after the rejection needs a fresh
+			// review of the restored submission.
+			{name: "a newer finding was saved", change: func(t *testing.T, gate *draftReadyGate, task *genericPRTask) *genericPRTask {
+				rounds, err := gate.reviewRounds()
+				if err != nil || len(rounds) != 1 || rounds[0].FindingsDigest == "" {
+					t.Fatalf("the rejection saved no findings snapshot: %+v, %v", rounds, err)
+				}
+				if err := gate.recordFinding(genericPRBlocker{PR: 104, Head: head, Reason: "a distinct later finding"}); err != nil {
+					t.Fatal(err)
+				}
+				return &genericPRTask{dir: task.dir, phase: prDraft, number: 104, pane: task.pane}
+			}},
+			{name: "a rejection saved without a findings snapshot", change: func(t *testing.T, gate *draftReadyGate, task *genericPRTask) *genericPRTask {
+				rounds, err := gate.reviewRounds()
+				if err != nil || len(rounds) != 1 {
+					t.Fatalf("rounds = %+v, %v", rounds, err)
+				}
+				rounds[0].FindingsDigest = ""
+				data, err := json.Marshal(rounds)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := atomicReplaceFile(gate.reviewRoundsPath(), data); err != nil {
+					t.Fatal(err)
+				}
+				return &genericPRTask{dir: task.dir, phase: prDraft, number: 104, pane: task.pane}
+			}},
+			{name: "new Draft assignment", change: func(t *testing.T, _ *draftReadyGate, task *genericPRTask) *genericPRTask {
+				t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "new-draft-event")
+				return task
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				gate, task, log := rejected(t)
+				next := tc.change(t, gate, task)
+				if ok, err := gate.accept(ctx, next, verdict(true), io.Discard); !ok || err != nil || reviews != 2 {
+					t.Fatalf("accept = %v, reviews = %d, err = %v", ok, reviews, err)
+				}
+				if _, err := os.Stat(log); err != nil {
+					t.Fatalf("Ready mutation: %v", err)
+				}
+			})
 		}
 	})
 }

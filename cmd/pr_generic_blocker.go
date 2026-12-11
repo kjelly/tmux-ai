@@ -115,7 +115,18 @@ func (t *genericPRTask) checkBlocker(ctx context.Context, number int, phase prPh
 	if phase == prDraft {
 		label = "Draft"
 	}
-	return fmt.Errorf("PR #%d %s agent in pane %s reported a blocker at HEAD %.12s: %s", number, label, t.pane, revision.head, result.Reason)
+	return &prAgentBlocker{pr: number, agent: label, pane: t.pane, head: revision.head, reason: result.Reason}
+}
+
+// prAgentBlocker stops the runner: an agent verified that it cannot proceed
+// within its task, and a person decides how the PR continues.
+type prAgentBlocker struct {
+	pr                        int
+	agent, pane, head, reason string
+}
+
+func (b *prAgentBlocker) Error() string {
+	return fmt.Sprintf("PR #%d %s agent in pane %s reported a blocker at HEAD %.12s: %s", b.pr, b.agent, b.pane, b.head, b.reason)
 }
 
 func (t *genericPRTask) verifyDraftReportAssignment(event string, known bool) error {

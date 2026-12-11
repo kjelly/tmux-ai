@@ -165,9 +165,7 @@ func (r *prReadyReviews) runAgent(ctx context.Context, program string) (result e
 	blocked := filepath.Join(dir, "blocked")
 	prompt := fmt.Sprintf("Review PR %s at HEAD %s. Use the GitHub PR URL to read the diff and the repository instructions and files at that revision as needed. "+
 		"The current working directory may belong to a different repository or branch. Verify the PR head before reviewing and again before publishing. "+
-		"Only review. Do not change the working tree, push, label, merge, enqueue, or otherwise change PR state. "+
-		"Post your findings (or state that you found none) and the reviewed HEAD as a GitHub comment on this exact PR. "+
-		"Do not approve or request changes: the author may share your GitHub account, and GitHub refuses those on one's own PR. "+
+		supplementalReviewRules+
 		"After confirming the review was published, create the empty directory %q as your last action and return to the input prompt. "+
 		"If publishing fails or the head changes, write a short explanation to %q and leave the publication directory absent.",
 		r.target.URL, r.target.Head, receipt, blocked)
