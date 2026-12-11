@@ -259,6 +259,11 @@ const prPaneResyncInterval = 60 * time.Second
 // evidence. It is reused only while it shows a state nobody acts on, and it is
 // refreshed before a diagnosis reads it; the resync interval bounds how long
 // such a quiet state can be out of date.
+//
+// Put differently: a poll may skip the capture only when it cannot print
+// anything. Every line this watch prints comes from report (a changed state),
+// from a diagnosis being started, or from a System One result being published,
+// and each of those has a rule below that forces the capture first.
 func (w *prPaneWatch) shouldCapture(state paneState, now time.Time) bool {
 	if !w.haveCapture || !state.HasOutputGeneration {
 		return true
@@ -269,6 +274,18 @@ func (w *prPaneWatch) shouldCapture(state paneState, now time.Time) bool {
 		return true
 	}
 	if (w.diagnose != nil || w.systemOne != nil) && !w.diagnosed && now.Sub(w.lastProgress) >= w.diagnoseAfter {
+		return true
+	}
+	// A System One request in flight will be published by one of the next
+	// polls. Keep reading the screen until then, so a result for a screen that
+	// has since changed is dropped instead of printed.
+	if w.systemOneResult != nil {
+		return true
+	}
+	// The last report did not come from the cached capture (a failed capture
+	// reported the pane unavailable), so reporting the cache now would announce
+	// a state nobody has just seen.
+	if !w.quiet && w.last != w.lastActivity {
 		return true
 	}
 	if state.OutputGeneration != w.lastMeta.OutputGeneration {

@@ -511,60 +511,72 @@ func TestPRPaneWatchGenerationSkipsAndForceConditions(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("systemOne did not trigger on time")
 	}
+	// While the request is in flight the screen is re-read, so its result is
+	// only published for a screen that is still there.
+	deadline := time.Now().Add(time.Second)
+	for len(watch.systemOneResult) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(40*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if captures != 3 || watch.systemOneResult != nil {
+		t.Fatalf("publishing poll: captures = %d, want 3; pending = %v", captures, watch.systemOneResult != nil)
+	}
 	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(60*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if captures != 2 {
-		t.Fatalf("captures after diagnosis = %d, want 2", captures)
+	if captures != 3 {
+		t.Fatalf("captures after diagnosis = %d, want 3", captures)
 	}
 
 	// Resync interval (60s since the last capture) forces a capture even when
 	// metadata is unchanged.
-	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(95*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if captures != 3 {
-		t.Fatalf("resync captures = %d, want 3", captures)
-	}
-
-	// Generation change forces a capture.
-	setMeta(false, 11, 1065, 120, 40, 0)
 	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(100*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if captures != 4 {
-		t.Fatalf("generation change captures = %d, want 4", captures)
+		t.Fatalf("resync captures = %d, want 4", captures)
 	}
 
-	// Resize forces a capture.
-	setMeta(false, 11, 1065, 100, 40, 0)
+	// Generation change forces a capture.
+	setMeta(false, 11, 1065, 120, 40, 0)
 	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(105*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if captures != 5 {
-		t.Fatalf("resize captures = %d, want 5", captures)
+		t.Fatalf("generation change captures = %d, want 5", captures)
 	}
 
-	// Alternate screen change forces a capture.
-	setMeta(false, 11, 1065, 100, 40, 1)
+	// Resize forces a capture.
+	setMeta(false, 11, 1065, 100, 40, 0)
 	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(110*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if captures != 6 {
-		t.Fatalf("alternate_on change captures = %d, want 6", captures)
+		t.Fatalf("resize captures = %d, want 6", captures)
+	}
+
+	// Alternate screen change forces a capture.
+	setMeta(false, 11, 1065, 100, 40, 1)
+	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(115*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if captures != 7 {
+		t.Fatalf("alternate_on change captures = %d, want 7", captures)
 	}
 
 	// Entering and exiting copy-mode forces a capture upon return.
 	setMeta(true, 11, 1065, 100, 40, 1)
-	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(115*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	setMeta(false, 11, 1065, 100, 40, 1)
 	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(120*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if captures != 7 {
-		t.Fatalf("exiting copy-mode captures = %d, want 7", captures)
+	setMeta(false, 11, 1065, 100, 40, 1)
+	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(125*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if captures != 8 {
+		t.Fatalf("exiting copy-mode captures = %d, want 8", captures)
 	}
 }
 
@@ -723,4 +735,112 @@ func TestPRPaneWatchDoesNotTrustCacheForAlertsOrDiagnosis(t *testing.T) {
 			t.Fatalf("captures=%d diagnosed=%q", captures, diagnosed)
 		}
 	})
+}
+
+// A System One request is asynchronous: its result is printed by a later poll.
+// If the screen it described is gone by then, even with identical metadata, the
+// result must be dropped.
+func TestPRPaneWatchDropsSystemOneResultForChangedScreen(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cleared bool
+	}{
+		{name: "screen cleared while the request runs", cleared: true},
+		{name: "screen unchanged"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := tmux.NewFakeExecutor()
+			ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||agy\t1\t995\t0\t0\t120\t40\t0\t77"
+			screen := "⣟ Running command... 4s\n" + agyRunningFixture
+			ex.CaptureHook = func(string, int) (string, error) { return screen, nil }
+			started := make(chan struct{})
+			release := make(chan struct{})
+			finished := make(chan struct{})
+			var out strings.Builder
+			watch := prPaneWatch{
+				executor: ex, number: 333, out: &out, quiet: true, diagnoseAfter: 30 * time.Second,
+				systemOne: func(ctx context.Context, _ prPaneEvidence) (prPaneDiagnosis, error) {
+					defer close(finished)
+					close(started)
+					select {
+					case <-release:
+						return prPaneDiagnosis{State: "stalled", Summary: "old screen"}, nil
+					case <-ctx.Done():
+						return prPaneDiagnosis{}, ctx.Err()
+					}
+				},
+			}
+			t.Cleanup(watch.resetSystemOne)
+			base := time.Unix(1000, 0)
+			for _, after := range []time.Duration{0, 31 * time.Second} {
+				if err := watch.poll(context.Background(), prDraft, "%1", base.Add(after)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("System One did not start")
+			}
+			if tc.cleared {
+				screen = ""
+			}
+			close(release)
+			select {
+			case <-finished:
+			case <-time.After(time.Second):
+				t.Fatal("System One did not finish")
+			}
+			// Let the goroutine hand its result to the buffered channel.
+			deadline := time.Now().Add(time.Second)
+			for len(watch.systemOneResult) == 0 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			if err := watch.poll(context.Background(), prDraft, "%1", base.Add(33*time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			published := strings.Contains(out.String(), "old screen")
+			if published == tc.cleared {
+				t.Fatalf("cleared=%v published=%v out=%q", tc.cleared, published, out.String())
+			}
+		})
+	}
+}
+
+// A failed capture reports the pane unavailable. The next poll must look again
+// rather than announce the state it cached before the failure.
+func TestPRPaneWatchRecapturesAfterCaptureFailure(t *testing.T) {
+	ex := tmux.NewFakeExecutor()
+	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||agy\t1\t995\t0\t0\t120\t40\t0\t77"
+	captures := 0
+	var captureErr error
+	ex.CaptureHook = func(string, int) (string, error) {
+		captures++
+		return "⣟ Running command... 4s\n" + agyRunningFixture, captureErr
+	}
+	watch := prPaneWatch{executor: ex, number: 333, out: io.Discard}
+	base := time.Unix(1000, 0)
+	poll := func(after time.Duration) {
+		t.Helper()
+		if err := watch.poll(context.Background(), prDraft, "%1", base.Add(after)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	poll(0)
+	poll(2 * time.Second)
+	if captures != 1 {
+		t.Fatalf("captures = %d, want 1", captures)
+	}
+	captureErr = errors.New("capture failed")
+	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||agy\t2\t995\t0\t0\t120\t40\t0\t77"
+	poll(4 * time.Second)
+	if captures != 2 || watch.last != prPaneUnavailable {
+		t.Fatalf("captures=%d last=%v", captures, watch.last)
+	}
+	captureErr = nil
+	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||agy\t1\t995\t0\t0\t120\t40\t0\t77"
+	poll(6 * time.Second)
+	if captures != 3 || watch.last != prPaneWorking {
+		t.Fatalf("after recovery: captures=%d last=%v", captures, watch.last)
+	}
 }
