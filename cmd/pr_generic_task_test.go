@@ -831,3 +831,40 @@ func TestBuiltInPromptsSupportOneAccountAndSandboxedReview(t *testing.T) {
 		}
 	}
 }
+
+// Built-in prompts keep reviews in proportion and repairs minimal, so a PR
+// does not grow a new mechanism for every case a reviewer can construct.
+func TestBuiltInPromptsKeepReviewsProportionateAndRepairsMinimal(t *testing.T) {
+	for _, tc := range []struct {
+		name, prompt string
+		want         []string
+	}{
+		{name: "draft", prompt: genericDraftPRPrompt, want: []string{minimalRepairNotice, singleAccountNotice}},
+		{name: "ready", prompt: genericReadyPRPrompt, want: []string{proportionateReviewNotice, reviewEvidenceNotice, singleAccountNotice}},
+		{name: "label ready", prompt: genericLabelReadyPRPrompt, want: []string{proportionateReviewNotice, reviewEvidenceNotice, singleAccountNotice}},
+		{name: "independent Draft review", prompt: draftReviewRules,
+			want: []string{proportionateReviewNotice, reviewEvidenceNotice, branchProtectionNotice, "Evaluate every saved finding", "Only review."}},
+		{name: "supplemental review", prompt: supplementalReviewRules,
+			want: []string{proportionateReviewNotice, "Only review.", "Post your findings", "Do not approve or request changes"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, want := range tc.want {
+				if !strings.Contains(tc.prompt, want) {
+					t.Errorf("prompt lacks %q:\n%s", want, tc.prompt)
+				}
+			}
+		})
+	}
+	// The reviewer rules never ask for more machinery, and the repair rules
+	// never ask the implementer to absorb other work.
+	for _, phrase := range []string{"new persisted state, fields, flags or special cases", "unmerged revisions of the same PR", "only follow-ups remain"} {
+		if !strings.Contains(proportionateReviewNotice, phrase) {
+			t.Errorf("review rules lack %q", phrase)
+		}
+	}
+	for _, phrase := range []string{"smallest change", "stop patching case by case", "Do not merge another PR's or issue's work"} {
+		if !strings.Contains(minimalRepairNotice, phrase) {
+			t.Errorf("repair rules lack %q", phrase)
+		}
+	}
+}
