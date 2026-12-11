@@ -105,8 +105,8 @@ func flagForPerson(ctx context.Context, o prLoopOptions, number int, stop person
 
 func quotedForPerson(text string) string {
 	text = strings.TrimSpace(text)
-	if len(text) > maxNeedsHumanFinding {
-		text = text[:maxNeedsHumanFinding] + "…"
+	if runes := []rune(text); len(runes) > maxNeedsHumanFinding {
+		text = string(runes[:maxNeedsHumanFinding]) + "…"
 	}
 	if text == "" {
 		return "(not recorded)"

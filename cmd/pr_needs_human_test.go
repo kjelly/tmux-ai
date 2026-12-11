@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // fakeLabelGH installs a gh that answers label lookups with labels, logs every
@@ -121,6 +122,10 @@ func TestNeedsHumanComment(t *testing.T) {
 			escalation: reviewEscalation{pr: 7, finding: strings.Repeat("x", maxNeedsHumanFinding+50)},
 			want:       []string{strings.Repeat("x", maxNeedsHumanFinding) + "…"},
 			absent:     []string{strings.Repeat("x", maxNeedsHumanFinding+1)}},
+		{name: "a long finding is cut by character, not byte",
+			escalation: reviewEscalation{pr: 7, finding: strings.Repeat("審", maxNeedsHumanFinding+50)},
+			want:       []string{strings.Repeat("審", maxNeedsHumanFinding) + "…"},
+			absent:     []string{strings.Repeat("審", maxNeedsHumanFinding+1)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var stop personStop = &tc.escalation
@@ -128,6 +133,9 @@ func TestNeedsHumanComment(t *testing.T) {
 				stop = tc.blocker
 			}
 			body := stop.personComment("needs-human")
+			if !utf8.ValidString(body) {
+				t.Errorf("comment is not valid UTF-8:\n%s", body)
+			}
 			for _, want := range tc.want {
 				if !strings.Contains(body, want) {
 					t.Errorf("comment lacks %q:\n%s", want, body)
