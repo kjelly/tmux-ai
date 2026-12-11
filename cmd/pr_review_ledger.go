@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,6 +74,9 @@ type reviewRound struct {
 	// Escalated marks a blocking round that stopped the runner for a person;
 	// Next records the takeover instead of another repair.
 	Escalated bool `json:"escalated,omitempty"`
+	// Submission identifies the Draft task report the round reviewed, so a
+	// rerun that restores the same task does not review it again.
+	Submission string `json:"submission,omitempty"`
 	// Repeated marks a failed round whose failure class matches the round
 	// before it. Two in a row point at the shared handoff flow first; for
 	// needs_fix rounds it means both findings name the same files.
@@ -313,4 +317,35 @@ func reviewRoundFailure(err error) (reviewOutcome, string) {
 		return reviewRevisionChanged, ""
 	}
 	return reviewAborted, "GitHub confirmation of the reviewed HEAD and live base"
+}
+
+// candidateSubmission identifies one Ready candidate report: the Draft task
+// that wrote it and its content. A repair task writes its report in a new
+// task directory, so a resubmitted candidate is a new submission.
+func candidateSubmission(dir string, report []byte) string {
+	sum := sha256.New()
+	fmt.Fprintf(sum, "%s\x00", dir)
+	sum.Write(report)
+	return fmt.Sprintf("%x", sum.Sum(nil))
+}
+
+type rejectedSubmission struct {
+	round     int
+	rejection *draftReadyRejection
+}
+
+// rejectedSubmission returns the rejection of the latest round when it
+// rejected this same submission for this HEAD, live base and Draft assignment.
+func (g *draftReadyGate) rejectedSubmission(candidate draftReadyCandidate, draftEvent, submission string) (*rejectedSubmission, error) {
+	rounds, err := g.reviewRounds()
+	if err != nil || len(rounds) == 0 {
+		return nil, err
+	}
+	last := rounds[len(rounds)-1]
+	if last.Outcome != reviewNeedsFix || last.Submission == "" || last.Submission != submission ||
+		last.Head != candidate.Head || last.Base != candidate.Base || last.DraftEvent != draftEvent {
+		return nil, nil
+	}
+	return &rejectedSubmission{round: last.Round,
+		rejection: &draftReadyRejection{draftReadyCandidate: candidate, draftEvent: draftEvent, reason: last.Reason}}, nil
 }
