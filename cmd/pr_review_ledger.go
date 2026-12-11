@@ -58,8 +58,15 @@ type reviewRound struct {
 	Reason                 string        `json:"reason"`
 	Missing                string        `json:"missing_evidence,omitempty"`
 	Next                   string        `json:"next_action"`
+	// Severity and Scope are the reviewer's classification of a rejection.
+	Severity reviewSeverity `json:"severity,omitempty"`
+	Scope    reviewScope    `json:"scope,omitempty"`
+	// FollowUp marks a passed round whose reviewer reported a non-blocking
+	// finding; Reason holds the finding.
+	FollowUp bool `json:"follow_up,omitempty"`
 	// Repeated marks a failed round whose failure class matches the round
-	// before it. Two in a row point at the shared handoff flow first.
+	// before it. Two in a row point at the shared handoff flow first; for
+	// needs_fix rounds it means both findings name the same files.
 	Repeated bool `json:"repeated,omitempty"`
 }
 
@@ -122,10 +129,20 @@ func (g *draftReadyGate) recordReviewRound(round reviewRound, out io.Writer) err
 	}
 	round.Reason = singleLine(round.Reason)
 	round.Missing = singleLine(round.Missing)
+	var sharedCode []string
 	if len(rounds) > 0 {
 		last := rounds[len(rounds)-1]
 		round.Round = last.Round + 1
-		if class := round.failureClass(); class != "" && class == last.failureClass() {
+		if round.Outcome == reviewNeedsFix && last.Outcome == reviewNeedsFix {
+			if shared := sharedFindingFiles(last.Reason, round.Reason); len(shared) > 0 {
+				sharedCode = shared
+				round.Repeated = true
+				round.Next = fmt.Sprintf("Consecutive findings hit the same code (%s): check whether the approach or its scope must change before another case-by-case repair. Then: ", strings.Join(shared, ", ")) + round.Next
+			} else if round.Reason == last.Reason {
+				round.Repeated = true
+				round.Next = "Check the shared handoff flow (task receipt, pane ownership, CI handoff and GitHub revision checks) before choosing the next fix scope. Then: " + round.Next
+			}
+		} else if class := round.failureClass(); class != "" && class == last.failureClass() {
 			round.Repeated = true
 			round.Next = "Check the shared handoff flow (task receipt, pane ownership, CI handoff and GitHub revision checks) before choosing the next fix scope. Then: " + round.Next
 		}
@@ -150,7 +167,10 @@ func (g *draftReadyGate) recordReviewRound(round reviewRound, out io.Writer) err
 			fmt.Fprintf(out, "PR #%d: review round %d %s at HEAD %.12s, base %.12s; recorded in %s.\n",
 				g.number, round.Round, round.Outcome, round.Head, round.Base, g.reviewRoundsPath())
 		}
-		if round.Repeated {
+		if len(sharedCode) > 0 {
+			fmt.Fprintf(out, "PR #%d: review rounds %d and %d found defects in the same code (%s); check whether the approach or its scope must change before another case-by-case repair.\n",
+				g.number, round.Round-1, round.Round, strings.Join(sharedCode, ", "))
+		} else if round.Repeated {
 			fmt.Fprintf(out, "PR #%d: review rounds %d and %d failed the same way (%s); check the shared handoff flow before choosing the next fix scope.\n",
 				g.number, round.Round-1, round.Round, round.Outcome)
 		}
@@ -206,8 +226,15 @@ func (r reviewRound) checkEvidence() string {
 }
 
 func (r reviewRound) summary(head, base string) string {
+	outcome := string(r.Outcome)
+	switch {
+	case r.FollowUp:
+		outcome += fmt.Sprintf(" with a non-blocking follow-up (%s, %s)", r.Severity, r.Scope)
+	case r.Severity != "" || r.Scope != "":
+		outcome += fmt.Sprintf(" (%s, %s)", r.Severity, r.Scope)
+	}
 	return fmt.Sprintf("round %d %s at HEAD %.12s, base %.12s (%s): %s; next: %s [%s]",
-		r.Round, r.Outcome, r.Head, r.Base, r.checkEvidence(), r.Reason, r.Next, r.evidenceStatus(head, base))
+		r.Round, outcome, r.Head, r.Base, r.checkEvidence(), r.Reason, r.Next, r.evidenceStatus(head, base))
 }
 
 // reviewHistory describes the latest rounds against a live revision, for a

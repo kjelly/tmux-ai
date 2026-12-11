@@ -2731,6 +2731,152 @@ esac
 			t.Fatalf("record mode = %v, %v", info, err)
 		}
 	})
+	classified := func(approved bool, reason string, severity reviewSeverity, scope reviewScope) func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+		return func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: reason, Severity: severity, Scope: scope}, nil
+		}
+	}
+	t.Run("a non-blocking finding is recorded as a follow-up and does not hold the Draft", func(t *testing.T) {
+		gate, task, log := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		ok, err := gate.accept(ctx, task, classified(false, "800 percent signs per path inflate the list", reviewMinor, reviewEdgeCase), &out)
+		if !ok || err != nil {
+			t.Fatalf("accept = %v, %v", ok, err)
+		}
+		if _, err := os.Stat(log); err != nil {
+			t.Fatalf("Ready mutation: %v", err)
+		}
+		if !strings.Contains(out.String(), "non-blocking finding (minor, edge_case)") {
+			t.Fatalf("follow-up not reported: %q", &out)
+		}
+		rounds, err := gate.reviewRounds()
+		if err != nil || len(rounds) != 1 || rounds[0].Outcome != reviewPassed || !rounds[0].FollowUp ||
+			rounds[0].Severity != reviewMinor || rounds[0].Scope != reviewEdgeCase || !strings.Contains(rounds[0].Reason, "800 percent") {
+			t.Fatalf("rounds = %+v, %v", rounds, err)
+		}
+		if findings, _, err := gate.findings(); err != nil || findings != "" {
+			t.Fatalf("a follow-up was saved as a blocking finding: %q, %v", findings, err)
+		}
+		if summary := rounds[0].summary(head, base); !strings.Contains(summary, "passed with a non-blocking follow-up (minor, edge_case)") {
+			t.Fatalf("summary = %q", summary)
+		}
+	})
+	t.Run("the review round limit stops the loop for a person", func(t *testing.T) {
+		gate, task, log := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		gate.maxReviewRounds = 2
+		reject := classified(false, "the change drops a verified finding", reviewMajor, reviewInScope)
+		var rejection *draftReadyRejection
+		if _, err := gate.accept(ctx, task, reject, io.Discard); !errors.As(err, &rejection) {
+			t.Fatalf("first round: %v", err)
+		}
+		_, err := gate.accept(ctx, task, reject, io.Discard)
+		var escalation *reviewEscalation
+		if !errors.As(err, &escalation) || errors.As(err, &rejection) || !strings.Contains(err.Error(), "--max-review-rounds 2 is reached after 2 consecutive blocking review rounds") {
+			t.Fatalf("second round: %v", err)
+		}
+		reviewed := false
+		_, err = gate.accept(ctx, task, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			reviewed = true
+			return reject(ctx, candidate, "")
+		}, io.Discard)
+		if !errors.As(err, &escalation) || reviewed {
+			t.Fatalf("a used-up limit started another review: reviewed = %v, err = %v", reviewed, err)
+		}
+		if rounds, err := gate.reviewRounds(); err != nil || len(rounds) != 2 {
+			t.Fatalf("rounds = %+v, %v", rounds, err)
+		}
+		gate.maxReviewRounds = 0
+		if ok, err := gate.accept(ctx, task, classified(true, "verified", "", ""), io.Discard); !ok || err != nil {
+			t.Fatalf("disabled limit: accept = %v, %v", ok, err)
+		}
+		if _, err := os.Stat(log); err != nil {
+			t.Fatalf("Ready mutation: %v", err)
+		}
+	})
+	t.Run("an unclassified rejection still blocks", func(t *testing.T) {
+		gate, task, _ := seed(t)
+		if err := gate.beginDraft(); err != nil {
+			t.Fatal(err)
+		}
+		var rejection *draftReadyRejection
+		if _, err := gate.accept(ctx, task, classified(false, "missing classification", "", ""), io.Discard); !errors.As(err, &rejection) {
+			t.Fatalf("accept: %v", err)
+		}
+		if _, err := gate.accept(ctx, task, classified(false, "bad classification", reviewMinor, "cosmetic"), io.Discard); !errors.As(err, &rejection) {
+			t.Fatalf("accept: %v", err)
+		}
+	})
+	t.Run("System One stops a review loop that keeps hitting the same code", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			choice     string
+			confidence float64
+			escalate   bool
+		}{
+			{name: "repeating", choice: "repeating", confidence: 0.82, escalate: true},
+			{name: "edge case drift", choice: "edge_case_drift", confidence: 0.7, escalate: true},
+			{name: "low confidence", choice: "repeating", confidence: 0.69},
+			{name: "converging", choice: "converging", confidence: 0.95},
+			{name: "no advice", choice: ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				gate, task, _ := seed(t)
+				if err := gate.beginDraft(); err != nil {
+					t.Fatal(err)
+				}
+				var asked [][]reviewRound
+				gate.convergence = func(_ context.Context, streak []reviewRound) loopAdvice {
+					asked = append(asked, streak)
+					return loopAdvice{choice: tc.choice, confidence: tc.confidence, text: convergenceCriteria[tc.choice]}
+				}
+				var out bytes.Buffer
+				var err error
+				for i, reason := range []string{
+					"internal/inspect/attempts.go:92-106 assigns the receipt to the paused dispatch",
+					"internal/inspect/workers.go:450 skips fanout receipts, so attempts.go:105 hides a dispatch",
+					"internal/inspect/attempts.go:46-56 drops the planning dispatch",
+				} {
+					out.Reset()
+					_, err = gate.accept(ctx, task, classified(false, reason, reviewMajor, reviewInScope), &out)
+					if i < 2 && len(asked) != 0 {
+						t.Fatalf("System One asked after %d rounds", i+1)
+					}
+				}
+				if len(asked) != 1 || len(asked[0]) != 3 {
+					t.Fatalf("System One input = %+v", asked)
+				}
+				var escalation *reviewEscalation
+				if tc.escalate != errors.As(err, &escalation) {
+					t.Fatalf("escalate = %v, err = %v", tc.escalate, err)
+				}
+				if tc.escalate && !strings.Contains(err.Error(), "System One judged the review rounds as "+tc.choice) {
+					t.Fatalf("err = %v", err)
+				}
+				var rejection *draftReadyRejection
+				if !tc.escalate && !errors.As(err, &rejection) {
+					t.Fatalf("err = %v", err)
+				}
+				rounds, rerr := gate.reviewRounds()
+				if rerr != nil || len(rounds) != 3 || rounds[1].Repeated != true || rounds[2].Repeated != true ||
+					!strings.Contains(rounds[2].Next, "same code (internal/inspect/attempts.go)") {
+					t.Fatalf("rounds = %+v, %v", rounds, rerr)
+				}
+				if !strings.Contains(out.String(), "review rounds 2 and 3 found defects in the same code (internal/inspect/attempts.go)") {
+					t.Fatalf("same-code rounds not reported: %q", &out)
+				}
+				hint, herr := gate.repairHint()
+				if herr != nil || !strings.Contains(hint, "last 3 independent reviews each found a new defect in the same code (internal/inspect/attempts.go)") {
+					t.Fatalf("repair hint = %q, %v", hint, herr)
+				}
+			})
+		}
+	})
 }
 
 // An older reviewer may still send "checks"; the runner ignores it and reads
