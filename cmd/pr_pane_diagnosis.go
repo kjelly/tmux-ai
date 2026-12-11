@@ -59,8 +59,9 @@ type prPaneObservation struct {
 }
 
 type prPaneEvidence struct {
-	Agent        string              `json:"agent"`
-	Observations []prPaneObservation `json:"observations"`
+	Agent          string              `json:"agent"`
+	PTYIdleSeconds *int64              `json:"pty_idle_seconds,omitempty"`
+	Observations   []prPaneObservation `json:"observations"`
 }
 
 var prSystemOneQuestion = ollama.ChoiceQuestion{

@@ -314,7 +314,7 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 	}
 	w.report(phase, paneID, activity)
 	if w.systemOne != nil && activity != prPaneNeedsInput {
-		w.pollSystemOne(ctx, state.Command, screen, now)
+		w.pollSystemOne(ctx, state, screen, now)
 	}
 	if w.diagnose != nil && !w.diagnosed && strings.TrimSpace(screen) != "" &&
 		now.Sub(w.lastProgress) >= w.diagnoseAfter && ctx.Err() == nil {
@@ -341,7 +341,7 @@ func (w *prPaneWatch) resetSystemOne() {
 	w.systemOneCancel, w.systemOneResult, w.systemOneFrame = nil, nil, ""
 }
 
-func (w *prPaneWatch) pollSystemOne(ctx context.Context, command, screen string, now time.Time) {
+func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen string, now time.Time) {
 	select {
 	case result := <-w.systemOneResult:
 		w.systemOneCancel()
@@ -357,10 +357,25 @@ func (w *prPaneWatch) pollSystemOne(ctx context.Context, command, screen string,
 		return
 	}
 	w.diagnosed = true
-	input := prPaneEvidence{Agent: command, Observations: []prPaneObservation{
-		{SecondsAgo: int64(now.Sub(w.lastProgress) / time.Second), Pane: w.systemOneFrame},
-		{Pane: boundedPRPaneScreen(screen)},
-	}}
+	// The screen is captured on every poll: tmux can rewrite the grid itself
+	// (send-keys -R, respawn-pane) without changing any pane metadata, so the
+	// metadata only adds evidence and never stands in for a capture.
+	var ptyIdleSeconds *int64
+	if state.HasLastOutputTime {
+		idle := int64(now.Sub(state.LastOutputTime) / time.Second)
+		if idle < 0 {
+			idle = 0
+		}
+		ptyIdleSeconds = &idle
+	}
+	input := prPaneEvidence{
+		Agent:          state.Command,
+		PTYIdleSeconds: ptyIdleSeconds,
+		Observations: []prPaneObservation{
+			{SecondsAgo: int64(now.Sub(w.lastProgress) / time.Second), Pane: w.systemOneFrame},
+			{Pane: boundedPRPaneScreen(screen)},
+		},
+	}
 	if w.systemOneContext != nil {
 		ctx = w.systemOneContext
 	}
