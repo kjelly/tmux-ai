@@ -593,14 +593,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					return "", err
 				}
 			}
-			if phase == prReady && options.jobObserving && index == 0 && genericTask == nil && !readyResumeChecked {
-				var err error
-				genericTask, err = resumeLoopReadyTask(ctx, ex, options, number, draftGate, managed, out)
-				if err != nil {
-					return "", err
-				}
-				readyResumeChecked = true
-			}
 			if phase == prDraft && draftGate != nil && genericTask.draftApprovalSuperseded(draftGate.lastDraftEvent) {
 				return "GitHub reports a new return to Draft after the previous Ready approval. Verify the new Draft assignment and submit a fresh Ready candidate.", nil
 			}
@@ -711,6 +703,22 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				draftGate.out = out
 				draftGate.verifyReadyReports = func(phase prPhase, head string) error {
 					return genericTask.verifyReadyOutcome(pr, string(phase), head)
+				}
+			}
+			if options.jobObserving && index == 0 && genericTask == nil && !readyResumeChecked {
+				// Restore the Ready task before the phase is acted on: a PR that
+				// merged or entered the queue while the job was stopped ends the
+				// loop on this query, and its Ready reports must still be checked.
+				phase, err := queryPRPhase(ctx, repo, pr)
+				if err != nil {
+					return "", err
+				}
+				if phase != prDraft {
+					genericTask, err = resumeLoopReadyTask(ctx, ex, options, pr, phase, draftGate, managed, out)
+					if err != nil {
+						return "", err
+					}
+					readyResumeChecked = true
 				}
 			}
 			readyDispatched := genericTask != nil && genericTask.number == pr && genericTask.phase == prReady
