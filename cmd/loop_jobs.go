@@ -289,6 +289,19 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 	if progress.Index < 0 || progress.Index >= len(job.Spec.Numbers) {
 		return errors.New("invalid saved loop position")
 	}
+	if progress.Done {
+		fmt.Fprintf(out, "Item %d finished before the job stopped; continuing after it.\n", progress.Item)
+		progress = loopProgress{Index: progress.Index + 1}
+		if progress.Index == len(job.Spec.Numbers) {
+			progress = loopProgress{Index: progress.Index - 1, Phase: "done", Done: true}
+		}
+		if err := saveLoopJSON(path, progress); err != nil {
+			return err
+		}
+		if progress.Done {
+			return nil
+		}
+	}
 	options.jobProgress = &progress
 	options.jobStartIndex = progress.Index
 	options.saveJobProgress = func() error { return saveLoopJSON(path, progress) }

@@ -385,17 +385,19 @@ esac
 	previousModel, previousHost := model, ollamaHost
 	t.Cleanup(func() { model, ollamaHost = previousModel, previousHost })
 	const id = "0000000000000001"
+	blocker, numbers, jobDir := true, []int{42}, ""
 	run := func(t *testing.T, state, resume string, keepTask bool) (string, string, error) {
 		t.Helper()
 		t.Setenv("TMUXAI_TEST_STATE", state)
 		t.Setenv("TMPDIR", t.TempDir())
 		t.Setenv("XDG_STATE_HOME", t.TempDir())
 		dir := t.TempDir()
+		jobDir = dir
 		options := testPRLoopOptions()
 		options.Repo = "owner/repo"
 		options.GenericPrompts, options.StablePolls = true, 1
 		options.DraftPane, options.ReadyPane = "%6", "%7"
-		job := loopJob{ID: id, State: jobRunning, Resume: resume, Spec: loopJobSpec{Kind: "pr-loop", Dir: dir, Numbers: []int{42},
+		job := loopJob{ID: id, State: jobRunning, Resume: resume, Spec: loopJobSpec{Kind: "pr-loop", Dir: dir, Numbers: numbers,
 			Options: options, DraftIdentity: "/tmp/tmux/socket\t100\t400", ReadyIdentity: "/tmp/tmux/socket\t100\t401"}}
 		if err := saveLoopJSON(loopJobPath(dir, id, ".job.json"), job); err != nil {
 			t.Fatal(err)
@@ -408,8 +410,10 @@ esac
 			t.Fatal(err)
 		}
 		report := `{"pr":42,"head_sha":"` + head + `","reason":"required check failed"}`
-		if err := os.WriteFile(filepath.Join(task.dir, "blocker.json"), []byte(report), 0o600); err != nil {
-			t.Fatal(err)
+		if blocker {
+			if err := os.WriteFile(filepath.Join(task.dir, "blocker.json"), []byte(report), 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if !keepTask {
 			if err := os.RemoveAll(task.dir); err != nil {
@@ -435,6 +439,63 @@ esac
 		}
 		if !strings.Contains(out, "kept") {
 			t.Fatalf("output = %q", out)
+		}
+	})
+	// The server can exit after the worker finished and before it recorded the
+	// result. The Ready task directory is gone by then, so the job must already
+	// know that the item is complete.
+	t.Run("a finished item is recorded before its reports are removed", func(t *testing.T) {
+		blocker = false
+		defer func() { blocker, numbers = true, []int{42} }()
+		for _, batch := range [][]int{{42}, {42, 42}} {
+			numbers = batch
+			taskDir, out, err := run(t, "MERGED", "observe", true)
+			if err != nil {
+				t.Fatalf("worker = %v\n%s", err, out)
+			}
+			if _, err := os.Stat(taskDir); !os.IsNotExist(err) {
+				t.Fatalf("task directory was not removed: %v", err)
+			}
+			path := loopJobPath(jobDir, id, ".progress.json")
+			var saved loopProgress
+			if err := readLoopJSON(path, &saved); err != nil || !saved.Done || saved.Ready != nil || saved.Index != len(batch)-1 {
+				t.Fatalf("saved progress = %+v, %v; want the last item done without a Ready task", saved, err)
+			}
+			// The job record still says running with an observe resume.
+			var again bytes.Buffer
+			if err := runLoopWorker(context.Background(), &again, jobDir, id); err != nil {
+				t.Fatalf("resume after a lost result = %v\n%s", err, &again)
+			}
+			if !strings.Contains(again.String(), "finished before the job stopped") {
+				t.Fatalf("output = %q", &again)
+			}
+		}
+	})
+	t.Run("a job resumed after a finished item continues with the next one", func(t *testing.T) {
+		numbers = []int{41, 42}
+		defer func() { numbers = []int{42} }()
+		t.Setenv("TMUXAI_TEST_STATE", "MERGED")
+		dir := t.TempDir()
+		options := testPRLoopOptions()
+		options.Repo, options.GenericPrompts, options.StablePolls = "owner/repo", true, 1
+		options.DraftPane, options.ReadyPane = "%6", "%7"
+		job := loopJob{ID: id, State: jobRunning, Resume: "observe", Spec: loopJobSpec{Kind: "pr-loop", Dir: dir, Numbers: numbers, Options: options}}
+		if err := saveLoopJSON(loopJobPath(dir, id, ".job.json"), job); err != nil {
+			t.Fatal(err)
+		}
+		if err := saveLoopJSON(loopJobPath(dir, id, ".progress.json"), loopProgress{Item: 41, PR: 41, Phase: "merged", Done: true}); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := runLoopWorker(context.Background(), &out, dir, id); err != nil {
+			t.Fatalf("worker = %v\n%s", err, &out)
+		}
+		var saved loopProgress
+		if err := readLoopJSON(loopJobPath(dir, id, ".progress.json"), &saved); err != nil || saved.Index != 1 || saved.Item != 42 || !saved.Done {
+			t.Fatalf("saved progress = %+v, %v", saved, err)
+		}
+		if strings.Contains(out.String(), "#41") {
+			t.Fatalf("the finished item ran again:\n%s", &out)
 		}
 	})
 	t.Run("a missing task directory stops an observe resume and advises a retry", func(t *testing.T) {

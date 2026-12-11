@@ -36,6 +36,8 @@ tmux-ai monitor
 
 Server 透過私有目錄下的 Unix socket 接收請求。任務、進度和 runner 輸出保存在 `${XDG_STATE_HOME:-~/.local/state}/tmux-ai/server`。會修改狀態的背景 loop 依序執行。背景工作取得獨占鎖前會等前景 loop 結束。多個前景 loop 可以同時執行。背景 runner 使用啟動 server 時的 `PATH`、GitHub 登入和其他環境設定，工作目錄、tmux 目標與 loop 選項則在提交時記錄。
 
+每個項目完成、Ready 報告檢查過之後，worker 先把「這個項目已完成」寫進進度，再移除交接目錄。Server 若在記下 worker 結果前結束，接續時會從下一個項目繼續，或在最後一個項目已完成時直接結束，不再去找已移除的報告。
+
 Server 重啟後保留排隊項目，將尚未報告結果的工作標為中斷。Server 意外退出時，背景 runner 偵測到連線關閉後停止派工。Runner 已開始處理項目後，如果停止或失敗，先保留佇列供使用者檢查。Runner 還沒存下任何項目進度就中斷時（例如還在等前景 loop 結束），沒有派出任何工作，不保留佇列。`--dry-run` 不派工，中斷後不保留佇列，可直接接續，執行中也不擋前景 loop。用 `jobs release ID --confirmed` 釋放佇列，或用 `jobs resume ID --confirmed` 接續。一般接續會從保存的項目重新查 GitHub，且略過該 PR 的初始派送。若 PR 停在 Ready，接續會還原任務送出的 Ready 交接，繼續處理原 Ready agent 寫下的阻礙、修正交接和可合併報告。還原只用來讀報告：runner 從外部無法確認 pane 裡哪個 process 是收到任務的 agent（pane、前景 process group 與 launcher 都可能在 agent 結束或被換掉後原樣留著），所以不接手那個 pane，不等它的提示字元，也不關閉它；指定 pane 的批次在這支 PR 合併後直接處理下一支，交回 Draft 前也不等 Ready pane 閒置。若接續時第一次讀到 Ready、runner 還沒把 Ready 當成起點前 PR 就回到 Draft，runner 會停下並請使用者查看 Ready agent 的回報後用 `--retry` 派發 Draft 任務；runner 已觀察到 Ready 或已入列之後才回 Draft，則照一般交回流程派發。原 agent 是否還在，由使用者在 `--confirmed` 時確認；PR 的結果由 GitHub 決定，逾時仍沿用 `--phase-timeout`。Runner 只在能確定 agent 已不在時停下並說明原因：交接目錄已不在、尚無回執、pane 已關閉或換手、pane 前景是 shell 或已結束。PR 在任務停止期間已入列或合併時，接續仍先檢查該交接目錄裡的報告，同一 HEAD 有未解決的阻礙就停下來。已入列或已合併的 PR 不需要 pane，提交時指定的 pane 或 tmux server 已不在也照樣檢查，`--retry` 也能接受已合併的結果。Runner 要用到 pane 時才核對這些目標：PR 在 Draft 或 Ready，或 Issue 需要啟動 agent。任務因 Ready 報告停下時保留交接目錄，供檢查與下次接續。若 Issue 仍無關聯 PR，接續也會停下來。確認舊 agent 與保留的工作後，可用 `jobs resume ID --confirmed --retry` 允許重新派送目前項目。
 
 用 `tmux-ai server stop` 收尾背景服務，或用 `tmux-ai server serve` 在終端前景啟動服務。歷史任務與 log 存在同一個狀態目錄，目前由使用者管理保留時間。

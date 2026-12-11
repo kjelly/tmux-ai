@@ -323,7 +323,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	for index, item := range numbers {
 		if p := options.jobProgress; p != nil {
 			p.Index = options.jobStartIndex + index
-			p.Item, p.PR, p.Phase = item, 0, "checking GitHub"
+			p.Item, p.PR, p.Phase, p.Done = item, 0, "checking GitHub", false
 			if err := options.saveJobProgress(); err != nil {
 				return err
 			}
@@ -880,6 +880,18 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				return err
 			}
 			return fmt.Errorf("PR #%d [%d/%d]: %w", number, index+1, len(numbers), err)
+		}
+		if p := options.jobProgress; p != nil && !runOptions.DryRun {
+			// The item is complete and its Ready reports were checked. Record
+			// that before the task directory is removed: a job whose result is
+			// lost is resumed from this record and must not look for the
+			// reports again.
+			ready := p.Ready
+			p.Done, p.Ready = true, nil
+			if err := options.saveJobProgress(); err != nil {
+				p.Done, p.Ready = false, ready
+				return fmt.Errorf("after PR #%d: %w", number, err)
+			}
 		}
 		if managed != nil {
 			if err := managed.finishPR(ctx); err != nil {
