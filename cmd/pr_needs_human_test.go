@@ -54,14 +54,20 @@ func ghCalls(t *testing.T, log string) []string {
 func TestFlagForPerson(t *testing.T) {
 	escalation := &reviewEscalation{pr: 7, rounds: 6, record: "/state/review-rounds.json", limit: true,
 		cause: "--max-review-rounds 6 is reached", finding: "cmd/a.go:1 still fails"}
+	blocker := &prAgentBlocker{pr: 7, agent: "Draft", pane: "%3", head: strings.Repeat("a", 40), reason: "choose (a) or (b)"}
 	for _, tc := range []struct {
 		name      string
+		stop      personStop
 		label     string
 		labels    string
 		fail      []string
 		wantCalls []string
 		wantErr   string
 	}{
+		{name: "an agent blocker gets a comment and the label", stop: blocker, label: "needs-human",
+			wantCalls: []string{"pr view", "pr comment", "label create", "pr edit"}},
+		{name: "a labeled PR gets no second blocker comment", stop: blocker, label: "needs-human", labels: `{"name":"needs-human"}`,
+			wantCalls: []string{"pr view"}},
 		{name: "an unlabeled PR gets a comment and the label", label: "needs-human",
 			wantCalls: []string{"pr view", "pr comment", "label create", "pr edit"}},
 		{name: "a labeled PR gets no second comment", label: "needs-human", labels: `{"name":"Needs-Human"}`,
@@ -76,7 +82,11 @@ func TestFlagForPerson(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			log := fakeLabelGH(t, tc.labels, tc.fail...)
-			err := flagForPerson(context.Background(), prLoopOptions{Repo: "owner/repo", NeedsHumanLabel: tc.label}, 7, escalation)
+			stop := tc.stop
+			if stop == nil {
+				stop = escalation
+			}
+			err := flagForPerson(context.Background(), prLoopOptions{Repo: "owner/repo", NeedsHumanLabel: tc.label}, 7, stop)
 			if (err != nil) != (tc.wantErr != "") || (err != nil && !strings.Contains(err.Error(), tc.wantErr)) {
 				t.Fatalf("err = %v, want %q", err, tc.wantErr)
 			}
@@ -91,9 +101,15 @@ func TestNeedsHumanComment(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		escalation reviewEscalation
+		blocker    *prAgentBlocker
 		want       []string
 		absent     []string
 	}{
+		{name: "an agent blocker asks for a recorded decision",
+			blocker: &prAgentBlocker{pr: 78, agent: "Draft", pane: "%3", head: strings.Repeat("b", 40), reason: "choose (a) or (b)"},
+			want: []string{"PR #78", "Draft agent reported a blocker", "`" + strings.Repeat("b", 40) + "`", "choose (a) or (b)",
+				"PR description", "remove the `needs-human` label", "--observe", "once the PR head moves"},
+			absent: []string{"--max-review-rounds"}},
 		{name: "the round limit asks for a higher limit",
 			escalation: reviewEscalation{pr: 7, rounds: 6, record: "/r.json", limit: true, cause: "--max-review-rounds 6 is reached", finding: "cmd/a.go:1 fails"},
 			want:       []string{"PR #7", "--max-review-rounds 6 is reached", "rounds: 6", "cmd/a.go:1 fails", "`/r.json`", "Remove the `needs-human` label", "higher `--max-review-rounds`"}},
@@ -107,7 +123,11 @@ func TestNeedsHumanComment(t *testing.T) {
 			absent:     []string{strings.Repeat("x", maxNeedsHumanFinding+1)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			body := needsHumanComment("needs-human", &tc.escalation)
+			var stop personStop = &tc.escalation
+			if tc.blocker != nil {
+				stop = tc.blocker
+			}
+			body := stop.personComment("needs-human")
 			for _, want := range tc.want {
 				if !strings.Contains(body, want) {
 					t.Errorf("comment lacks %q:\n%s", want, body)

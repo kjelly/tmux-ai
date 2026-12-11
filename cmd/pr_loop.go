@@ -748,9 +748,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			return managed != nil && managed.draftCI != nil && managed.draftCI.handoff != nil
 		}
 		err := runPRLoop(ctx, runOptions, query, send, reviewReady, checkPane, handBack, waitingForDraftCI, wait, time.Now, out)
-		var escalation *reviewEscalation
-		if errors.As(err, &escalation) && !runOptions.DryRun && runOptions.NeedsHumanLabel != "" {
-			if flagErr := flagForPerson(ctx, runOptions, number, escalation); flagErr != nil {
+		var stop personStop
+		if errors.As(err, &stop) && !runOptions.DryRun && runOptions.NeedsHumanLabel != "" {
+			if flagErr := flagForPerson(ctx, runOptions, number, stop); flagErr != nil {
 				err = errors.Join(err, flagErr)
 			} else {
 				fmt.Fprintf(out, "PR #%d: commented and applied label %q; the runner skips the PR until the label is removed.\n", number, runOptions.NeedsHumanLabel)
