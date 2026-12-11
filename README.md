@@ -1526,10 +1526,11 @@ tmux-ai pr-loop 333 --draft-agent claude --ready-agent codex \
 
 這四個接點也有 [合成測試資料](examples/systemone-loop-advice-cases.json)，每個 suite 對應一種 runner 送出的 `state` 和 `questions`。
 
-兩份資料都可以用 [評估腳本](examples/run-systemone-eval.py) 送到指定的模型，列出各接點的正確率、延遲和答錯的案例。
+兩份資料都可以用 [評估程式](examples/systemone-eval/main.go) 送到指定的模型，列出各接點的正確率、延遲和答錯的案例。
+評估程式使用 runner 的 System One client 和等待上限，runner 會捨棄的回覆一律算錯。
 
 ```bash
-examples/run-systemone-eval.py --host http://rog:11434 --model tev1:4b
+go run ./examples/systemone-eval --host http://rog:11434 --model tev1:4b
 ```
 
 這些建議會將上述摘錄送到 `--host` 設定的 Ollama 服務。模型錯誤或逾時會略過建議，
