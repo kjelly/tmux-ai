@@ -1,0 +1,292 @@
+package cmd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+)
+
+// Review convergence decides which rejected findings hold a Draft and when
+// the runner stops the repair loop and hands the PR to a person. Without it a
+// reviewer that always finds one more defect keeps the loop running forever.
+
+type reviewSeverity string
+
+const (
+	// reviewBlocker: data loss, a security exposure, a crash, or a change that
+	// breaks behavior working on the live base.
+	reviewBlocker reviewSeverity = "blocker"
+	// reviewMajor: the change misses what its linked issue asks, or misbehaves
+	// on inputs the project realistically sees.
+	reviewMajor reviewSeverity = "major"
+	// reviewMinor: anything else, including inputs built only to probe limits.
+	reviewMinor reviewSeverity = "minor"
+)
+
+type reviewScope string
+
+const (
+	// reviewRegression: worse than the live base.
+	reviewRegression reviewScope = "regression"
+	// reviewInScope: an expected outcome of the linked issue is not met.
+	reviewInScope reviewScope = "in_scope"
+	// reviewEdgeCase: beyond what the linked issue asks, or only for
+	// constructed inputs.
+	reviewEdgeCase reviewScope = "edge_case"
+)
+
+// reviewSeverityNotice tells the reviewer how tmux-ai weighs a rejection.
+const reviewSeverityNotice = "Judge the change against what its linked issue asks and against the live base. " +
+	"Classify each finding by severity: blocker (data loss, a security exposure, a crash, or the change breaks behavior that works on the live base), " +
+	"major (the change does not deliver what its linked issue asks, or misbehaves on inputs the project realistically sees), " +
+	"or minor (anything else, including inputs constructed only to probe limits); " +
+	"and by scope: regression (worse than the live base), in_scope (an expected outcome of the linked issue is not met), " +
+	"or edge_case (beyond what the linked issue asks, or only for constructed inputs). " +
+	"tmux-ai holds the Draft only for blocker findings and for major findings whose scope is regression or in_scope; " +
+	"it records other findings as follow-ups without holding the Draft. "
+
+// blocking reports whether a rejection holds the Draft. A rejection without a
+// valid classification blocks, so an older reviewer keeps its earlier effect.
+func (r draftReadyReview) blocking() bool {
+	switch r.Scope {
+	case reviewRegression, reviewInScope, reviewEdgeCase:
+	default:
+		return true
+	}
+	switch r.Severity {
+	case reviewBlocker:
+		return true
+	case reviewMajor:
+		return r.Scope != reviewEdgeCase
+	case reviewMinor:
+		return false
+	}
+	return true
+}
+
+// blockingStreak returns the needs_fix rounds since the last passed round.
+// Aborted rounds and revision changes neither count nor end the streak.
+func blockingStreak(rounds []reviewRound) []reviewRound {
+	var streak []reviewRound
+	for i := len(rounds) - 1; i >= 0; i-- {
+		switch rounds[i].Outcome {
+		case reviewPassed:
+			slices.Reverse(streak)
+			return streak
+		case reviewNeedsFix:
+			streak = append(streak, rounds[i])
+		}
+	}
+	slices.Reverse(streak)
+	return streak
+}
+
+// blockingCount returns the consecutive blocking rounds as of the latest saved
+// round. The saved count outlives the trimmed history; rounds saved before it
+// existed are counted from the history that remains.
+func blockingCount(rounds []reviewRound) int {
+	if len(rounds) == 0 {
+		return 0
+	}
+	if last := rounds[len(rounds)-1].BlockingRounds; last != nil {
+		return *last
+	}
+	return len(blockingStreak(rounds))
+}
+
+// reviewEscalation stops the runner: the review loop is not converging and a
+// person decides how the PR continues. It is not a draftReadyRejection, so the
+// runner sends no further repair task.
+type reviewEscalation struct {
+	pr     int
+	rounds int
+	cause  string
+	record string
+	// limit says the review round limit stopped the runner; a rerun stops
+	// again until the limit is raised.
+	limit bool
+}
+
+func (e *reviewEscalation) Error() string {
+	return fmt.Sprintf("PR #%d needs a person: %s after %d consecutive blocking review rounds, so the runner stopped repairing it. %s",
+		e.pr, e.cause, e.rounds, e.next())
+}
+
+// next is the human takeover recorded as the round's next action.
+func (e *reviewEscalation) next() string {
+	resume := "rerun pr-loop to continue the loop once you decide it should"
+	if e.limit {
+		resume = "rerun with a higher --max-review-rounds (0 disables the limit) to continue the loop; a rerun at this limit stops again"
+	}
+	return fmt.Sprintf("A person takes over: read %s, then narrow the scope, change the approach or merge by hand; %s.", e.record, resume)
+}
+
+// reviewRoundsExhausted stops before another review once the limit is used.
+func (g *draftReadyGate) reviewRoundsExhausted() error {
+	if g.maxReviewRounds <= 0 {
+		return nil
+	}
+	rounds, err := g.reviewRounds()
+	if err != nil {
+		return err
+	}
+	return g.limitReached(blockingCount(rounds))
+}
+
+func (g *draftReadyGate) limitReached(count int) error {
+	if g.maxReviewRounds > 0 && count >= g.maxReviewRounds {
+		return &reviewEscalation{pr: g.number, rounds: count, record: g.reviewRoundsPath(), limit: true,
+			cause: fmt.Sprintf("--max-review-rounds %d is reached", g.maxReviewRounds)}
+	}
+	return nil
+}
+
+// Thresholds for System One's convergence advice. The decision model is
+// small: it only stops the loop for a person, never approves, and only after
+// enough rounds to show a trend.
+const (
+	minConvergenceRounds        = 3
+	reviewConvergenceConfidence = 0.7
+	maxConvergenceRounds        = 6
+)
+
+// escalation decides, before a blocking round is recorded, whether that round
+// stops the loop for a person: the round limit is reached, or System One
+// judges the rounds as drifting into edge cases or repeating the same code.
+// Deciding first lets the round record the takeover as its next action.
+func (g *draftReadyGate) escalation(ctx context.Context, round reviewRound) (*reviewEscalation, error) {
+	rounds, err := g.reviewRounds()
+	if err != nil {
+		return nil, err
+	}
+	count := blockingCount(rounds) + 1
+	var escalation *reviewEscalation
+	if errors.As(g.limitReached(count), &escalation) {
+		return escalation, nil
+	}
+	if g.convergence == nil || count < minConvergenceRounds {
+		return nil, nil
+	}
+	round.Outcome, round.Round = reviewNeedsFix, 1
+	if len(rounds) > 0 {
+		round.Round = rounds[len(rounds)-1].Round + 1
+	}
+	advice := g.convergence(ctx, append(blockingStreak(rounds), round), count)
+	if (advice.choice == "edge_case_drift" || advice.choice == "repeating") && advice.confidence >= reviewConvergenceConfidence {
+		return &reviewEscalation{pr: g.number, rounds: count, record: g.reviewRoundsPath(),
+			cause: fmt.Sprintf("System One judged the review rounds as %s (%.2f): %s", advice.choice, advice.confidence, advice.text)}, nil
+	}
+	return nil, nil
+}
+
+// repairHint asks the Draft agent to reconsider its approach when the last
+// two blocking findings named the same files.
+func (g *draftReadyGate) repairHint() (string, error) {
+	rounds, err := g.reviewRounds()
+	if err != nil || len(rounds) < 2 {
+		return "", err
+	}
+	last, previous := rounds[len(rounds)-1], rounds[len(rounds)-2]
+	if last.Outcome != reviewNeedsFix || previous.Outcome != reviewNeedsFix {
+		return "", nil
+	}
+	shared := sharedFindingFiles(previous.Reason, last.Reason)
+	if len(shared) == 0 {
+		return "", nil
+	}
+	return fmt.Sprintf("\n\nThe last %d independent reviews each found a new defect in the same code (%s). Before another case-by-case repair, "+
+		"check whether the approach itself is wrong, for example state that is inferred instead of recorded, or whether the PR should narrow to what its linked issue asks and leave the rest to a follow-up issue.",
+		blockingCount(rounds), strings.Join(shared, ", ")), nil
+}
+
+type convergenceRound struct {
+	Round              int
+	Head               string
+	Severity           reviewSeverity `json:",omitempty"`
+	Scope              reviewScope    `json:",omitempty"`
+	Files              []string
+	SameCodeAsPrevious bool
+	Finding            string
+}
+
+var convergenceCriteria = map[string]string{
+	"converging":      "Later findings are fewer or narrower and concern different code than earlier ones; another repair round is likely to finish the work.",
+	"edge_case_drift": "Later findings rely on increasingly constructed inputs or exact size boundaries rather than behavior users meet; more rounds mainly widen the change.",
+	"repeating":       "Findings keep landing on the same files or logic with a new case each round; the approach needs a redesign or a narrower scope.",
+	"unknown":         "The rounds do not show a clear trend.",
+}
+
+const convergenceInstructions = "Judge whether this pull request's independent review rounds are converging. " +
+	"Each round is a review that held the Draft candidate; the Draft agent repaired it and the next review held it again."
+
+// convergenceEvidence keeps the latest rounds of a blocking streak of total
+// rounds.
+func convergenceEvidence(streak []reviewRound, total int) any {
+	if len(streak) > maxConvergenceRounds {
+		streak = streak[len(streak)-maxConvergenceRounds:]
+	}
+	rounds := make([]convergenceRound, len(streak))
+	for i, round := range streak {
+		rounds[i] = convergenceRound{Round: round.Round, Head: round.Head, Severity: round.Severity, Scope: round.Scope,
+			Files: findingFiles(round.Reason), Finding: loopEvidenceText(round.Reason, 600)}
+		if i > 0 {
+			rounds[i].SameCodeAsPrevious = len(sharedFindingFiles(streak[i-1].Reason, round.Reason)) > 0
+		}
+	}
+	return struct {
+		ConsecutiveBlockingRounds int
+		Rounds                    []convergenceRound
+	}{total, rounds}
+}
+
+// convergence asks System One how the blocking rounds trend and prints its
+// advice. A model error or timeout returns no advice.
+func (a *loopSystemOne) convergence(ctx context.Context, streak []reviewRound, total int) loopAdvice {
+	ctx, cancel := context.WithTimeout(ctx, loopAdviceTimeout)
+	defer cancel()
+	advice := a.advise(ctx, convergenceEvidence(streak, total), convergenceInstructions, convergenceCriteria)
+	if len(streak) > 0 {
+		a.print(fmt.Sprintf("PR review rounds %d-%d:", streak[0].Round, streak[len(streak)-1].Round), advice)
+	}
+	return advice
+}
+
+// findingFilePattern matches source paths in a finding, such as
+// internal/inspect/attempts.go:92-106. It stays narrow so that numbers and
+// abbreviations are not taken for files.
+var findingFilePattern = regexp.MustCompile(`(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:go|py|ts|tsx|js|jsx|mjs|rs|java|kt|rb|c|h|cc|cpp|hpp|cs|swift|sh|sql|proto|md|json|ya?ml|toml)\b`)
+
+// findingFiles lists the distinct files a finding names, in order.
+func findingFiles(reason string) []string {
+	var files []string
+	for _, file := range findingFilePattern.FindAllString(reason, -1) {
+		if !slices.Contains(files, file) {
+			files = append(files, file)
+		}
+	}
+	return files
+}
+
+// sharedFindingFiles lists the files both findings name. A bare file name
+// matches a path that ends with it.
+func sharedFindingFiles(a, b string) []string {
+	later := findingFiles(b)
+	var shared []string
+	for _, x := range findingFiles(a) {
+		for _, y := range later {
+			if x == y || strings.HasSuffix(x, "/"+y) || strings.HasSuffix(y, "/"+x) {
+				name := x
+				if len(y) > len(x) {
+					name = y
+				}
+				if !slices.Contains(shared, name) {
+					shared = append(shared, name)
+				}
+			}
+		}
+	}
+	return shared
+}

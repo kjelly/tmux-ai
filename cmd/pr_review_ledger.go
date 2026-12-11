@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,8 +30,15 @@ type reviewOutcome string
 const (
 	// reviewPassed: the reviewer approved and the runner verified the checks.
 	reviewPassed reviewOutcome = "passed"
-	// reviewNeedsFix: the reviewer rejected the candidate with a finding.
+	// reviewNeedsFix: the independent reviewer rejected the candidate with a
+	// blocking finding. Only these rounds count as blocking reviews.
 	reviewNeedsFix reviewOutcome = "needs_fix"
+	// reviewFindingsChanged: the reviewer approved, but a finding saved after
+	// the review started invalidated the approval. The candidate was never
+	// rejected: the Draft agent addresses the newer finding and the
+	// submission is reviewed again. It neither counts as a blocking round nor
+	// ends the streak.
+	reviewFindingsChanged reviewOutcome = "findings_changed"
 	// reviewRevisionChanged: the PR HEAD, live base or Draft assignment moved
 	// while the round ran, so its evidence does not apply to the live revision.
 	reviewRevisionChanged reviewOutcome = "revision_changed"
@@ -58,8 +66,36 @@ type reviewRound struct {
 	Reason                 string        `json:"reason"`
 	Missing                string        `json:"missing_evidence,omitempty"`
 	Next                   string        `json:"next_action"`
+	// Severity and Scope are the reviewer's classification of a rejection.
+	Severity reviewSeverity `json:"severity,omitempty"`
+	Scope    reviewScope    `json:"scope,omitempty"`
+	// FollowUp marks a round whose reviewer reported a non-blocking finding.
+	// FollowUpFinding keeps that finding apart from Reason, so a round that
+	// later aborts or changes revision still records it.
+	FollowUp        bool   `json:"follow_up,omitempty"`
+	FollowUpFinding string `json:"follow_up_finding,omitempty"`
+	// BlockingRounds counts the consecutive blocking rounds up to and
+	// including this one, so the count survives the trimmed history. Rounds
+	// saved before it existed leave it nil.
+	BlockingRounds *int `json:"blocking_rounds,omitempty"`
+	// Escalated marks a blocking round that stopped the runner for a person;
+	// Next records the takeover instead of another repair.
+	Escalated bool `json:"escalated,omitempty"`
+	// Submission identifies the Draft task report the round reviewed, so a
+	// rerun that restores the same task does not review it again.
+	Submission string `json:"submission,omitempty"`
+	// ReviewerRejected marks a needs_fix round whose independent reviewer
+	// rejected the submission with a blocking finding. Other needs_fix rounds,
+	// such as a newer finding seen after an approval, are not rejections of
+	// the submission and are never reused for it.
+	ReviewerRejected bool `json:"reviewer_rejected,omitempty"`
+	// FindingsDigest snapshots the saved findings when a reviewer rejection is
+	// recorded. A restored submission reuses the rejection only while the
+	// saved findings still match it; a newer finding needs a fresh review.
+	FindingsDigest string `json:"findings_digest,omitempty"`
 	// Repeated marks a failed round whose failure class matches the round
-	// before it. Two in a row point at the shared handoff flow first.
+	// before it. Two in a row point at the shared handoff flow first; for
+	// needs_fix rounds it means both findings name the same files.
 	Repeated bool `json:"repeated,omitempty"`
 }
 
@@ -71,7 +107,7 @@ func (r reviewRound) failureClass() string {
 		return string(r.Outcome) + "\x00" + r.Reason
 	case reviewAborted:
 		return string(r.Outcome) + "\x00" + r.Missing
-	case reviewRevisionChanged:
+	case reviewRevisionChanged, reviewFindingsChanged:
 		return string(r.Outcome)
 	}
 	return ""
@@ -101,7 +137,21 @@ func (g *draftReadyGate) reviewRounds() ([]reviewRound, error) {
 	if err := json.Unmarshal(data, &rounds); err != nil {
 		return nil, fmt.Errorf("invalid review round record %q: %w", path, err)
 	}
+	// Before findings_changed existed, an approval invalidated by a newer
+	// finding was saved as needs_fix with this exact reason. It never
+	// rejected the candidate, so read it as findings_changed.
+	for i, r := range rounds {
+		if r.Outcome == reviewNeedsFix && !r.ReviewerRejected && r.Reason == findingsChangedReason(r.PR) {
+			rounds[i].Outcome = reviewFindingsChanged
+		}
+	}
 	return rounds, nil
+}
+
+// findingsChangedReason is the reason saved for an approval that a newer
+// finding invalidated.
+func findingsChangedReason(pr int) string {
+	return fmt.Sprintf("PR #%d has findings newer than its reviewed Draft candidate", pr)
 }
 
 // recordReviewRound appends one round and reports it. An aborted round is
@@ -122,10 +172,35 @@ func (g *draftReadyGate) recordReviewRound(round reviewRound, out io.Writer) err
 	}
 	round.Reason = singleLine(round.Reason)
 	round.Missing = singleLine(round.Missing)
+	round.FollowUpFinding = singleLine(round.FollowUpFinding)
+	blocking := blockingCount(rounds)
+	switch round.Outcome {
+	case reviewPassed:
+		blocking = 0
+	case reviewNeedsFix:
+		blocking++
+	}
+	round.BlockingRounds = &blocking
+	var sharedCode []string
 	if len(rounds) > 0 {
 		last := rounds[len(rounds)-1]
 		round.Round = last.Round + 1
-		if class := round.failureClass(); class != "" && class == last.failureClass() {
+		if round.Outcome == reviewNeedsFix && last.Outcome == reviewNeedsFix {
+			// An escalated round already hands the PR to a person, so it
+			// carries no repair advice.
+			if shared := sharedFindingFiles(last.Reason, round.Reason); len(shared) > 0 {
+				sharedCode = shared
+				round.Repeated = true
+				if !round.Escalated {
+					round.Next = fmt.Sprintf("Consecutive findings hit the same code (%s): check whether the approach or its scope must change before another case-by-case repair. Then: ", strings.Join(shared, ", ")) + round.Next
+				}
+			} else if round.Reason == last.Reason {
+				round.Repeated = true
+				if !round.Escalated {
+					round.Next = "Check the shared handoff flow (task receipt, pane ownership, CI handoff and GitHub revision checks) before choosing the next fix scope. Then: " + round.Next
+				}
+			}
+		} else if class := round.failureClass(); class != "" && class == last.failureClass() {
 			round.Repeated = true
 			round.Next = "Check the shared handoff flow (task receipt, pane ownership, CI handoff and GitHub revision checks) before choosing the next fix scope. Then: " + round.Next
 		}
@@ -150,7 +225,10 @@ func (g *draftReadyGate) recordReviewRound(round reviewRound, out io.Writer) err
 			fmt.Fprintf(out, "PR #%d: review round %d %s at HEAD %.12s, base %.12s; recorded in %s.\n",
 				g.number, round.Round, round.Outcome, round.Head, round.Base, g.reviewRoundsPath())
 		}
-		if round.Repeated {
+		if len(sharedCode) > 0 {
+			fmt.Fprintf(out, "PR #%d: review rounds %d and %d found defects in the same code (%s); check whether the approach or its scope must change before another case-by-case repair.\n",
+				g.number, round.Round-1, round.Round, strings.Join(sharedCode, ", "))
+		} else if round.Repeated {
 			fmt.Fprintf(out, "PR #%d: review rounds %d and %d failed the same way (%s); check the shared handoff flow before choosing the next fix scope.\n",
 				g.number, round.Round-1, round.Round, round.Outcome)
 		}
@@ -177,8 +255,12 @@ func (r reviewRound) evidenceStatus(head, base string) string {
 		return "superseded: " + strings.Join(moved, ", ")
 	case r.Outcome == reviewPassed:
 		return "reusable: same HEAD and live base"
+	case r.Outcome == reviewNeedsFix && r.Escalated:
+		return "a person takes over at this HEAD"
 	case r.Outcome == reviewNeedsFix:
 		return "fix required at this HEAD"
+	case r.Outcome == reviewFindingsChanged:
+		return "review this HEAD again with the newer finding; the approval does not apply"
 	case r.Outcome == reviewAborted:
 		return "not verified: review this HEAD again; missing evidence: " + r.Missing
 	}
@@ -206,8 +288,19 @@ func (r reviewRound) checkEvidence() string {
 }
 
 func (r reviewRound) summary(head, base string) string {
+	outcome := string(r.Outcome)
+	switch {
+	case r.FollowUp:
+		outcome += fmt.Sprintf(" with a non-blocking follow-up (%s, %s)", r.Severity, r.Scope)
+	case r.Severity != "" || r.Scope != "":
+		outcome += fmt.Sprintf(" (%s, %s)", r.Severity, r.Scope)
+	}
+	reason := r.Reason
+	if r.FollowUpFinding != "" && r.FollowUpFinding != r.Reason {
+		reason += "; follow-up finding: " + r.FollowUpFinding
+	}
 	return fmt.Sprintf("round %d %s at HEAD %.12s, base %.12s (%s): %s; next: %s [%s]",
-		r.Round, r.Outcome, r.Head, r.Base, r.checkEvidence(), r.Reason, r.Next, r.evidenceStatus(head, base))
+		r.Round, outcome, r.Head, r.Base, r.checkEvidence(), reason, r.Next, r.evidenceStatus(head, base))
 }
 
 // reviewHistory describes the latest rounds against a live revision, for a
@@ -256,4 +349,44 @@ func reviewRoundFailure(err error) (reviewOutcome, string) {
 		return reviewRevisionChanged, ""
 	}
 	return reviewAborted, "GitHub confirmation of the reviewed HEAD and live base"
+}
+
+// candidateSubmission identifies one Ready candidate report: the Draft task
+// that wrote it and its content. A repair task writes its report in a new
+// task directory, so a resubmitted candidate is a new submission.
+func candidateSubmission(dir string, report []byte) string {
+	sum := sha256.New()
+	fmt.Fprintf(sum, "%s\x00", dir)
+	sum.Write(report)
+	return fmt.Sprintf("%x", sum.Sum(nil))
+}
+
+type rejectedSubmission struct {
+	round     int
+	rejection *draftReadyRejection
+}
+
+// findingsDigest is the saved form of a findings digest.
+func findingsDigest(sum [32]byte) string {
+	return fmt.Sprintf("%x", sum)
+}
+
+// rejectedSubmission returns the rejection of the latest round when its
+// independent reviewer rejected this same submission for this HEAD, live base
+// and Draft assignment, and the saved findings are those recorded with that
+// rejection. The round must say so itself: needs_fix alone also covers rounds
+// the reviewer approved.
+func (g *draftReadyGate) rejectedSubmission(candidate draftReadyCandidate, draftEvent, submission string, findings [32]byte) (*rejectedSubmission, error) {
+	rounds, err := g.reviewRounds()
+	if err != nil || len(rounds) == 0 {
+		return nil, err
+	}
+	last := rounds[len(rounds)-1]
+	if last.Outcome != reviewNeedsFix || !last.ReviewerRejected || last.Submission == "" || last.Submission != submission ||
+		last.Head != candidate.Head || last.Base != candidate.Base || last.DraftEvent != draftEvent ||
+		last.FindingsDigest == "" || last.FindingsDigest != findingsDigest(findings) {
+		return nil, nil
+	}
+	return &rejectedSubmission{round: last.Round,
+		rejection: &draftReadyRejection{draftReadyCandidate: candidate, draftEvent: draftEvent, reason: last.Reason}}, nil
 }

@@ -1219,16 +1219,43 @@ Runner 在 `${XDG_STATE_HOME:-~/.local/state}/tmux-ai/draft-ready` 保留已收�
 指派、head 與 live base；發布 CI 結果前也會確認記錄的 agent 仍在原 pane 的前景，
 tmux 暫時查不到時保留交接供 `--observe` 恢復，pane 已換手則不發布。若同一候選經修正交接後再次收到相同發現，或已達
 `--max-actions`，runner 會停止。重跑時也會附上先前的發現。
+runner 若在退回後、送出修正任務前結束，以 `--observe` 接續時會恢復同一個 Draft 任務。
+最後一輪若是獨立 reviewer 以阻擋發現退回同一次提交（同一個 Draft 任務的同一份候選回報，且 HEAD、live base 與 Draft 指派相同），
+而且保存的發現與該次退回時記下的相同，runner 不再啟動 reviewer，也不記錄新的審查輪次，直接送出該次退回的修正任務。
+退回之後若又保存了新的發現，或該輪沒有記下發現的快照，runner 會照常重新審查。reviewer 核准後才發現較新發現的
+`findings_changed` 輪次不是對該次提交的退回，接續時也會重新審查。
+
+獨立 reviewer 退回時要依兩個面向分類最嚴重的發現。`severity` 分為 `blocker`（資料遺失、安全外洩、
+crash，或破壞 live base 上可用的行為）、`major`（沒有達成關聯 issue 的要求，或在專案實際會遇到的輸入上出錯）
+和 `minor`（其他情況，包括只為了測極限而構造的輸入）。`scope` 分為 `regression`（比 live base 差）、
+`in_scope`（關聯 issue 的期望結果沒有達成）和 `edge_case`（超出關聯 issue 的要求，或只發生在構造的輸入）。
+只有 `blocker`，以及 scope 為 `regression` 或 `in_scope` 的 `major` 會擋住 Draft。其他發現不保存成待修
+發現，runner 照常核對 checks 並轉 Ready，同時在該輪記錄中標上 `follow_up`、把發現存在 `follow_up_finding` 並印出內容，供你另外追蹤。
+沒有分類或分類值無效的退回一律視為阻擋，舊版 reviewer 的行為不變。
+
+連續阻擋的審查輪數（從上一次通過算起；`aborted`、`revision_changed` 與 `findings_changed` 不計入，也不會中斷計數）達到
+`--max-review-rounds` 時，runner 會停止修正迴圈並以錯誤結束，請你決定縮小範圍、改變做法或手動合併。
+重跑時若次數仍達上限，runner 不會再派送 Draft 修正任務（包括 CI 失敗後的修正），也不會再啟動 reviewer；提高 `--max-review-rounds` 或設為 `0` 可繼續。
+每輪記錄都存有當時的連續阻擋輪數，所以即使紀錄只保留最近 50 輪，大於 50 的上限仍會生效。
+上限或 System One 讓 runner 停下時，觸發的那一輪會標上 `escalated`，`next_action` 記為交給人處理，
+不會再指示 Draft agent 修正。System One 的停止只作用於當次執行，你決定繼續時重跑即可。
+連續兩輪阻擋的發現提到相同檔案時，runner 在下一個 Draft 任務提醒 agent 先檢查做法本身或範圍是否需要調整，
+再逐案修正。
 
 每輪獨立審查的結果會寫入同一目錄的 `review-rounds.json`，保留最近 50 輪。每筆記錄受審的
-HEAD、live base、結論與下一個具體動作，並分開記錄 checks：`reported_checks` 是 reviewer 列出的名稱，
+HEAD、live base、結論與下一個具體動作，以及受審的候選回報識別碼 `submission`（reviewer 退回的 `needs_fix` 輪次另記 `reviewer_rejected` 與保存發現的快照 `findings_digest`），並分開記錄 checks：`reported_checks` 是 reviewer 列出的名稱，
 僅代表其說法；`verified_checks` 只在該輪通過、runner 已在 GitHub 核實這些 checks 在受審版本通過時寫入。結論分為
-`passed`（通過且 checks 已核實）、`needs_fix`（reviewer 退回或有較新的發現）、
+`passed`（通過且 checks 已核實）、`needs_fix`（獨立 reviewer 以阻擋發現退回）、
+`findings_changed`（reviewer 核准後才有較新的發現，核准不適用，處理該發現後須重新審查；不算阻擋輪次，也不中斷連續阻擋的計數）、
 `revision_changed`（審查期間 HEAD、live base 或 Draft 指派改變）和 `aborted`
 （沒有可用的結論或證據，例如 reviewer 中斷、結論格式不符、checks 未通過或查詢失敗）。
 審查中止時，runner 會立即印出受影響的 HEAD、base 和缺少的證據。連續兩輪以相同方式失敗時，
 記錄會標上 `repeated`，runner 提示先檢查共用的交接流程（收件回執、pane、CI 交接、GitHub
-版本核對），再決定下一輪的修正範圍。
+版本核對），再決定下一輪的修正範圍。連續兩輪 `needs_fix` 的發現提到相同的原始碼檔案時，也會標上
+`repeated`，提示改為檢查做法或範圍。退回的記錄另含 reviewer 的 `severity` 與 `scope`；
+帶有非阻擋發現的輪次標上 `follow_up`，發現內容另存在 `follow_up_finding`；即使該輪之後因 checks
+未通過或查詢失敗而 `aborted`，`reason` 改記中止原因，發現也不會遺失，重跑時的摘要仍會列出。
+`blocking_rounds` 記錄到該輪為止的連續阻擋輪數；`escalated` 標記讓 runner 停下並交給人的輪次。
 
 Runner 每次啟動時，第一次讀到 GitHub 版本後會列出最近五輪，並對照 live HEAD 與 base 標示證據狀態：
 `reusable` 表示在相同版本驗過，可以沿用；`re-verify` 表示通過的版本已被新的 HEAD 或 base 取代，
@@ -1493,6 +1520,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--submit-delay` | `1s` | 貼上後等待多久再送 Enter |
 | `--max-actions` | `20` | 每支 PR 派送提示詞的次數上限，超過時以錯誤結束 |
 | `--max-auto-drafts` | `3` | 每支 PR 交還給 draft agent 的 bot 轉 Draft 次數上限（例如 CI 失敗後），超過時以錯誤結束；`0` 表示第一次就停止 |
+| `--max-review-rounds` | `6` | 連續阻擋 Draft 的獨立審查輪數上限，達到時停止並交給人；`0` 不限制 |
 | `--observe` | `false` | 跳過清單中第一支 PR 起始階段的指令，等待下一次狀態變更；接回已儲存的內建 Draft 任務 |
 | `--watch-pane` | `false` | 監看目前階段的 agent 畫面並提醒 |
 | `--diagnose-idle-after` | `0`（System One 為 `1m`） | 畫面持續多久未有可辨識進展後，請 Ollama 診斷；明確指定 `0` 時停用 |
@@ -1548,8 +1576,9 @@ tmux-ai pr-loop 333 --draft-agent claude --ready-agent codex \
 | 派送 Ready 審查 | 根據最近的 review、runner 保存的 findings、目前的 diff 節錄和 checks，標出值得優先複查的項目。派送前重新比對 GitHub head 與 base 分支的 live tip。內建提示詞會附上建議，自訂指令模式在 runner 顯示。 |
 | 派送 Issue 實作 | 根據 Issue 說明與近期留言，提示先核對驗收條件、可能重複的工作或前置依賴，接著重新驗證 Issue 和 PR 的關聯。 |
 | PR 或 Issue 實作失敗 | 根據可取得的最後派工階段、checkout、CI 交接和 GitHub 狀態，提示先檢查哪一處。取消執行時直接使用本地提示。 |
+| 獨立審查連續阻擋 Draft | 連續阻擋達 3 輪起，每次退回後送出最近 6 輪的發現、分類及提到的檔案，判斷為 `converging`、`edge_case_drift`、`repeating` 或 `unknown`。判斷為 `edge_case_drift` 或 `repeating` 且信心值至少 0.7 時，runner 停止修正迴圈並交給人。模型只能讓迴圈停下，不能讓 PR 通過。 |
 
-這四個接點也有 [合成測試資料](examples/systemone-loop-advice-cases.json)，每個 suite 對應一種 runner 送出的 `state` 和 `questions`。
+這五個接點也有 [合成測試資料](examples/systemone-loop-advice-cases.json)，每個 suite 對應一種 runner 送出的 `state` 和 `questions`。
 
 兩份資料都可以用 [評估程式](examples/systemone-eval/main.go) 送到指定的模型，列出各接點的正確率、延遲和答錯的案例。
 評估程式使用 runner 的 System One client，被 client 拒絕或超過等待上限的回覆一律算錯。
