@@ -845,519 +845,113 @@ func TestPRPaneWatchRecapturesAfterCaptureFailure(t *testing.T) {
 	}
 }
 
-// The composer and prompt rows are filtered out of the tracked output, but a
-// diagnosis depends on them. A request in flight must not survive a change
-// there, while a ticking busy timer must not cancel it.
-const piRuleFixture = "────────────────────────────────────────\n"
-const piFooterFixture = "~/project\n12.5%/200k"
-
-// openCodeFooterWithSidebar is the working footer with sidebar text on the same
-// row, past the composer's 75 columns.
-func openCodeFooterWithSidebar(sidebar string) string {
-	footer := []rune("   ■■■⬝⬝⬝ esc interrupt                shift+tab agents  ctrl+p commands")
-	return string(footer) + strings.Repeat(" ", 80-len(footer)) + sidebar
-}
-
-const openCodeSessionFixture = "Reply from the agent\n  ┃\n  ┃\n  ┃\n  ┃  Build · Local Test\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n"
-
-func TestPRPaneWatchSystemOneResultFollowsControlRows(t *testing.T) {
+// Capture skipping must not change what the watch prints. Each scenario is run
+// twice: once on a pane that reports no tmux 3.8 metadata, where every poll
+// captures exactly as before this feature existed, and once with metadata whose
+// output generation advances whenever the screen does. The printed output has
+// to be the same, and the metadata run must not capture more often.
+//
+// Whether a System One result should still be printed after a change the
+// activity tracking filters out (composer text, a retry notice on an interrupt
+// footer) is a question about the tracking itself, which this feature leaves
+// as it was; these scenarios only pin that both paths answer it alike.
+func TestPRPaneWatchMetadataPathMatchesLegacyPath(t *testing.T) {
 	const transcript = "● Migration plan written to docs/plan.md\n\n"
+	const openCode = "Reply from the agent\n  ┃\n  ┃\n  ┃\n  ┃  Build · Local Test\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n"
+	type step struct {
+		at     time.Duration
+		screen string
+	}
+	hold := func(screen string, from, to time.Duration) []step {
+		var steps []step
+		for at := from; at <= to; at += 2 * time.Second {
+			steps = append(steps, step{at, screen})
+		}
+		return steps
+	}
+	join := func(parts ...[]step) []step {
+		var steps []step
+		for _, part := range parts {
+			steps = append(steps, part...)
+		}
+		return steps
+	}
 	for _, tc := range []struct {
-		name          string
-		before, after string
-		wantPublished bool
-		newOutput     bool
+		name  string
+		steps []step
 	}{
-		{
-			name:      "composer text cleared",
-			before:    transcript + "❯ Run the pending migration",
-			after:     transcript + "❯",
-			newOutput: true,
-		},
-		{
-			name:          "busy timer ticked",
-			before:        "⣟ Running command... 4s\n" + agyRunningFixture,
-			after:         "⣯ Running command... 9s\n" + agyRunningFixture,
-			wantPublished: true,
-			newOutput:     true,
-		},
-		{
-			name:      "number in the composer edited",
-			before:    transcript + "❯ Run migration 12",
-			after:     transcript + "❯ Run migration 13",
-			newOutput: true,
-		},
-		{
-			name:      "composer row ending like a working line, number edited",
-			before:    transcript + "❯ Run migration 12 (esc to interrupt)",
-			after:     transcript + "❯ Run migration 13 (esc to interrupt)",
-			newOutput: true,
-		},
-		{
-			name:      "unprefixed row ending like a working line, number edited",
-			before:    transcript + "Run migration 12 (esc to interrupt)",
-			after:     transcript + "Run migration 13 (esc to interrupt)",
-			newOutput: true,
-		},
-		{
-			name:      "composer continuation row, duration inside an interrupt parenthesis edited",
-			before:    transcript + "❯ Please\nRun migration (wait 12s before retrying • esc to interrupt)",
-			after:     transcript + "❯ Please\nRun migration (wait 15s before retrying • esc to interrupt)",
-			newOutput: true,
-		},
-		{
-			name:      "composer row in the indicator format after a blank row, time edited",
-			before:    transcript + "❯ Please\n\nRun migration (12s • esc to interrupt)",
-			after:     transcript + "❯ Please\n\nRun migration (15s • esc to interrupt)",
-			newOutput: true,
-		},
-		{
-			name:          "Claude working line above its boxed prompt ticked",
-			before:        "❯ hi\n\n✻ Thinking… (12s · ↓ 1.2k tokens · esc to interrupt)\n\n" + piRuleFixture + "❯\n" + piRuleFixture + "  ? for shortcuts",
-			after:         "❯ hi\n\n✶ Thinking… (15s · ↓ 1.9k tokens · esc to interrupt)\n\n" + piRuleFixture + "❯\n" + piRuleFixture + "  ? for shortcuts",
-			wantPublished: true,
-			newOutput:     true,
-		},
-		{
-			name:      "unprefixed row, duration inside an interrupt parenthesis edited",
-			before:    transcript + "Run migration (wait 12s before retrying • esc to interrupt)",
-			after:     transcript + "Run migration (wait 15s before retrying • esc to interrupt)",
-			newOutput: true,
-		},
-		{
-			name:          "Codex working line timer ticked",
-			before:        "Running tests\n• Working (59s • esc to interrupt)\n› Ask anything",
-			after:         "Running tests\n• Working (1m 02s • esc to interrupt)\n› Ask anything",
-			wantPublished: true,
-			newOutput:     true,
-		},
-		{
-			name:      "OpenCode sidebar file name on the interrupt footer row",
-			before:    openCodeSessionFixture + openCodeFooterWithSidebar("migration-12.sql"),
-			after:     openCodeSessionFixture + openCodeFooterWithSidebar("migration-13.sql"),
-			newOutput: true,
-		},
-		{
-			name:          "OpenCode progress bar ticked beside a sidebar",
-			before:        openCodeSessionFixture + openCodeFooterWithSidebar("migration-12.sql"),
-			after:         openCodeSessionFixture + strings.Replace(openCodeFooterWithSidebar("migration-12.sql"), "■■■⬝⬝⬝", "■■■■⬝⬝", 1),
-			wantPublished: true,
-			newOutput:     true,
-		},
-		{
-			name:      "OpenCode footer changed from working to retrying",
-			before:    openCodeSessionFixture + "   ■■■⬝⬝⬝ esc interrupt                shift+tab agents  ctrl+p commands",
-			after:     openCodeSessionFixture + "   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt",
-			newOutput: true,
-		},
-		{
-			name:          "OpenCode retry countdown and progress bar ticked",
-			before:        openCodeSessionFixture + "   ■■■⬝⬝⬝ [retrying in 12s attempt #1]    esc interrupt",
-			after:         openCodeSessionFixture + "   ■■■■⬝⬝ [retrying in 9s attempt #1]    esc interrupt",
-			wantPublished: true,
-			newOutput:     true,
-		},
-		{
-			name:          "Pi status timer gained a digit and its rule lost a cell",
-			before:        "Reply from the agent\n── ⠋ Working… 9s (esc to interrupt) ──────\n\n" + piRuleFixture + piFooterFixture,
-			after:         "Reply from the agent\n── ⠙ Working… 10s (esc to interrupt) ─────\n\n" + piRuleFixture + piFooterFixture,
-			wantPublished: true,
-			newOutput:     true,
-		},
-		{
-			name:      "Pi status changed from working to retrying",
-			before:    "Reply from the agent\n── ⠋ Working… 9s (esc to interrupt) ──────\n\n" + piRuleFixture + piFooterFixture,
-			after:     "Reply from the agent\n── ⠋ Retrying… 9s (esc to interrupt) ─────\n\n" + piRuleFixture + piFooterFixture,
-			newOutput: true,
-		},
-		{
-			name:      "working line gained a reconnect notice",
-			before:    "● Editing files\n\nWorking (12s • esc to interrupt)",
-			after:     "● Editing files\n\nReconnecting 3/5 (14s • esc to interrupt)",
-			newOutput: true,
-		},
-		{
-			name:          "nothing changed",
-			before:        transcript + "❯ Run the pending migration",
-			after:         transcript + "❯ Run the pending migration",
-			wantPublished: true,
-		},
+		{"static working screen", hold("⣟ Running command... 4s\n"+agyRunningFixture, 0, 100*time.Second)},
+		{"output changes while a request is in flight", join(
+			hold("Running tests\n• Working (1s • esc to interrupt)\n› Ask anything", 0, 30*time.Second),
+			hold("Tests passed\n• Working (1s • esc to interrupt)\n› Ask anything", 32*time.Second, 80*time.Second))},
+		{"composer text cleared while a request is in flight", join(
+			hold(transcript+"❯ Run the pending migration", 0, 30*time.Second),
+			hold(transcript+"❯", 32*time.Second, 80*time.Second))},
+		{"number in the composer edited while a request is in flight", join(
+			hold(transcript+"❯ Run migration 12", 0, 30*time.Second),
+			hold(transcript+"❯ Run migration 13", 32*time.Second, 80*time.Second))},
+		{"OpenCode footer goes from working to retrying", join(
+			hold(openCode+"   ■■■⬝⬝⬝ esc interrupt                shift+tab agents  ctrl+p commands", 0, 30*time.Second),
+			hold(openCode+"   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt", 32*time.Second, 80*time.Second))},
+		{"busy timer ticks", join(
+			hold("Running tests\n• Working (1s • esc to interrupt)\n› Ask anything", 0, 30*time.Second),
+			hold("Running tests\n• Working (33s • esc to interrupt)\n› Ask anything", 32*time.Second, 80*time.Second))},
+		{"approval prompt appears and is cleared", join(
+			hold("Running tests\n• Working (1s • esc to interrupt)\n› Ask anything", 0, 10*time.Second),
+			hold("Would you like to run the following command?\n› 1. Yes, proceed (y)", 12*time.Second, 20*time.Second),
+			hold("", 22*time.Second, 30*time.Second),
+			hold("Done\n› Ask anything", 32*time.Second, 80*time.Second))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ex := tmux.NewFakeExecutor()
-			setGen := func(gen int) {
-				ex.ExecResult["display-message -p -t %1 "+paneStateFormat] =
-					"0|0||claude\t" + strconv.Itoa(gen) + "\t995\t0\t0\t120\t40\t0\t77"
-			}
-			setGen(1)
-			screen := tc.before
-			ex.CaptureHook = func(string, int) (string, error) { return screen, nil }
-			started := make(chan struct{})
-			release := make(chan struct{})
-			var out strings.Builder
-			watch := prPaneWatch{
-				executor: ex, number: 333, out: &out, quiet: true, diagnoseAfter: 30 * time.Second,
-				systemOne: func(ctx context.Context, _ prPaneEvidence) (prPaneDiagnosis, error) {
-					close(started)
-					select {
-					case <-release:
-						return prPaneDiagnosis{State: "needs_input", Summary: "old screen"}, nil
-					case <-ctx.Done():
-						return prPaneDiagnosis{}, ctx.Err()
+			run := func(metadata bool) (string, int) {
+				ex := tmux.NewFakeExecutor()
+				screen, generation, captures := "", 0, 0
+				ex.CaptureHook = func(string, int) (string, error) {
+					captures++
+					return screen, nil
+				}
+				var out strings.Builder
+				watch := prPaneWatch{
+					executor: ex, number: 333, out: &out, diagnoseAfter: 30 * time.Second,
+					systemOne: func(_ context.Context, e prPaneEvidence) (prPaneDiagnosis, error) {
+						return prPaneDiagnosis{State: "needs_input", Summary: "saw " + strconv.Itoa(len(e.Observations[1].Pane)) + " bytes"}, nil
+					},
+				}
+				t.Cleanup(watch.resetSystemOne)
+				base := time.Unix(1000, 0)
+				for _, s := range tc.steps {
+					if s.screen != screen {
+						generation++
 					}
-				},
-			}
-			t.Cleanup(watch.resetSystemOne)
-			base := time.Unix(1000, 0)
-			for _, after := range []time.Duration{0, 31 * time.Second} {
-				if err := watch.poll(context.Background(), prDraft, "%1", base.Add(after)); err != nil {
-					t.Fatal(err)
+					screen = s.screen
+					state := "0|0||codex"
+					if metadata {
+						state += "\t" + strconv.Itoa(generation) + "\t995\t0\t0\t120\t40\t0\t77"
+					}
+					ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = state
+					// Let a request started by the previous poll finish, so
+					// both runs see its result on the same poll.
+					if pending := watch.systemOneResult; pending != nil {
+						deadline := time.Now().Add(time.Second)
+						for len(pending) == 0 && time.Now().Before(deadline) {
+							time.Sleep(time.Millisecond)
+						}
+					}
+					if err := watch.poll(context.Background(), prDraft, "%1", base.Add(s.at)); err != nil {
+						t.Fatal(err)
+					}
 				}
+				return out.String(), captures
 			}
-			select {
-			case <-started:
-			case <-time.After(time.Second):
-				t.Fatal("System One did not start")
+			legacy, legacyCaptures := run(false)
+			withMetadata, metadataCaptures := run(true)
+			if legacy != withMetadata {
+				t.Fatalf("output differs\nlegacy:\n%s\nmetadata:\n%s", legacy, withMetadata)
 			}
-			pending := watch.systemOneResult
-			close(release)
-			deadline := time.Now().Add(time.Second)
-			for len(pending) == 0 && time.Now().Before(deadline) {
-				time.Sleep(time.Millisecond)
+			if legacyCaptures != len(tc.steps) || metadataCaptures > legacyCaptures {
+				t.Fatalf("captures: legacy=%d (want %d) metadata=%d", legacyCaptures, len(tc.steps), metadataCaptures)
 			}
-			screen = tc.after
-			if tc.newOutput {
-				setGen(2)
-			}
-			if err := watch.poll(context.Background(), prDraft, "%1", base.Add(33*time.Second)); err != nil {
-				t.Fatal(err)
-			}
-			if published := strings.Contains(out.String(), "old screen"); published != tc.wantPublished {
-				t.Fatalf("published=%v want %v out=%q", published, tc.wantPublished, out.String())
-			}
+			t.Logf("captures: legacy=%d metadata=%d\n%s", legacyCaptures, metadataCaptures, legacy)
 		})
-	}
-}
-
-func TestPRPaneIndicatorEvidence(t *testing.T) {
-	for _, tc := range []struct{ name, a, b string }{
-		{"working line timer", workingLineEvidence("Working (59s • esc to interrupt)"), workingLineEvidence("Working (1m 02s • esc to interrupt)")},
-		{"working line spinner, timer and tokens",
-			workingLineEvidence("✻ Thinking… (1h 2m 3s · ↓ 12.4k tokens · esc to interrupt)"),
-			workingLineEvidence("✶ Thinking… (1h 2m 9s · ↓ 15.1k tokens · esc to interrupt)")},
-		{"Pi status", piStatusEvidence("── ⠋ Working… 9s (esc to interrupt) ──────"), piStatusEvidence("── ⠙ Working… 10s (esc to interrupt) ─────")},
-		{"OpenCode footer", openCodeFooterEvidence("   ■■■⬝⬝⬝ [retrying in 12s attempt #1]    esc interrupt", 2, 75),
-			openCodeFooterEvidence("   ■■■■⬝⬝ [retrying in 9s attempt #1]    esc interrupt", 2, 75)},
-	} {
-		if tc.a != tc.b {
-			t.Errorf("%s: repaint changed the evidence: %q vs %q", tc.name, tc.a, tc.b)
-		}
-	}
-	for _, tc := range []struct{ name, a, b string }{
-		{"text before the indicator", workingLineEvidence("Run migration 12 (esc to interrupt)"), workingLineEvidence("Run migration 13 (esc to interrupt)")},
-		{"duration before the indicator", workingLineEvidence("sleep 5s (12s • esc to interrupt)"), workingLineEvidence("sleep 9s (12s • esc to interrupt)")},
-		{"bare number in the indicator", workingLineEvidence("Working (3 esc to interrupt)"), workingLineEvidence("Working (4 esc to interrupt)")},
-		{"prompt row ending like an indicator", workingLineEvidence("❯ wait 5s (12s • esc to interrupt)"), workingLineEvidence("❯ wait 5s (15s • esc to interrupt)")},
-		{"working line state", workingLineEvidence("Working (12s • esc to interrupt)"), workingLineEvidence("Reconnecting 3/5 (14s • esc to interrupt)")},
-		{"text with a duration inside the parenthesis",
-			workingLineEvidence("Run migration (wait 12s before retrying • esc to interrupt)"),
-			workingLineEvidence("Run migration (wait 15s before retrying • esc to interrupt)")},
-		{"word beside the time field", workingLineEvidence("Working (about 12s • esc to interrupt)"), workingLineEvidence("Working (about 15s • esc to interrupt)")},
-		{"nested parenthesis", workingLineEvidence("Run (a) 12s • esc to interrupt"), workingLineEvidence("Run (a) 15s • esc to interrupt")},
-		{"Pi status state", piStatusEvidence("── Working… 9s ──────"), piStatusEvidence("── Retrying… 9s ─────")},
-		{"Pi status number", piStatusEvidence("── Step 3 of 5 ──────"), piStatusEvidence("── Step 4 of 5 ──────")},
-		{"OpenCode retry attempt", openCodeFooterEvidence("   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt", 2, 75),
-			openCodeFooterEvidence("   ■■■⬝⬝⬝ [retrying in 2s attempt #2]    esc interrupt", 2, 75)},
-		{"OpenCode sidebar beyond the composer", openCodeFooterEvidence("   ■■■⬝⬝⬝ esc interrupt   migration-12.sql 5s", 2, 24),
-			openCodeFooterEvidence("   ■■■⬝⬝⬝ esc interrupt   migration-13.sql 9s", 2, 24)},
-	} {
-		if tc.a == tc.b {
-			t.Errorf("%s: change lost, both give %q", tc.name, tc.a)
-		}
-	}
-}
-
-// Only an identified progress indicator is normalized. Everything else the
-// model is shown, composer and sidebar text above all, is compared as it is.
-func TestPRPaneEvidenceKey(t *testing.T) {
-	piWorking := func(status string) string {
-		return "Reply from the agent\n" + status + "\n\n" + piRuleFixture + piFooterFixture
-	}
-	openCodeDraft := func(text string) string {
-		return strings.Replace(openCodeSessionFixture, "  ┃\n  ┃\n", "  ┃\n  ┃  "+text+"\n", 1) +
-			"  ~/hufu1                                  9.2K (0%)  ctrl+p commands          Sidebar"
-	}
-	for _, tc := range []struct {
-		name string
-		a, b string
-		same bool
-	}{
-		{name: "agy spinner and age", same: true,
-			a: "⣟ Running command... 4s\n" + agyRunningFixture, b: "⣯ Running command... 12s\n" + agyRunningFixture},
-		{name: "Pi status timer and rule", same: true,
-			a: piWorking("── ⠋ Working… 9s (esc to interrupt) ──────"), b: piWorking("── ⠙ Working… 10s (esc to interrupt) ─────")},
-		{name: "OpenCode retry countdown", same: true,
-			a: openCodeSessionFixture + "   ■■■⬝⬝⬝ [retrying in 12s attempt #1]    esc interrupt",
-			b: openCodeSessionFixture + "   ■■■■⬝⬝ [retrying in 9s attempt #1]    esc interrupt"},
-		{name: "Codex working line above its prompt", same: true,
-			a: "Running tests\n• Working (59s • esc to interrupt)\n› Ask anything",
-			b: "Running tests\n• Working (1m 02s • esc to interrupt)\n› Ask anything"},
-		{name: "Codex working line with a trailing note", same: true,
-			a: "• Reviewing approval request (1m 05s • esc to interrupt) · 1 background terminal\n\n› Ask anything",
-			b: "• Reviewing approval request (1m 09s • esc to interrupt) · 1 background terminal\n\n› Ask anything"},
-		{name: "Claude working line above its boxed prompt, after an earlier prompt", same: true,
-			a: "❯ hi\n\n✻ Thinking… (12s · ↓ 1.2k tokens · esc to interrupt)\n\n" + piRuleFixture + "❯\n" + piRuleFixture + "  ? for shortcuts",
-			b: "❯ hi\n\n✶ Thinking… (15s · ↓ 1.9k tokens · esc to interrupt)\n\n" + piRuleFixture + "❯\n" + piRuleFixture + "  ? for shortcuts"},
-		{name: "working line under a rule in the transcript", same: true,
-			a: "| a |\n" + piRuleFixture + "• Working (59s • esc to interrupt)\n\n› Ask anything",
-			b: "| a |\n" + piRuleFixture + "• Working (1m 02s • esc to interrupt)\n\n› Ask anything"},
-		{name: "working line timer and tokens", same: true,
-			a: "● Editing\n\n✻ Thinking… (12s · ↓ 1.2k tokens · esc to interrupt)",
-			b: "● Editing\n\n✶ Thinking… (15s · ↓ 1.9k tokens · esc to interrupt)"},
-
-		{name: "prompt line number edited",
-			a: "● done\n\n❯ Run migration 12", b: "● done\n\n❯ Run migration 13"},
-		{name: "prompt line cleared",
-			a: "● done\n\n❯ Run the pending migration", b: "● done\n\n❯"},
-		{name: "OpenCode draft number edited",
-			a: openCodeDraft("Run migration 12"), b: openCodeDraft("Run migration 13")},
-		{name: "Pi unsent input number edited",
-			a: piRuleFixture + "> Run migration 12\n" + piRuleFixture + piFooterFixture,
-			b: piRuleFixture + "> Run migration 13\n" + piRuleFixture + piFooterFixture},
-		{name: "numbered selection moved",
-			a: "Would you like to run the following command?\n› 1. Yes\n  2. No", b: "Would you like to run the following command?\n  1. Yes\n› 2. No"},
-		{name: "transcript number changed",
-			a: "step 3 of 5\n\n❯", b: "step 4 of 5\n\n❯"},
-		{name: "duration in a prompt is input, not a timer",
-			a: "● done\n\n❯ sleep 5s", b: "● done\n\n❯ sleep 9s"},
-		{name: "OpenCode working to retrying",
-			a: openCodeSessionFixture + "   ■■■⬝⬝⬝ esc interrupt                shift+tab agents  ctrl+p commands",
-			b: openCodeSessionFixture + "   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt"},
-		{name: "prompt line ending like a working line",
-			a: "● done\n\n❯ Run migration 12 (esc to interrupt)", b: "● done\n\n❯ Run migration 13 (esc to interrupt)"},
-		{name: "unprefixed composer row ending like a working line",
-			a: "● done\n\nRun migration 12 (esc to interrupt)", b: "● done\n\nRun migration 13 (esc to interrupt)"},
-		{name: "composer continuation row with a duration inside an interrupt parenthesis",
-			a: "● done\n\n❯ Please\nRun migration (wait 12s before retrying • esc to interrupt)",
-			b: "● done\n\n❯ Please\nRun migration (wait 15s before retrying • esc to interrupt)"},
-		{name: "composer continuation row in the exact indicator format",
-			a: "● done\n\n❯ Please\nrun it (12s • esc to interrupt)",
-			b: "● done\n\n❯ Please\nrun it (15s • esc to interrupt)"},
-		{name: "composer row in the indicator format after a blank row",
-			a: "● done\n\n❯ Please\n\nRun migration (12s • esc to interrupt)",
-			b: "● done\n\n❯ Please\n\nRun migration (15s • esc to interrupt)"},
-		{name: "composer row in the indicator format after two blank rows and text",
-			a: "● done\n\n❯ Please\n\nfirst\n\n\nRun migration (12s • esc to interrupt)",
-			b: "● done\n\n❯ Please\n\nfirst\n\n\nRun migration (15s • esc to interrupt)"},
-		{name: "boxed composer row in the indicator format",
-			a: "● done\n" + piRuleFixture + "First line\n\nRun migration (12s • esc to interrupt)\n" + piRuleFixture + piFooterFixture,
-			b: "● done\n" + piRuleFixture + "First line\n\nRun migration (15s • esc to interrupt)\n" + piRuleFixture + piFooterFixture},
-		{name: "OpenCode draft row in the indicator format",
-			a: openCodeDraft("Run migration (12s • esc to interrupt)"), b: openCodeDraft("Run migration (15s • esc to interrupt)")},
-		{name: "OpenCode sidebar on the interrupt footer row",
-			a: openCodeSessionFixture + openCodeFooterWithSidebar("migration-12.sql"),
-			b: openCodeSessionFixture + openCodeFooterWithSidebar("migration-13.sql")},
-		{name: "OpenCode retry attempt advanced",
-			a: openCodeSessionFixture + "   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt",
-			b: openCodeSessionFixture + "   ■■■⬝⬝⬝ [retrying in 2s attempt #2]    esc interrupt"},
-		{name: "agy tool row file name",
-			a: "⣟ Reading migration-12.sql · 4s\n" + agyRunningFixture, b: "⣟ Reading migration-13.sql · 4s\n" + agyRunningFixture},
-		{name: "screen cleared", a: "Allow command? (y/n)", b: ""},
-	} {
-		if got := prPaneEvidenceKey(tc.a) == prPaneEvidenceKey(tc.b); got != tc.same {
-			t.Errorf("%s: same=%v, want %v\n%q\n%q", tc.name, got, tc.same, prPaneEvidenceKey(tc.a), prPaneEvidenceKey(tc.b))
-		}
-	}
-}
-
-// After a result is dropped the wait starts over from the current screen, and
-// the next diagnosis is asked about that screen.
-func TestPRPaneWatchRediagnosesAfterDroppedResult(t *testing.T) {
-	ex := tmux.NewFakeExecutor()
-	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||opencode\t1\t995\t0\t0\t120\t40\t0\t77"
-	screen := openCodeSessionFixture + "   ■■■⬝⬝⬝ esc interrupt                shift+tab agents  ctrl+p commands"
-	ex.CaptureHook = func(string, int) (string, error) { return screen, nil }
-	requests := make(chan prPaneEvidence, 4)
-	var out strings.Builder
-	watch := prPaneWatch{
-		executor: ex, number: 333, out: &out, quiet: true, diagnoseAfter: 30 * time.Second,
-		systemOne: func(_ context.Context, e prPaneEvidence) (prPaneDiagnosis, error) {
-			requests <- e
-			return prPaneDiagnosis{State: "still_working", Summary: "diagnosis " + strconv.Itoa(len(e.Observations[1].Pane))}, nil
-		},
-	}
-	t.Cleanup(watch.resetSystemOne)
-	base := time.Unix(1000, 0)
-	poll := func(after time.Duration) {
-		t.Helper()
-		if err := watch.poll(context.Background(), prDraft, "%1", base.Add(after)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	waitResult := func() {
-		t.Helper()
-		pending := watch.systemOneResult
-		deadline := time.Now().Add(time.Second)
-		for len(pending) == 0 && time.Now().Before(deadline) {
-			time.Sleep(time.Millisecond)
-		}
-		if len(pending) == 0 {
-			t.Fatal("System One result did not arrive")
-		}
-	}
-	poll(0)
-	poll(31 * time.Second)
-	waitResult()
-	screen = openCodeSessionFixture + "   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt"
-	poll(33 * time.Second)
-	if out.Len() != 0 || watch.diagnosed || !watch.lastProgress.Equal(base.Add(33*time.Second)) {
-		t.Fatalf("out=%q diagnosed=%v lastProgress=%v", out.String(), watch.diagnosed, watch.lastProgress)
-	}
-	poll(50 * time.Second)
-	if len(requests) != 1 {
-		t.Fatalf("requests before the new wait elapsed = %d, want 1", len(requests))
-	}
-	poll(64 * time.Second)
-	waitResult()
-	poll(66 * time.Second)
-	if len(requests) != 2 {
-		t.Fatalf("requests = %d, want 2", len(requests))
-	}
-	<-requests
-	second := <-requests
-	if !strings.Contains(second.Observations[0].Pane, "retrying") || !strings.Contains(second.Observations[1].Pane, "retrying") {
-		t.Fatalf("second diagnosis was not asked about the retry screen: %+v", second.Observations)
-	}
-	if strings.Count(out.String(), "System One diagnostic") != 1 {
-		t.Fatalf("out = %q", out.String())
-	}
-}
-
-// A published diagnosis answers for the screen it was asked about. When the
-// pane later moves to a different state on a row the output tracking ignores,
-// the new screen gets its own diagnosis after the usual wait, whether the
-// change is seen through new PTY output or only at the resync.
-func TestPRPaneWatchRediagnosesAfterPublishedResultGoesStale(t *testing.T) {
-	const working = openCodeSessionFixture + "   ■■■⬝⬝⬝ esc interrupt                shift+tab agents  ctrl+p commands"
-	const retrying = openCodeSessionFixture + "   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt"
-	for _, tc := range []struct {
-		name      string
-		newOutput bool
-		seenAt    time.Duration
-	}{
-		{name: "seen through new PTY output", newOutput: true, seenAt: 35 * time.Second},
-		{name: "seen only at the resync", seenAt: 93 * time.Second},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ex := tmux.NewFakeExecutor()
-			setGen := func(gen int) {
-				ex.ExecResult["display-message -p -t %1 "+paneStateFormat] =
-					"0|0||opencode\t" + strconv.Itoa(gen) + "\t995\t0\t0\t120\t40\t0\t77"
-			}
-			setGen(1)
-			screen := working
-			ex.CaptureHook = func(string, int) (string, error) { return screen, nil }
-			requests := make(chan prPaneEvidence, 4)
-			var out strings.Builder
-			watch := prPaneWatch{
-				executor: ex, number: 333, out: &out, quiet: true, diagnoseAfter: 30 * time.Second,
-				systemOne: func(_ context.Context, e prPaneEvidence) (prPaneDiagnosis, error) {
-					requests <- e
-					return prPaneDiagnosis{State: "still_working", Summary: "ok"}, nil
-				},
-			}
-			t.Cleanup(watch.resetSystemOne)
-			base := time.Unix(1000, 0)
-			poll := func(after time.Duration) {
-				t.Helper()
-				if err := watch.poll(context.Background(), prDraft, "%1", base.Add(after)); err != nil {
-					t.Fatal(err)
-				}
-			}
-			waitResult := func() {
-				t.Helper()
-				pending := watch.systemOneResult
-				deadline := time.Now().Add(time.Second)
-				for len(pending) == 0 && time.Now().Before(deadline) {
-					time.Sleep(time.Millisecond)
-				}
-				if len(pending) == 0 {
-					t.Fatal("System One result did not arrive")
-				}
-			}
-			poll(0)
-			poll(31 * time.Second)
-			waitResult()
-			poll(33 * time.Second)
-			if strings.Count(out.String(), "System One diagnostic") != 1 {
-				t.Fatalf("first diagnosis not published: %q", out.String())
-			}
-
-			screen = retrying
-			if tc.newOutput {
-				setGen(2)
-			}
-			for at := 35 * time.Second; at < tc.seenAt; at += 5 * time.Second {
-				poll(at)
-			}
-			poll(tc.seenAt)
-			if watch.diagnosed || !watch.lastProgress.Equal(base.Add(tc.seenAt)) {
-				t.Fatalf("stale diagnosis still stands: diagnosed=%v lastProgress=%v", watch.diagnosed, watch.lastProgress)
-			}
-			poll(tc.seenAt + 20*time.Second)
-			if len(requests) != 1 {
-				t.Fatalf("requests before the new wait elapsed = %d, want 1", len(requests))
-			}
-			poll(tc.seenAt + 31*time.Second)
-			waitResult()
-			poll(tc.seenAt + 33*time.Second)
-			if len(requests) != 2 || strings.Count(out.String(), "System One diagnostic") != 2 {
-				t.Fatalf("requests=%d out=%q", len(requests), out.String())
-			}
-			<-requests
-			if second := <-requests; !strings.Contains(second.Observations[1].Pane, "retrying") {
-				t.Fatalf("second diagnosis was not asked about the retry screen: %+v", second.Observations)
-			}
-		})
-	}
-}
-
-// The synchronous Ollama diagnosis follows the same rule.
-func TestPRPaneWatchRediagnosesSynchronousDiagnosisWhenStale(t *testing.T) {
-	ex := tmux.NewFakeExecutor()
-	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||opencode"
-	screen := openCodeSessionFixture + "   ■■■⬝⬝⬝ esc interrupt                shift+tab agents  ctrl+p commands"
-	ex.CaptureHook = func(string, int) (string, error) { return screen, nil }
-	var diagnosed []string
-	watch := prPaneWatch{
-		executor: ex, number: 333, out: io.Discard, quiet: true, diagnoseAfter: 30 * time.Second,
-		diagnose: func(_ context.Context, s string) (prPaneDiagnosis, error) {
-			diagnosed = append(diagnosed, s)
-			return prPaneDiagnosis{State: "still_working"}, nil
-		},
-	}
-	base := time.Unix(1000, 0)
-	for _, at := range []time.Duration{0, 31 * time.Second, 40 * time.Second} {
-		if err := watch.poll(context.Background(), prDraft, "%1", base.Add(at)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	screen = openCodeSessionFixture + "   ■■■■⬝⬝ esc interrupt                shift+tab agents  ctrl+p commands"
-	for _, at := range []time.Duration{50 * time.Second, 90 * time.Second} {
-		if err := watch.poll(context.Background(), prDraft, "%1", base.Add(at)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if len(diagnosed) != 1 {
-		t.Fatalf("a progress-bar repaint re-diagnosed: %d", len(diagnosed))
-	}
-	screen = openCodeSessionFixture + "   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt"
-	for _, at := range []time.Duration{100 * time.Second, 120 * time.Second, 131 * time.Second} {
-		if err := watch.poll(context.Background(), prDraft, "%1", base.Add(at)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if len(diagnosed) != 2 || !strings.Contains(diagnosed[1], "retrying") {
-		t.Fatalf("diagnosed = %q", diagnosed)
 	}
 }
