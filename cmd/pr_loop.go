@@ -55,6 +55,10 @@ type prLoopOptions struct {
 	saveJobProgress                  func() error
 	jobObserving                     bool
 	jobStartIndex                    int
+	// verifyJobTargets checks the tmux server and panes a server job was
+	// submitted with. It is set when that check waits until the runner knows
+	// that the first item still needs a pane.
+	verifyJobTargets func(context.Context) error
 }
 
 func init() { rootCmd.AddCommand(newPRLoopCommand(), newIssueLoopCommand()) }
@@ -291,6 +295,12 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			return
 		}
+		if p := options.jobProgress; runErr != nil && genericTask != nil && p != nil && p.Ready != nil && p.Ready.Dir == genericTask.dir {
+			// The stopped job still refers to this task. Its reports are the
+			// evidence for the failure and for the next resume.
+			fmt.Fprintf(out, "PR #%d: kept Ready task directory %q for the job; resuming the job reads its reports again.\n", genericTask.number, genericTask.dir)
+			return
+		}
 		genericTask.cleanup(out)
 		if managed != nil {
 			managed.clearDraftCI()
@@ -311,6 +321,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		return pane, recordLoopPane(ctx, ex, runOptions, pane)
 	}
 	for index, item := range numbers {
+		if index > 0 && options.verifyJobTargets != nil {
+			if err := options.verifyJobTargets(ctx); err != nil {
+				return err
+			}
+		}
 		if p := options.jobProgress; p != nil {
 			p.Index = options.jobStartIndex + index
 			p.Item, p.PR, p.Phase = item, 0, "checking GitHub"
@@ -770,6 +785,12 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			readPhase := query
 			query = func(ctx context.Context, repo string, number int) (prPhase, error) {
 				phase, err := readPhase(ctx, repo, number)
+				if err == nil && (phase == prDraft || phase == prReady) && options.verifyJobTargets != nil {
+					// A queued or merged PR needs no pane.
+					if err := options.verifyJobTargets(ctx); err != nil {
+						return "", err
+					}
+				}
 				if err == nil && p.Phase != string(phase) {
 					previous := p.Phase
 					p.Phase = string(phase)

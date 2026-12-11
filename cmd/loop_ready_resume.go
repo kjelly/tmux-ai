@@ -2,11 +2,15 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
@@ -16,9 +20,13 @@ import (
 type loopReadyTask struct {
 	PR                  int
 	Dir, Pane, Identity string
-	Session, Checkout   string
-	Isolated            bool
-	CheckoutSequence    int
+	// Foreground identifies the agent process: the pane's foreground process
+	// group and its start time. A pane started from a shell keeps its identity
+	// after the agent exits, so the identity alone does not show a live agent.
+	Foreground        string
+	Session, Checkout string
+	Isolated          bool
+	CheckoutSequence  int
 }
 
 // recordLoopReadyTask saves a Ready task before Enter and forgets the previous
@@ -37,6 +45,8 @@ func recordLoopReadyTask(ctx context.Context, ex tmux.Executor, options prLoopOp
 			return err
 		}
 		p.Ready = &loopReadyTask{PR: task.number, Dir: task.dir, Pane: pane, Identity: identity}
+		// Without it a resume cannot tell that the agent is alive and says so.
+		p.Ready.Foreground, _ = loopForegroundProcess(ctx, identity)
 		if managed != nil {
 			p.Ready.Session, p.Ready.Checkout = managed.session, managed.checkout
 			p.Ready.Isolated, p.Ready.CheckoutSequence = managed.ownedCheckout, managed.checkoutSequence
@@ -79,16 +89,26 @@ func resumeLoopReadyTask(ctx context.Context, ex tmux.Executor, options prLoopOp
 		return nil, fmt.Errorf("PR #%d saved Ready task directory %q is gone, so its reports cannot be read; inspect pane %s, then %s", number, saved.Dir, saved.Pane, retry)
 	}
 	identity, identityErr := readLoopPaneIdentity(ctx, ex, saved.Pane)
-	live := identityErr == nil && identity == saved.Identity
+	agentErr := identityErr
+	if agentErr == nil && identity != saved.Identity {
+		agentErr = errors.New("the pane was replaced")
+	}
+	if agentErr == nil {
+		_, agentErr = prForegroundAgentPane(ctx, ex, saved.Pane)
+	}
+	if agentErr == nil {
+		var foreground string
+		if foreground, agentErr = loopForegroundProcess(ctx, identity); agentErr == nil && (saved.Foreground == "" || foreground != saved.Foreground) {
+			agentErr = errors.New("its foreground process is not the recorded agent")
+		}
+	}
+	live := agentErr == nil
 	if phase == prReady {
 		if received, err := os.Lstat(filepath.Join(saved.Dir, "received")); err != nil || !received.IsDir() {
 			return nil, fmt.Errorf("PR #%d saved Ready task has no receipt from pane %s; inspect the pane, then resume again once it confirms the task, or %s", number, saved.Pane, retry)
 		}
-		if identityErr != nil {
-			return nil, fmt.Errorf("PR #%d could not verify Ready pane %s: %w; inspect it, then %s", number, saved.Pane, identityErr, retry)
-		}
 		if !live {
-			return nil, fmt.Errorf("PR #%d Ready pane %s no longer runs the recorded agent; inspect it, then %s", number, saved.Pane, retry)
+			return nil, fmt.Errorf("PR #%d Ready pane %s no longer runs the recorded agent: %w; inspect it, then %s", number, saved.Pane, agentErr, retry)
 		}
 	}
 	task := &genericPRTask{dir: saved.Dir, number: number, phase: prReady, url: gate.url, recordFinding: gate.recordFinding}
@@ -111,4 +131,26 @@ func resumeLoopReadyTask(ctx context.Context, ex tmux.Executor, options prLoopOp
 	}
 	fmt.Fprintf(out, "PR #%d: resumed Ready task from pane %s.\n", number, saved.Pane)
 	return task, nil
+}
+
+// loopForegroundProcess identifies the process in the foreground of the pane
+// with the given identity: its process group and when its leader started.
+// Tests replace it.
+var loopForegroundProcess = func(ctx context.Context, identity string) (string, error) {
+	pid, err := strconv.Atoi(identity[strings.LastIndexByte(identity, '\t')+1:])
+	if err != nil || pid <= 0 {
+		return "", fmt.Errorf("invalid pane process ID in %q", identity)
+	}
+	group, err := paneForegroundGroup(ctx, pid)
+	if err != nil {
+		return "", err
+	}
+	command := exec.CommandContext(ctx, "ps", "-o", "lstart=", "-p", strconv.Itoa(group))
+	command.WaitDelay = 100 * time.Millisecond
+	output, err := command.Output()
+	started := strings.Join(strings.Fields(string(output)), " ")
+	if err != nil || started == "" {
+		return "", fmt.Errorf("read start time of foreground process %d: %v", group, err)
+	}
+	return fmt.Sprintf("%d %s", group, started), nil
 }

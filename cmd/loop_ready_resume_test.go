@@ -11,8 +11,19 @@ import (
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
 
+// stubLoopForeground replaces the ps lookup of a pane's foreground process.
+func stubLoopForeground(t *testing.T, process *string) {
+	t.Helper()
+	previous := loopForegroundProcess
+	loopForegroundProcess = func(context.Context, string) (string, error) { return *process, nil }
+	t.Cleanup(func() { loopForegroundProcess = previous })
+}
+
 func TestLoopJobResumesRetainedReadyTask(t *testing.T) {
 	const identityQuery = "display-message -p -t %7 " + loopPaneIdentity
+	const stateQuery = "display-message -p -t %7 " + paneStateFormat
+	foreground := "500 Fri Dec 11 10:00:00 2026"
+	stubLoopForeground(t, &foreground)
 	const identity = "/tmp/tmux/socket\t100\t401"
 	const prURL = "https://github.com/owner/repo/pull/42"
 	ctx := context.Background()
@@ -25,6 +36,8 @@ func TestLoopJobResumesRetainedReadyTask(t *testing.T) {
 		options := prLoopOptions{jobProgress: progress, saveJobProgress: func() error { return saveLoopJSON(path, progress) }}
 		ex := tmux.NewFakeExecutor()
 		ex.ExecResult[identityQuery] = identity + "\n"
+		ex.ExecResult[stateQuery] = "0|0||claude"
+		foreground = "500 Fri Dec 11 10:00:00 2026"
 		task, err := newGenericPRTask(42, prReady, prURL)
 		if err != nil {
 			t.Fatal(err)
@@ -37,7 +50,7 @@ func TestLoopJobResumesRetainedReadyTask(t *testing.T) {
 		if err := readLoopJSON(path, saved); err != nil {
 			t.Fatal(err)
 		}
-		if saved.Ready == nil || saved.Ready.Dir != task.dir || saved.Ready.Pane != "%7" || saved.Ready.Identity != identity {
+		if saved.Ready == nil || saved.Ready.Dir != task.dir || saved.Ready.Pane != "%7" || saved.Ready.Identity != identity || saved.Ready.Foreground != foreground {
 			t.Fatalf("saved Ready task = %+v", saved.Ready)
 		}
 		options.jobProgress = saved
@@ -108,6 +121,15 @@ func TestLoopJobResumesRetainedReadyTask(t *testing.T) {
 				receive(t, task)
 				ex.ExecResult[identityQuery] = "/tmp/tmux/socket\t100\t999\n"
 			}, "no longer runs the recorded agent"},
+			// The launch shell keeps the pane identity after its agent exits.
+			"agent exited to its shell": {func(t *testing.T, ex *tmux.FakeExecutor, task *genericPRTask) {
+				receive(t, task)
+				ex.ExecResult[stateQuery] = "0|0||bash"
+			}, "must have a live foreground agent"},
+			"another agent started in the same shell": {func(t *testing.T, _ *tmux.FakeExecutor, task *genericPRTask) {
+				receive(t, task)
+				foreground = "731 Fri Dec 11 11:30:00 2026"
+			}, "not the recorded agent"},
 		} {
 			t.Run(name, func(t *testing.T) {
 				options, _, ex, task, gate := seed(t)
@@ -117,6 +139,16 @@ func TestLoopJobResumesRetainedReadyTask(t *testing.T) {
 					t.Fatalf("resume = %+v, %v; want error containing %q and the retry command", resumed, err, tc.want)
 				}
 			})
+		}
+	})
+	t.Run("a merged PR does not adopt a pane whose agent exited", func(t *testing.T) {
+		options, saved, ex, task, gate := seed(t)
+		saved.Ready.Session, saved.Ready.Checkout = "$3", t.TempDir()
+		ex.ExecResult[stateQuery] = "0|0||bash"
+		managed := &managedPRAgents{executor: ex}
+		resumed, err := resumeLoopReadyTask(ctx, ex, options, 42, prMerged, gate, managed, &bytes.Buffer{})
+		if err != nil || resumed == nil || resumed.dir != task.dir || resumed.pane != "" || managed.activePane != "" || managed.panes != nil {
+			t.Fatalf("resume = %+v, %v, managed %+v; want the reports without the pane", resumed, err, managed)
 		}
 	})
 	t.Run("a merged PR still checks the reports after the agent left", func(t *testing.T) {
@@ -315,6 +347,85 @@ esac
 		progress, out, err := run(t, false, false)
 		if err != nil || progress.Phase != "no PR work needed" || !strings.Contains(out, "resolved by merged PR #40; skipping") {
 			t.Fatalf("run = %v (phase %q)\n%s", err, progress.Phase, out)
+		}
+	})
+}
+
+// The submitted Ready pane was closed after its agent merged the PR. The
+// resumed worker must still read the saved reports, and must leave them in
+// place when they stop the job.
+func TestLoopWorkerChecksReadyReportsAfterMergeAndPaneClosure(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	bin := t.TempDir()
+	const gh = `#!/bin/sh
+case "$*" in
+  *'--json number,url,headRefName'*) printf '%s' '{"number":42,"url":"https://github.com/owner/repo/pull/42","headRefName":"fix"}';;
+  *'--json number,state,isDraft,labels,headRefOid,url'*) printf '{"number":42,"state":"MERGED","isDraft":false,"labels":[],"headRefOid":"%s","url":"https://github.com/owner/repo/pull/42"}' "$TMUXAI_TEST_HEAD";;
+  *'--json number,state,isDraft,labels'*) printf '%s' '{"number":42,"state":"MERGED","isDraft":false,"labels":[]}';;
+  *) exit 42;;
+esac
+`
+	for name, script := range map[string]string{"gh": gh, "tmux": "#!/bin/sh\necho \"can't find pane\" >&2\nexit 1\n"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMUXAI_TEST_HEAD", head)
+	previousModel, previousHost := model, ollamaHost
+	t.Cleanup(func() { model, ollamaHost = previousModel, previousHost })
+	const id = "0000000000000001"
+	run := func(t *testing.T, retained bool) (string, string, error) {
+		t.Helper()
+		t.Setenv("TMPDIR", t.TempDir())
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		dir := t.TempDir()
+		options := testPRLoopOptions()
+		options.Repo = "owner/repo"
+		options.GenericPrompts, options.StablePolls = true, 1
+		options.DraftPane, options.ReadyPane = "%6", "%7"
+		job := loopJob{ID: id, State: jobRunning, Resume: "observe", Spec: loopJobSpec{Kind: "pr-loop", Dir: dir, Numbers: []int{42},
+			Options: options, DraftIdentity: "/tmp/tmux/socket\t100\t400", ReadyIdentity: "/tmp/tmux/socket\t100\t401"}}
+		if err := saveLoopJSON(loopJobPath(dir, id, ".job.json"), job); err != nil {
+			t.Fatal(err)
+		}
+		task, err := newGenericPRTask(42, prReady, "https://github.com/owner/repo/pull/42")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(task.dir, "received"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		report := `{"pr":42,"head_sha":"` + head + `","reason":"required check failed"}`
+		if err := os.WriteFile(filepath.Join(task.dir, "blocker.json"), []byte(report), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		progress := loopProgress{Item: 42, PR: 42, Phase: "ready"}
+		if retained {
+			progress.Ready = &loopReadyTask{PR: 42, Dir: task.dir, Pane: "%7", Identity: "/tmp/tmux/socket\t100\t401", Foreground: "500 Fri Dec 11 10:00:00 2026"}
+		}
+		if err := saveLoopJSON(loopJobPath(dir, id, ".progress.json"), progress); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		err = runLoopWorker(context.Background(), &out, dir, id)
+		return task.dir, out.String(), err
+	}
+	t.Run("the blocker stops the job and its reports are kept", func(t *testing.T) {
+		taskDir, out, err := run(t, true)
+		if err == nil || !strings.Contains(err.Error(), "unresolved Ready report blocker.json") || !strings.Contains(err.Error(), "required check failed") {
+			t.Fatalf("worker = %v\n%s", err, out)
+		}
+		if _, err := os.Stat(filepath.Join(taskDir, "blocker.json")); err != nil {
+			t.Fatalf("the failed job lost the Ready reports it still refers to: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "kept Ready task directory") {
+			t.Fatalf("output = %q", out)
+		}
+	})
+	t.Run("a job without a Ready task still requires its panes first", func(t *testing.T) {
+		if _, out, err := run(t, false); err == nil || strings.Contains(err.Error(), "blocker") || strings.Contains(out, "merged; stopped") {
+			t.Fatalf("worker = %v\n%s", err, out)
 		}
 	})
 }
