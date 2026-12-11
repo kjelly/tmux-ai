@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
@@ -174,4 +175,75 @@ func TestRoundTimeoutReportsAnEnvelopeThatKeepsChanging(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "始終沒有穩定") {
 		t.Fatalf("error = %v", err)
 	}
+}
+
+func TestRoundStallPTYAndHistoryDiagnosis(t *testing.T) {
+	protocol := newRoundControlProtocol(handoffTransportFile, "pty-diag", 1, t.TempDir(), true)
+	now := time.Unix(1000, 0)
+
+	t.Run("PTY silent preserves long static screen recovery eligibility", func(t *testing.T) {
+		var d roundStallDiagnosis
+		d.stableFor = 20 * time.Second
+		start := paneState{Known: true, OutputGeneration: 10, HasOutputGeneration: true}
+		end := paneState{Known: true, OutputGeneration: 10, HasOutputGeneration: true, LastOutputTime: now.Add(-30 * time.Second), HasLastOutputTime: true}
+		d.notePaneStates(start, end, now)
+		err := d.err("%1", protocol, 60, "prompt")
+		if !isLongStaticScreenTimeout(err) {
+			t.Fatalf("lost long static screen recovery compatibility: %v", err)
+		}
+		if !strings.Contains(err.Error(), "PTY 完全沒有輸出") || !strings.Contains(err.Error(), "30s") {
+			t.Fatalf("missing PTY silent details: %v", err)
+		}
+	})
+
+	t.Run("PTY active with semantically stable screen", func(t *testing.T) {
+		var d roundStallDiagnosis
+		d.stableFor = 25 * time.Second
+		start := paneState{Known: true, OutputGeneration: 10, HasOutputGeneration: true}
+		end := paneState{Known: true, OutputGeneration: 42, HasOutputGeneration: true}
+		d.notePaneStates(start, end, now)
+		err := d.err("%1", protocol, 60, "spinner")
+		if !isLongStaticScreenTimeout(err) {
+			t.Fatalf("lost long static screen recovery compatibility: %v", err)
+		}
+		if !strings.Contains(err.Error(), "PTY 仍有輸出但畫面語意內容未變") {
+			t.Fatalf("missing active-PTY static-screen detail: %v", err)
+		}
+	})
+
+	t.Run("history gap from generation change or collected rows", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			start, end paneState
+		}{
+			{
+				name:  "history generation changed",
+				start: paneState{Known: true, HistoryGeneration: 1, HasHistoryGeneration: true},
+				end:   paneState{Known: true, HistoryGeneration: 2, HasHistoryGeneration: true},
+			},
+			{
+				name:  "history collected increased",
+				start: paneState{Known: true, HistoryCollected: 5, HasHistoryCollected: true},
+				end:   paneState{Known: true, HistoryCollected: 25, HasHistoryCollected: true},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var d roundStallDiagnosis
+				d.notePaneStates(tc.start, tc.end, now)
+				err := d.err("%1", protocol, 60, "screen")
+				if !strings.Contains(err.Error(), "history 清除或捲出 scrollback 上限") {
+					t.Fatalf("missing history gap note: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("legacy pane state adds no spurious PTY or history notes", func(t *testing.T) {
+		var d roundStallDiagnosis
+		d.notePaneStates(paneState{Known: true, Command: "codex"}, paneState{Known: true, Command: "codex"}, now)
+		err := d.err("%1", protocol, 60, "screen")
+		if strings.Contains(err.Error(), "PTY") || strings.Contains(err.Error(), "history") {
+			t.Fatalf("legacy state emitted unexpected note: %v", err)
+		}
+	})
 }

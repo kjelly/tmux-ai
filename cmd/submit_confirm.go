@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,11 +28,29 @@ type paneState struct {
 	// Known is false when tmux could not be asked. No gate may act on that:
 	// a state the runner cannot read is not evidence of a broken pane.
 	Known bool
+
+	OutputGeneration     uint64
+	HasOutputGeneration  bool
+	LastOutputTime       time.Time
+	HasLastOutputTime    bool
+	HistoryGeneration    uint64
+	HasHistoryGeneration bool
+	HistoryCollected     uint64
+	HasHistoryCollected  bool
+	Width                int
+	Height               int
+	HasDimensions        bool
+	AlternateOn          bool
+	HasAlternateOn       bool
 }
 
-// Command is last so a value containing the separator cannot shift the fields
-// that are parsed as flags.
-const paneStateFormat = "#{pane_in_mode}|#{pane_dead}|#{pane_mode}|#{pane_current_command}"
+// Command is last in paneStateBaseFormat so a value containing "|" cannot shift
+// the fields parsed as flags; optional tmux 3.8+ metadata follows after "\t".
+const (
+	paneStateBaseFormat = "#{pane_in_mode}|#{pane_dead}|#{pane_mode}|#{pane_current_command}"
+	paneStateMetaFormat = "#{pane_output_generation}\t#{pane_last_output_time}\t#{history_generation}\t#{history_collected}\t#{pane_width}\t#{pane_height}\t#{alternate_on}"
+	paneStateFormat     = paneStateBaseFormat + "\t" + paneStateMetaFormat
+)
 
 func readPaneState(ex tmux.Executor, paneID string) paneState {
 	return readPaneStateContext(context.Background(), ex, paneID)
@@ -46,17 +65,68 @@ func readPaneStateContext(ctx context.Context, ex tmux.Executor, paneID string) 
 }
 
 func parsePaneState(out string) paneState {
-	fields := strings.SplitN(strings.TrimSpace(out), "|", 4)
+	// Keep trailing tabs intact so empty metadata fields from older tmux
+	// versions are not dropped before splitting.
+	trimmed := strings.TrimRight(out, "\r\n")
+	base, meta, hasMeta := strings.Cut(trimmed, "\t")
+	fields := strings.SplitN(strings.TrimSpace(base), "|", 4)
 	if len(fields) < 4 {
 		return paneState{}
 	}
-	return paneState{
+	state := paneState{
 		InMode:  fields[0] == "1",
 		Dead:    fields[1] == "1",
 		Mode:    fields[2],
 		Command: fields[3],
 		Known:   true,
 	}
+	if !hasMeta {
+		return state
+	}
+	parts := strings.Split(meta, "\t")
+	if len(parts) != 7 {
+		return state
+	}
+	if v, ok := parseUint64Field(parts[0]); ok {
+		state.OutputGeneration = v
+		state.HasOutputGeneration = true
+	}
+	if sec, err := strconv.ParseInt(parts[1], 10, 64); err == nil && parts[1] != "" && sec > 0 {
+		state.LastOutputTime = time.Unix(sec, 0)
+		state.HasLastOutputTime = true
+	}
+	if v, ok := parseUint64Field(parts[2]); ok {
+		state.HistoryGeneration = v
+		state.HasHistoryGeneration = true
+	}
+	if v, ok := parseUint64Field(parts[3]); ok {
+		state.HistoryCollected = v
+		state.HasHistoryCollected = true
+	}
+	if w, errW := strconv.Atoi(parts[4]); errW == nil && w > 0 {
+		if h, errH := strconv.Atoi(parts[5]); errH == nil && h > 0 {
+			state.Width = w
+			state.Height = h
+			state.HasDimensions = true
+		}
+	}
+	switch parts[6] {
+	case "0", "1":
+		state.AlternateOn = parts[6] == "1"
+		state.HasAlternateOn = true
+	}
+	return state
+}
+
+func parseUint64Field(raw string) (uint64, bool) {
+	if raw == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
 }
 
 // ensurePaneAcceptsInput refuses to paste into a pane that cannot deliver the

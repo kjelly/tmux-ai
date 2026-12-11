@@ -29,6 +29,12 @@ type roundStallDiagnosis struct {
 	// stableFor is how long the chrome-filtered screen had been unchanged when
 	// the round ran out of time.
 	stableFor time.Duration
+
+	ptyGenKnown  bool
+	ptySilent    bool
+	ptyIdleKnown bool
+	ptyIdleFor   time.Duration
+	historyGap   bool
 }
 
 // stallIdleNote is the point past which an unchanged screen is worth reporting:
@@ -75,6 +81,25 @@ func (d *roundStallDiagnosis) noteValidatedEnvelope() {
 
 func (d *roundStallDiagnosis) noteGoalClearPending() { d.goalClearPending = true }
 
+func (d *roundStallDiagnosis) notePaneStates(start, end paneState, now time.Time) {
+	if start.HasOutputGeneration && end.HasOutputGeneration {
+		d.ptyGenKnown = true
+		d.ptySilent = end.OutputGeneration == start.OutputGeneration
+	}
+	if end.HasLastOutputTime {
+		idle := now.Sub(end.LastOutputTime)
+		if idle < 0 {
+			idle = 0
+		}
+		d.ptyIdleKnown = true
+		d.ptyIdleFor = idle
+	}
+	if (start.HasHistoryGeneration && end.HasHistoryGeneration && end.HistoryGeneration != start.HistoryGeneration) ||
+		(start.HasHistoryCollected && end.HasHistoryCollected && end.HistoryCollected > start.HistoryCollected) {
+		d.historyGap = true
+	}
+}
+
 // unclosedTextFrame reports the one stall the runner cannot see past: an agent
 // that opened a text handoff frame and never closed it. Everything after the
 // begin marker — receipt and completion marker included — is inside untrusted
@@ -105,6 +130,20 @@ func (d *roundStallDiagnosis) err(paneID string, p roundControlProtocol, timeout
 	}
 	if !d.completionMarker && d.stableFor >= stallIdleNote {
 		err = fmt.Errorf("%w（畫面已連續 %s 沒有非 chrome 變化，agent 可能在等待人工確認或已停住）", err, d.stableFor.Round(time.Second))
+	}
+	if d.ptyGenKnown && d.ptySilent {
+		if d.ptyIdleKnown && d.ptyIdleFor >= stallIdleNote {
+			err = fmt.Errorf("%w（本輪期間 PTY 完全沒有輸出，最後 PTY 輸出距今約 %s）", err, d.ptyIdleFor.Round(time.Second))
+		} else {
+			err = fmt.Errorf("%w（本輪期間 PTY 完全沒有輸出）", err)
+		}
+	} else if d.ptyGenKnown && !d.ptySilent && !d.completionMarker && d.stableFor >= stallIdleNote {
+		err = fmt.Errorf("%w（期間 PTY 仍有輸出但畫面語意內容未變，可能僅為重繪或狀態列更新）", err)
+	} else if !d.ptyGenKnown && d.ptyIdleKnown && d.ptyIdleFor >= stallIdleNote && !d.completionMarker {
+		err = fmt.Errorf("%w（最後 PTY 輸出距今約 %s）", err, d.ptyIdleFor.Round(time.Second))
+	}
+	if d.historyGap {
+		err = fmt.Errorf("%w（期間曾發生 history 清除或捲出 scrollback 上限，部分輸出可能已離開歷史區）", err)
 	}
 	return err
 }

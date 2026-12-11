@@ -1126,6 +1126,7 @@ func waitForCompletionWithFallback(ctx context.Context, ex tmux.Executor, paneID
 	var receiptWaitAnnounced bool
 	var completionSettle completionSettleState
 	var stall roundStallDiagnosis
+	startState := readPaneStateContext(ctx, ex, paneID)
 	pending := newPendingInputWatch(submit, time.Now())
 
 	// commitCompletion validates a detected completion marker and holds it in
@@ -1199,7 +1200,12 @@ func waitForCompletionWithFallback(ctx context.Context, ex tmux.Executor, paneID
 		}
 
 		if ppRoundTimeout > 0 && time.Now().After(deadline) {
-			stall.stableFor = time.Since(stableChangedAt)
+			now := time.Now()
+			if !stableChangedAt.IsZero() {
+				stall.stableFor = now.Sub(stableChangedAt)
+			}
+			endState := readPaneStateContext(ctx, ex, paneID)
+			stall.notePaneStates(startState, endState, now)
 			return "", false, false, stall.err(paneID, protocol, ppRoundTimeout, rawScreen)
 		}
 

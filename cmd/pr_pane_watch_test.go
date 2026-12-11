@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -431,5 +432,156 @@ func TestPRPaneSystemOneDropsStaleDiagnosis(t *testing.T) {
 	}
 	if out.Len() != 0 || watch.systemOneResult != nil {
 		t.Fatalf("stale result survived the phase change: %q", out.String())
+	}
+}
+
+func TestPRPaneWatchGenerationSkipsAndForceConditions(t *testing.T) {
+	ex := tmux.NewFakeExecutor()
+	captures := 0
+	ex.CaptureHook = func(string, int) (string, error) {
+		captures++
+		return "⣟ Running command... 4s\n" + agyRunningFixture, nil
+	}
+
+	var seenEvidence prPaneEvidence
+	started := make(chan prPaneEvidence, 1)
+	watch := prPaneWatch{
+		executor:      ex,
+		number:        333,
+		out:           io.Discard,
+		quiet:         true,
+		diagnoseAfter: 30 * time.Second,
+		systemOne: func(_ context.Context, evidence prPaneEvidence) (prPaneDiagnosis, error) {
+			seenEvidence = evidence
+			started <- evidence
+			return prPaneDiagnosis{State: "working", Summary: "model confidence 80%"}, nil
+		},
+	}
+	t.Cleanup(watch.resetSystemOne)
+
+	setMeta := func(inMode bool, gen, lastOut int64, w, h, alt int) {
+		modeFlag, modeName := "0", ""
+		if inMode {
+			modeFlag, modeName = "1", "copy-mode"
+		}
+		ex.ExecResult["display-message -p -t %1 "+paneStateFormat] =
+			strings.Join([]string{
+				modeFlag + "|0|" + modeName + "|agy",
+				strconv.FormatInt(gen, 10),
+				strconv.FormatInt(lastOut, 10),
+				"1",
+				"0",
+				strconv.Itoa(w),
+				strconv.Itoa(h),
+				strconv.Itoa(alt),
+			}, "\t")
+	}
+
+	base := time.Unix(1000, 0)
+	// First poll always captures.
+	setMeta(false, 10, 995, 120, 40, 0)
+	if err := watch.poll(context.Background(), prDraft, "%1", base); err != nil {
+		t.Fatal(err)
+	}
+	if captures != 1 {
+		t.Fatalf("initial captures = %d, want 1", captures)
+	}
+
+	// Unchanged generation/dimensions/alternate_on within resync interval skips capture,
+	// while still advancing diagnoseAfter and passing PTYIdleSeconds to System One.
+	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(15*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if captures != 1 {
+		t.Fatalf("unchanged metadata triggered capture (%d != 1)", captures)
+	}
+	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(35*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if captures != 1 {
+		t.Fatalf("diagnose poll triggered unexpected capture (%d != 1)", captures)
+	}
+	select {
+	case <-started:
+		if seenEvidence.PTYIdleSeconds == nil || *seenEvidence.PTYIdleSeconds != 40 {
+			t.Fatalf("PTYIdleSeconds = %v, want 40", seenEvidence.PTYIdleSeconds)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("systemOne did not trigger on time when captures were skipped")
+	}
+
+	// Resync interval (60s) forces a capture even when metadata is unchanged.
+	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(60*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if captures != 2 {
+		t.Fatalf("resync captures = %d, want 2", captures)
+	}
+
+	// Generation change forces a capture.
+	setMeta(false, 11, 1065, 120, 40, 0)
+	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(65*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if captures != 3 {
+		t.Fatalf("generation change captures = %d, want 3", captures)
+	}
+
+	// Resize forces a capture.
+	setMeta(false, 11, 1065, 100, 40, 0)
+	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(70*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if captures != 4 {
+		t.Fatalf("resize captures = %d, want 4", captures)
+	}
+
+	// Alternate screen change forces a capture.
+	setMeta(false, 11, 1065, 100, 40, 1)
+	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(75*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if captures != 5 {
+		t.Fatalf("alternate_on change captures = %d, want 5", captures)
+	}
+
+	// Entering and exiting copy-mode forces a capture upon return.
+	setMeta(true, 11, 1065, 100, 40, 1)
+	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(80*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	setMeta(false, 11, 1065, 100, 40, 1)
+	if err := watch.poll(context.Background(), prDraft, "%1", base.Add(85*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if captures != 6 {
+		t.Fatalf("exiting copy-mode captures = %d, want 6", captures)
+	}
+}
+
+func TestPRPaneWatchLegacyEmptyMetadataAlwaysCaptures(t *testing.T) {
+	for _, raw := range []string{
+		"0|0||codex",
+		"0|0||codex\t\t\t\t\t120\t40\t0",
+	} {
+		t.Run(raw, func(t *testing.T) {
+			ex := tmux.NewFakeExecutor()
+			ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = raw
+			captures := 0
+			ex.CaptureHook = func(string, int) (string, error) {
+				captures++
+				return "› Ask anything", nil
+			}
+			watch := prPaneWatch{executor: ex, number: 333, out: io.Discard}
+			now := time.Unix(500, 0)
+			for i := 0; i < 3; i++ {
+				if err := watch.poll(context.Background(), prDraft, "%1", now.Add(time.Duration(i)*2*time.Second)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if captures != 3 {
+				t.Fatalf("legacy captures = %d, want 3", captures)
+			}
+		})
 	}
 }

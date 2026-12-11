@@ -239,9 +239,38 @@ type prPaneWatch struct {
 	diagnosed    bool
 	unavailable  int
 
+	lastMeta      paneState
+	lastCaptureAt time.Time
+	lastScreen    string
+	wasInMode     bool
+
 	systemOneFrame  string
 	systemOneCancel context.CancelFunc
 	systemOneResult <-chan prSystemOneResult
+}
+
+const prPaneResyncInterval = 60 * time.Second
+
+func (w *prPaneWatch) shouldCapture(state paneState, now time.Time) bool {
+	if !w.haveCapture || !state.HasOutputGeneration {
+		return true
+	}
+	if state.OutputGeneration != w.lastMeta.OutputGeneration {
+		return true
+	}
+	if state.HasDimensions && (!w.lastMeta.HasDimensions || state.Width != w.lastMeta.Width || state.Height != w.lastMeta.Height) {
+		return true
+	}
+	if state.HasAlternateOn && (!w.lastMeta.HasAlternateOn || state.AlternateOn != w.lastMeta.AlternateOn) {
+		return true
+	}
+	if w.wasInMode {
+		return true
+	}
+	if w.lastCaptureAt.IsZero() || now.Sub(w.lastCaptureAt) >= prPaneResyncInterval {
+		return true
+	}
+	return w.systemOne != nil && w.systemOneFrame == ""
 }
 
 func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, now time.Time) error {
@@ -252,6 +281,10 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		w.haveCapture, w.sawActivity, w.diagnosed = false, false, false
 		w.unavailable = 0
 		w.lastProgress = now
+		w.lastMeta = paneState{}
+		w.lastCaptureAt = time.Time{}
+		w.lastScreen = ""
+		w.wasInMode = false
 	}
 	state := readPaneStateContext(ctx, w.executor, paneID)
 	if err := ctx.Err(); err != nil {
@@ -268,6 +301,7 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 	}
 	if unavailable != 0 {
 		w.resetSystemOne()
+		w.lastCaptureAt = time.Time{}
 		w.report(phase, paneID, unavailable)
 		w.unavailable++
 		// Recheck GitHub before treating an exit as fatal. A successful
@@ -280,41 +314,49 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 	w.unavailable = 0
 	if state.InMode {
 		w.resetSystemOne()
+		w.wasInMode = true
 		w.report(phase, paneID, prPaneInMode)
 		return nil
 	}
 	if w.quiet && w.diagnose == nil && w.systemOne == nil {
 		return nil
 	}
-	screen, err := w.executor.CaptureScreenCleanContext(ctx, paneID)
-	if cancelErr := ctx.Err(); cancelErr != nil {
-		return cancelErr
-	}
-	if err != nil {
-		w.resetSystemOne()
-		w.report(phase, paneID, prPaneUnavailable)
-		return nil
-	}
-	activity, output := inspectPRPaneScreen(screen)
-	changed := w.haveCapture && output != "" && output != w.lastOutput
-	if !w.haveCapture || output != w.lastOutput || activity != w.lastActivity || w.systemOne != nil && w.systemOneFrame == "" {
-		w.lastProgress, w.diagnosed = now, false
-		if w.systemOne != nil {
-			w.resetSystemOne()
-			w.systemOneFrame = boundedPRPaneScreen(screen)
+	screen := w.lastScreen
+	activity := w.lastActivity
+	if w.shouldCapture(state, now) {
+		captured, err := w.executor.CaptureScreenCleanContext(ctx, paneID)
+		if cancelErr := ctx.Err(); cancelErr != nil {
+			return cancelErr
 		}
+		if err != nil {
+			w.resetSystemOne()
+			w.report(phase, paneID, prPaneUnavailable)
+			return nil
+		}
+		screen = captured
+		var output string
+		activity, output = inspectPRPaneScreen(screen)
+		changed := w.haveCapture && output != "" && output != w.lastOutput
+		if !w.haveCapture || output != w.lastOutput || activity != w.lastActivity || w.systemOne != nil && w.systemOneFrame == "" {
+			w.lastProgress, w.diagnosed = now, false
+			if w.systemOne != nil {
+				w.resetSystemOne()
+				w.systemOneFrame = boundedPRPaneScreen(screen)
+			}
+		}
+		w.haveCapture, w.lastActivity, w.lastOutput = true, activity, output
+		w.lastMeta, w.lastCaptureAt, w.lastScreen, w.wasInMode = state, now, screen, false
+		if changed && !w.quiet {
+			fmt.Fprintf(w.out, "%s pane %s: visible output changed.\n", w.label(phase), paneID)
+		}
+		w.sawActivity = w.sawActivity || changed || activity == prPaneWorking || activity == prPaneNeedsInput
 	}
-	w.haveCapture, w.lastActivity, w.lastOutput = true, activity, output
-	if changed && !w.quiet {
-		fmt.Fprintf(w.out, "%s pane %s: visible output changed.\n", w.label(phase), paneID)
-	}
-	w.sawActivity = w.sawActivity || changed || activity == prPaneWorking || activity == prPaneNeedsInput
 	if activity == prPanePrompt && w.sawActivity {
 		activity = prPaneReturnedToPrompt
 	}
 	w.report(phase, paneID, activity)
 	if w.systemOne != nil && activity != prPaneNeedsInput {
-		w.pollSystemOne(ctx, state.Command, screen, now)
+		w.pollSystemOne(ctx, state, screen, now)
 	}
 	if w.diagnose != nil && !w.diagnosed && strings.TrimSpace(screen) != "" &&
 		now.Sub(w.lastProgress) >= w.diagnoseAfter && ctx.Err() == nil {
@@ -341,7 +383,7 @@ func (w *prPaneWatch) resetSystemOne() {
 	w.systemOneCancel, w.systemOneResult, w.systemOneFrame = nil, nil, ""
 }
 
-func (w *prPaneWatch) pollSystemOne(ctx context.Context, command, screen string, now time.Time) {
+func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen string, now time.Time) {
 	select {
 	case result := <-w.systemOneResult:
 		w.systemOneCancel()
@@ -357,10 +399,22 @@ func (w *prPaneWatch) pollSystemOne(ctx context.Context, command, screen string,
 		return
 	}
 	w.diagnosed = true
-	input := prPaneEvidence{Agent: command, Observations: []prPaneObservation{
-		{SecondsAgo: int64(now.Sub(w.lastProgress) / time.Second), Pane: w.systemOneFrame},
-		{Pane: boundedPRPaneScreen(screen)},
-	}}
+	var ptyIdleSeconds *int64
+	if state.HasLastOutputTime {
+		idle := int64(now.Sub(state.LastOutputTime) / time.Second)
+		if idle < 0 {
+			idle = 0
+		}
+		ptyIdleSeconds = &idle
+	}
+	input := prPaneEvidence{
+		Agent:          state.Command,
+		PTYIdleSeconds: ptyIdleSeconds,
+		Observations: []prPaneObservation{
+			{SecondsAgo: int64(now.Sub(w.lastProgress) / time.Second), Pane: w.systemOneFrame},
+			{Pane: boundedPRPaneScreen(screen)},
+		},
+	}
 	if w.systemOneContext != nil {
 		ctx = w.systemOneContext
 	}

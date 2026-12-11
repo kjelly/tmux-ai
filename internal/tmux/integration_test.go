@@ -1,0 +1,116 @@
+package tmux
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+func startIsolatedTmuxServer(t *testing.T) (socket, paneID string) {
+	t.Helper()
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+	var suffix [4]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	socket = fmt.Sprintf("tmux-ai-test-%d-%s", os.Getpid(), hex.EncodeToString(suffix[:]))
+	socketDir := t.TempDir()
+	t.Setenv("TMUX_TMPDIR", socketDir)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = exec.CommandContext(ctx, "tmux", "-L", socket, "kill-server").Run()
+	})
+	out := runTmux(t, socket, "-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_id}", "-x", "80", "-y", "24", "sh")
+	paneID = strings.TrimSpace(out)
+	if paneID == "" {
+		t.Fatalf("new-session returned empty pane ID: %q", out)
+	}
+	return socket, paneID
+}
+
+func runTmux(t *testing.T, socket string, args ...string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	full := append([]string{"-L", socket}, args...)
+	cmd := exec.CommandContext(ctx, "tmux", full...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("tmux %s failed: %v\n%s", strings.Join(full, " "), err, string(out))
+	}
+	return string(out)
+}
+
+func queryPaneMetadata(t *testing.T, socket, paneID string) []string {
+	t.Helper()
+	const format = "#{pane_in_mode}|#{pane_dead}|#{pane_mode}|#{pane_current_command}\t#{pane_output_generation}\t#{pane_last_output_time}\t#{history_generation}\t#{history_collected}\t#{pane_width}\t#{pane_height}\t#{alternate_on}"
+	out := strings.TrimRight(runTmux(t, socket, "display-message", "-p", "-t", paneID, format), "\r\n")
+	parts := strings.Split(out, "\t")
+	if len(parts) != 8 {
+		t.Fatalf("unexpected field count %d in %q", len(parts), out)
+	}
+	return parts
+}
+
+func TestIsolatedTmuxPaneMetadata(t *testing.T) {
+	socket, paneID := startIsolatedTmuxServer(t)
+
+	initial := queryPaneMetadata(t, socket, paneID)
+	if initial[5] != "80" || initial[6] != "24" {
+		t.Fatalf("initial dimensions = %sx%s, want 80x24", initial[5], initial[6])
+	}
+
+	runTmux(t, socket, "resize-window", "-t", paneID, "-x", "100", "-y", "30")
+	resized := queryPaneMetadata(t, socket, paneID)
+	if resized[5] != "100" || resized[6] != "30" {
+		t.Fatalf("resized dimensions = %sx%s, want 100x30", resized[5], resized[6])
+	}
+
+	if initial[1] == "" {
+		t.Log("tmux version does not populate pane_output_generation; skipping 3.8+ generation assertions")
+		return
+	}
+
+	startGen, err := strconv.ParseUint(initial[1], 10, 64)
+	if err != nil {
+		t.Fatalf("parse initial pane_output_generation %q: %v", initial[1], err)
+	}
+
+	runTmux(t, socket, "send-keys", "-t", paneID, "echo tmux-ai-test-output", "Enter")
+
+	var updated []string
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		updated = queryPaneMetadata(t, socket, paneID)
+		if gen, err := strconv.ParseUint(updated[1], 10, 64); err == nil && gen > startGen {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	afterGen, err := strconv.ParseUint(updated[1], 10, 64)
+	if err != nil || afterGen <= startGen {
+		t.Fatalf("pane_output_generation did not increase: before=%d after=%q (err=%v)", startGen, updated[1], err)
+	}
+	if ts, err := strconv.ParseInt(updated[2], 10, 64); err != nil || ts <= 0 {
+		t.Fatalf("pane_last_output_time = %q, want positive unix timestamp (err=%v)", updated[2], err)
+	}
+
+	if initial[3] != "" {
+		beforeHist := updated[3]
+		runTmux(t, socket, "clear-history", "-t", paneID)
+		afterHist := queryPaneMetadata(t, socket, paneID)[3]
+		if afterHist == beforeHist {
+			t.Fatalf("history_generation did not change after clear-history: before=%q after=%q", beforeHist, afterHist)
+		}
+	}
+}
