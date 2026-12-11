@@ -697,7 +697,7 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	// record is saved.
 	end := func(outcome reviewOutcome, reason, missing, next string, err error) error {
 		round.Outcome, round.Reason, round.Missing, round.Next = outcome, reason, missing, next
-		if outcome == reviewNeedsFix {
+		if outcome == reviewNeedsFix && round.ReviewerRejected {
 			// Snapshot the findings this rejection stands on, including the
 			// one just saved; without a snapshot the submission is reviewed
 			// again.
@@ -763,6 +763,7 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 			if escalation != nil {
 				round.Escalated, next = true, escalation.next()
 			}
+			round.ReviewerRejected = true
 			if err := end(reviewNeedsFix, result.Reason, "", next, rejection); err != rejection {
 				return false, err
 			}

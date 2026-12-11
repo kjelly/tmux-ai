@@ -3076,6 +3076,9 @@ exit 1
 			if _, err := gate.accept(ctx, task, verdict(false), io.Discard); !errors.As(err, &rejection) || reviews != 1 {
 				t.Fatalf("first review: reviews = %d, err = %v", reviews, err)
 			}
+			if rounds, err := gate.reviewRounds(); err != nil || len(rounds) != 1 || !rounds[0].ReviewerRejected {
+				t.Fatalf("the reviewer rejection is not marked: %+v, %v", rounds, err)
+			}
 			return gate, task, log
 		}
 		t.Run("same submission", func(t *testing.T) {
@@ -3106,6 +3109,41 @@ exit 1
 			}
 			if err := rejection.verifyDraft(ctx, restarted); err != nil {
 				t.Fatalf("the repair task cannot be sent: %v", err)
+			}
+		})
+		// Round 7 of #83: a reviewer approval that met a newer finding is
+		// recorded as needs_fix, but it never rejected the submission.
+		t.Run("a newer finding after an approval is not reused as a rejection", func(t *testing.T) {
+			gate, task, log := seed(t)
+			if err := gate.beginDraft(); err != nil {
+				t.Fatal(err)
+			}
+			reviews = 0
+			_, err := gate.accept(ctx, task, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+				reviews++
+				if err := gate.recordFinding(genericPRBlocker{PR: 104, Head: head, Reason: "a finding saved during the review"}); err != nil {
+					t.Fatal(err)
+				}
+				approved := true
+				return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: "verified"}, nil
+			}, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), "findings newer") || reviews != 1 {
+				t.Fatalf("approval with a newer finding: reviews = %d, err = %v", reviews, err)
+			}
+			rounds, err := gate.reviewRounds()
+			if err != nil || len(rounds) != 1 || rounds[0].Outcome != reviewNeedsFix || rounds[0].ReviewerRejected || rounds[0].FindingsDigest != "" {
+				t.Fatalf("rounds = %+v, %v", rounds, err)
+			}
+			restarted, err := newDraftReadyGate(prURL, 104)
+			if err != nil {
+				t.Fatal(err)
+			}
+			restored := &genericPRTask{dir: task.dir, phase: prDraft, number: 104, pane: task.pane}
+			if ok, err := restarted.accept(ctx, restored, verdict(true), io.Discard); !ok || err != nil || reviews != 2 {
+				t.Fatalf("the restored submission was not reviewed again: accept = %v, reviews = %d, err = %v", ok, reviews, err)
+			}
+			if _, err := os.Stat(log); err != nil {
+				t.Fatalf("Ready mutation: %v", err)
 			}
 		})
 		for _, tc := range []struct {

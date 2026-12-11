@@ -77,7 +77,12 @@ type reviewRound struct {
 	// Submission identifies the Draft task report the round reviewed, so a
 	// rerun that restores the same task does not review it again.
 	Submission string `json:"submission,omitempty"`
-	// FindingsDigest snapshots the saved findings when a needs_fix round is
+	// ReviewerRejected marks a needs_fix round whose independent reviewer
+	// rejected the submission with a blocking finding. Other needs_fix rounds,
+	// such as a newer finding seen after an approval, are not rejections of
+	// the submission and are never reused for it.
+	ReviewerRejected bool `json:"reviewer_rejected,omitempty"`
+	// FindingsDigest snapshots the saved findings when a reviewer rejection is
 	// recorded. A restored submission reuses the rejection only while the
 	// saved findings still match it; a newer finding needs a fresh review.
 	FindingsDigest string `json:"findings_digest,omitempty"`
@@ -343,16 +348,18 @@ func findingsDigest(sum [32]byte) string {
 	return fmt.Sprintf("%x", sum)
 }
 
-// rejectedSubmission returns the rejection of the latest round when it
-// rejected this same submission for this HEAD, live base and Draft assignment,
-// and the saved findings are those recorded with that rejection.
+// rejectedSubmission returns the rejection of the latest round when its
+// independent reviewer rejected this same submission for this HEAD, live base
+// and Draft assignment, and the saved findings are those recorded with that
+// rejection. The round must say so itself: needs_fix alone also covers rounds
+// the reviewer approved.
 func (g *draftReadyGate) rejectedSubmission(candidate draftReadyCandidate, draftEvent, submission string, findings [32]byte) (*rejectedSubmission, error) {
 	rounds, err := g.reviewRounds()
 	if err != nil || len(rounds) == 0 {
 		return nil, err
 	}
 	last := rounds[len(rounds)-1]
-	if last.Outcome != reviewNeedsFix || last.Submission == "" || last.Submission != submission ||
+	if last.Outcome != reviewNeedsFix || !last.ReviewerRejected || last.Submission == "" || last.Submission != submission ||
 		last.Head != candidate.Head || last.Base != candidate.Base || last.DraftEvent != draftEvent ||
 		last.FindingsDigest == "" || last.FindingsDigest != findingsDigest(findings) {
 		return nil, nil
