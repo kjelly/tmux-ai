@@ -626,7 +626,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				verifyMergeApproval = draftGate.verifyManualMergeApproval
 			}
 			waitReadyPrompt := func(ctx context.Context) error {
-				if genericTask.reportsOnly {
+				if genericTask.leavesPaneAlone() {
 					return nil
 				}
 				return waitForPRPanePrompt(ctx, ex, genericTask.pane, runOptions, out)
@@ -826,6 +826,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				guard.waitIdle = managed.waitForIdleAgent
 			} else {
 				guard.waitIdle = func(ctx context.Context) (bool, error) {
+					if genericTask.leavesPaneAlone() {
+						return false, nil
+					}
 					pane, err := paneForPhase(ctx, prReady)
 					if err != nil {
 						return false, err
@@ -869,7 +872,10 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				}
 				return fmt.Errorf("after PR #%d: %w", number, err)
 			}
-		} else if resetPanes && prActive {
+		} else if resetPanes && prActive && !genericTask.leavesPaneAlone() {
+			// A task restored for its reports means that this runner sent
+			// nothing to the panes for this PR, so no agent of its own is still
+			// finishing there. The next PR's delivery checks the pane it uses.
 			if _, err := paneForPhase(ctx, prDraft); err != nil {
 				return fmt.Errorf("after PR #%d: %w", number, err)
 			}

@@ -123,6 +123,10 @@ func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt
 	return err
 }
 
+// leavesPaneAlone reports whether the runner must not wait for the task's
+// pane: see reportsOnly.
+func (t *genericPRTask) leavesPaneAlone() bool { return t != nil && t.reportsOnly }
+
 func (t *genericPRTask) draftApprovalSuperseded(draftEvent string) bool {
 	return t != nil && t.phase == prDraft && t.readyAccepted && t.readyDraftEvent != draftEvent
 }

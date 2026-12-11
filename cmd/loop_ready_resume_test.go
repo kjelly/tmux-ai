@@ -454,3 +454,81 @@ esac
 		}
 	})
 }
+
+// The explicit Ready pane holds a launcher whose agent exited: the pane has a
+// foreground program but never shows an agent prompt. A job that resumed the PR
+// in Ready and then sees the merge must go on to the next PR without waiting
+// for that pane.
+func TestLoopJobDoesNotWaitForRetainedPaneBetweenPRs(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	bin := t.TempDir()
+	const gh = `#!/bin/sh
+state=MERGED
+case "$*" in
+  'pr view 42 '*)
+    # PR 42 is seen in Ready a few times before GitHub reports the merge.
+    count=$(cat "$TMUXAI_TEST_COUNT" 2>/dev/null || echo 0)
+    echo $((count + 1)) > "$TMUXAI_TEST_COUNT"
+    [ "$count" -ge 6 ] || state=OPEN;;
+esac
+number=$3
+case "$*" in
+  *'--json number,url,headRefName'*) printf '{"number":%s,"url":"https://github.com/owner/repo/pull/%s","headRefName":"fix"}' "$number" "$number";;
+  *'--json number,state,isDraft,labels,headRefOid,url'*) printf '{"number":%s,"state":"%s","isDraft":false,"labels":[],"headRefOid":"%s","url":"https://github.com/owner/repo/pull/%s"}' "$number" "$state" "$TMUXAI_TEST_HEAD" "$number";;
+  *'--json number,state,isDraft,labels'*) printf '{"number":%s,"state":"%s","isDraft":false,"labels":[]}' "$number" "$state";;
+  *) exit 42;;
+esac
+`
+	const tmuxShim = `#!/bin/sh
+printf '%s\n' "$*" >> "$TMUXAI_TEST_TMUX_LOG"
+case "$*" in
+  'display-message -p -t '*' #{pane_id}') printf '%s\n' "$4";;
+  'display-message -p -t '*'#{socket_path}'*) printf '/tmp/tmux/socket\t100\t401\n';;
+  'display-message -p -t '*) printf '0|0||python3\n';;
+  'capture-pane '*) printf 'launcher is running without an agent\n';;
+  *) exit 1;;
+esac
+`
+	for name, script := range map[string]string{"gh": gh, "tmux": tmuxShim} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMUXAI_TEST_HEAD", head)
+	t.Setenv("TMUXAI_TEST_COUNT", filepath.Join(bin, "count"))
+	log := filepath.Join(bin, "tmux.log")
+	t.Setenv("TMUXAI_TEST_TMUX_LOG", log)
+	t.Setenv("TMPDIR", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	task, err := newGenericPRTask(42, prReady, "https://github.com/owner/repo/pull/42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(task.dir, "received"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	progress := &loopProgress{Item: 42, PR: 42, Ready: &loopReadyTask{PR: 42, Dir: task.dir, Pane: "%7", Identity: "/tmp/tmux/socket\t100\t401"}}
+	options := testPRLoopOptions()
+	options.DraftPane, options.ReadyPane = "%6", "%7"
+	options.GenericPrompts, options.Observe, options.jobObserving = true, true, true
+	options.StablePolls, options.PollInterval, options.PhaseTimeout = 1, 10*time.Millisecond, 3*time.Second
+	options.jobProgress, options.saveJobProgress = progress, func() error { return nil }
+	var out bytes.Buffer
+	err = runPRBatch(context.Background(), options, []int{42, 43}, nil, &out)
+	calls, _ := os.ReadFile(log)
+	if err != nil || !strings.Contains(out.String(), "PR owner/repo#42: merged; stopped.") || !strings.Contains(out.String(), "PR owner/repo#43: merged; stopped.") {
+		t.Fatalf("the batch did not reach the next PR: %v\n%s\ntmux calls:\n%s", err, &out, calls)
+	}
+	// The PR was seen in Ready with the restored task before it merged.
+	if !strings.Contains(out.String(), "leaves that pane alone") || !strings.Contains(out.String(), "observing ready") {
+		t.Fatalf("the Ready task was not restored while the PR was Ready:\n%s", &out)
+	}
+}
+
+func TestGenericPRTaskLeavesPaneAlone(t *testing.T) {
+	var none *genericPRTask
+	if none.leavesPaneAlone() || (&genericPRTask{pane: "%7"}).leavesPaneAlone() || !(&genericPRTask{pane: "%7", reportsOnly: true}).leavesPaneAlone() {
+		t.Fatal("only a task restored for its reports leaves its pane alone")
+	}
+}
