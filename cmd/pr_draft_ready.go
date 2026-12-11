@@ -742,8 +742,9 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 			return false, rejection
 		}
 		// A non-blocking finding does not hold the Draft: it is recorded with
-		// the passed round as a follow-up for a person to track.
-		round.FollowUp = true
+		// the round as a follow-up for a person to track, apart from Reason so
+		// that a later abort does not replace it.
+		round.FollowUp, round.FollowUpFinding = true, result.Reason
 		fmt.Fprintf(out, "PR #%d: independent review reported a non-blocking finding (%s, %s) at HEAD %.12s; recorded as a follow-up: %s\n",
 			g.number, result.Severity, result.Scope, candidate.Head, singleLine(result.Reason))
 	}

@@ -2764,6 +2764,47 @@ esac
 			t.Fatalf("summary = %q", summary)
 		}
 	})
+	// A follow-up must survive a round that aborts after the verdict, for
+	// example on a pending check, so the person who reruns still has it.
+	for _, tc := range []struct{ name, required, queryError string }{
+		{"pending", `[{"Name":"test","Bucket":"pending"}]`, ""},
+		{"query failure", "", "HTTP 502: Bad Gateway"},
+	} {
+		t.Run("a follow-up survives a Ready check "+tc.name, func(t *testing.T) {
+			gate, task, _ := seed(t)
+			if err := gate.beginDraft(); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("TMUXAI_GATE_REQUIRED", tc.required)
+			t.Setenv("TMUXAI_GATE_CHECKS_ERROR", tc.queryError)
+			finding := "800 percent signs per path inflate the list"
+			if ok, err := gate.accept(ctx, task, classified(false, finding, reviewMinor, reviewEdgeCase), io.Discard); ok || err == nil ||
+				!strings.Contains(err.Error(), "verify Ready checks") {
+				t.Fatalf("accept = %v, %v", ok, err)
+			}
+			rounds, err := gate.reviewRounds()
+			if err != nil || len(rounds) != 1 || rounds[0].Outcome != reviewAborted || !rounds[0].FollowUp ||
+				rounds[0].FollowUpFinding != finding || !strings.Contains(rounds[0].Reason, "verify Ready checks") {
+				t.Fatalf("rounds = %+v, %v", rounds, err)
+			}
+			data, err := os.ReadFile(gate.reviewRoundsPath())
+			if err != nil || !strings.Contains(string(data), `"follow_up_finding": "`+finding+`"`) {
+				t.Fatalf("record = %s, %v", data, err)
+			}
+			t.Setenv("TMUXAI_GATE_REQUIRED", `[{"Name":"test","Bucket":"pass"}]`)
+			t.Setenv("TMUXAI_GATE_CHECKS_ERROR", "")
+			ok, err := gate.accept(ctx, task, func(ctx context.Context, seen draftReadyCandidate, findings string) (draftReadyReview, error) {
+				if !strings.Contains(findings, "round 1 aborted with a non-blocking follow-up (minor, edge_case)") ||
+					!strings.Contains(findings, "follow-up finding: "+finding) {
+					t.Fatalf("rerun lost the follow-up: %q", findings)
+				}
+				return classified(true, "looks good", "", "")(ctx, seen, findings)
+			}, io.Discard)
+			if !ok || err != nil {
+				t.Fatalf("rerun accept = %v, %v", ok, err)
+			}
+		})
+	}
 	t.Run("the review round limit stops the loop for a person", func(t *testing.T) {
 		gate, task, log := seed(t)
 		if err := gate.beginDraft(); err != nil {

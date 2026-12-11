@@ -1218,7 +1218,7 @@ crash，或破壞 live base 上可用的行為）、`major`（沒有達成關聯
 和 `minor`（其他情況，包括只為了測極限而構造的輸入）。`scope` 分為 `regression`（比 live base 差）、
 `in_scope`（關聯 issue 的期望結果沒有達成）和 `edge_case`（超出關聯 issue 的要求，或只發生在構造的輸入）。
 只有 `blocker`，以及 scope 為 `regression` 或 `in_scope` 的 `major` 會擋住 Draft。其他發現不保存成待修
-發現，runner 照常核對 checks 並轉 Ready，同時在該輪記錄中標上 `follow_up` 並印出內容，供你另外追蹤。
+發現，runner 照常核對 checks 並轉 Ready，同時在該輪記錄中標上 `follow_up`、把發現存在 `follow_up_finding` 並印出內容，供你另外追蹤。
 沒有分類或分類值無效的退回一律視為阻擋，舊版 reviewer 的行為不變。
 
 連續阻擋的審查輪數（從上一次通過算起；`aborted` 與 `revision_changed` 不計入，也不會中斷計數）達到
@@ -1237,7 +1237,8 @@ HEAD、live base、結論與下一個具體動作，並分開記錄 checks：`re
 記錄會標上 `repeated`，runner 提示先檢查共用的交接流程（收件回執、pane、CI 交接、GitHub
 版本核對），再決定下一輪的修正範圍。連續兩輪 `needs_fix` 的發現提到相同的原始碼檔案時，也會標上
 `repeated`，提示改為檢查做法或範圍。退回的記錄另含 reviewer 的 `severity` 與 `scope`；
-通過但帶有非阻擋發現的輪次標上 `follow_up`，`reason` 即為該發現。
+帶有非阻擋發現的輪次標上 `follow_up`，發現內容另存在 `follow_up_finding`；即使該輪之後因 checks
+未通過或查詢失敗而 `aborted`，`reason` 改記中止原因，發現也不會遺失，重跑時的摘要仍會列出。
 
 Runner 每次啟動時，第一次讀到 GitHub 版本後會列出最近五輪，並對照 live HEAD 與 base 標示證據狀態：
 `reusable` 表示在相同版本驗過，可以沿用；`re-verify` 表示通過的版本已被新的 HEAD 或 base 取代，

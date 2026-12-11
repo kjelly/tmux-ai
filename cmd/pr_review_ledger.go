@@ -61,9 +61,11 @@ type reviewRound struct {
 	// Severity and Scope are the reviewer's classification of a rejection.
 	Severity reviewSeverity `json:"severity,omitempty"`
 	Scope    reviewScope    `json:"scope,omitempty"`
-	// FollowUp marks a passed round whose reviewer reported a non-blocking
-	// finding; Reason holds the finding.
-	FollowUp bool `json:"follow_up,omitempty"`
+	// FollowUp marks a round whose reviewer reported a non-blocking finding.
+	// FollowUpFinding keeps that finding apart from Reason, so a round that
+	// later aborts or changes revision still records it.
+	FollowUp        bool   `json:"follow_up,omitempty"`
+	FollowUpFinding string `json:"follow_up_finding,omitempty"`
 	// Repeated marks a failed round whose failure class matches the round
 	// before it. Two in a row point at the shared handoff flow first; for
 	// needs_fix rounds it means both findings name the same files.
@@ -129,6 +131,7 @@ func (g *draftReadyGate) recordReviewRound(round reviewRound, out io.Writer) err
 	}
 	round.Reason = singleLine(round.Reason)
 	round.Missing = singleLine(round.Missing)
+	round.FollowUpFinding = singleLine(round.FollowUpFinding)
 	var sharedCode []string
 	if len(rounds) > 0 {
 		last := rounds[len(rounds)-1]
@@ -233,8 +236,12 @@ func (r reviewRound) summary(head, base string) string {
 	case r.Severity != "" || r.Scope != "":
 		outcome += fmt.Sprintf(" (%s, %s)", r.Severity, r.Scope)
 	}
+	reason := r.Reason
+	if r.FollowUpFinding != "" && r.FollowUpFinding != r.Reason {
+		reason += "; follow-up finding: " + r.FollowUpFinding
+	}
 	return fmt.Sprintf("round %d %s at HEAD %.12s, base %.12s (%s): %s; next: %s [%s]",
-		r.Round, outcome, r.Head, r.Base, r.checkEvidence(), r.Reason, r.Next, r.evidenceStatus(head, base))
+		r.Round, outcome, r.Head, r.Base, r.checkEvidence(), reason, r.Next, r.evidenceStatus(head, base))
 }
 
 // reviewHistory describes the latest rounds against a live revision, for a
