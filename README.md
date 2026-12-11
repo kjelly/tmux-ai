@@ -1242,6 +1242,12 @@ crash，或破壞 live base 上可用的行為）、`major`（沒有達成關聯
 連續兩輪阻擋的發現提到相同檔案時，runner 在下一個 Draft 任務提醒 agent 先檢查做法本身或範圍是否需要調整，
 再逐案修正。
 
+runner 因上限或 System One 停下時，會在 PR 留一則留言，寫明停止原因、連續阻擋輪數、最後一個阻擋發現與
+`review-rounds.json` 的位置，並加上 `--needs-human-label` 指定的 label（預設 `needs-human`；repo 沒有這個 label 時
+會先建立）。PR 維持 Draft。這個 label 也是暫停開關：pr-loop 與 issue-loop 遇到帶有它的 PR 會跳過，不派送任務也不審查，
+issue-loop 會繼續處理下一個 issue。你決定好之後移除 label 再重跑即可繼續；若是上限讓 runner 停下，還需要提高
+`--max-review-rounds`。PR 已經帶有這個 label 時不會再留言。`--needs-human-label ""` 停用留言、label 與暫停。
+
 每輪獨立審查的結果會寫入同一目錄的 `review-rounds.json`，保留最近 50 輪。每筆記錄受審的
 HEAD、live base、結論與下一個具體動作，以及受審的候選回報識別碼 `submission`（reviewer 退回的 `needs_fix` 輪次另記 `reviewer_rejected` 與保存發現的快照 `findings_digest`），並分開記錄 checks：`reported_checks` 是 reviewer 列出的名稱，
 僅代表其說法；`verified_checks` 只在該輪通過、runner 已在 GitHub 核實這些 checks 在受審版本通過時寫入。結論分為
@@ -1521,6 +1527,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--max-actions` | `20` | 每支 PR 派送提示詞的次數上限，超過時以錯誤結束 |
 | `--max-auto-drafts` | `3` | 每支 PR 交還給 draft agent 的 bot 轉 Draft 次數上限（例如 CI 失敗後），超過時以錯誤結束；`0` 表示第一次就停止 |
 | `--max-review-rounds` | `6` | 連續阻擋 Draft 的獨立審查輪數上限，達到時停止並交給人；`0` 不限制 |
+| `--needs-human-label` | `needs-human` | runner 停下交給人時，在 PR 留言並加上的 label；帶有它的 PR 會被跳過，移除後繼續；空字串停用 |
 | `--observe` | `false` | 跳過清單中第一支 PR 起始階段的指令，等待下一次狀態變更；接回已儲存的內建 Draft 任務 |
 | `--watch-pane` | `false` | 監看目前階段的 agent 畫面並提醒 |
 | `--diagnose-idle-after` | `0`（System One 為 `1m`） | 畫面持續多久未有可辨識進展後，請 Ollama 診斷；明確指定 `0` 時停用 |

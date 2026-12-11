@@ -489,12 +489,13 @@ func TestPRLoopBatchCommand(t *testing.T) {
 	}{
 		{
 			name: "dry-run in argument order", args: []string{"335", "334", "333", "--observe", "--dry-run"},
-			wantQueries: "335\n334\n333\n",
+			// Each PR is first checked for the needs-human label.
+			wantQueries: "335\n335\n334\n334\n333\n333\n",
 			wantOutput:  []string{"[1/3] PR #335", "initial command skipped", "[2/3] PR #334", "built-in ready prompt", "[3/3] PR #333", "merged"},
 		},
 		{
 			name: "closed stops before next PR", args: []string{"333", "336", "334"},
-			wantQueries: "333\n333\n336\n336\n", wantError: "PR #336 [2/3]: PR #336 is closed without being merged",
+			wantQueries: "333\n333\n333\n336\n336\n336\n", wantError: "PR #336 [2/3]: PR #336 is closed without being merged",
 		},
 		{
 			name: "duplicate rejected before GitHub access", args: []string{"333", "0333"},

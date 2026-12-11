@@ -477,3 +477,56 @@ input("> ")
 		t.Fatalf("issue loop restart: %v\n%s", err, &out)
 	}
 }
+
+// An issue whose PR carries the needs-human label is left to a person; the
+// loop goes on with the next issue.
+func TestIssueLoopSkipsPRLeftToAPerson(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	const gh = `#!/bin/sh
+case "$1 $2" in
+  'repo view') printf '%s' '{"id":"repo","url":"https://github.com/owner/repo","defaultBranchRef":{"name":"main"}}' ;;
+  'api graphql')
+    case "${10}" in
+      issue=12) printf '%s' '{"data":{"node":{"issue":{"number":12,"url":"https://github.com/owner/repo/issues/12","state":"OPEN"}}}}' ;;
+      issue=15) printf '%s' '{"data":{"node":{"issue":{"number":15,"url":"https://github.com/owner/repo/issues/15","state":"OPEN",
+        "closedByPullRequestsReferences":{"totalCount":1,"nodes":[{"number":40,"url":"https://github.com/owner/repo/pull/40","state":"OPEN",
+        "baseRepository":{"id":"repo"},"closingIssuesReferences":{"totalCount":1,"nodes":[{"number":15,"repository":{"id":"repo"}}]}}]}}}}}' ;;
+      *) exit 2 ;;
+    esac ;;
+  'pr view') printf '%s' '{"number":40,"state":"OPEN","isDraft":true,"labels":[{"name":"needs-human"}]}' ;;
+  *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(gh), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		label   []string
+		skipped bool
+	}{
+		{name: "the default label pauses the PR", skipped: true},
+		{name: "an empty label disables the pause", label: []string{"--needs-human-label", ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			command := newIssueLoopCommand()
+			command.SetArgs(append([]string{"15", "12", "--repo", "owner/repo", "--draft-agent", "claude", "--ready-agent", "codex",
+				"--dry-run", "--stable-polls", "1"}, tc.label...))
+			var out bytes.Buffer
+			command.SetOut(&out)
+			if err := command.Execute(); err != nil {
+				t.Fatalf("dry run: %v\n%s", err, &out)
+			}
+			first, second, ok := strings.Cut(out.String(), "[2/2] Issue #12")
+			if !ok || !strings.Contains(second, "Would implement issue #12") {
+				t.Fatalf("the loop did not go on with the next issue:\n%s", &out)
+			}
+			paused := strings.Contains(first, `PR #40 carries label "needs-human"`)
+			planned := strings.Contains(first, "built-in draft prompt")
+			if paused != tc.skipped || planned == tc.skipped {
+				t.Fatalf("paused = %v, planned = %v, want skipped %v:\n%s", paused, planned, tc.skipped, &out)
+			}
+		})
+	}
+}
