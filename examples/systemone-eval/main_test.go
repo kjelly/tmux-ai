@@ -63,6 +63,7 @@ func TestRunScoresOnlyRepliesTheRunnerAccepts(t *testing.T) {
 		"accepted reply":                {suiteFile(`{"advice":"a"}`), "a", 200, 0, nil, "total: 1/1 correct"},
 		"wrong choice":                  {suiteFile(`{"advice":"a"}`), rejectedLabel, 200, 0, nil, "total: 0/1 correct"},
 		"single label":                  {suiteFile(`"a"`), "a", 200, 0, nil, "total: 1/1 correct"},
+		"unscored question is asked":    {`{"suites":{"s":{"questions":{"advice":{"type":"choice","criteria":{"a":"A"}},"source":{"type":"choice","criteria":{"a":"A"}}},"cases":[{"id":"c","expected":{"advice":"a"},"state":{}}]}}}`, "a", 200, 0, nil, "total: 1/1 correct"},
 		"rejected status":               {suiteFile(`{"advice":"a"}`), "a", 201, 0, nil, "total: 0/1 correct"},
 		"label equal to the rejection":  {suiteFile(`{"advice":"` + rejectedLabel + `"}`), rejectedLabel, 201, 0, nil, "total: 0/1 correct"},
 		"reply within the advice limit": {suiteFile(`{"advice":"a"}`), "a", 200, 300 * time.Millisecond, []string{"--lookup", "9s"}, "total: 1/1 correct"},
@@ -107,7 +108,15 @@ func TestRunRejectsUnusableCaseFilesBeforeAnyRequest(t *testing.T) {
 		"label outside the choices": one(`{"id":"c","expected":{"advice":"zzz"},"state":{}}`),
 		"empty label":               one(`{"id":"c","expected":{"advice":""},"state":{}}`),
 		"non-string label":          one(`{"id":"c","expected":{"advice":1},"state":{}}`),
-		"label for many questions":  `{"suites":{"s":{"questions":{"a":{"criteria":{"a":"A"}},"b":{"criteria":{"a":"A"}}},"cases":[{"id":"c","expected":"a","state":{}}]}}}`,
+		"label for many questions":  `{"suites":{"s":{"questions":{"a":{"type":"choice","criteria":{"a":"A"}},"b":{"type":"choice","criteria":{"a":"A"}}},"cases":[{"id":"c","expected":"a","state":{}}]}}}`,
+		"unscored without choices":  `{"suites":{"s":{"questions":{"advice":{"type":"choice","criteria":{"a":"A"}},"source":{"type":"choice","criteria":{}}},"cases":[{"id":"c","expected":{"advice":"a"},"state":{}}]}}}`,
+		"unscored without criteria": `{"suites":{"s":{"questions":{"advice":{"type":"choice","criteria":{"a":"A"}},"source":{"type":"choice"}},"cases":[{"id":"c","expected":{"advice":"a"},"state":{}}]}}}`,
+		"null question":             `{"suites":{"s":{"questions":{"advice":{"type":"choice","criteria":{"a":"A"}},"source":null},"cases":[{"id":"c","expected":{"advice":"a"},"state":{}}]}}}`,
+		"case question no choices":  `{"suites":{"s":{"questions":` + question + `,"cases":[{"id":"c","expected":{"advice":"a"},"state":{},"questions":{"advice":{"type":"choice","criteria":{"a":"A"}},"source":{"type":"choice","criteria":{}}}}]}}}`,
+		"empty case questions":      `{"suites":{"s":{"questions":` + question + `,"cases":[{"id":"c","expected":{"advice":"a"},"state":{},"questions":{}}]}}}`,
+		"question of another type":  `{"suites":{"s":{"questions":{"advice":{"type":"number","criteria":{"a":"A"}}},"cases":[{"id":"c","expected":{"advice":"a"},"state":{}}]}}}`,
+		"question without a type":   `{"suites":{"s":{"questions":{"advice":{"criteria":{"a":"A"}}},"cases":[{"id":"c","expected":{"advice":"a"},"state":{}}]}}}`,
+		"choice with an empty name": `{"suites":{"s":{"questions":{"advice":{"type":"choice","criteria":{"a":"A","":"B"}}},"cases":[{"id":"c","expected":{"advice":"a"},"state":{}}]}}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			server, requests := provider(t, 200, "a", 0)

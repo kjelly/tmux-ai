@@ -41,19 +41,26 @@ const (
 	adviceTimeout = 10 * time.Second
 )
 
+// question is a choice question as the case files write it.
+type question struct {
+	Type         string            `json:"type"`
+	Instructions string            `json:"instructions"`
+	Criteria     map[string]string `json:"criteria"`
+}
+
 type testCase struct {
-	ID        string                           `json:"id"`
-	Expected  json.RawMessage                  `json:"expected"`
-	State     json.RawMessage                  `json:"state"`
-	Questions map[string]ollama.ChoiceQuestion `json:"questions"`
+	ID        string              `json:"id"`
+	Expected  json.RawMessage     `json:"expected"`
+	State     json.RawMessage     `json:"state"`
+	Questions map[string]question `json:"questions"`
 }
 
 type suite struct {
 	name      string
 	timeout   time.Duration
-	shared    bool                             // the runner spends part of the limit collecting evidence
-	Questions map[string]ollama.ChoiceQuestion `json:"questions"`
-	Cases     []testCase                       `json:"cases"`
+	shared    bool                // the runner spends part of the limit collecting evidence
+	Questions map[string]question `json:"questions"`
+	Cases     []testCase          `json:"cases"`
 }
 
 type row struct {
@@ -129,12 +136,43 @@ func (c testCase) expected(questions map[string]ollama.ChoiceQuestion) (map[stri
 	return want, nil
 }
 
-// questions returns the case's own questions, or the suite's.
+// questions returns the case's own questions, or the suite's, in the form
+// the runner's client takes.
 func (s suite) questions(c testCase) map[string]ollama.ChoiceQuestion {
+	source := s.Questions
 	if c.Questions != nil {
-		return c.Questions
+		source = c.Questions
 	}
-	return s.Questions
+	questions := make(map[string]ollama.ChoiceQuestion, len(source))
+	for key, q := range source {
+		questions[key] = ollama.ChoiceQuestion{Instructions: q.Instructions, Criteria: q.Criteria}
+	}
+	return questions
+}
+
+// checkQuestions rejects questions no reply could answer. The runner's client
+// sends every question as a choice and discards a reply unless each one,
+// scored or not, is answered with one of its choices.
+func (s suite) checkQuestions(c testCase) error {
+	source := s.Questions
+	if c.Questions != nil {
+		source = c.Questions
+	}
+	if len(source) == 0 {
+		return fmt.Errorf("questions are required")
+	}
+	for key, q := range source {
+		if q.Type != "choice" {
+			return fmt.Errorf("question %q: type must be \"choice\", got %q", key, q.Type)
+		}
+		if len(q.Criteria) == 0 {
+			return fmt.Errorf("question %q has no choices", key)
+		}
+		if _, empty := q.Criteria[""]; empty {
+			return fmt.Errorf("question %q has a choice with an empty name", key)
+		}
+	}
+	return nil
 }
 
 // validate checks every case before any request is sent.
@@ -148,8 +186,11 @@ func (s suite) validate() error {
 			return fmt.Errorf("suite %q case %d: id %q must be set and unique within the suite", s.name, i, c.ID)
 		}
 		ids[c.ID] = true
-		if len(c.State) == 0 || string(c.State) == "null" || len(s.questions(c)) == 0 {
-			return fmt.Errorf("suite %q case %q: state and questions are required", s.name, c.ID)
+		if len(c.State) == 0 || string(c.State) == "null" {
+			return fmt.Errorf("suite %q case %q: state is required", s.name, c.ID)
+		}
+		if err := s.checkQuestions(c); err != nil {
+			return fmt.Errorf("suite %q case %q: %w", s.name, c.ID, err)
 		}
 		if _, err := c.expected(s.questions(c)); err != nil {
 			return fmt.Errorf("suite %q %w", s.name, err)
