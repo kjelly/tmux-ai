@@ -14,9 +14,11 @@
 // off the 10s. Its default of 3s is an assumption of this benchmark, not a
 // runner limit: some lookups are capped at 2s or 3s, while others, such as
 // the PR view and diff for review triage, may use whatever is left of the
-// 10s. A reply that scores here still times out in the runner when its
-// lookups take longer than --lookup, so the default score depends on the
-// actual lookup time. Set --lookup to what your lookups take.
+// 10s. The runner times a reply out when the reply takes longer than the 10s
+// less the actual lookup time. A reply that scores here can therefore still
+// time out in the runner when the lookups take longer than --lookup, and one
+// that fails here can succeed when they are quicker, so the default score
+// depends on the actual lookup time. Set --lookup to what your lookups take.
 //
 //	go run ./examples/systemone-eval --host http://localhost:11434 --model tev1:4b
 package main
@@ -316,7 +318,7 @@ func evaluate(out io.Writer, s suite, client *ollama.SystemOneClient, repeat int
 // that can hold secrets: userinfo and path. Its error never quotes the URL.
 func checkHost(host string) (display string, err error) {
 	u, parseErr := url.Parse(host)
-	if parseErr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || strings.ContainsAny(host, "?#") {
+	if parseErr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || strings.ContainsAny(host, "?#") {
 		return "", fmt.Errorf("the host from --host or OLLAMA_HOST must be an http or https URL with a host name and no query or fragment")
 	}
 	return u.Scheme + "://" + u.Host, nil

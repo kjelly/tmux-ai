@@ -1531,7 +1531,8 @@ tmux-ai pr-loop 333 --draft-agent claude --ready-agent codex \
 runner 的 10 秒流程建議上限還包含向 GitHub 和 git 蒐集依據的時間，資料檔取代了這一步，
 所以評估程式從 10 秒扣掉 `--lookup`，預設 3 秒，模型有 7 秒可以回覆。
 3 秒是這個評估的假設值，不是 runner 的上限：runner 有些查詢限 2 或 3 秒，審查分流的 PR view 與 diff 則可以用掉剩下的全部時間。
-實際查詢比 `--lookup` 久時，這裡得分的回覆在 runner 中仍會逾時，所以預設分數取決於實際查詢時間；請把 `--lookup` 設成你環境中的查詢時間。
+runner 中，回覆時間超過 10 秒減去實際查詢時間才會逾時。實際查詢比 `--lookup` 久時，這裡得分的回覆在 runner 中可能逾時；
+實際查詢較快時，這裡逾時的回覆在 runner 中可能來得及。所以預設分數取決於實際查詢時間；請把 `--lookup` 設成你環境中的查詢時間。
 
 ```bash
 go run ./examples/systemone-eval --host http://rog:11434 --model tev1:4b

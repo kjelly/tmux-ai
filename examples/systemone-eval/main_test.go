@@ -148,6 +148,7 @@ func TestRunKeepsHostSecretsOutOfItsOutput(t *testing.T) {
 	server, requests := provider(t, 200, "a", 0)
 	address := strings.TrimPrefix(server.URL, "http://")
 	secretHost := "http://dummyuser:dummypass@" + address + "/"
+	_, port, _ := strings.Cut(address, ":")
 	file := caseFile(t, suiteFile(`{"advice":"a"}`))
 	for name, test := range map[string]struct {
 		args    []string
@@ -165,6 +166,8 @@ func TestRunKeepsHostSecretsOutOfItsOutput(t *testing.T) {
 		"host without a scheme":       {[]string{"--model", "m", "--host", "dummyuser:dummypass@" + address, file}, "", 2},
 		"host with another scheme":    {[]string{"--model", "m", "--host", "ftp://dummyuser:dummypass@" + address, file}, "", 2},
 		"host without a name":         {[]string{"--model", "m", "--host", "http://", file}, "", 2},
+		"host with only a port":       {[]string{"--model", "m", "--host", "http://:" + port, file}, "", 2},
+		"userinfo with only a port":   {[]string{"--model", "m", "--host", "http://dummyuser:dummypass@:" + port, file}, "", 2},
 		"host with a query":           {[]string{"--model", "m", "--host", secretHost + "?token=dummytoken", file}, "", 2},
 		"host with an empty query":    {[]string{"--model", "m", "--host", secretHost + "?", file}, "", 2},
 		"host with a fragment":        {[]string{"--model", "m", file}, secretHost + "#dummyfragment", 2},
