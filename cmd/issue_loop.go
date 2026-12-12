@@ -333,7 +333,7 @@ func (l *issueLoop) waitForIssueClosure(ctx context.Context, issue, number int) 
 
 // resolve runs for just the current batch item. Zero means that no PR work is
 // needed, either because the issue was resolved or this is a creation preview.
-func (l *issueLoop) resolve(ctx context.Context, number int) (int, error) {
+func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRAgents) (int, error) {
 	status, err := l.query(ctx, number)
 	if err != nil {
 		return 0, err
@@ -359,7 +359,7 @@ func (l *issueLoop) resolve(ctx context.Context, number int) (int, error) {
 			number, l.agent, checkout, issueLoopBranch(number))
 		return 0, nil
 	}
-	pr, err = l.implement(ctx, number, status.Issue.URL)
+	pr, err = l.implement(ctx, number, status.Issue.URL, managed)
 	if err != nil {
 		if pr.URL != "" {
 			return 0, fmt.Errorf("PR %s: %w", pr.URL, err)
@@ -370,8 +370,8 @@ func (l *issueLoop) resolve(ctx context.Context, number int) (int, error) {
 	return pr.Number, nil
 }
 
-func (l *issueLoop) implement(ctx context.Context, number int, issueURL string) (result issueLoopPR, runErr error) {
-	ex := tmux.NewExecutor()
+func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, managed *managedPRAgents) (result issueLoopPR, runErr error) {
+	ex := managed.executor
 	agent := &managedPRAgents{executor: ex, options: l.options, out: l.out}
 	agent.options.DraftAgent = l.agent
 	agent.options.GenericPrompts = true
@@ -441,6 +441,9 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string) 
 		return pr, err
 	}
 	fmt.Fprintf(l.out, "Verified Draft PR %s for issue #%d; waiting for the issue agent to finish.\n", pr.URL, number)
+	if err := agent.moveIssueAgentToPRSession(ctx, managed, pr.URL, pr.Number); err != nil {
+		return pr, err
+	}
 	if err := agent.finishPR(ctx); err != nil {
 		return pr, fmt.Errorf("finish issue agent before handing off: %w", err)
 	}

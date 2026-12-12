@@ -18,12 +18,13 @@ import (
 )
 
 var loopSessionName = regexp.MustCompile(`^tmux-ai-(?:pr|issue|review)-[1-9][0-9]*-([1-9][0-9]*)$`)
+var sharedPRSessionName = regexp.MustCompile(`^tmux-ai-pr-[1-9][0-9]*-repo-[0-9a-f]{24}$`)
 
-const loopSessionPaneFormat = "#{session_name}\t#{session_attached}\t#{pane_dead}"
+const loopSessionPaneFormat = "#{session_name}\t#{session_attached}\t#{pane_dead}\t#{" + loopRunnerPaneOption + "}"
 
 type loopSession struct {
 	name         string
-	runnerPID    string
+	runnerPIDs   map[string]struct{}
 	attached     bool
 	livePane     bool
 	unknownState bool
@@ -51,15 +52,16 @@ func printLoopSessions(out io.Writer, raw string, probeRunner func(int) error) e
 		fields := strings.Split(line, "\t")
 		name := fields[0]
 		match := loopSessionName.FindStringSubmatch(name)
-		if match == nil {
+		shared := sharedPRSessionName.MatchString(name)
+		if match == nil && !shared {
 			continue
 		}
 		session := sessions[name]
 		if session == nil {
-			session = &loopSession{name: name, runnerPID: match[1]}
+			session = &loopSession{name: name, runnerPIDs: make(map[string]struct{})}
 			sessions[name] = session
 		}
-		if len(fields) != 3 {
+		if len(fields) < 3 || len(fields) > 4 {
 			session.unknownState = true
 			continue
 		}
@@ -68,6 +70,15 @@ func printLoopSessions(out io.Writer, raw string, probeRunner func(int) error) e
 		session.livePane = session.livePane || fields[2] == "0"
 		session.unknownState = session.unknownState || err != nil || attached < 0 ||
 			(fields[2] != "0" && fields[2] != "1")
+		if shared {
+			pid := ""
+			if len(fields) == 4 {
+				pid = fields[3]
+			}
+			session.runnerPIDs[pid] = struct{}{}
+		} else {
+			session.runnerPIDs[match[1]] = struct{}{}
+		}
 	}
 
 	if len(sessions) == 0 {
@@ -107,18 +118,23 @@ func (s *loopSession) cleanupStatus(probeRunner func(int) error) (status, reason
 	case s.unknownState:
 		return "KEEP", "pane or client state could not be verified"
 	}
-	pid, err := strconv.ParseInt(s.runnerPID, 10, 32)
-	if err != nil {
+	unknownRunner := false
+	for runnerPID := range s.runnerPIDs {
+		pid, err := strconv.ParseInt(runnerPID, 10, 32)
+		if err != nil || pid <= 0 {
+			unknownRunner = true
+			continue
+		}
+		err = probeRunner(int(pid))
+		if err == nil {
+			return "KEEP", "runner PID still exists"
+		}
+		unknownRunner = unknownRunner || !errors.Is(err, os.ErrProcessDone)
+	}
+	if unknownRunner || len(s.runnerPIDs) == 0 {
 		return "KEEP", "runner PID could not be verified"
 	}
-	switch err := probeRunner(int(pid)); {
-	case err == nil:
-		return "KEEP", "runner PID still exists"
-	case errors.Is(err, os.ErrProcessDone):
-		return "CANDIDATE", "all panes exited, no clients attached, runner PID gone"
-	default:
-		return "KEEP", "runner PID could not be verified"
-	}
+	return "CANDIDATE", "all panes exited, no clients attached, runner PID gone"
 }
 
 func probeLoopRunner(pid int) error {

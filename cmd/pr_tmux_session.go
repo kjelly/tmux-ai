@@ -1,0 +1,181 @@
+package cmd
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+)
+
+const loopRunnerPaneOption = "@tmux-ai-runner-pid"
+
+func prTmuxSessionName(prURL string, number int) (string, error) {
+	repo, err := reviewRepoFromPRURL(prURL, number)
+	if err != nil {
+		return "", err
+	}
+	hash := sha256.Sum256([]byte(strings.ToLower(repo)))
+	return fmt.Sprintf("tmux-ai-pr-%d-repo-%x", number, hash[:12]), nil
+}
+
+// startSessionWindow either creates the named session or adds a window to
+// the session a concurrent runner created. tmux enforces name uniqueness.
+func (a *managedPRAgents) startSessionWindow(ctx context.Context, name, window, dir string, shared bool, command ...string) (string, error) {
+	const format = "#{session_id} #{pane_id}"
+	create := append([]string{"new-session", "-d", "-P", "-F", format, "-s", name, "-n", window, "-c", dir, "--"}, command...)
+	join := append([]string{"new-window", "-d", "-P", "-F", format, "-t", "=" + name + ":", "-n", window, "-c", dir, "--"}, command...)
+	for attempt := 0; attempt < 3; attempt++ {
+		output, err := a.executor.ExecContext(ctx, create...)
+		if err == nil || !shared || ctx.Err() != nil || !strings.Contains(err.Error(), "duplicate session: "+name) {
+			return output, err
+		}
+		output, err = a.executor.ExecContext(ctx, join...)
+		if err == nil || ctx.Err() != nil || (!strings.Contains(err.Error(), "can't find session") && !isTmuxServerAbsent(err)) {
+			return output, err
+		}
+		// The last window can close between the duplicate error and our join.
+	}
+	return "", fmt.Errorf("tmux session %s kept closing during launch", name)
+}
+
+func tmuxSessionPaneIDs(output string) (session, pane string, err error) {
+	ids := strings.Fields(output)
+	if len(ids) != 2 || !strings.HasPrefix(ids[0], "$") || !strings.HasPrefix(ids[1], "%") {
+		return "", "", fmt.Errorf("unexpected tmux session and pane IDs: %q", output)
+	}
+	return ids[0], ids[1], nil
+}
+
+func (a *managedPRAgents) markLoopRunner(ctx context.Context, pane string) error {
+	_, err := a.executor.ExecContext(ctx, "set-option", "-p", "-t", pane, loopRunnerPaneOption, strconv.Itoa(os.Getpid()))
+	return err
+}
+
+// holdPRSession keeps a session open across a handoff where the outgoing
+// agent can close before the first PR agent starts.
+func (a *managedPRAgents) holdPRSession(ctx context.Context, prURL string, number int) error {
+	if a.session != "" {
+		return nil
+	}
+	if a.options.verifyJobTargets != nil {
+		if err := a.options.verifyJobTargets(ctx); err != nil {
+			return err
+		}
+	}
+	name, err := prTmuxSessionName(prURL, number)
+	if err != nil {
+		return err
+	}
+	dir, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	// A private, uniquely named window also gives cancellation cleanup a
+	// precise target if tmux creates it before returning its pane ID.
+	window, err := prLaunchWindowName()
+	if err != nil {
+		return err
+	}
+	command := fmt.Sprintf("while kill -0 %d 2>/dev/null; do sleep 1; done", os.Getpid())
+	output, err := a.startSessionWindow(ctx, name, window, dir, true, "/bin/sh", "-c", command)
+	if err != nil {
+		if ctx.Err() != nil {
+			a.removeInterruptedLaunch(ctx, name, window)
+		}
+		return fmt.Errorf("hold PR #%d tmux session: %w", number, err)
+	}
+	session, pane, err := tmuxSessionPaneIDs(output)
+	if err != nil {
+		a.removeInterruptedLaunch(ctx, name, window)
+		return err
+	}
+	a.prURL, a.session, a.sessionAnchor = prURL, session, pane
+	if err := a.markLoopRunner(ctx, pane); err != nil {
+		return errors.Join(err, a.releasePRSessionHold(ctx))
+	}
+	if _, err := a.executor.ExecContext(ctx, "rename-window", "-t", pane, "handoff"); err != nil {
+		return errors.Join(err, a.releasePRSessionHold(ctx))
+	}
+	fmt.Fprintf(a.out, "PR #%d tmux session: %s\n", number, name)
+	return nil
+}
+
+func (a *managedPRAgents) releasePRSessionHold(ctx context.Context) error {
+	if a.sessionAnchor == "" {
+		return nil
+	}
+	pane := a.sessionAnchor
+	if err := killPRPane(ctx, a.executor, pane); err != nil && !strings.Contains(err.Error(), "can't find pane") && !isTmuxServerAbsent(err) {
+		return fmt.Errorf("close PR handoff pane %s: %w", pane, err)
+	}
+	a.sessionAnchor = ""
+	return nil
+}
+
+func (a *managedPRAgents) moveIssueAgentToPRSession(ctx context.Context, pr *managedPRAgents, prURL string, number int) error {
+	if err := pr.holdPRSession(ctx, prURL, number); err != nil {
+		return err
+	}
+	pane := a.activePane
+	if err := pr.moveManagedAgentWindow(ctx, pane); err != nil {
+		return fmt.Errorf("move issue agent pane %s to PR #%d session: %w", pane, number, err)
+	}
+	a.session = pr.session
+	if rec := a.launches[pane]; rec != nil {
+		name, err := prTmuxSessionName(prURL, number)
+		if err != nil {
+			return err
+		}
+		rec.TmuxSession = name
+		if err := rec.Save(); err != nil {
+			return fmt.Errorf("save moved issue agent pane %s: %w", pane, err)
+		}
+	}
+	return nil
+}
+
+func (a *managedPRAgents) moveManagedAgentWindow(ctx context.Context, pane string) error {
+	output, err := a.executor.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{window_id} #{window_panes}")
+	if err != nil {
+		return err
+	}
+	fields := strings.Fields(output)
+	if len(fields) != 2 || !strings.HasPrefix(fields[0], "@") {
+		return fmt.Errorf("unexpected window for agent pane %s: %q", pane, output)
+	}
+	if err := a.markLoopRunner(ctx, pane); err != nil {
+		return err
+	}
+	if fields[1] == "1" {
+		_, err = a.executor.ExecContext(ctx, "move-window", "-d", "-s", fields[0], "-t", a.session+":")
+	} else {
+		// A user may have split the window since the agent started.
+		_, err = a.executor.ExecContext(ctx, "break-pane", "-d", "-s", pane, "-t", a.session+":")
+	}
+	return err
+}
+
+func (a *managedPRAgents) adoptPRSession(ctx context.Context, prURL string, number int, pane string) error {
+	name, err := prTmuxSessionName(prURL, number)
+	if err != nil {
+		return err
+	}
+	a.prURL = prURL
+	// Membership is checked in the canonical session: with grouped sessions a
+	// pane's own session lookup can name a sibling while the pane is already here.
+	if output, err := a.executor.ExecContext(ctx, "list-panes", "-s", "-t", "="+name, "-F", "#{session_id} #{pane_id}"); err == nil {
+		for _, line := range strings.Split(output, "\n") {
+			if id, p, ok := strings.Cut(strings.TrimSpace(line), " "); ok && p == pane && strings.HasPrefix(id, "$") {
+				a.session = id
+				return a.markLoopRunner(ctx, pane)
+			}
+		}
+	}
+	if err := a.holdPRSession(ctx, prURL, number); err != nil {
+		return err
+	}
+	return a.moveManagedAgentWindow(ctx, pane)
+}

@@ -293,6 +293,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	aliases := newResolver().Aliases
 	var draftPane, readyPane string
 	defer func() {
+		if managed != nil {
+			if err := managed.releasePRSessionHold(ctx); err != nil {
+				runErr = errors.Join(runErr, err)
+			}
+		}
 		if genericTask.canResumeDraftAfter(ctx, runErr) {
 			fmt.Fprintf(out, "PR #%d: saved Draft handoff; rerun with --observe to resume.\n", genericTask.number)
 			return
@@ -308,18 +313,24 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			managed.clearDraftCI()
 		}
 	}()
-	paneForPhase := func(ctx context.Context, phase prPhase) (string, error) {
+	resolvePanes := func(ctx context.Context) error {
 		if options.verifyJobTargets != nil {
 			if err := options.verifyJobTargets(ctx); err != nil {
-				return "", err
+				return err
 			}
 		}
 		if draftPane == "" {
 			draft, ready, err := resolvePRLoopTargets(ctx, ex, aliases.Resolve, runOptions.DraftPane, runOptions.ReadyPane, os.Getenv("TMUX_PANE"))
 			if err != nil {
-				return "", err
+				return err
 			}
 			draftPane, readyPane = draft, ready
+		}
+		return nil
+	}
+	paneForPhase := func(ctx context.Context, phase prPhase) (string, error) {
+		if err := resolvePanes(ctx); err != nil {
+			return "", err
 		}
 		pane := readyPane
 		if phase == prDraft {
@@ -343,7 +354,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		number := item
 		if issues != nil {
 			fmt.Fprintf(out, "[%d/%d] Issue #%d\n", index+1, len(numbers), number)
-			resolved, err := issues.resolve(ctx, item)
+			resolved, err := issues.resolve(ctx, item, managed)
 			if err != nil {
 				return fmt.Errorf("Issue #%d [%d/%d]: %w", number, index+1, len(numbers), err)
 			}
@@ -362,6 +373,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			number = resolved
 		}
 		if pausedForPerson(ctx, options, number, out) {
+			if managed != nil && managed.sessionAnchor != "" {
+				if err := managed.finishPR(ctx); err != nil {
+					return err
+				}
+			}
 			if p := options.jobProgress; p != nil {
 				p.PR = number
 				p.Phase = "left to a person: label " + strconv.Quote(options.NeedsHumanLabel)
@@ -386,6 +402,12 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		var reviewReady func(context.Context) error
 		if len(runOptions.ReviewCommands) > 0 || len(runOptions.ReviewAgents) > 0 {
 			reviews = &prReadyReviews{options: runOptions, executor: ex, out: out, diagnose: diagnose, systemOne: systemOne, managed: managed}
+			if managed == nil {
+				reviews.readyPane = func(ctx context.Context) (string, error) {
+					err := resolvePanes(ctx)
+					return readyPane, err
+				}
+			}
 			reviewReady = reviews.run
 		}
 		var promptURL string
@@ -416,7 +438,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			// The reviewer opens a window in the PR's session, so one PR keeps
 			// its agents together; it is still a fresh agent, closed afterwards.
-			reviewer := managedPRAgents{executor: ex, options: runOptions, out: out, checkout: managed.checkout, ownedCheckout: managed.ownedCheckout, session: managed.session}
+			reviewer := managedPRAgents{executor: ex, options: runOptions, out: out, checkout: managed.checkout, ownedCheckout: managed.ownedCheckout, session: managed.session, prURL: managed.prURL}
 			pane, err := reviewer.launchAgent(ctx, number, prSupplementalReview, runOptions.ReadyAgent)
 			if pane := reviewer.panes[prSupplementalReview]; pane != "" {
 				defer func() {

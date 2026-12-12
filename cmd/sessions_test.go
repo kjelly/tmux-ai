@@ -20,13 +20,17 @@ func TestPrintLoopSessions(t *testing.T) {
 		"tmux-ai-pr-6-106\t0\t",
 		"tmux-ai-pr-6-106\t0\t1",
 		"tmux-ai-pr-7-2147483648\t0\t1",
+		"tmux-ai-pr-8-repo-0123456789abcdef01234567\t0\t1\t101",
+		"tmux-ai-pr-8-repo-0123456789abcdef01234567\t0\t1\t104",
+		"tmux-ai-pr-9-repo-0123456789abcdef01234567\t0\t1\t101",
+		"tmux-ai-pr-9-repo-0123456789abcdef01234567\t0\t1\t106",
 		"personal\t0\t1",
 		"tmux-ai-pr-8-108-backup\t0\t1",
 	}, "\n")
 	var out bytes.Buffer
 	err := printLoopSessions(&out, raw, func(pid int) error {
 		switch pid {
-		case 101:
+		case 101, 106:
 			return &os.SyscallError{Syscall: "process check", Err: os.ErrProcessDone}
 		case 104:
 			return nil
@@ -47,11 +51,13 @@ func TestPrintLoopSessions(t *testing.T) {
 	want := []string{
 		"STATUS SESSION REASON",
 		"CANDIDATE tmux-ai-pr-1-101 all panes exited, no clients attached, runner PID gone",
+		"CANDIDATE tmux-ai-pr-9-repo-0123456789abcdef01234567 all panes exited, no clients attached, runner PID gone",
 		"KEEP tmux-ai-issue-3-103 client attached",
 		"KEEP tmux-ai-pr-2-102 pane process still running",
 		"KEEP tmux-ai-pr-5-105 runner PID could not be verified",
 		"KEEP tmux-ai-pr-6-106 pane or client state could not be verified",
 		"KEEP tmux-ai-pr-7-2147483648 runner PID could not be verified",
+		"KEEP tmux-ai-pr-8-repo-0123456789abcdef01234567 runner PID still exists",
 		"KEEP tmux-ai-review-4-104 runner PID still exists",
 	}
 	if !slices.Equal(lines, want) {

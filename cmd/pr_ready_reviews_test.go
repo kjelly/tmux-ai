@@ -158,7 +158,7 @@ func TestLivePRLoopSupplementalReviewAgent(t *testing.T) {
 	}
 	dir := t.TempDir()
 	script := filepath.Join(dir, "reviewer.py")
-	const reviewer = `import pathlib, re, sys
+	const reviewer = `import os, pathlib, re, subprocess, sys
 flag, log = sys.argv[1:]
 assert flag == "--example-permissions-flag"
 task = input("> ")
@@ -169,7 +169,9 @@ assert "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" in prompt
 assert "Post your findings" in prompt
 assert "as a GitHub comment" in prompt and "Do not approve or request changes" in prompt
 (path.parent / "received").mkdir()
-pathlib.Path(log).write_text("posted")
+session = subprocess.check_output(["tmux", "display-message", "-p", "-t",
+                                   os.environ["TMUX_PANE"], "#{session_id}"], text=True)
+pathlib.Path(log).write_text(session)
 (path.parent / "published").mkdir()
 input("> ")
 `
@@ -179,22 +181,61 @@ input("> ")
 	log := filepath.Join(dir, "review.log")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	ex := tmux.NewExecutor()
-	session := fmt.Sprintf("tmux-ai-review-333-%d", os.Getpid())
-	t.Cleanup(func() { _, _ = ex.Exec("kill-session", "-t", session) })
+	ex := useIsolatedPRTestTmux(t)
+	const prURL = "https://github.com/owner/repo/pull/333"
+	session, err := prTmuxSessionName(prURL, 333)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = ex.Exec("kill-session", "-t", "="+session) })
+	options := prLoopOptions{Number: 333, AgentStartTimeout: 5 * time.Second, PollInterval: 20 * time.Millisecond}
+	managed := &managedPRAgents{executor: ex, out: io.Discard, options: options, checkout: dir}
 	r := prReadyReviews{
-		options:  prLoopOptions{Number: 333, AgentStartTimeout: 5 * time.Second, PollInterval: 20 * time.Millisecond},
+		options:  options,
 		executor: ex, out: io.Discard,
-		target: prWorkflowView{URL: "https://github.com/owner/repo/pull/333", Head: supplementalTestHead},
+		target: prWorkflowView{URL: prURL, Head: supplementalTestHead}, managed: managed,
 	}
 	program := "python3 " + shellQuote(script) + " --example-permissions-flag " + shellQuote(log)
 	if err := r.runAgent(ctx, program); err != nil {
 		t.Fatal(err)
 	}
-	if data, err := os.ReadFile(log); err != nil || string(data) != "posted" {
-		t.Fatalf("publication = %q, err=%v", data, err)
+	if data, err := os.ReadFile(log); err != nil || strings.TrimSpace(string(data)) != managed.session {
+		t.Fatalf("reviewer session = %q, want %q, err=%v", data, managed.session, err)
 	}
-	if _, err := ex.Exec("has-session", "-t", session); err == nil {
-		t.Fatal("reviewer session was left running after publication")
+	sessionID := managed.session
+	pane, err := managed.launchAgent(ctx, 333, prReady, `python3 -c "input('> ')"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := ex.Exec("display-message", "-p", "-t", pane, "#{session_id}")
+	if err != nil || strings.TrimSpace(id) != sessionID {
+		t.Fatalf("Ready session = %q, want %q, err=%v", id, sessionID, err)
+	}
+	if err := managed.finishPR(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ex.Exec("has-session", "-t", "="+session); err == nil {
+		t.Fatal("reviewer or handoff pane was left running after the PR finished")
+	}
+
+	output, err := ex.Exec("new-session", "-d", "-P", "-F", "#{session_id} #{pane_id}", "-s", "prestarted", "--", "python3", "-c", "input('> ')")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prestartedSession, prestartedPane, err := tmuxSessionPaneIDs(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.managed = nil
+	r.readyPane = func(context.Context) (string, error) { return prestartedPane, nil }
+	if err := r.runAgent(ctx, program); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(log); err != nil || strings.TrimSpace(string(data)) != prestartedSession {
+		t.Fatalf("reviewer session = %q, prestarted Ready session = %q, err=%v", data, prestartedSession, err)
+	}
+	output, err = ex.Exec("list-panes", "-s", "-t", prestartedSession, "-F", "#{pane_id}")
+	if err != nil || strings.TrimSpace(output) != prestartedPane {
+		t.Fatalf("expected only the prestarted Ready pane, got %q, err=%v", output, err)
 	}
 }

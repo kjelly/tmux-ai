@@ -242,6 +242,7 @@ func testLiveIssueLoop(t *testing.T, mode string) {
 	t.Setenv("ISSUE_TEST_DIR", dir)
 	t.Setenv("ISSUE_TEST_MODE", mode)
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	source := initPRCheckoutRepository(t, filepath.Join(dir, "source"))
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(dir, "git-config"))
@@ -377,6 +378,10 @@ def set_state(state):
     tmp = root / "agent-state"
     tmp.write_text(state)
     tmp.replace(root / "pr-state")
+def record_session():
+    session = subprocess.check_output(["tmux", "display-message", "-p", "-t",
+                                       os.environ["TMUX_PANE"], "#{session_id}"], text=True)
+    (root / (role + "-session")).write_text(session)
 if role == "issue":
     task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0])).read_text()
     assert "https://github.com/owner/repo/issues/12" in task and "Closes #12" in task
@@ -394,13 +399,23 @@ if role == "issue":
     while not (root / "draft-observed").exists():
         assert time.monotonic() < deadline
         time.sleep(0.02)
+    while True:
+        session = subprocess.check_output(["tmux", "display-message", "-p", "-t",
+                                           os.environ["TMUX_PANE"], "#{session_name}"], text=True)
+        if session.startswith("tmux-ai-pr-40-repo-"):
+            break
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    record_session()
     subprocess.run(["clear"], check=True)
     (root / "issue-agent-finished").touch(exist_ok=False)
 elif role == "draft":
     assert prompt == "/draft 40", prompt
+    record_session()
     set_state("ready")
 elif role == "ready":
     assert prompt == "/ready 40", prompt
+    record_session()
     (root / "ready-prompt-received").touch()
     set_state("queued")
 else:
@@ -443,11 +458,25 @@ input("> ")
 		return
 	}
 	if err != nil {
-		for _, kind := range []string{"issue-12", "pr-40"} {
-			screen, _ := tmux.NewExecutor().Exec("capture-pane", "-p", "-t", "=tmux-ai-"+kind+"-"+strconv.Itoa(os.Getpid()))
-			t.Logf("%s:\n%s", kind, screen)
+		ex := tmux.NewExecutor()
+		panes, _ := ex.Exec("list-panes", "-a", "-F", "#{pane_id}")
+		for _, pane := range strings.Fields(panes) {
+			screen, _ := ex.Exec("capture-pane", "-p", "-t", pane)
+			t.Logf("%s:\n%s", pane, screen)
 		}
 		t.Fatalf("issue loop: %v\n%s", err, &out)
+	}
+	var issueSession string
+	for _, role := range []string{"issue", "draft", "ready"} {
+		session, err := os.ReadFile(filepath.Join(dir, role+"-session"))
+		if err != nil || !strings.HasPrefix(string(session), "$") {
+			t.Fatalf("%s tmux session = %q, %v", role, session, err)
+		}
+		if role == "issue" {
+			issueSession = string(session)
+		} else if string(session) != issueSession {
+			t.Fatalf("%s tmux session = %q, issue used %q", role, session, issueSession)
+		}
 	}
 	if mode == "merged-without-closing" && !strings.Contains(out.String(), "Warning: PR #40 merged but issue #12 is OPEN") {
 		t.Fatalf("an issue left open after its merge was not reported:\n%s", &out)
