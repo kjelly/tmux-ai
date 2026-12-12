@@ -124,4 +124,21 @@ func TestLiveIndependentPRRunnersShareTmuxSession(t *testing.T) {
 	if err != nil || strings.TrimSpace(output) != session {
 		t.Fatalf("resumed Draft pane session = %q, want %q, err = %v", output, session, err)
 	}
+
+	// A grouped sibling session can be what the pane reports; the pane is
+	// still in the canonical session and must not be moved.
+	name, err := prTmuxSessionName(prURL, 17)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ex.ExecContext(ctx, "new-session", "-d", "-s", name+"-eink", "-t", session); err != nil {
+		t.Fatal(err)
+	}
+	grouped := newRunner()
+	if err := grouped.adoptPRSession(ctx, prURL, 17, pane); err != nil {
+		t.Fatalf("adopt pane in grouped session: %v", err)
+	}
+	if grouped.session != session {
+		t.Fatalf("grouped adoption session = %q, want %q", grouped.session, session)
+	}
 }

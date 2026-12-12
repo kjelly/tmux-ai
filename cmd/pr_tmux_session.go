@@ -163,18 +163,16 @@ func (a *managedPRAgents) adoptPRSession(ctx context.Context, prURL string, numb
 	if err != nil {
 		return err
 	}
-	output, err := a.executor.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{session_id} #{session_name}")
-	if err != nil {
-		return err
-	}
-	id, current, ok := strings.Cut(strings.TrimSpace(output), " ")
-	if !ok || !strings.HasPrefix(id, "$") {
-		return fmt.Errorf("unexpected session for saved Draft pane %s: %q", pane, output)
-	}
 	a.prURL = prURL
-	if current == name {
-		a.session = id
-		return a.markLoopRunner(ctx, pane)
+	// Membership is checked in the canonical session: with grouped sessions a
+	// pane's own session lookup can name a sibling while the pane is already here.
+	if output, err := a.executor.ExecContext(ctx, "list-panes", "-s", "-t", "="+name, "-F", "#{session_id} #{pane_id}"); err == nil {
+		for _, line := range strings.Split(output, "\n") {
+			if id, p, ok := strings.Cut(strings.TrimSpace(line), " "); ok && p == pane && strings.HasPrefix(id, "$") {
+				a.session = id
+				return a.markLoopRunner(ctx, pane)
+			}
+		}
 	}
 	if err := a.holdPRSession(ctx, prURL, number); err != nil {
 		return err

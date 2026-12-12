@@ -656,7 +656,7 @@ esac
 		if err != nil {
 			t.Fatal(err)
 		}
-		ex.ExecResult["display-message -p -t %33 #{session_id} #{session_name}"] = "$42 " + sessionName
+		ex.ExecResult["list-panes -s -t ="+sessionName+" -F #{session_id} #{pane_id}"] = "$42 %33"
 		ciDir, err := os.MkdirTemp("", "tmux-ai-pr-ci-")
 		if err != nil {
 			t.Fatal(err)
