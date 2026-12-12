@@ -316,14 +316,20 @@ func loopJobServer(job loopJob) func(context.Context) error {
 	}
 }
 
+// recordLoopPane records the pane a job uses and its identity. The identity
+// is read on every use: a managed agent launched in a new tmux server can get
+// the same pane ID, such as %0, as the closed pane before it (#89).
 func recordLoopPane(ctx context.Context, ex tmux.Executor, options prLoopOptions, pane string) error {
 	p := options.jobProgress
-	if p == nil || p.Pane == pane {
+	if p == nil {
 		return nil
 	}
 	identity, err := readLoopPaneIdentity(ctx, ex, pane)
 	if err != nil {
 		return err
+	}
+	if p.Pane == pane && p.Identity == identity {
+		return nil
 	}
 	p.Pane, p.Identity = pane, identity
 	return options.saveJobProgress()

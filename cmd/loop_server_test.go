@@ -490,3 +490,43 @@ esac
 		})
 	}
 }
+
+// #89: a managed issue-loop closed its only pane, which ended its tmux server,
+// and launched Draft in a new server that assigned the same pane ID. The job
+// must record the new pane's identity, or jobs pane and monitor reject it.
+func TestRecordLoopPaneRefreshesIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		saved     loopProgress
+		pane      string
+		identity  string
+		wantSaves int
+	}{
+		{name: "first pane", pane: "%0", identity: "/tmp/a\t1\t100", wantSaves: 1},
+		{name: "same pane and identity", saved: loopProgress{Pane: "%0", Identity: "/tmp/a\t1\t100"}, pane: "%0", identity: "/tmp/a\t1\t100"},
+		{name: "same pane ID in a new server", saved: loopProgress{Pane: "%0", Identity: "/tmp/a\t1\t100"}, pane: "%0", identity: "/tmp/a\t2\t200", wantSaves: 1},
+		{name: "another pane", saved: loopProgress{Pane: "%0", Identity: "/tmp/a\t1\t100"}, pane: "%3", identity: "/tmp/a\t1\t300", wantSaves: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := tmux.NewFakeExecutor()
+			ex.ExecHook = func(args []string) (string, bool, error) {
+				if len(args) > 0 && args[0] == "display-message" {
+					return tc.identity + "\n", true, nil
+				}
+				return "", false, nil
+			}
+			progress := tc.saved
+			saves := 0
+			options := prLoopOptions{jobProgress: &progress, saveJobProgress: func() error { saves++; return nil }}
+			if err := recordLoopPane(context.Background(), ex, options, tc.pane); err != nil {
+				t.Fatal(err)
+			}
+			if progress.Pane != tc.pane || progress.Identity != tc.identity {
+				t.Fatalf("recorded %q %q, want %q %q", progress.Pane, progress.Identity, tc.pane, tc.identity)
+			}
+			if saves != tc.wantSaves {
+				t.Fatalf("saves = %d, want %d", saves, tc.wantSaves)
+			}
+		})
+	}
+}
