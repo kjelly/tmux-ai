@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/llmore/tmux-ai/internal/tmux"
 )
 
 // fakeLabelGH installs a gh that answers label lookups with labels, logs every
@@ -264,6 +266,45 @@ func TestNeedsHumanLabelValidation(t *testing.T) {
 			err := options.validate()
 			if (err != nil) != (tc.wantErr != "") || (err != nil && !strings.Contains(err.Error(), tc.wantErr)) {
 				t.Fatalf("err = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// Every agent task checks the label right before submission, after agent
+// startup and the final GitHub verification; an issue task has no PR to check.
+func TestSendAgentTaskPausesForPerson(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		number    int
+		wantPause bool
+		wantCalls []string
+	}{
+		{name: "a PR task stops before submission", number: 7, wantPause: true, wantCalls: []string{"pr view"}},
+		{name: "an issue task has no PR to check", number: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := fakeLabelGH(t, `{"name":"needs-human"}`)
+			ex := tmux.NewFakeExecutor()
+			ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||agent"
+			options := testPRLoopOptions()
+			options.Number, options.NeedsHumanLabel = tc.number, "needs-human"
+			options.SubmitDelay, options.TaskReceiptTimeout = 0, 10*time.Millisecond
+			dir := t.TempDir()
+			err := sendAgentTask(context.Background(), ex, "%1", dir, "PR review", "review", "", options, io.Discard, nil, false)
+			var pause *personPause
+			if errors.As(err, &pause) != tc.wantPause {
+				t.Fatalf("err = %v, want pause %v", err, tc.wantPause)
+			}
+			if calls := ghCalls(t, log); !slices.Equal(calls, tc.wantCalls) {
+				t.Fatalf("gh calls = %v, want %v", calls, tc.wantCalls)
+			}
+			_, statErr := os.Stat(filepath.Join(dir, "prompt.txt"))
+			if tc.wantPause && (len(ex.SendLinesCalls) != 0 || !os.IsNotExist(statErr)) {
+				t.Fatalf("submitted a paused task: %v, task file err = %v", ex.SendLinesCalls, statErr)
+			}
+			if !tc.wantPause && len(ex.SendLinesCalls) != 1 {
+				t.Fatalf("issue task submissions = %v", ex.SendLinesCalls)
 			}
 		})
 	}

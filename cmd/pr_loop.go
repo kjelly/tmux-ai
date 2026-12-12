@@ -395,8 +395,8 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		retriedReviews := make(map[draftReadyRejection]bool)
 		// withReviewer runs a read-only review task in the Ready pane, or in a
 		// fresh Ready agent that is closed afterwards.
-		// Each handoff checks the needs-human label after its waits, right
-		// before the agent starts or receives the task.
+		// A reviewer's task checks the needs-human label in sendAgentTask; a
+		// fresh reviewer is also checked before it starts.
 		withReviewer := func(ctx context.Context, run func(ctx context.Context, pane string) error) error {
 			if managed == nil {
 				pane, err := paneForPhase(ctx, prReady)
@@ -404,9 +404,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					return err
 				}
 				if err := waitForPRPanePrompt(ctx, ex, pane, runOptions, out); err != nil {
-					return err
-				}
-				if err := checkPersonPause(ctx, runOptions, number, out); err != nil {
 					return err
 				}
 				if err := run(ctx, pane); err != nil {
@@ -491,19 +488,18 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					}
 				}
 			}
-			// Every delivery prepares its prompt last, after waiting for the
-			// previous agent and preparing the checkout, so the needs-human
-			// label is checked here. A managed agent is checked before it
-			// starts as well.
 			preparePrompt := func(ctx context.Context, prompt string) (string, error) {
-				if err := checkPersonPause(ctx, runOptions, number, out); err != nil {
-					return "", err
-				}
 				return preparePRReviewPrompt(ctx, runOptions, out, verifyReviews, verifyDraft, snapshot, guidance, prompt)
 			}
 			deliver := func(ctx context.Context, pane, prompt string) error {
 				prompt, err := preparePrompt(ctx, prompt)
 				if err != nil {
+					return err
+				}
+				// The built-in prompts check the needs-human label in
+				// sendAgentTask; a native command is checked here, after the
+				// final verification.
+				if err := checkPersonPause(ctx, runOptions, number, out); err != nil {
 					return err
 				}
 				return sendNativePRCommand(ctx, ex, pane, prompt, runOptions.SubmitDelay)
