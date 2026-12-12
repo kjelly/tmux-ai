@@ -43,6 +43,9 @@ type draftReadyReview struct {
 	// Severity and Scope classify a rejection; see blocking.
 	Severity reviewSeverity `json:"severity,omitempty"`
 	Scope    reviewScope    `json:"scope,omitempty"`
+	// UpholdsDisputed says a rejection stands on the finding the Draft agent
+	// disputed in its candidate report.
+	UpholdsDisputed bool `json:"upholds_disputed,omitempty"`
 }
 
 type draftReadyRejection struct {
@@ -173,6 +176,7 @@ func (t *genericPRTask) readyCandidateInstructions() string {
 	return "\n\nKeep the PR in Draft. Once the same pushed HEAD and live base satisfy the repository's pre-Ready requirements, atomically write " +
 		strconv.Quote(filepath.Join(t.dir, readyCandidateFile)) + " as " +
 		`{"pr":` + strconv.Itoa(t.number) + `,"head_sha":"<pushed 40-character PR head SHA>","base_sha":"<current 40-character live base SHA>"}.` +
+		` If you disprove a saved review finding instead of changing the code for it, add "disputed":"<single-line rebuttal naming the finding and why it does not hold>"; tmux-ai shows it to the independent reviewer.` +
 		" Return to the input prompt so tmux-ai can obtain independent review and verify the candidate. Only the runner may mark it Ready.\n"
 }
 
@@ -728,7 +732,8 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	draftReturned := func(err error) error {
 		return end(reviewRevisionChanged, err.Error(), "", "Discard this round's evidence and review the candidate of the new Draft assignment.", err)
 	}
-	result, err := review(ctx, candidate, findings+history)
+	dispute := draftDispute(data)
+	result, err := review(ctx, candidate, findings+history+disputeNotice(dispute))
 	if err != nil {
 		var changed *draftRevisionChangedError
 		if errors.As(err, &changed) || errors.Is(err, errDraftAssignmentChanged) {
@@ -766,6 +771,11 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 			escalation, err := g.escalation(ctx, blocked)
 			if err != nil {
 				return false, err
+			}
+			if escalation == nil {
+				if escalation, err = g.disagreement(dispute, result); err != nil {
+					return false, err
+				}
 			}
 			var keep string
 			if escalation == nil {

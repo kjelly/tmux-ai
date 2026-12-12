@@ -3011,6 +3011,65 @@ exit 1
 			t.Fatalf("accept: %v", err)
 		}
 	})
+	t.Run("a reviewer upholding a disputed finding stops for a person", func(t *testing.T) {
+		const rebuttal = "Finding cmd/a.go:3 does not hold: the cache is cleared on every dispatch"
+		for _, tc := range []struct {
+			name     string
+			dispute  string
+			upholds  bool
+			escalate bool
+		}{
+			{name: "the reviewer upholds the disputed finding", dispute: rebuttal, upholds: true, escalate: true},
+			{name: "the reviewer rejects on another finding", dispute: rebuttal},
+			{name: "no dispute", upholds: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				gate, task, _ := seed(t)
+				if err := gate.beginDraft(); err != nil {
+					t.Fatal(err)
+				}
+				var rejection *draftReadyRejection
+				if _, err := gate.accept(ctx, task, classified(false, "cmd/a.go:3 keeps a stale cache", reviewMajor, reviewInScope), io.Discard); !errors.As(err, &rejection) {
+					t.Fatalf("first accept: %v", err)
+				}
+				task = repairTask(t, task)
+				report := fmt.Sprintf(`{"pr":104,"head_sha":%q,"base_sha":%q,"disputed":%q}`, head, base, tc.dispute)
+				if err := os.WriteFile(filepath.Join(task.dir, readyCandidateFile), []byte(report), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var seen string
+				_, err := gate.accept(ctx, task, func(_ context.Context, c draftReadyCandidate, findings string) (draftReadyReview, error) {
+					seen = findings
+					approved := false
+					return draftReadyReview{draftReadyCandidate: c, Approved: &approved, Reason: "cmd/a.go:3 still keeps a stale cache; the clear runs after the read",
+						Severity: reviewMajor, Scope: reviewInScope, UpholdsDisputed: tc.upholds}, nil
+				}, io.Discard)
+				if got := strings.Contains(seen, "The Draft agent disputes a saved finding") && strings.Contains(seen, rebuttal); got != (tc.dispute != "") {
+					t.Fatalf("reviewer saw the rebuttal = %v: %q", got, seen)
+				}
+				var escalation *reviewEscalation
+				if errors.As(err, &escalation) != tc.escalate {
+					t.Fatalf("escalate = %v, err = %v", tc.escalate, err)
+				}
+				rounds, rerr := gate.reviewRounds()
+				if rerr != nil || len(rounds) != 2 || rounds[1].Escalated != tc.escalate {
+					t.Fatalf("rounds = %+v, %v", rounds, rerr)
+				}
+				if !tc.escalate {
+					if !errors.As(err, &rejection) {
+						t.Fatalf("err = %v", err)
+					}
+					return
+				}
+				comment := escalation.personComment("needs-human")
+				for _, want := range []string{"disagree on a finding", rebuttal, "the clear runs after the read"} {
+					if !strings.Contains(comment, want) {
+						t.Errorf("comment lacks %q: %q", want, comment)
+					}
+				}
+			})
+		}
+	})
 	t.Run("a scope review decides the scope at the third rejection in the same code", func(t *testing.T) {
 		for _, tc := range []struct {
 			name       string

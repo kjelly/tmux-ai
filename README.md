@@ -1274,6 +1274,13 @@ runner 在記錄第三輪前先做範圍審查：在獨立 reviewer 使用的同
 PR 說明已記錄你的範圍決定時，兩種 agent 都依該決定進行。每段連續輪次只在第三輪審查一次，之後恢復一般提醒，
 `--max-review-rounds` 仍是最後的上限。
 
+Draft agent 認為某個保存發現不成立、不打算為它改程式時，可以在候選回報 `ready.json` 加上
+`"disputed":"<單行反駁，寫明是哪個發現、為何不成立>"`。runner 會把反駁帶進獨立審查的提示詞，要求 reviewer 回應反駁，
+而不只是重述原本的發現。reviewer 若仍因那個被反駁的發現退回，要在 verdict 加上 `"upholds_disputed":true`；
+這代表兩個 agent 意見不一致，多跑幾輪也不會收斂，runner 會立刻停下，照上限或 System One 停止的流程在 PR 留言列出
+Draft agent 的反駁與 reviewer 的理由、加上 label，不等連續阻擋輪數達到上限，也不做範圍審查。
+沒有反駁、reviewer 因其他發現退回，或 reviewer 接受反駁時，照常計數。
+
 runner 因上限或 System One 停下時，會在 PR 留一則留言，寫明停止原因、連續阻擋輪數、最後一個阻擋發現與
 `review-rounds.json` 的位置，並加上 `--needs-human-label` 指定的 label（預設 `needs-human`；repo 沒有這個 label 時
 會先建立）。PR 維持 Draft。這個 label 也是暫停開關：pr-loop 與 issue-loop 遇到帶有它的 PR 會跳過，不派送任務也不審查，
