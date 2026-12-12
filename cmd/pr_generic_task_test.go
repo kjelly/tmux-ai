@@ -376,7 +376,7 @@ esac
 	saveErr := errors.New("save failed")
 	options := testPRLoopOptions()
 	options.SubmitDelay = 0
-	if err := sendAgentTask(context.Background(), tmux.NewExecutor(), "%1", dir, "generic PR", "review PR 33", options, io.Discard,
+	if err := sendAgentTask(context.Background(), tmux.NewExecutor(), "%1", dir, "generic PR", "review PR 33", "", options, io.Discard,
 		func() error { return saveErr }, true); !errors.Is(err, saveErr) || published() {
 		t.Fatalf("a Draft task that failed before Enter was published: %v", err)
 	}
@@ -788,7 +788,7 @@ func TestAgentTaskPutsReceiptFirst(t *testing.T) {
 		t.Fatal("task does not repeat the receipt step after the body")
 	}
 	for _, publish := range []bool{false, true} {
-		pointer := agentTaskPointer("generic PR", "/tmp/task/prompt.txt", publish)
+		pointer := agentTaskPointer("generic PR", "/tmp/task/prompt.txt", "", publish)
 		if !strings.Contains(pointer, `"/tmp/task/prompt.txt"`) || !strings.Contains(pointer, "confirm receipt") {
 			t.Fatalf("pointer does not name the task and its receipt step: %q", pointer)
 		}
@@ -866,5 +866,38 @@ func TestBuiltInPromptsKeepReviewsProportionateAndRepairsMinimal(t *testing.T) {
 		if !strings.Contains(minimalRepairNotice, phrase) {
 			t.Errorf("repair rules lack %q", phrase)
 		}
+	}
+}
+
+// PR #90: Codex's auto review refused gh pr merge because the authorization
+// was only in the task file. A Ready task that may merge says so in the
+// pasted text, which is the user message the reviewer reads.
+func TestReadyTaskPointerAuthorizesMerge(t *testing.T) {
+	const url = "https://github.com/owner/repo/pull/90"
+	for _, tc := range []struct {
+		name      string
+		phase     prPhase
+		label     string
+		authorize bool
+	}{
+		{name: "merging Ready task", phase: prReady, authorize: true},
+		{name: "label-only Ready task", phase: prReady, label: "ready-to-merge"},
+		{name: "Draft task", phase: prDraft},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &genericPRTask{number: 90, phase: tc.phase, url: url}
+			note := task.mergeAuthorization(prLoopOptions{ReadyToMergeLabel: tc.label})
+			pointer := agentTaskPointer("generic PR", "/tmp/task/prompt.txt", note, false)
+			authorized := strings.Contains(pointer, "I authorize you to merge or enqueue PR #90 ("+url+")")
+			if authorized != tc.authorize {
+				t.Fatalf("pointer authorizes merge = %v, want %v: %q", authorized, tc.authorize, pointer)
+			}
+			if tc.authorize && !strings.Contains(pointer, "--match-head-commit") {
+				t.Fatalf("authorization does not bind the reviewed HEAD: %q", pointer)
+			}
+			if !strings.HasPrefix(pointer, "Read the entire tmux-ai PR task at \"/tmp/task/prompt.txt\"") {
+				t.Fatalf("pointer = %q", pointer)
+			}
+		})
 	}
 }

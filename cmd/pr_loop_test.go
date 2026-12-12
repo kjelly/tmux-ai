@@ -939,7 +939,7 @@ done
 	}
 	options := testPRLoopOptions()
 	options.SubmitDelay = 0
-	err = sendAgentTask(ctx, ex, pane, task, "generic PR", "secret Draft task body", options, io.Discard, func() error { return nil }, true)
+	err = sendAgentTask(ctx, ex, pane, task, "generic PR", "secret Draft task body", "", options, io.Discard, func() error { return nil }, true)
 	if !errors.Is(err, errPRSubmitForegroundChanged) || errors.Is(err, errPRSubmitRejected) {
 		t.Fatalf("replacement that read Enter was not reported: %v", err)
 	}

@@ -1299,6 +1299,8 @@ Runner 每次啟動時，第一次讀到 GitHub 版本後會列出最近五輪�
 `approved.json` 與 GitHub 的核對結果為準。
 內建提示詞也可搭配已啟動的 pane 使用。
 runner 會把完整提示詞放在本機的私有暫存檔，送給 agent 一段短指令來讀取。
+會合併的 Ready 任務（沒有 `--ready-to-merge-label`）在短指令裡另外寫明授權 agent 以 `--match-head-commit` 合併或加入佇列：
+Codex 的 auto review 這類核准機制只依使用者訊息判斷需要網路的指令，授權只寫在暫存檔裡時，會把 `gh pr merge` 當成未授權而拒絕。
 
 可重複指定 `--review-command` 和 `--review-agent`，讓多個 reviewer 在 Ready agent 接手前
 把結果發佈到同一支 PR。Runner 先依指定順序執行外部命令，再依指定順序啟動互動 coding agent。

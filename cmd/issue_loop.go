@@ -432,7 +432,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string) 
 	if guidance != "" {
 		prompt += "\n\nOptional issue triage. Verify this against the full issue and repository: " + guidance
 	}
-	if err := sendAgentTask(ctx, ex, pane, dir, "issue", prompt, l.options, l.out, nil, false); err != nil {
+	if err := sendAgentTask(ctx, ex, pane, dir, "issue", prompt, "", l.options, l.out, nil, false); err != nil {
 		return issueLoopPR{}, err
 	}
 	lastDispatch = issueImplementation
