@@ -889,3 +889,83 @@ func TestPRPaneWatchOutputIsIndependentOfMetadata(t *testing.T) {
 		})
 	}
 }
+
+// #79: a System One result whose screen changed while it ran is printed with
+// a note naming the screen it describes, never as if it described the current
+// screen. Screen text cannot tell typed input from a timer redraw, so the
+// result is kept rather than dropped.
+func TestPRPaneWatchMarksSystemOneResultForChangedScreen(t *testing.T) {
+	const transcript = "● Migration plan written to docs/plan.md\n\n"
+	const session = "Reply from the agent\n  ┃\n  ┃\n  ┃\n  ┃  Build · Local Test\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n"
+	footer := func(sidebar string) string {
+		row := "   ■■■⬝⬝⬝ esc interrupt                shift+tab agents  ctrl+p commands"
+		return row + strings.Repeat(" ", 80-len([]rune(row))) + sidebar
+	}
+	for _, tc := range []struct {
+		name          string
+		before, after string
+		wantNote      bool
+	}{
+		{name: "composer text cleared", before: transcript + "❯ Run the pending migration", after: transcript + "❯", wantNote: true},
+		{name: "number in the composer edited", before: transcript + "❯ Run migration 12", after: transcript + "❯ Run migration 13", wantNote: true},
+		{name: "composer row ending like a working line, number edited",
+			before: transcript + "❯ Run migration 12 (esc to interrupt)", after: transcript + "❯ Run migration 13 (esc to interrupt)", wantNote: true},
+		{name: "OpenCode sidebar file name on the interrupt footer row",
+			before: session + footer("migration-12.sql"), after: session + footer("migration-13.sql"), wantNote: true},
+		{name: "OpenCode footer changed from working to retrying",
+			before: session + footer(""), after: session + "   ■■■⬝⬝⬝ [retrying in 2s attempt #1]    esc interrupt", wantNote: true},
+		{name: "busy timer ticked", before: "⣟ Running command... 4s\n" + agyRunningFixture, after: "⣯ Running command... 9s\n" + agyRunningFixture, wantNote: true},
+		{name: "nothing changed", before: transcript + "❯ Run the pending migration", after: transcript + "❯ Run the pending migration"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := tmux.NewFakeExecutor()
+			ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||claude\t1\t995\t0\t0\t120\t40\t0\t77"
+			screen := tc.before
+			ex.CaptureHook = func(string, int) (string, error) { return screen, nil }
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var out strings.Builder
+			watch := prPaneWatch{
+				executor: ex, number: 333, out: &out, quiet: true, diagnoseAfter: 30 * time.Second,
+				systemOne: func(ctx context.Context, _ prPaneEvidence) (prPaneDiagnosis, error) {
+					close(started)
+					select {
+					case <-release:
+						return prPaneDiagnosis{State: "needs_input", Summary: "old screen"}, nil
+					case <-ctx.Done():
+						return prPaneDiagnosis{}, ctx.Err()
+					}
+				},
+			}
+			t.Cleanup(watch.resetSystemOne)
+			base := time.Unix(1000, 0)
+			for _, after := range []time.Duration{0, 31 * time.Second} {
+				if err := watch.poll(context.Background(), prDraft, "%1", base.Add(after)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("System One did not start")
+			}
+			screen = tc.after
+			close(release)
+			deadline := time.Now().Add(time.Second)
+			for len(watch.systemOneResult) == 0 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			if err := watch.poll(context.Background(), prDraft, "%1", base.Add(33*time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			got := out.String()
+			if !strings.Contains(got, "old screen") {
+				t.Fatalf("result was dropped: %q", got)
+			}
+			note := strings.Contains(got, "the screen changed during the diagnosis; it describes the screen from 2s ago")
+			if note != tc.wantNote {
+				t.Fatalf("note = %v, want %v: %q", note, tc.wantNote, got)
+			}
+		})
+	}
+}

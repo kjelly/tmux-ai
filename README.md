@@ -1602,7 +1602,10 @@ tmux-ai pr-loop 333 --draft-agent claude --ready-agent codex \
 
 結果會在後續輪詢顯示為 `working`、`waiting`、`needs_input`、`idle`、`error` 或 `unknown`，
 並附上模型信心值。查詢在背景執行，最多等 30 秒。畫面有新進展、切換 pane 或階段後，
-舊查詢會捨棄。分類只用於提示，runner 仍依程序、交接檔與 GitHub 來決定流程。
+舊查詢會捨棄。查詢期間畫面若只有輸入框文字、計時器或側欄這類不算進展的內容改變，結果仍會印出，
+但會標註「the screen changed during the diagnosis; it describes the screen from Ns ago」，表示它描述的是 N 秒前的畫面。
+只憑畫面文字無法分辨輸入與計時器重繪，所以不丟棄結果，避免 spinner 持續跳動的 pane 永遠拿不到診斷。
+分類只用於提示，runner 仍依程序、交接檔與 GitHub 來決定流程。
 可以用 [合成測試資料](examples/systemone-pane-status-cases.json) 評估其他 decision 模型。
 
 `--system-one-model` 也會在以下接點提供建議。
