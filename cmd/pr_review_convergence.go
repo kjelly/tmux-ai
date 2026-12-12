@@ -38,6 +38,15 @@ const (
 	reviewEdgeCase reviewScope = "edge_case"
 )
 
+// preexistingProblemNotice keeps a problem the live base already has from
+// holding the PR once a person chose to track it elsewhere (#82): the
+// reviewer runs the same reproduction at both revisions and records the
+// comparison, so a later review of the same revisions can read it.
+const preexistingProblemNotice = "A problem that reproduces the same way on the live base is not a regression. " +
+	"If it is no worse at the candidate HEAD and the PR description records a person's decision to track it in another issue, classify it as edge_case; " +
+	"its reason names the reproduction, its result at the HEAD and at the live base SHA, and the tracking issue. " +
+	"Without that comparison, or when the HEAD makes it worse, classify it as usual. "
+
 // reviewSeverityNotice tells the reviewer how tmux-ai weighs a rejection.
 const reviewSeverityNotice = "Judge the change against what its linked issue asks and against the live base. " +
 	"Classify each finding by severity: blocker (data loss, a security exposure, a crash, or the change breaks behavior that works on the live base), " +
@@ -45,6 +54,7 @@ const reviewSeverityNotice = "Judge the change against what its linked issue ask
 	"or minor (anything else, including inputs constructed only to probe limits); " +
 	"and by scope: regression (worse than the live base), in_scope (an expected outcome of the linked issue is not met), " +
 	"or edge_case (beyond what the linked issue asks, or only for constructed inputs). " +
+	preexistingProblemNotice +
 	"tmux-ai holds the Draft only for blocker findings and for major findings whose scope is regression or in_scope; " +
 	"it records other findings as follow-ups without holding the Draft. "
 

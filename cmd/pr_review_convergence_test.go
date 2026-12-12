@@ -401,3 +401,26 @@ func TestRepairHintScopeCheck(t *testing.T) {
 		})
 	}
 }
+
+// #82: a problem the live base already has, which a person chose to track in
+// another issue, is a follow-up once the reviewer records the comparison at
+// both revisions; without the comparison or when the HEAD makes it worse, it
+// is classified as usual.
+func TestReviewSeverityNoticeLeavesTrackedBaseProblemsToFollowUps(t *testing.T) {
+	for _, want := range []string{
+		"reproduces the same way on the live base is not a regression",
+		"records a person's decision to track it in another issue, classify it as edge_case",
+		"its result at the HEAD and at the live base SHA, and the tracking issue",
+		"Without that comparison, or when the HEAD makes it worse, classify it as usual",
+	} {
+		if !strings.Contains(reviewSeverityNotice, want) {
+			t.Errorf("review notice lacks %q", want)
+		}
+	}
+	// The #78 round 14 finding, reported under this rule, is recorded as a
+	// follow-up instead of holding the Draft.
+	verdict := draftReadyReview{Reason: "System One stale diagnosis reproduces at HEAD b6d5d1c and base 8122e5b alike; tracked in #79", Severity: reviewMajor, Scope: reviewEdgeCase}
+	if verdict.blocking() {
+		t.Fatal("a tracked problem of the live base holds the Draft")
+	}
+}

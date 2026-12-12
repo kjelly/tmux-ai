@@ -1257,6 +1257,9 @@ crash，或破壞 live base 上可用的行為）、`major`（沒有達成關聯
 只有 `blocker`，以及 scope 為 `regression` 或 `in_scope` 的 `major` 會擋住 Draft。其他發現不保存成待修
 發現，runner 照常核對 checks 並轉 Ready，同時在該輪記錄中標上 `follow_up`、把發現存在 `follow_up_finding` 並印出內容，供你另外追蹤。
 沒有分類或分類值無效的退回一律視為阻擋，舊版 reviewer 的行為不變。
+live base 本來就有、候選版本沒有加劇的問題不算 `regression`。若你已在 PR 說明記錄這個問題改由另一個 issue 追蹤，
+reviewer 會在候選 HEAD 與 live base 跑同一個重現案例，把它分類為 `edge_case`，並在理由寫下重現方式、兩個 SHA 的結果與追蹤 issue；
+這個比對會隨該輪記錄保存，同一 HEAD 與 live base 的後續審查讀得到。沒有比對證據，或候選版本讓問題變嚴重時，照一般分類處理。
 
 連續阻擋的審查輪數（從上一次通過算起；`aborted`、`revision_changed` 與 `findings_changed` 不計入，也不會中斷計數）達到
 `--max-review-rounds` 時，runner 會停止修正迴圈並以錯誤結束，請你決定縮小範圍、改變做法或手動合併。
