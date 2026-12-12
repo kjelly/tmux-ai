@@ -17,13 +17,16 @@ const loopResumeConfirmation = "check the job log and the retained panes and age
 // Ready phase without confirmation (#89). The Ready agent does not change the
 // code, so the runner closes the one the job launched and runs the item again
 // from the GitHub state, which launches a new one. A Draft agent may hold
-// work that is not pushed, so the other phases still need a person.
+// work that is not pushed, so the other phases still need a person, and so
+// does progress without a recorded Ready agent: progress saved before this
+// record existed, or a stop while a Ready agent was starting, cannot show that
+// no Ready agent runs.
 func (s *loopServer) resumeReady(job *loopJob) error {
 	p, err := s.progress(job)
 	if err != nil {
 		return err
 	}
-	if job.Spec.Options.ReadyAgent == "" || p.Phase != string(prReady) {
+	if job.Spec.Options.ReadyAgent == "" || p.Phase != string(prReady) || p.ReadyPane == "" {
 		return errors.New(loopResumeConfirmation)
 	}
 	executor := s.executor
@@ -43,9 +46,6 @@ func (s *loopServer) resumeReady(job *loopJob) error {
 // pane still runs that agent. A pane closed since, or one whose ID now names
 // another process, is not the job's and is left alone.
 func closeLoopReadyPane(ctx context.Context, ex tmux.Executor, p loopProgress) error {
-	if p.ReadyPane == "" {
-		return nil
-	}
 	socket, _, _ := strings.Cut(p.ReadyIdentity, "\t")
 	if _, err := os.Stat(socket); errors.Is(err, os.ErrNotExist) {
 		return nil // its tmux server exited

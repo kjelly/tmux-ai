@@ -326,6 +326,18 @@ func recordLoopPane(ctx context.Context, ex tmux.Executor, options prLoopOptions
 	return refreshLoopPane(ctx, ex, options, pane, "")
 }
 
+// forgetLoopReadyPane clears the recorded Ready agent before a new one starts.
+// A stop before refreshLoopPane records the new pane then leaves no record,
+// and a resume asks for confirmation instead of missing the new agent.
+func forgetLoopReadyPane(options prLoopOptions) error {
+	p := options.jobProgress
+	if p == nil || p.ReadyPane == "" {
+		return nil
+	}
+	p.ReadyPane, p.ReadyIdentity = "", ""
+	return options.saveJobProgress()
+}
+
 // refreshLoopPane reads the pane's identity even when the pane ID is
 // unchanged: a managed agent launched in a new tmux server can get the same
 // pane ID, such as %0, as the closed pane before it (#89). A Ready agent's

@@ -35,7 +35,9 @@ func TestLoopJobResumesReadyPhase(t *testing.T) {
 			panes: "%7\t" + socket + "\t1700000000\t9999\n"},
 		{name: "the Ready agent pane closed", readyAgent: "codex", progress: loopProgress{Phase: "ready", ReadyPane: "%7", ReadyIdentity: identity}, panes: "%1\t" + socket + "\t1700000000\t11\n"},
 		{name: "its tmux server exited", readyAgent: "codex", progress: loopProgress{Phase: "ready", ReadyPane: "%7", ReadyIdentity: filepath.Join(t.TempDir(), "gone") + "\t1\t2"}},
-		{name: "no Ready agent was launched", readyAgent: "codex", progress: loopProgress{Phase: "ready"}},
+		{name: "no Ready agent is recorded", readyAgent: "codex", progress: loopProgress{Phase: "ready"}, wantErr: true},
+		{name: "progress saved before Ready agents were recorded", readyAgent: "codex", progress: loopProgress{Phase: "ready", Pane: "%7", Identity: identity},
+			panes: "%7\t" + identity + "\n", wantErr: true},
 		{name: "tmux cannot list the panes", readyAgent: "codex", progress: loopProgress{Phase: "ready", ReadyPane: "%7", ReadyIdentity: identity},
 			listErr: errors.New("lost server"), wantErr: true},
 		{name: "the Draft phase needs a person", readyAgent: "codex", progress: loopProgress{Phase: "draft", ReadyPane: "%7", ReadyIdentity: identity}, wantErr: true},
@@ -90,5 +92,24 @@ func TestLoopJobResumesReadyPhase(t *testing.T) {
 				t.Fatalf("resume = %v, job = %+v, progress = %+v", err, s.jobs[0], saved)
 			}
 		})
+	}
+}
+
+// A Ready agent launch forgets the Ready agent recorded before it, so a stop
+// before the new pane is recorded leaves no record for a resume to trust.
+func TestManagedReadyLaunchForgetsRecordedReadyAgent(t *testing.T) {
+	ex := tmux.NewFakeExecutor()
+	ex.ExecHook = func(args []string) (string, bool, error) {
+		return "", true, errors.New("stopped while starting")
+	}
+	progress := loopProgress{Phase: "ready", Pane: "%3", Identity: "/tmp/a\t1\t300", ReadyPane: "%3", ReadyIdentity: "/tmp/a\t1\t300"}
+	saved := loopProgress{}
+	options := prLoopOptions{jobProgress: &progress, saveJobProgress: func() error { saved = progress; return nil }}
+	a := managedPRAgents{executor: ex, options: options, checkout: t.TempDir()}
+	if _, err := a.launchAgent(context.Background(), 42, prReady, "codex"); err == nil {
+		t.Fatal("launch succeeded")
+	}
+	if saved.ReadyPane != "" || saved.ReadyIdentity != "" || saved.Pane != "%3" {
+		t.Fatalf("saved progress = %+v", saved)
 	}
 }
