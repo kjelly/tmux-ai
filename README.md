@@ -1704,7 +1704,8 @@ tmux-ai issue-loop 12 15 19 --repo owner/repo \
 `origin` 的 fetch 和 push URL 都指向目標 repository。若已有 Issue 分支，會保留本地提交、
 接續遠端分支，或在本地只落後時快轉。若兩邊已分歧，runner 會停止並保留既有分支。
 agent 會驗證變更、push 並建立以預設分支為目標的 Draft PR。PR 說明使用
-`Closes #<number>` 建立關聯，並記錄原始失敗、預期結果和已執行的驗收案例。省略 `--issue-agent` 時使用 `--draft-agent` 的啟動指令。
+`Closes #<number>` 建立關聯，並記錄原始失敗、預期結果、已執行的驗收案例，以及這支 PR 不做的事與已知限制。
+實作提示詞也要求 agent 不為 Issue 沒要求的罕見輸入新增保存的狀態、旗標、選項或特例，改列為已知限制；獨立審查依 PR 說明寫明的限制，把範圍外的情況列為 follow-up 而不阻擋。省略 `--issue-agent` 時使用 `--draft-agent` 的啟動指令。
 
 GitHub 確認 PR 與 Issue 的關聯，且實作 agent 收尾後，同一次執行會接著跑
 [`pr-loop`](#pr-loop--依-pr-狀態派工) 的流程，包含 Draft、Ready 與 merge train。

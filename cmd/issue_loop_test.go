@@ -380,6 +380,7 @@ def set_state(state):
 if role == "issue":
     task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0])).read_text()
     assert "https://github.com/owner/repo/issues/12" in task and "Closes #12" in task
+    assert "what the PR does not do and its known limitations" in task, task
     receipt = pathlib.Path(json.loads(task.split("create the empty directory ", 1)[1].split(" to confirm receipt", 1)[0]))
     receipt.mkdir()
     pathlib.Path("tracked.txt").write_text("issue 12 fix\n")
