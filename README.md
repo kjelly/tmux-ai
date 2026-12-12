@@ -1259,11 +1259,19 @@ crash，或破壞 live base 上可用的行為）、`major`（沒有達成關聯
 上限或 System One 讓 runner 停下時，觸發的那一輪會標上 `escalated`，`next_action` 記為交給人處理，
 不會再指示 Draft agent 修正。System One 的停止只作用於當次執行，你決定繼續時重跑即可。
 連續兩輪阻擋的發現提到相同檔案時，runner 在下一個 Draft 任務提醒 agent 先檢查做法本身或範圍是否需要調整，
-再逐案修正。連續三輪阻擋都落在相同檔案（每輪與前一輪至少有一個相同檔案；中止或版本已變的輪次不計數也不中斷）時，提醒改為必須先做的範圍檢查：
-agent 修改程式前要判斷這些發現是否來自 PR 新增、但關聯 issue 並不需要的機制。若是，就不修補，
-改寫一份以 `Scope proposal:` 開頭的 `blocker.json`，寫明要移除的機制、取代它的簡單規則和後續 issue，
-runner 會照下方的 blocker 流程在 PR 留言、加上 label 並停下，由你決定。若不是，agent 照常修正，並在 PR 說明補一句
-這段程式為何必要。PR 說明已記錄你的範圍決定時，agent 依該決定進行。每段連續輪次只在第三輪檢查一次，之後恢復一般提醒，
+再逐案修正。連續三輪阻擋都落在相同檔案（每輪與前一輪至少有一個相同檔案；中止或版本已變的輪次不計數也不中斷）時，
+runner 在記錄第三輪前先做範圍審查：在獨立 reviewer 使用的同一個位置（`--ready-agent` 的新 pane，或指定的 Ready pane）
+派一個只讀不寫的 agent，讀 PR 說明、關聯 issue、diff 與這三輪發現，判斷發現是否來自 PR 新增、但關聯 issue 並不需要的機制，
+寫出 `{"decision":"narrow" 或 "keep","reason":"…"}`。寫程式的 Draft agent 傾向繼續修補自己的機制，所以由另一個 agent 判斷。
+
+- `narrow`：理由要寫明要移除的機制、取代它的簡單規則和後續 issue。runner 照下方 System One 停止的流程在 PR 留言貼出提案、
+  加上 label 並停下，由你決定；請把決定寫進 PR 說明，移除 label 後重跑。
+- `keep`：理由要寫明關聯 issue 的哪個需求需要這段程式。理由記在該輪的 `scope_review`，下一個 Draft 任務會附上它，請 agent 以最小改動修正，
+  並把理由補進 PR 說明。
+- 範圍審查失敗（沒有回報、格式錯誤）時，改由 Draft agent 自己做同樣的判斷：不修補時寫一份以 `Scope proposal:` 開頭的
+  `blocker.json`，runner 照下方 blocker 流程停下；否則照常修正並在 PR 說明補一句這段程式為何必要。
+
+PR 說明已記錄你的範圍決定時，兩種 agent 都依該決定進行。每段連續輪次只在第三輪審查一次，之後恢復一般提醒，
 `--max-review-rounds` 仍是最後的上限。
 
 runner 因上限或 System One 停下時，會在 PR 留一則留言，寫明停止原因、連續阻擋輪數、最後一個阻擋發現與

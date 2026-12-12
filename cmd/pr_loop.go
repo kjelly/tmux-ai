@@ -385,34 +385,53 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		var draftGate *draftReadyGate
 		var draftReviewFollowup *draftReadyRejection
 		retriedReviews := make(map[draftReadyRejection]bool)
-		reviewDraft := func(ctx context.Context, candidate draftReadyCandidate, findings string) (draftReadyReview, error) {
+		// withReviewer runs a read-only review task in the Ready pane, or in a
+		// fresh Ready agent that is closed afterwards.
+		withReviewer := func(ctx context.Context, run func(ctx context.Context, pane string) error) error {
 			if managed == nil {
 				pane, err := paneForPhase(ctx, prReady)
 				if err != nil {
-					return draftReadyReview{}, err
+					return err
 				}
 				if err := waitForPRPanePrompt(ctx, ex, pane, runOptions, out); err != nil {
-					return draftReadyReview{}, err
+					return err
 				}
-				result, err := runDraftReadyReview(ctx, ex, pane, candidate, promptURL, findings, runOptions, out)
-				if err != nil {
-					return result, err
+				if err := run(ctx, pane); err != nil {
+					return err
 				}
-				return result, waitForPRPanePrompt(ctx, ex, pane, runOptions, out)
+				return waitForPRPanePrompt(ctx, ex, pane, runOptions, out)
 			}
 			reviewer := managedPRAgents{executor: ex, options: runOptions, out: out, checkout: managed.checkout, ownedCheckout: managed.ownedCheckout}
 			pane, err := reviewer.launchAgent(ctx, number, prSupplementalReview, runOptions.ReadyAgent)
 			if pane := reviewer.panes[prSupplementalReview]; pane != "" {
 				defer func() {
 					if err := killPRPane(ctx, ex, pane); err != nil {
-						fmt.Fprintf(out, "Could not close independent reviewer pane %s: %v\n", pane, err)
+						fmt.Fprintf(out, "Could not close reviewer pane %s: %v\n", pane, err)
 					}
 				}()
 			}
 			if err != nil {
-				return draftReadyReview{}, err
+				return err
 			}
-			return runDraftReadyReview(ctx, ex, pane, candidate, promptURL, findings, runOptions, out)
+			return run(ctx, pane)
+		}
+		reviewDraft := func(ctx context.Context, candidate draftReadyCandidate, findings string) (draftReadyReview, error) {
+			var result draftReadyReview
+			err := withReviewer(ctx, func(ctx context.Context, pane string) error {
+				var err error
+				result, err = runDraftReadyReview(ctx, ex, pane, candidate, promptURL, findings, runOptions, out)
+				return err
+			})
+			return result, err
+		}
+		reviewScope := func(ctx context.Context, streak []reviewRound) (scopeVerdict, error) {
+			var verdict scopeVerdict
+			err := withReviewer(ctx, func(ctx context.Context, pane string) error {
+				var err error
+				verdict, err = runScopeReview(ctx, ex, pane, promptURL, streak, runOptions, out)
+				return err
+			})
+			return verdict, err
 		}
 		send := func(ctx context.Context, phase prPhase, text string) (sendErr error) {
 			// Every Draft task, first dispatch, repair or rerun alike, passes
@@ -737,6 +756,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if advisor != nil {
 					draftGate.convergence = advisor.convergence
 				}
+				draftGate.scopeReview = reviewScope
 				draftGate.verifyReadyReports = func(phase prPhase, head string) error {
 					return genericTask.verifyReadyOutcome(pr, string(phase), head)
 				}

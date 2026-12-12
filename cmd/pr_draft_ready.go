@@ -88,6 +88,10 @@ type draftReadyGate struct {
 	// convergence, when set, asks System One whether the blocking rounds are
 	// converging.
 	convergence func(ctx context.Context, streak []reviewRound, total int) loopAdvice
+	// scopeReview, when set, asks a read-only agent whether the PR should
+	// narrow its scope once scopeCheckRounds blocking reviews hit the same
+	// code.
+	scopeReview func(ctx context.Context, streak []reviewRound) (scopeVerdict, error)
 }
 
 func newDraftReadyGate(prURL string, number int) (*draftReadyGate, error) {
@@ -733,12 +737,20 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 		return false, end(reviewAborted, err.Error(), "the independent review verdict",
 			"Check the reviewer pane, then rerun pr-loop (with --observe while the Draft task is saved) to request a fresh independent review of this candidate.", err)
 	}
-	reviewedDraft, err := g.checkedDraft(ctx, candidate)
-	if err != nil {
-		return false, revisionFailure(err)
+	// recheck confirms that the Draft assignment, HEAD and live base did not
+	// change while a review ran; otherwise the round ends as revision changed.
+	recheck := func(during string) error {
+		reviewedDraft, err := g.checkedDraft(ctx, candidate)
+		if err != nil {
+			return revisionFailure(err)
+		}
+		if reviewedDraft != draftEvent {
+			return draftReturned(fmt.Errorf("PR #%d returned to Draft during its %s", g.number, during))
+		}
+		return nil
 	}
-	if reviewedDraft != draftEvent {
-		return false, draftReturned(fmt.Errorf("PR #%d returned to Draft during its independent review", g.number))
+	if err := recheck("independent review"); err != nil {
+		return false, err
 	}
 	if result.draftReadyCandidate != candidate || result.Approved == nil || strings.TrimSpace(result.Reason) == "" ||
 		strings.IndexFunc(result.Reason, unicode.IsControl) >= 0 {
@@ -753,6 +765,17 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 			blocked.Reason = result.Reason
 			escalation, err := g.escalation(ctx, blocked)
 			if err != nil {
+				return false, err
+			}
+			if escalation == nil {
+				round.ScopeReview, escalation, err = g.reviewScope(ctx, blocked, out)
+				if err != nil {
+					return false, err
+				}
+			}
+			// System One and the scope review can take minutes: nothing from
+			// this round is saved unless the revision is still the one reviewed.
+			if err := recheck("System One or scope review"); err != nil {
 				return false, err
 			}
 			if err := g.recordFinding(genericPRBlocker{PR: g.number, Head: candidate.Head, Reason: result.Reason}); err != nil {
@@ -1087,20 +1110,30 @@ func runDraftReadyReview(ctx context.Context, ex tmux.Executor, pane string, can
 		return result, err
 	}
 	fmt.Fprintf(out, "PR #%d: pane %s confirmed receipt; waiting for the independent Draft review verdict.\n", candidate.PR, pane)
+	data, err := waitForAgentReport(ctx, ex, pane, path, "independent reviewer", options)
+	if err != nil {
+		return result, err
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return result, fmt.Errorf("invalid independent review verdict from pane %s", pane)
+	}
+	return result, nil
+}
+
+// waitForAgentReport waits for a read-only agent to write its report at path.
+// An agent that returns to its prompt without one fails the wait.
+func waitForAgentReport(ctx context.Context, ex tmux.Executor, pane, path, who string, options prLoopOptions) ([]byte, error) {
 	var idle prPaneIdle
 	for ctx.Err() == nil {
 		data, err := readGenericPRReport(path)
 		if err != nil {
-			return result, err
+			return nil, err
 		}
 		if data != nil {
-			if err := json.Unmarshal(data, &result); err != nil {
-				return result, fmt.Errorf("invalid independent review verdict from pane %s", pane)
-			}
-			return result, nil
+			return data, nil
 		}
 		if _, err := nativePRPaneStateContext(ctx, ex, pane); err != nil {
-			return result, err
+			return nil, err
 		}
 		screen, err := ex.CaptureScreenCleanContext(ctx, pane)
 		if ctx.Err() != nil {
@@ -1109,11 +1142,11 @@ func runDraftReadyReview(ctx context.Context, ex tmux.Executor, pane string, can
 		if err != nil {
 			idle = prPaneIdle{}
 		} else if idle.settled(screen, time.Now()) {
-			return result, fmt.Errorf("independent reviewer in pane %s returned without a verdict", pane)
+			return nil, fmt.Errorf("%s in pane %s returned without a verdict", who, pane)
 		}
 		if err := waitPRPoll(ctx, min(options.PollInterval, time.Second)); err != nil {
 			break
 		}
 	}
-	return result, ctx.Err()
+	return nil, ctx.Err()
 }
