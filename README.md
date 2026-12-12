@@ -76,6 +76,10 @@ mv tmux-ai ~/bin/
 sudo mv tmux-ai /usr/local/bin/
 ```
 
+在 Git checkout 內執行上述建置時，Go 會把 commit 資訊寫入執行檔。使用 `tmux-ai --version` 查看完整的 commit SHA；建置時若有未提交的變更，SHA 會加上 `-dirty`。沒有 Git 建置資訊時會顯示 `unknown`。
+
+指令執行失敗時會顯示錯誤並以非零狀態結束。可用 `tmux-ai --help` 或 `tmux-ai <指令> --help` 查看用法。
+
 ---
 
 ## 快速開始

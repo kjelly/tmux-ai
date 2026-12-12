@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -34,12 +35,40 @@ type userConfig struct {
 }
 
 var rootCmd = &cobra.Command{
-	Use:   "tmux-ai",
-	Short: "AI-powered tmux automation via natural language",
+	Use:           "tmux-ai",
+	Short:         "AI-powered tmux automation via natural language",
+	Version:       buildVersion(),
+	SilenceUsage:  true,
+	SilenceErrors: true,
+}
+
+func buildVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "unknown"
+	}
+	revision := "unknown"
+	modified := false
+	for _, setting := range info.Settings {
+		switch setting.Key {
+		case "vcs.revision":
+			revision = setting.Value
+		case "vcs.modified":
+			modified = setting.Value == "true"
+		}
+	}
+	if modified {
+		revision += "-dirty"
+	}
+	return revision
 }
 
 func Execute() error {
-	return rootCmd.Execute()
+	err := rootCmd.Execute()
+	if err != nil {
+		fmt.Fprintln(rootCmd.ErrOrStderr(), "Error:", err)
+	}
+	return err
 }
 
 func envOrDefault(key, def string) string {
