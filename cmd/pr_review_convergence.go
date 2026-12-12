@@ -203,12 +203,12 @@ const scopeCheckNotice = "Scope check: case-by-case repair of this code has not 
 	"Here a scope proposal is a valid blocker: tmux-ai posts it on the PR for a person to decide. " +
 	"If the findings do not come from such a mechanism, repair as usual and add one sentence to the PR description on why the code they hit is required."
 
-// sameCodeRounds counts the latest consecutive blocking reviews whose
-// findings each name a file that the one before named.
-func sameCodeRounds(rounds []reviewRound) int {
+// sameCodeRounds counts the latest rounds of a blocking streak whose findings
+// each name a file that the one before named.
+func sameCodeRounds(streak []reviewRound) int {
 	n := 0
-	for i := len(rounds) - 1; i >= 0 && rounds[i].Outcome == reviewNeedsFix; i-- {
-		if n > 0 && len(sharedFindingFiles(rounds[i].Reason, rounds[i+1].Reason)) == 0 {
+	for i := len(streak) - 1; i >= 0; i-- {
+		if n > 0 && len(sharedFindingFiles(streak[i].Reason, streak[i+1].Reason)) == 0 {
 			break
 		}
 		n++
@@ -224,11 +224,12 @@ func (g *draftReadyGate) repairHint() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	same := sameCodeRounds(rounds)
+	streak := blockingStreak(rounds)
+	same := sameCodeRounds(streak)
 	if same < 2 {
 		return "", nil
 	}
-	shared := sharedFindingFiles(rounds[len(rounds)-2].Reason, rounds[len(rounds)-1].Reason)
+	shared := sharedFindingFiles(streak[len(streak)-2].Reason, streak[len(streak)-1].Reason)
 	hint := fmt.Sprintf("\n\nThe last %d independent reviews each found a new defect in the same code (%s). ", same, strings.Join(shared, ", "))
 	if same == scopeCheckRounds {
 		return hint + scopeCheckNotice, nil
