@@ -274,6 +274,8 @@ func (s *loopServer) change(job *loopJob, req loopRequest) error {
 			return errors.New("check the job log and the retained panes and agent work, then use jobs resume ID --confirmed --retry to run the current item again from the GitHub state")
 		}
 		next.State, next.Detail = jobQueued, ""
+		// --retry allows the dispatch that --observe would skip.
+		next.Spec.Options.Observe = false
 	case "release":
 		if !job.Hold || (job.State != jobStopped && job.State != jobFailed && job.State != jobInterrupted) {
 			return fmt.Errorf("job %s does not hold the queue", job.ID)

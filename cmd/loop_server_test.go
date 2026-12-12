@@ -292,13 +292,16 @@ func TestLoopJobResumeRequiresConfirmedRetry(t *testing.T) {
 	for _, test := range []struct {
 		name           string
 		confirm, retry bool
-		phase          prPhase
+		// phase is the saved phase; empty means the job was stopped while
+		// queued and saved no progress.
+		phase prPhase
 	}{
 		{"plain resume", false, false, prDraft},
 		{"confirmed without retry", true, false, prDraft},
 		{"confirmed retry from Draft", true, true, prDraft},
 		{"confirmed retry from Ready", true, true, prReady},
 		{"confirmed retry after a merge", true, true, prMerged},
+		{"confirmed retry of a job stopped while queued", true, true, ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			os.Remove(ghLog)
@@ -311,21 +314,25 @@ func TestLoopJobResumeRequiresConfirmedRetry(t *testing.T) {
 				t.Fatal(err)
 			}
 			id := r.ID
-			job, _, cancel, err := s.take(context.Background())
-			if cancel != nil {
-				defer cancel()
-			}
-			if err != nil || job.ID != id {
-				t.Fatalf("take = %q, %v", job.ID, err)
-			}
-			if err := saveLoopJSON(loopJobPath(dir, id, ".progress.json"), loopProgress{Item: 42, PR: 42, Phase: string(test.phase)}); err != nil {
-				t.Fatal(err)
+			if test.phase != "" {
+				job, _, cancel, err := s.take(context.Background())
+				if cancel != nil {
+					defer cancel()
+				}
+				if err != nil || job.ID != id {
+					t.Fatalf("take = %q, %v", job.ID, err)
+				}
+				if err := saveLoopJSON(loopJobPath(dir, id, ".progress.json"), loopProgress{Item: 42, PR: 42, Phase: string(test.phase)}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if _, err := s.request(loopRequest{Action: "stop", ID: id}); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.finish(id, false, context.Canceled); err != nil {
-				t.Fatal(err)
+			if test.phase != "" {
+				if err := s.finish(id, false, context.Canceled); err != nil {
+					t.Fatal(err)
+				}
 			}
 			_, err = s.request(loopRequest{Action: "resume", ID: id, Confirm: test.confirm, Retry: test.retry})
 			if !test.retry {
@@ -336,6 +343,10 @@ func TestLoopJobResumeRequiresConfirmedRetry(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatal(err)
+			}
+			// --retry allows the dispatch that the submitted --observe skips.
+			if s.jobs[0].Spec.Options.Observe {
+				t.Fatal("the confirmed retry kept --observe")
 			}
 			if job, _, cancel, err := s.take(context.Background()); err != nil || job.ID != id {
 				t.Fatalf("take after resume = %q, %v", job.ID, err)
@@ -353,20 +364,42 @@ func TestLoopJobResumeRequiresConfirmedRetry(t *testing.T) {
 	}
 }
 
-// Without a server state directory there is no server to coordinate with, so
-// a foreground loop runs as it did before background jobs existed.
+// A background job needs the state directory and its runner lock. When the
+// foreground loop cannot use them, no job can run either, so the loop runs as
+// it did before background jobs existed.
 func TestForegroundLoopWithoutWritableStateDir(t *testing.T) {
-	root := t.TempDir()
-	if err := os.Chmod(root, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(root, 0o700) })
-	t.Setenv("XDG_STATE_HOME", root)
-	if os.WriteFile(filepath.Join(root, "probe"), nil, 0o600) == nil {
-		t.Skip("the state directory is writable by this user")
-	}
-	lock, err := lockForegroundLoop()
-	if err != nil || lock != nil {
-		t.Fatalf("lockForegroundLoop = %v, %v; want no lock and no error", lock, err)
+	for _, test := range []struct {
+		name     string
+		existing bool
+	}{
+		{"the state directory cannot be created", false},
+		{"an existing state directory is read-only", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("XDG_STATE_HOME", root)
+			readOnly := root
+			if test.existing {
+				dir, err := loopStateDir()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := prepareLoopDir(dir); err != nil {
+					t.Fatal(err)
+				}
+				readOnly = dir
+			}
+			if err := os.Chmod(readOnly, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(readOnly, 0o700) })
+			if os.WriteFile(filepath.Join(readOnly, "probe"), nil, 0o600) == nil {
+				t.Skip("the directory is writable by this user")
+			}
+			lock, err := lockForegroundLoop()
+			if err != nil || lock != nil {
+				t.Fatalf("lockForegroundLoop = %v, %v; want no lock and no error", lock, err)
+			}
+		})
 	}
 }

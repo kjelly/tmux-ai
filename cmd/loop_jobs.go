@@ -157,17 +157,18 @@ func lockForegroundLoop() (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A server and its runners need the state directory and its runner lock.
+	// When this loop cannot use them, neither can a background job, so there
+	// is nothing to coordinate with and the loop runs as without a server.
 	if err := prepareLoopDir(dir); err != nil {
-		if _, statErr := os.Stat(dir); errors.Is(statErr, os.ErrNotExist) {
-			// The state directory cannot be created, so no server keeps jobs
-			// there and there is nothing to coordinate with.
-			return nil, nil
-		}
-		return nil, err
+		return nil, nil
 	}
 	lock, err := lockLoopFile(filepath.Join(dir, "runner.lock"), syscall.LOCK_SH)
-	if err != nil {
+	if errors.Is(err, errLoopLocked) {
 		return nil, err
+	}
+	if err != nil {
+		return nil, nil
 	}
 	// Without a server no runner works on a record left Running, so it counts
 	// as the next server start would count it: only saved item progress means
@@ -347,11 +348,6 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 	// merge even after the pane or tmux server went away. The runner checks
 	// the targets before it uses a pane or starts an agent.
 	options.verifyJobTargets = verifyTargets
-	if progress.Item != 0 {
-		// A confirmed retry runs the saved item again from the GitHub state,
-		// like a fresh run of that item. Automatic resume is #89.
-		options.Observe = false
-	}
 	return executeLoop(ctx, out, options, job.Spec.Numbers[progress.Index:], job.Spec.Kind == "issue-loop", job.Spec.IssueAgent)
 }
 
