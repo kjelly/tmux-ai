@@ -50,7 +50,7 @@ tmux-ai 是一人使用的工具：`pr-loop` 與 `issue-loop` 預設作者、審
 ## 需求
 
 - Go 1.21+
-- tmux 3.0+（popup 功能需要 tmux 3.2+）
+- tmux 3.6a+（Ubuntu 26.04 LTS 與更新版本提供的 tmux）
 - [Ollama](https://ollama.com) 在本機執行，並下載至少一個支援 function calling 的模型
 
 **推薦模型**（支援 function calling）：
@@ -294,8 +294,6 @@ Popup 介面：
 ────────────────────────────────────────────────────────────
 ❯ 請幫我整理這個 agent 的輸出並總結
 ```
-
-> **tmux 版本需求：** `-b rounded` 需要 tmux 3.2+。若版本較舊，去掉 `-b rounded`。
 
 ---
 
@@ -2200,8 +2198,6 @@ bind-key A run-shell "tmux display-popup -E -w 80% -h 60% -b rounded -T ' tmux-a
 # 載入設定
 tmux source ~/.tmux.conf
 ```
-
-> `-b rounded` 需要 tmux 3.2+。若版本較舊，去掉 `-b rounded`。
 
 ---
 
