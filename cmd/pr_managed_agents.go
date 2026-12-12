@@ -174,6 +174,11 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 	}
 	pane := a.panes[phase]
 	if pane == "" {
+		// The wait and checkout above can take minutes: a person may have
+		// paused the PR meanwhile.
+		if err := checkPersonPause(ctx, a.options, number, a.out); err != nil {
+			return err
+		}
 		var err error
 		pane, err = a.startAgent(ctx, number, phase)
 		if err != nil {

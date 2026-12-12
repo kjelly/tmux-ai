@@ -3,11 +3,17 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
+
+	"github.com/llmore/tmux-ai/internal/tmux"
 )
 
 // fakeLabelGH installs a gh that answers label lookups with labels, logs every
@@ -182,6 +188,63 @@ func TestPausedForPerson(t *testing.T) {
 	}
 }
 
+func TestCheckPersonPause(t *testing.T) {
+	for _, tc := range []struct {
+		name, label, labels string
+		dryRun              bool
+		fail                []string
+		wantPause           bool
+		wantOut             string
+		wantCalls           []string
+	}{
+		{name: "a label added during the run pauses without a comment", label: "needs-human", labels: `{"name":"Needs-Human"}`,
+			wantPause: true, wantCalls: []string{"pr view"}},
+		{name: "an unlabeled PR continues", label: "needs-human", labels: `{"name":"bug"}`, wantCalls: []string{"pr view"}},
+		{name: "a failed lookup continues", label: "needs-human", fail: []string{"pr view"},
+			wantOut: "could not check label", wantCalls: []string{"pr view"}},
+		{name: "a disabled label never queries", label: "", labels: `{"name":"needs-human"}`},
+		{name: "a dry run never queries", label: "needs-human", labels: `{"name":"needs-human"}`, dryRun: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := fakeLabelGH(t, tc.labels, tc.fail...)
+			var out bytes.Buffer
+			err := checkPersonPause(context.Background(), prLoopOptions{NeedsHumanLabel: tc.label, DryRun: tc.dryRun}, 7, &out)
+			var pause *personPause
+			if got := errors.As(err, &pause); got != tc.wantPause {
+				t.Fatalf("paused = %v (%v), want %v", got, err, tc.wantPause)
+			}
+			if !tc.wantPause && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !strings.Contains(out.String(), tc.wantOut) {
+				t.Fatalf("output = %q, want %q", &out, tc.wantOut)
+			}
+			if calls := ghCalls(t, log); !slices.Equal(calls, tc.wantCalls) {
+				t.Fatalf("gh calls = %v, want %v", calls, tc.wantCalls)
+			}
+			var stop personStop
+			if errors.As(err, &stop) {
+				t.Fatal("a person's pause must not comment on or label the PR again")
+			}
+		})
+	}
+}
+
+// A pause stops the runner before it sends anything, so it is not reported
+// as a partial prompt delivery.
+func TestPRLoopReportsPersonPauseAsIs(t *testing.T) {
+	o := testPRLoopOptions()
+	o.StablePolls = 1
+	pause := &personPause{pr: 333, label: "needs-human"}
+	err := runPRLoop(context.Background(), o,
+		func(context.Context, string, int) (prPhase, error) { return prDraft, nil },
+		func(context.Context, prPhase, string) error { return pause },
+		nil, nil, nil, nil, func(context.Context, time.Duration) error { return nil }, time.Now, io.Discard)
+	if err != pause {
+		t.Fatalf("err = %v, want the pause unchanged", err)
+	}
+}
+
 func TestNeedsHumanLabelValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -203,6 +266,45 @@ func TestNeedsHumanLabelValidation(t *testing.T) {
 			err := options.validate()
 			if (err != nil) != (tc.wantErr != "") || (err != nil && !strings.Contains(err.Error(), tc.wantErr)) {
 				t.Fatalf("err = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// Every agent task checks the label right before submission, after agent
+// startup and the final GitHub verification; an issue task has no PR to check.
+func TestSendAgentTaskPausesForPerson(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		number    int
+		wantPause bool
+		wantCalls []string
+	}{
+		{name: "a PR task stops before submission", number: 7, wantPause: true, wantCalls: []string{"pr view"}},
+		{name: "an issue task has no PR to check", number: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := fakeLabelGH(t, `{"name":"needs-human"}`)
+			ex := tmux.NewFakeExecutor()
+			ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||agent"
+			options := testPRLoopOptions()
+			options.Number, options.NeedsHumanLabel = tc.number, "needs-human"
+			options.SubmitDelay, options.TaskReceiptTimeout = 0, 10*time.Millisecond
+			dir := t.TempDir()
+			err := sendAgentTask(context.Background(), ex, "%1", dir, "PR review", "review", "", options, io.Discard, nil, false)
+			var pause *personPause
+			if errors.As(err, &pause) != tc.wantPause {
+				t.Fatalf("err = %v, want pause %v", err, tc.wantPause)
+			}
+			if calls := ghCalls(t, log); !slices.Equal(calls, tc.wantCalls) {
+				t.Fatalf("gh calls = %v, want %v", calls, tc.wantCalls)
+			}
+			_, statErr := os.Stat(filepath.Join(dir, "prompt.txt"))
+			if tc.wantPause && (len(ex.SendLinesCalls) != 0 || !os.IsNotExist(statErr)) {
+				t.Fatalf("submitted a paused task: %v, task file err = %v", ex.SendLinesCalls, statErr)
+			}
+			if !tc.wantPause && len(ex.SendLinesCalls) != 1 {
+				t.Fatalf("issue task submissions = %v", ex.SendLinesCalls)
 			}
 		})
 	}

@@ -130,6 +130,7 @@ case "$1 $2" in
     case "$*" in
       *'--json number,url,headRefName') printf '%s' '{"number":104,"url":"https://github.com/owner/repo/pull/104","headRefName":"fix"}';;
       *'--json number,state,isDraft,labels') printf '%s' '{"number":104,"state":"OPEN","isDraft":true,"labels":[]}';;
+      *'--json labels'*) printf '{"labels":%s}' "${TMUXAI_GATE_PR_LABELS:-[]}";;
       *) exit 42;;
     esac;;
   "pr ready")
@@ -2498,9 +2499,18 @@ esac
 					if err != nil || !strings.Contains(findings, "review outcome") {
 						t.Fatalf("rejected finding not saved: %q, %v", findings, err)
 					}
-					if err := rejection.verifyDraft(ctx, gate); err != nil {
+					if err := rejection.verifyDraft(ctx, gate, testPRLoopOptions(), io.Discard); err != nil {
 						t.Fatalf("current Draft should accept a follow-up: %v", err)
 					}
+					t.Run("a person pauses during the final verification", func(t *testing.T) {
+						t.Setenv("TMUXAI_GATE_PR_LABELS", `[{"name":"needs-human"}]`)
+						options := testPRLoopOptions()
+						options.NeedsHumanLabel = "needs-human"
+						var pause *personPause
+						if err := rejection.verifyDraft(ctx, gate, options, io.Discard); !errors.As(err, &pause) || pause.pr != gate.number {
+							t.Fatalf("follow-up after a pause = %v", err)
+						}
+					})
 					for _, change := range []struct{ key, value string }{
 						{"TMUXAI_GATE_HEAD", advanced},
 						{"TMUXAI_GATE_BASE", advanced},
@@ -2509,7 +2519,7 @@ esac
 					} {
 						t.Run(change.key, func(t *testing.T) {
 							t.Setenv(change.key, change.value)
-							if err := rejection.verifyDraft(ctx, gate); err == nil {
+							if err := rejection.verifyDraft(ctx, gate, testPRLoopOptions(), io.Discard); err == nil {
 								t.Fatal("follow-up accepted a changed Draft")
 							}
 						})
@@ -3084,6 +3094,7 @@ exit 1
 			{name: "keep carries the reason to the repair", verdict: scopeVerdict{Decision: scopeKeep, Reason: "Issue 42 requires resuming paused dispatches"},
 				wantHint: "Issue 42 requires resuming paused dispatches", unwantHint: "Scope check:"},
 			{name: "a failed review leaves the decision to the Draft agent", err: errors.New("reviewer returned without a verdict"), wantHint: "Scope check:"},
+			{name: "a person's pause stops before the round is recorded", err: &personPause{pr: 1, label: "needs-human"}},
 			{name: "a verdict for a base that moved during the review is discarded", verdict: scopeVerdict{Decision: scopeNarrow, Reason: "Remove the dispatch cache"}, baseMoves: true},
 			{name: "a failed review while the base moved saves no finding", err: errors.New("invalid scope review verdict"), baseMoves: true},
 			{name: "a keep verdict for a base that moved is not recorded", verdict: scopeVerdict{Decision: scopeKeep, Reason: "Issue 42 requires resuming paused dispatches"}, baseMoves: true},
@@ -3121,6 +3132,14 @@ exit 1
 				}
 				if len(asked) != 1 || len(asked[0]) != scopeCheckRounds || asked[0][2].PR != gate.number || asked[0][2].Round != 3 {
 					t.Fatalf("scope review input = %+v", asked)
+				}
+				if pause := new(personPause); errors.As(tc.err, &pause) {
+					rounds, rerr := gate.reviewRounds()
+					findings, _, ferr := gate.findings()
+					if !errors.As(err, &pause) || rerr != nil || ferr != nil || len(rounds) != 2 || strings.Contains(findings, "drops the planning dispatch") {
+						t.Fatalf("err = %v, rounds = %+v, findings = %q", err, rounds, findings)
+					}
+					return
 				}
 				if tc.baseMoves {
 					var changed *draftRevisionChangedError
@@ -3295,7 +3314,7 @@ exit 1
 			if err := restarted.reviewRoundsExhausted(); err != nil {
 				t.Fatalf("the replay counted toward the review round limit: %v", err)
 			}
-			if err := rejection.verifyDraft(ctx, restarted); err != nil {
+			if err := rejection.verifyDraft(ctx, restarted, testPRLoopOptions(), io.Discard); err != nil {
 				t.Fatalf("the repair task cannot be sent: %v", err)
 			}
 		})

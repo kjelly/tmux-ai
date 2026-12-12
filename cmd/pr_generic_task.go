@@ -233,6 +233,14 @@ var errTaskUnpublished = errors.New("submitted task file could not be published"
 // replacement process from reading the pasted pointer and Enter, so a
 // replacement detected after Enter finds no task to carry out.
 func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, prompt, note string, options prLoopOptions, out io.Writer, beforeEnter func() error, publishAfterEnter bool) error {
+	// Every PR task an agent receives passes here, after agent startup and
+	// the final GitHub verification: a person's needs-human label stops the
+	// handoff. An issue task has no PR yet.
+	if options.Number > 0 {
+		if err := checkPersonPause(ctx, options, options.Number, out); err != nil {
+			return err
+		}
+	}
 	path := filepath.Join(dir, "prompt.txt")
 	staged := path
 	if publishAfterEnter {

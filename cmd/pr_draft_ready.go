@@ -58,7 +58,10 @@ func (r *draftReadyRejection) Error() string {
 	return fmt.Sprintf("PR #%d independent review rejected HEAD %.12s: %s", r.PR, r.Head, r.reason)
 }
 
-func (r *draftReadyRejection) verifyDraft(ctx context.Context, gate *draftReadyGate) error {
+// verifyDraft runs right before Enter sends the repair task. It reads GitHub
+// after sendAgentTask checked the needs-human label, so it checks the label
+// again: the label check stays the last GitHub lookup before the task goes out.
+func (r *draftReadyRejection) verifyDraft(ctx context.Context, gate *draftReadyGate, options prLoopOptions, out io.Writer) error {
 	revision, err := gate.readDraftTaskAssignment(ctx, r.draftEvent)
 	if err != nil {
 		return err
@@ -66,7 +69,7 @@ func (r *draftReadyRejection) verifyDraft(ctx context.Context, gate *draftReadyG
 	if err := gate.verifyRevision(revision, prDraft, r.draftReadyCandidate); err != nil {
 		return fmt.Errorf("%w: %w", err, errDraftAssignmentChanged)
 	}
-	return nil
+	return checkPersonPause(ctx, options, gate.number, out)
 }
 
 type draftReadyApproval struct {

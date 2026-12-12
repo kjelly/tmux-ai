@@ -395,6 +395,8 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		retriedReviews := make(map[draftReadyRejection]bool)
 		// withReviewer runs a read-only review task in the Ready pane, or in a
 		// fresh Ready agent that is closed afterwards.
+		// A reviewer's task checks the needs-human label in sendAgentTask; a
+		// fresh reviewer is also checked before it starts.
 		withReviewer := func(ctx context.Context, run func(ctx context.Context, pane string) error) error {
 			if managed == nil {
 				pane, err := paneForPhase(ctx, prReady)
@@ -408,6 +410,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					return err
 				}
 				return waitForPRPanePrompt(ctx, ex, pane, runOptions, out)
+			}
+			if err := checkPersonPause(ctx, runOptions, number, out); err != nil {
+				return err
 			}
 			reviewer := managedPRAgents{executor: ex, options: runOptions, out: out, checkout: managed.checkout, ownedCheckout: managed.ownedCheckout}
 			pane, err := reviewer.launchAgent(ctx, number, prSupplementalReview, runOptions.ReadyAgent)
@@ -491,6 +496,12 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if err != nil {
 					return err
 				}
+				// The built-in prompts check the needs-human label in
+				// sendAgentTask; a native command is checked here, after the
+				// final verification.
+				if err := checkPersonPause(ctx, runOptions, number, out); err != nil {
+					return err
+				}
 				return sendNativePRCommand(ctx, ex, pane, prompt, runOptions.SubmitDelay)
 			}
 			if runOptions.GenericPrompts {
@@ -562,7 +573,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					}
 					if err := next.send(ctx, ex, pane, prompt, runOptions, out, func() error {
 						if rejection != nil {
-							if err := rejection.verifyDraft(ctx, draftGate); err != nil {
+							if err := rejection.verifyDraft(ctx, draftGate, runOptions, out); err != nil {
 								return fmt.Errorf("verify rejected Draft assignment before retry: %w", err)
 							}
 						}
@@ -1267,7 +1278,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 							return nil
 						}
 						if err := send(ctx, phase, text); err != nil {
-							if errors.Is(err, errPRBranchPreparation) || errors.Is(err, errPRAgentStartup) || errors.Is(err, errIssuePRHandoff) || errors.Is(err, errPRReadyReviews) || errors.Is(err, errPRRepairDelivery) || errors.As(err, new(*reviewEscalation)) {
+							if errors.Is(err, errPRBranchPreparation) || errors.Is(err, errPRAgentStartup) || errors.Is(err, errIssuePRHandoff) || errors.Is(err, errPRReadyReviews) || errors.Is(err, errPRRepairDelivery) || errors.As(err, new(*reviewEscalation)) || errors.As(err, new(*personPause)) {
 								return err
 							}
 							return fmt.Errorf("PR prompt delivery failed; delivery may be partial, inspect pane before restarting: %w", err)

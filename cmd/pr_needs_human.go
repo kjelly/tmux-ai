@@ -66,6 +66,37 @@ func pausedForPerson(ctx context.Context, o prLoopOptions, number int, out io.Wr
 	return paused
 }
 
+// personPause stops the runner before it hands the PR to another agent: a
+// person added the needs-human label while the runner was working on it.
+type personPause struct {
+	pr    int
+	label string
+}
+
+func (e *personPause) Error() string {
+	return fmt.Sprintf("PR #%d carries label %q: a person paused it while the runner was working, so the runner stopped before handing it to another agent. Remove the label and rerun to continue.",
+		e.pr, e.label)
+}
+
+// checkPersonPause runs before the runner hands the PR to another agent, so a
+// label added during a run pauses the PR at the next handoff. An agent that is
+// already working finishes its task. A failed lookup does not pause the PR:
+// the runner's own limits still stop it.
+func checkPersonPause(ctx context.Context, o prLoopOptions, number int, out io.Writer) error {
+	if o.DryRun || o.NeedsHumanLabel == "" {
+		return nil
+	}
+	paused, err := prHasLabel(ctx, o.Repo, number, o.NeedsHumanLabel)
+	if err != nil {
+		fmt.Fprintf(out, "PR #%d: could not check label %q, continuing: %v\n", number, o.NeedsHumanLabel, err)
+		return nil
+	}
+	if paused {
+		return &personPause{pr: number, label: o.NeedsHumanLabel}
+	}
+	return nil
+}
+
 // personStop is a runner stop that a person resolves: the review loop did
 // not converge, or an agent reported a blocker. The runner flags it on the PR.
 type personStop interface {

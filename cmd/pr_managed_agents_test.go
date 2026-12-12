@@ -253,6 +253,59 @@ func TestPRLoopManagedCurrentCheckoutReadyHandoff(t *testing.T) {
 	}
 }
 
+// A person who adds the label while the runner waits for the Draft agent to
+// finish pauses the PR before the Ready agent starts.
+func TestPRLoopManagedReadyHandoffPausesForPerson(t *testing.T) {
+	dir := fakePRGH(t)
+	repo := initPRCheckoutRepository(t, filepath.Join(dir, "repo"))
+	remote := filepath.Join(dir, "remote")
+	checkoutGit(t, dir, "clone", "-q", repo, remote)
+	checkoutGit(t, repo, "config", "url."+remote+".insteadOf", "https://github.com/owner/repo")
+	checkoutGit(t, repo, "switch", "pr-333")
+	checkoutGit(t, remote, "update-ref", "refs/pull/333/head", checkoutGit(t, repo, "rev-parse", "pr-333"))
+	t.Setenv("TMUXAI_TEST_PR_HEAD", checkoutGit(t, repo, "rev-parse", "HEAD"))
+	labels := filepath.Join(dir, "labels.json")
+	if err := os.WriteFile(labels, []byte(`{"labels":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMUXAI_TEST_GH_ARGS", "pr view 333 --json labels --repo owner/repo")
+	t.Setenv("TMUXAI_TEST_PR_STATE", labels)
+
+	ex := tmux.NewFakeExecutor()
+	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||claude"
+	ex.CaptureHook = func(string, int) (string, error) {
+		// The Draft agent is finishing its turn when the person adds the label.
+		if err := os.WriteFile(labels, []byte(`{"labels":[{"name":"needs-human"}]}`), 0o600); err != nil {
+			t.Error(err)
+		}
+		return "> ", nil
+	}
+	started := false
+	ex.ExecHook = func(args []string) (string, bool, error) {
+		if args[0] == "new-window" {
+			started = true
+			return "%2", true, nil
+		}
+		return "", false, nil
+	}
+	shortenPRStartupStable(t)
+	opts := testPRLoopOptions()
+	opts.Repo, opts.ReadyAgent, opts.NeedsHumanLabel = "owner/repo", "test-reviewer", "needs-human"
+	opts.AgentStartTimeout = time.Second
+	var out bytes.Buffer
+	agents := managedPRAgents{executor: ex, options: opts, out: &out, checkout: repo, checkedOutPR: 333,
+		session: "$1", panes: map[prPhase]string{prDraft: "%1"}, activePane: "%1"}
+	delivered := false
+	err := agents.send(context.Background(), 333, prReady, "review", func(context.Context, string, string) error {
+		delivered = true
+		return nil
+	})
+	var pause *personPause
+	if !errors.As(err, &pause) || started || delivered {
+		t.Fatalf("Ready handoff: started=%v, delivered=%v, err=%v\n%s", started, delivered, err, &out)
+	}
+}
+
 func useManagedPRWorkingDirectory(t *testing.T, dir string) {
 	t.Helper()
 	previous, err := os.Getwd()
