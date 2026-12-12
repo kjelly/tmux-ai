@@ -852,6 +852,9 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	g.lastObserved, g.lastDraftEvent = prReady, draftEvent
 	task.readyDraftEvent = draftEvent
 	fmt.Fprintf(out, "PR #%d: independent review and checks accepted HEAD %.12s; marked Ready.\n", g.number, candidate.Head)
+	if round.FollowUp {
+		g.commentFollowUp(ctx, round, out)
+	}
 	return true, nil
 }
 

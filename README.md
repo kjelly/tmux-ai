@@ -1259,7 +1259,8 @@ crash，或破壞 live base 上可用的行為）、`major`（沒有達成關聯
 和 `minor`（其他情況，包括只為了測極限而構造的輸入）。`scope` 分為 `regression`（比 live base 差）、
 `in_scope`（關聯 issue 的期望結果沒有達成）和 `edge_case`（超出關聯 issue 的要求，或只發生在構造的輸入）。
 只有 `blocker`，以及 scope 為 `regression` 或 `in_scope` 的 `major` 會擋住 Draft。其他發現不保存成待修
-發現，runner 照常核對 checks 並轉 Ready，同時在該輪記錄中標上 `follow_up`、把發現存在 `follow_up_finding` 並印出內容，供你另外追蹤。
+發現，runner 照常核對 checks 並轉 Ready，同時在該輪記錄中標上 `follow_up`、把發現存在 `follow_up_finding` 並印出內容，
+轉 Ready 後也在 PR 留言貼出受審的 HEAD、分類與發現，供你另外追蹤（留言失敗只印警告，不影響轉 Ready）。
 沒有分類或分類值無效的退回一律視為阻擋，舊版 reviewer 的行為不變。
 live base 本來就有、候選版本沒有加劇的問題不算 `regression`。若你已在 PR 說明記錄這個問題改由另一個 issue 追蹤，
 reviewer 會在候選 HEAD 與 live base 跑同一個重現案例，把它分類為 `edge_case`，並在理由寫下重現方式、兩個 SHA 的結果與追蹤 issue；
