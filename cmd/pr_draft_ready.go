@@ -737,12 +737,20 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 		return false, end(reviewAborted, err.Error(), "the independent review verdict",
 			"Check the reviewer pane, then rerun pr-loop (with --observe while the Draft task is saved) to request a fresh independent review of this candidate.", err)
 	}
-	reviewedDraft, err := g.checkedDraft(ctx, candidate)
-	if err != nil {
-		return false, revisionFailure(err)
+	// recheck confirms that the Draft assignment, HEAD and live base did not
+	// change while a review ran; otherwise the round ends as revision changed.
+	recheck := func(during string) error {
+		reviewedDraft, err := g.checkedDraft(ctx, candidate)
+		if err != nil {
+			return revisionFailure(err)
+		}
+		if reviewedDraft != draftEvent {
+			return draftReturned(fmt.Errorf("PR #%d returned to Draft during its %s", g.number, during))
+		}
+		return nil
 	}
-	if reviewedDraft != draftEvent {
-		return false, draftReturned(fmt.Errorf("PR #%d returned to Draft during its independent review", g.number))
+	if err := recheck("independent review"); err != nil {
+		return false, err
 	}
 	if result.draftReadyCandidate != candidate || result.Approved == nil || strings.TrimSpace(result.Reason) == "" ||
 		strings.IndexFunc(result.Reason, unicode.IsControl) >= 0 {
@@ -760,10 +768,17 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 				return false, err
 			}
 			if escalation == nil {
-				round.ScopeReview, escalation, err = g.reviewScope(ctx, blocked, out)
+				var keep string
+				keep, escalation, err = g.reviewScope(ctx, blocked, out)
 				if err != nil {
 					return false, err
 				}
+				if keep != "" || escalation != nil {
+					if err := recheck("scope review"); err != nil {
+						return false, err
+					}
+				}
+				round.ScopeReview = keep
 			}
 			if err := g.recordFinding(genericPRBlocker{PR: g.number, Head: candidate.Head, Reason: result.Reason}); err != nil {
 				return false, err

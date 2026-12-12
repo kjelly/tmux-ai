@@ -3017,6 +3017,7 @@ exit 1
 			verdict    scopeVerdict
 			err        error
 			escalate   bool
+			baseMoves  bool
 			wantHint   string
 			unwantHint string
 		}{
@@ -3024,6 +3025,7 @@ exit 1
 			{name: "keep carries the reason to the repair", verdict: scopeVerdict{Decision: scopeKeep, Reason: "Issue 42 requires resuming paused dispatches"},
 				wantHint: "Issue 42 requires resuming paused dispatches", unwantHint: "Scope check:"},
 			{name: "a failed review leaves the decision to the Draft agent", err: errors.New("reviewer returned without a verdict"), wantHint: "Scope check:"},
+			{name: "a verdict for a base that moved during the review is discarded", verdict: scopeVerdict{Decision: scopeNarrow, Reason: "Remove the dispatch cache"}, baseMoves: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				gate, task, _ := seed(t)
@@ -3036,6 +3038,9 @@ exit 1
 					last := streak[len(streak)-1]
 					v := tc.verdict
 					v.PR, v.Head = last.PR, last.Head
+					if tc.baseMoves {
+						t.Setenv("TMUXAI_GATE_BASE", strings.Repeat("9", 40))
+					}
 					return v, tc.err
 				}
 				var out bytes.Buffer
@@ -3055,6 +3060,16 @@ exit 1
 				}
 				if len(asked) != 1 || len(asked[0]) != scopeCheckRounds || asked[0][2].PR != gate.number || asked[0][2].Round != 3 {
 					t.Fatalf("scope review input = %+v", asked)
+				}
+				if tc.baseMoves {
+					var changed *draftRevisionChangedError
+					rounds, rerr := gate.reviewRounds()
+					findings, _, ferr := gate.findings()
+					if !errors.As(err, &changed) || rerr != nil || ferr != nil || len(rounds) != 3 ||
+						rounds[2].Outcome != reviewRevisionChanged || rounds[2].Escalated || strings.Contains(findings, "drops the planning dispatch") {
+						t.Fatalf("err = %v, rounds = %+v, findings = %q", err, rounds, findings)
+					}
+					return
 				}
 				var escalation *reviewEscalation
 				if tc.escalate != errors.As(err, &escalation) {
