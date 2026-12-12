@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -223,6 +225,21 @@ func TestCheckPersonPause(t *testing.T) {
 				t.Fatal("a person's pause must not comment on or label the PR again")
 			}
 		})
+	}
+}
+
+// A pause stops the runner before it sends anything, so it is not reported
+// as a partial prompt delivery.
+func TestPRLoopReportsPersonPauseAsIs(t *testing.T) {
+	o := testPRLoopOptions()
+	o.StablePolls = 1
+	pause := &personPause{pr: 333, label: "needs-human"}
+	err := runPRLoop(context.Background(), o,
+		func(context.Context, string, int) (prPhase, error) { return prDraft, nil },
+		func(context.Context, prPhase, string) error { return pause },
+		nil, nil, nil, nil, func(context.Context, time.Duration) error { return nil }, time.Now, io.Discard)
+	if err != pause {
+		t.Fatalf("err = %v, want the pause unchanged", err)
 	}
 }
 
