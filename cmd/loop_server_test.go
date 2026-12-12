@@ -500,12 +500,17 @@ func TestRecordLoopPaneRefreshesIdentity(t *testing.T) {
 		saved     loopProgress
 		pane      string
 		identity  string
+		phase     prPhase
+		wantReady string
 		wantSaves int
 	}{
 		{name: "first pane", pane: "%0", identity: "/tmp/a\t1\t100", wantSaves: 1},
 		{name: "same pane and identity", saved: loopProgress{Pane: "%0", Identity: "/tmp/a\t1\t100"}, pane: "%0", identity: "/tmp/a\t1\t100"},
 		{name: "same pane ID in a new server", saved: loopProgress{Pane: "%0", Identity: "/tmp/a\t1\t100"}, pane: "%0", identity: "/tmp/a\t2\t200", wantSaves: 1},
 		{name: "another pane", saved: loopProgress{Pane: "%0", Identity: "/tmp/a\t1\t100"}, pane: "%3", identity: "/tmp/a\t1\t300", wantSaves: 1},
+		{name: "a Ready agent's pane is the job's Ready agent", saved: loopProgress{Pane: "%0", Identity: "/tmp/a\t1\t100"}, pane: "%3", identity: "/tmp/a\t1\t300", phase: prReady, wantReady: "%3", wantSaves: 1},
+		{name: "a Ready agent in the pane last recorded", saved: loopProgress{Pane: "%3", Identity: "/tmp/a\t1\t300"}, pane: "%3", identity: "/tmp/a\t1\t300", phase: prReady, wantReady: "%3", wantSaves: 1},
+		{name: "a later Draft pane keeps the Ready agent", saved: loopProgress{Pane: "%3", Identity: "/tmp/a\t1\t300", ReadyPane: "%3", ReadyIdentity: "/tmp/a\t1\t300"}, pane: "%4", identity: "/tmp/a\t1\t400", phase: prDraft, wantReady: "%3", wantSaves: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ex := tmux.NewFakeExecutor()
@@ -518,11 +523,14 @@ func TestRecordLoopPaneRefreshesIdentity(t *testing.T) {
 			progress := tc.saved
 			saves := 0
 			options := prLoopOptions{jobProgress: &progress, saveJobProgress: func() error { saves++; return nil }}
-			if err := refreshLoopPane(context.Background(), ex, options, tc.pane); err != nil {
+			if err := refreshLoopPane(context.Background(), ex, options, tc.pane, tc.phase); err != nil {
 				t.Fatal(err)
 			}
 			if progress.Pane != tc.pane || progress.Identity != tc.identity {
 				t.Fatalf("recorded %q %q, want %q %q", progress.Pane, progress.Identity, tc.pane, tc.identity)
+			}
+			if progress.ReadyPane != tc.wantReady {
+				t.Fatalf("Ready agent = %q, want %q", progress.ReadyPane, tc.wantReady)
 			}
 			if saves != tc.wantSaves {
 				t.Fatalf("saves = %d, want %d", saves, tc.wantSaves)

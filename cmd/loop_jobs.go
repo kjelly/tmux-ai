@@ -323,13 +323,27 @@ func recordLoopPane(ctx context.Context, ex tmux.Executor, options prLoopOptions
 	if p := options.jobProgress; p == nil || p.Pane == pane {
 		return nil
 	}
-	return refreshLoopPane(ctx, ex, options, pane)
+	return refreshLoopPane(ctx, ex, options, pane, "")
+}
+
+// forgetLoopReadyPane clears the recorded Ready agent before a managed agent
+// starts. A stop before refreshLoopPane records a new Ready pane, or while
+// another agent runs, then leaves no record, and a resume asks for
+// confirmation instead of missing that agent.
+func forgetLoopReadyPane(options prLoopOptions) error {
+	p := options.jobProgress
+	if p == nil || p.ReadyPane == "" {
+		return nil
+	}
+	p.ReadyPane, p.ReadyIdentity = "", ""
+	return options.saveJobProgress()
 }
 
 // refreshLoopPane reads the pane's identity even when the pane ID is
 // unchanged: a managed agent launched in a new tmux server can get the same
-// pane ID, such as %0, as the closed pane before it (#89).
-func refreshLoopPane(ctx context.Context, ex tmux.Executor, options prLoopOptions, pane string) error {
+// pane ID, such as %0, as the closed pane before it (#89). A Ready agent's
+// pane is also recorded as the job's Ready agent.
+func refreshLoopPane(ctx context.Context, ex tmux.Executor, options prLoopOptions, pane string, phase prPhase) error {
 	p := options.jobProgress
 	if p == nil {
 		return nil
@@ -338,10 +352,14 @@ func refreshLoopPane(ctx context.Context, ex tmux.Executor, options prLoopOption
 	if err != nil {
 		return err
 	}
-	if p.Pane == pane && p.Identity == identity {
+	ready := phase == prReady
+	if p.Pane == pane && p.Identity == identity && (!ready || p.ReadyPane == pane && p.ReadyIdentity == identity) {
 		return nil
 	}
 	p.Pane, p.Identity = pane, identity
+	if ready {
+		p.ReadyPane, p.ReadyIdentity = pane, identity
+	}
 	return options.saveJobProgress()
 }
 
@@ -376,7 +394,7 @@ func newLoopJobsCommand() *cobra.Command {
 		sub := loopCommand(action+" ID", map[string]string{
 			"show": "Show a job's repository, stage and progress", "logs": "Print runner output",
 			"pane": "Locate the last recorded pane", "stop": "Stop a queued or running job",
-			"resume": "Run the current item of a stopped or interrupted job again (requires --confirmed --retry)", "release": "Release the queue after checking retained work",
+			"resume": "Run the current item of a stopped or interrupted job again (requires --confirmed --retry unless the job stopped in the Ready phase and the Ready agent it launched is gone)", "release": "Release the queue after checking retained work",
 		}[action])
 		sub.Args = cobra.ExactArgs(1)
 		switch action {
