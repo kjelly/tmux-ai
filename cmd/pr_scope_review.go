@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -109,6 +110,9 @@ func (g *draftReadyGate) reviewScope(ctx context.Context, round reviewRound, out
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", nil, ctx.Err()
+		}
+		if errors.As(err, new(*personPause)) {
+			return "", nil, err
 		}
 		fmt.Fprintf(out, "PR #%d: scope review unavailable, so the Draft agent decides the scope: %v\n", g.number, err)
 		return "", nil, nil

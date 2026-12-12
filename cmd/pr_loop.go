@@ -395,10 +395,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		retriedReviews := make(map[draftReadyRejection]bool)
 		// withReviewer runs a read-only review task in the Ready pane, or in a
 		// fresh Ready agent that is closed afterwards.
+		// Each handoff checks the needs-human label after its waits, right
+		// before the agent starts or receives the task.
 		withReviewer := func(ctx context.Context, run func(ctx context.Context, pane string) error) error {
-			if err := checkPersonPause(ctx, runOptions, number, out); err != nil {
-				return err
-			}
 			if managed == nil {
 				pane, err := paneForPhase(ctx, prReady)
 				if err != nil {
@@ -407,10 +406,16 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if err := waitForPRPanePrompt(ctx, ex, pane, runOptions, out); err != nil {
 					return err
 				}
+				if err := checkPersonPause(ctx, runOptions, number, out); err != nil {
+					return err
+				}
 				if err := run(ctx, pane); err != nil {
 					return err
 				}
 				return waitForPRPanePrompt(ctx, ex, pane, runOptions, out)
+			}
+			if err := checkPersonPause(ctx, runOptions, number, out); err != nil {
+				return err
 			}
 			reviewer := managedPRAgents{executor: ex, options: runOptions, out: out, checkout: managed.checkout, ownedCheckout: managed.ownedCheckout}
 			pane, err := reviewer.launchAgent(ctx, number, prSupplementalReview, runOptions.ReadyAgent)
@@ -448,9 +453,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			// Every Draft task, first dispatch, repair or rerun alike, passes
 			// here: a PR that used its review rounds goes to a person before an
 			// agent can repair or push again.
-			if err := checkPersonPause(ctx, runOptions, number, out); err != nil {
-				return err
-			}
 			if phase == prDraft && draftGate != nil {
 				if err := draftGate.reviewRoundsExhausted(); err != nil {
 					return err
@@ -489,7 +491,14 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					}
 				}
 			}
+			// Every delivery prepares its prompt last, after waiting for the
+			// previous agent and preparing the checkout, so the needs-human
+			// label is checked here. A managed agent is checked before it
+			// starts as well.
 			preparePrompt := func(ctx context.Context, prompt string) (string, error) {
+				if err := checkPersonPause(ctx, runOptions, number, out); err != nil {
+					return "", err
+				}
 				return preparePRReviewPrompt(ctx, runOptions, out, verifyReviews, verifyDraft, snapshot, guidance, prompt)
 			}
 			deliver := func(ctx context.Context, pane, prompt string) error {
