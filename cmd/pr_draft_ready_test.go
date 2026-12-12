@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -133,6 +134,9 @@ case "$1 $2" in
       *'--json labels'*) printf '{"labels":%s}' "${TMUXAI_GATE_PR_LABELS:-[]}";;
       *) exit 42;;
     esac;;
+  "pr comment")
+    [ "$TMUXAI_GATE_COMMENT_FAIL" != true ] || exit 1
+    printf '%s\n' "$*" >> "$TMUXAI_GATE_MUTATIONS.comment";;
   "pr ready")
     if [ "$4" = --undo ]; then
       printf '%s\n' "$3" >> "$TMUXAI_GATE_MUTATIONS.undo"
@@ -2794,6 +2798,56 @@ esac
 		}
 		if summary := rounds[0].summary(head, base); !strings.Contains(summary, "passed with a non-blocking follow-up (minor, edge_case)") {
 			t.Fatalf("summary = %q", summary)
+		}
+	})
+	t.Run("a passed review comments its follow-up on the PR", func(t *testing.T) {
+		tests := []struct {
+			name        string
+			review      func(context.Context, draftReadyCandidate, string) (draftReadyReview, error)
+			commentFail bool
+			wantComment []string
+			wantOut     string
+		}{
+			{
+				name:   "non-blocking finding",
+				review: classified(false, "leading ## still renders as a heading", reviewMinor, reviewEdgeCase),
+				wantComment: []string{"pr comment https://github.com/owner/repo/pull/104 --body", "non-blocking follow-up", "HEAD: `" + head + "`",
+					"Severity and scope: minor, edge_case", "Finding: leading ## still renders as a heading"},
+			},
+			{name: "no finding", review: classified(true, "looks good", "", "")},
+			{
+				name:        "comment fails",
+				review:      classified(false, "leading ## still renders as a heading", reviewMinor, reviewEdgeCase),
+				commentFail: true,
+				wantOut:     "could not comment the review follow-up on the PR; it stays in the review record",
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				gate, task, log := seed(t)
+				t.Setenv("TMUXAI_GATE_COMMENT_FAIL", strconv.FormatBool(tt.commentFail))
+				if err := gate.beginDraft(); err != nil {
+					t.Fatal(err)
+				}
+				var out bytes.Buffer
+				if ok, err := gate.accept(ctx, task, tt.review, &out); !ok || err != nil {
+					t.Fatalf("accept = %v, %v", ok, err)
+				}
+				comment, err := os.ReadFile(log + ".comment")
+				if len(tt.wantComment) == 0 {
+					if !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("unexpected comment %q, %v", comment, err)
+					}
+				}
+				for _, want := range tt.wantComment {
+					if !strings.Contains(string(comment), want) {
+						t.Fatalf("comment = %q, want %q", comment, want)
+					}
+				}
+				if !strings.Contains(out.String(), tt.wantOut) {
+					t.Fatalf("output = %q, want %q", &out, tt.wantOut)
+				}
+			})
 		}
 	})
 	// A rerun at the persisted review cap must not hand the Draft back to an
