@@ -27,6 +27,8 @@ type prReadyReviews struct {
 	diagnose  func(context.Context, string) (prPaneDiagnosis, error)
 	systemOne prSystemOneDiagnoser
 	target    prWorkflowView
+	// managed, when set, holds the PR's tmux session for review agents.
+	managed *managedPRAgents
 }
 
 func showPRReviewPlan(o prLoopOptions, out io.Writer) {
@@ -154,6 +156,9 @@ func (r *prReadyReviews) runAgent(ctx context.Context, program string) (result e
 		return err
 	}
 	agent := managedPRAgents{executor: r.executor, options: r.options, out: r.out, checkout: cwd}
+	if r.managed != nil {
+		agent.session = r.managed.session
+	}
 	agent.options.GenericPrompts = true
 	defer func() {
 		if pane := agent.panes[prSupplementalReview]; pane != "" {

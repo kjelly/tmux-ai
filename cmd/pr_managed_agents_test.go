@@ -769,6 +769,10 @@ while True:
 			args = append(args, "--max-actions", "1")
 		}
 		err := run(args)
+		// Issue #106: independent reviews open in the PR's session.
+		if strings.Contains(out.String(), "Review #333 tmux session") || !strings.Contains(out.String(), "PR #333 tmux session") {
+			t.Fatalf("independent review opened its own tmux session:\n%s", &out)
+		}
 		want := []string{"draft:start:pr-333", "draft:/repair 333 turn 1", "ready:draft-review"}
 		if mode != "draft-review-limit" {
 			want = append(want, "draft:/repair 333 turn 2", "ready:draft-review")
@@ -1066,5 +1070,48 @@ func TestPRStartupGateUpdateMenu(t *testing.T) {
 	}
 	if managedPRStartupUpdateMenu("› Please update now the README\n") != "" {
 		t.Fatal("a mention of update was taken for the menu")
+	}
+}
+
+// Issue #106: a reviewer joins the PR's tmux session as a new window instead
+// of opening a session of its own; without a PR session it still opens one.
+func TestReviewerLaunchUsesThePRSession(t *testing.T) {
+	for _, tc := range []struct {
+		name, session, want, unwanted string
+	}{
+		{name: "PR session", session: "$7", want: "new-window -d -P -F #{pane_id} -t $7:", unwanted: "new-session"},
+		{name: "no PR session", want: "new-session -d", unwanted: "new-window"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("TMUXAI_TEST_LOG", filepath.Join(dir, "log"))
+			const shim = `#!/bin/sh
+echo "$*" >> "$TMUXAI_TEST_LOG"
+case "$1" in
+  new-session) printf '$1 %%1\n' ;;
+  new-window) printf '%%2\n' ;;
+esac
+`
+			if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(shim), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			options := testPRLoopOptions()
+			options.AgentStartTimeout = 50 * time.Millisecond
+			reviewer := &managedPRAgents{executor: tmux.NewExecutor(), options: options, out: io.Discard, checkout: dir, session: tc.session}
+			// The fake pane never reports a running agent, so startup fails
+			// after the launch; the launch itself is what this test checks.
+			_, _ = reviewer.launchAgent(context.Background(), 333, prSupplementalReview, "test-reviewer")
+			log, err := os.ReadFile(filepath.Join(dir, "log"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(log), tc.want) || strings.Contains(string(log), tc.unwanted) {
+				t.Fatalf("launch commands = %s, want %q and no %q", log, tc.want, tc.unwanted)
+			}
+			if reviewer.panes[prSupplementalReview] == "" {
+				t.Fatalf("reviewer pane not recorded: %v", reviewer.panes)
+			}
+		})
 	}
 }
