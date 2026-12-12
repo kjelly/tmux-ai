@@ -242,6 +242,10 @@ type prPaneWatch struct {
 	systemOneFrame  string
 	systemOneCancel context.CancelFunc
 	systemOneResult <-chan prSystemOneResult
+	// systemOneAsked is the screen the running request judges, and
+	// systemOneAskedAt when it was captured.
+	systemOneAsked   string
+	systemOneAskedAt time.Time
 }
 
 func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, now time.Time) error {
@@ -338,7 +342,7 @@ func (w *prPaneWatch) resetSystemOne() {
 	if w.systemOneCancel != nil {
 		w.systemOneCancel()
 	}
-	w.systemOneCancel, w.systemOneResult, w.systemOneFrame = nil, nil, ""
+	w.systemOneCancel, w.systemOneResult, w.systemOneFrame, w.systemOneAsked = nil, nil, "", ""
 }
 
 func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen string, now time.Time) {
@@ -349,7 +353,8 @@ func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen
 		if result.err != nil {
 			fmt.Fprintf(w.out, "%s pane %s: Ollama System One diagnostic unavailable: %v\n", w.label(w.phase), w.pane, result.err)
 		} else {
-			fmt.Fprintf(w.out, "%s pane %s: Ollama System One diagnostic (%s): %s\n", w.label(w.phase), w.pane, result.diagnosis.State, result.diagnosis.Summary)
+			fmt.Fprintf(w.out, "%s pane %s: Ollama System One diagnostic (%s): %s%s\n", w.label(w.phase), w.pane, result.diagnosis.State, result.diagnosis.Summary,
+				w.staleNote(screen, now))
 		}
 	default:
 	}
@@ -379,6 +384,7 @@ func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen
 	if w.systemOneContext != nil {
 		ctx = w.systemOneContext
 	}
+	w.systemOneAsked, w.systemOneAskedAt = boundedPRPaneScreen(screen), now
 	requestCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	result := make(chan prSystemOneResult, 1)
 	w.systemOneCancel, w.systemOneResult = cancel, result
@@ -388,6 +394,18 @@ func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen
 		diagnosis, err := classify(requestCtx, input)
 		result <- prSystemOneResult{diagnosis: diagnosis, err: err}
 	}()
+}
+
+// staleNote marks a diagnosis whose screen changed while it ran (#79). The
+// result is still printed: screen text alone cannot tell typed input from a
+// timer or spinner redraw (PR #78 tried seven rules, each with a
+// counterexample), and dropping it would leave a pane whose spinner redraws
+// without any diagnosis. The diagnosis is advice; nothing acts on it.
+func (w *prPaneWatch) staleNote(screen string, now time.Time) string {
+	if boundedPRPaneScreen(screen) == w.systemOneAsked {
+		return ""
+	}
+	return fmt.Sprintf(" [the screen changed during the diagnosis; it describes the screen from %ds ago]", int64(now.Sub(w.systemOneAskedAt)/time.Second))
 }
 
 func prPaneUnavailableReason(activity prPaneActivity) string {
