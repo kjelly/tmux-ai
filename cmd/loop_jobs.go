@@ -326,9 +326,10 @@ func recordLoopPane(ctx context.Context, ex tmux.Executor, options prLoopOptions
 	return refreshLoopPane(ctx, ex, options, pane, "")
 }
 
-// forgetLoopReadyPane clears the recorded Ready agent before a new one starts.
-// A stop before refreshLoopPane records the new pane then leaves no record,
-// and a resume asks for confirmation instead of missing the new agent.
+// forgetLoopReadyPane clears the recorded Ready agent before a managed agent
+// starts. A stop before refreshLoopPane records a new Ready pane, or while
+// another agent runs, then leaves no record, and a resume asks for
+// confirmation instead of missing that agent.
 func forgetLoopReadyPane(options prLoopOptions) error {
 	p := options.jobProgress
 	if p == nil || p.ReadyPane == "" {

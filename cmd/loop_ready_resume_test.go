@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -110,5 +111,59 @@ func TestManagedReadyLaunchForgetsRecordedReadyAgent(t *testing.T) {
 	}
 	if saved.ReadyPane != "" || saved.ReadyIdentity != "" || saved.Pane != "%3" {
 		t.Fatalf("saved progress = %+v", saved)
+	}
+}
+
+// A resumed item keeps its saved phase and Ready agent when GitHub cannot be
+// reached, so the next resume still needs no confirmation (#89). A new item
+// starts from an empty record.
+func TestPRBatchKeepsResumedItemProgressWhenGitHubFails(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/sh\necho 'GitHub is unavailable' >&2\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	identity := "/tmp/a\t1\t300"
+	for _, tc := range []struct {
+		name  string
+		saved loopProgress
+		want  loopProgress
+	}{
+		{name: "the resumed item", saved: loopProgress{Item: 42, PR: 42, Phase: "ready", Pane: "%3", Identity: identity, ReadyPane: "%3", ReadyIdentity: identity},
+			want: loopProgress{Item: 42, PR: 42, Phase: "ready", Pane: "%3", Identity: identity, ReadyPane: "%3", ReadyIdentity: identity}},
+		{name: "a new item", saved: loopProgress{Item: 41, PR: 41, Phase: "ready", Pane: "%3", Identity: identity, ReadyPane: "%3", ReadyIdentity: identity},
+			want: loopProgress{Item: 42, PR: 42, Phase: "checking GitHub", Pane: "%3", Identity: identity}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			progress := tc.saved
+			options := testPRLoopOptions()
+			options.DraftPane, options.ReadyPane = "%1", "%2"
+			options.jobProgress = &progress
+			options.saveJobProgress = func() error { return nil }
+			if err := runPRBatch(context.Background(), options, []int{42}, nil, io.Discard); err == nil {
+				t.Fatal("runPRBatch succeeded without GitHub")
+			}
+			if progress != tc.want {
+				t.Fatalf("progress = %+v, want %+v", progress, tc.want)
+			}
+		})
+	}
+}
+
+// Any managed launch forgets the recorded Ready agent: a resumed item keeps
+// its saved Ready phase while an Issue or review agent may start.
+func TestManagedLaunchForgetsReadyAgentInEveryPhase(t *testing.T) {
+	for _, phase := range []prPhase{prDraft, issueImplementation, prSupplementalReview} {
+		ex := tmux.NewFakeExecutor()
+		ex.ExecHook = func(args []string) (string, bool, error) { return "", true, errors.New("stopped while starting") }
+		progress := loopProgress{Phase: "ready", ReadyPane: "%3", ReadyIdentity: "/tmp/a\t1\t300"}
+		options := prLoopOptions{jobProgress: &progress, saveJobProgress: func() error { return nil }}
+		a := managedPRAgents{executor: ex, options: options, checkout: t.TempDir()}
+		if _, err := a.launchAgent(context.Background(), 42, phase, "codex"); err == nil {
+			t.Fatalf("%s launch succeeded", phase)
+		}
+		if progress.ReadyPane != "" || progress.ReadyIdentity != "" {
+			t.Fatalf("%s launch kept the Ready agent: %+v", phase, progress)
+		}
 	}
 }

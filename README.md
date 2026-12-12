@@ -1188,7 +1188,7 @@ tmux-ai monitor
 接續一般用 `jobs resume ID --confirmed --retry`：先查看保留的工作，runner 再從 GitHub 現況重跑目前項目，不接手先前派出的 agent。
 例外是用 `--ready-agent` 自行啟動 Ready agent 的任務停在 Ready 階段，而且這個任務啟動的 Ready agent 已經不在時，可以直接 `jobs resume ID`。
 server 以 tmux socket 與 pane 行程核對：pane 已關閉、已換成別的行程，或 tmux server 已結束，才再從 GitHub 現況重跑、啟動新的 Ready agent，不會讓同一個 PR 有兩個 Ready agent。
-server 不會自己關掉 pane（關掉最後一個 pane 會連帶結束 session 或 tmux server）。Ready agent 仍開著時，檢查後自行關掉那個 pane 再接續，或用 `--confirmed --retry`。
+server 不會自己關掉 pane（關掉最後一個 pane 會連帶結束 session 或 tmux server）。Ready agent 仍開著時，檢查後自行關掉那個 pane 再接續，或用 `--confirmed --retry`。如果那是提交時 tmux server 的最後一個 pane，關掉它會連帶結束 server，之後接續就無法再啟動 agent，請先留著其他 session。
 沒有記錄 Ready agent pane（例如升級前存下的任務，或 Ready agent 啟動到一半就停止）或無法確認那個 pane 時，也要求 `--confirmed --retry`。
 Draft 階段的 agent 可能有尚未推送的工作，仍需人確認。
 

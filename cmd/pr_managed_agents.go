@@ -526,10 +526,10 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 		// repository. Strip them before starting the shell that runs the agent.
 		command = "exec env -u " + strings.Join(checkoutGitEnvironment, " -u ") + " \"$SHELL\" -c " + shellQuote(command)
 	}
-	if phase == prReady {
-		if err := forgetLoopReadyPane(a.options); err != nil {
-			return "", err
-		}
+	// Any new agent, such as an Issue agent while the saved phase is still
+	// ready, leaves no Ready agent record for a resume to trust.
+	if err := forgetLoopReadyPane(a.options); err != nil {
+		return "", err
 	}
 	paneName := string(phase)
 	var launchID [16]byte
