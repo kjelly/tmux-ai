@@ -50,13 +50,10 @@ func TestLoopServerHoldsQueueAfterInterruptedDispatch(t *testing.T) {
 	if _, err := s.request(loopRequest{Action: "resume", ID: first}); err == nil {
 		t.Fatal("resumed without inspecting retained work")
 	}
-	if _, err := s.request(loopRequest{Action: "resume", ID: first, Confirm: true}); err != nil {
+	if _, err := s.request(loopRequest{Action: "resume", ID: first, Confirm: true, Retry: true}); err != nil {
 		t.Fatal(err)
 	}
 	take(first)
-	if got := s.jobs[0].Resume; got != "observe" {
-		t.Fatalf("resume mode = %q, want observe", got)
-	}
 	if _, err := s.request(loopRequest{Action: "stop", ID: first}); err != nil {
 		t.Fatal(err)
 	}
@@ -158,12 +155,11 @@ func TestLoopServerRestartDoesNotHoldInterruptedDryRun(t *testing.T) {
 	if err != nil || job.ID != queued {
 		t.Fatalf("take after restart = %q, %v; want queued job %q", job.ID, err, queued)
 	}
-	// Nothing was dispatched, so the preview can be queued again as it is.
-	if _, err := s.request(loopRequest{Action: "resume", ID: preview}); err != nil {
+	if _, err := s.request(loopRequest{Action: "resume", ID: preview, Confirm: true, Retry: true}); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.jobs[0]; got.State != jobQueued || got.Resume != "" {
-		t.Fatalf("resumed preview = %+v; want a plain queued job", got)
+	if got := s.jobs[0]; got.State != jobQueued {
+		t.Fatalf("resumed preview = %+v; want a queued job", got)
 	}
 }
 
@@ -270,15 +266,15 @@ func TestLoopServerRestartDoesNotHoldJobWithoutItemProgress(t *testing.T) {
 	if err != nil || job.ID != queued {
 		t.Fatalf("take after restart = %q, %v; want queued job %q", job.ID, err, queued)
 	}
-	if _, err := s.request(loopRequest{Action: "resume", ID: waiting}); err != nil {
-		t.Fatalf("a job that dispatched nothing needs no confirmation: %v", err)
+	if _, err := s.request(loopRequest{Action: "resume", ID: waiting, Confirm: true, Retry: true}); err != nil {
+		t.Fatalf("a job that dispatched nothing can be retried: %v", err)
 	}
 }
 
-// --observe restores only Draft tasks, so an observe resume continues only an
-// item that was last saved in Draft. Once the item reached Ready the user
-// checks the Ready agent and retries from the GitHub state.
-func TestLoopWorkerObserveResumeOnlyFromDraft(t *testing.T) {
+// A stopped job resumes only through a confirmed retry, which runs the saved
+// item again from the GitHub state, even when the job was submitted with
+// --observe. Automatic resume is #89.
+func TestLoopJobResumeRequiresConfirmedRetry(t *testing.T) {
 	bin := t.TempDir()
 	ghLog := filepath.Join(bin, "gh.log")
 	for name, script := range map[string]string{
@@ -294,41 +290,83 @@ func TestLoopWorkerObserveResumeOnlyFromDraft(t *testing.T) {
 	previousModel, previousHost := model, ollamaHost
 	t.Cleanup(func() { model, ollamaHost = previousModel, previousHost })
 	for _, test := range []struct {
-		phase   prPhase
-		resume  string
-		stopped bool
+		name           string
+		confirm, retry bool
+		phase          prPhase
 	}{
-		{prDraft, "observe", false},
-		{prReady, "observe", true},
-		{prQueued, "observe", true},
-		{prMerged, "observe", true},
-		{prReady, "retry", false},
+		{"plain resume", false, false, prDraft},
+		{"confirmed without retry", true, false, prDraft},
+		{"confirmed retry from Draft", true, true, prDraft},
+		{"confirmed retry from Ready", true, true, prReady},
+		{"confirmed retry after a merge", true, true, prMerged},
 	} {
-		t.Run(string(test.phase)+" "+test.resume, func(t *testing.T) {
+		t.Run(test.name, func(t *testing.T) {
 			os.Remove(ghLog)
-			const id = "0000000000000001"
 			dir := t.TempDir()
-			job := loopJob{ID: id, State: jobRunning, Resume: test.resume,
-				Spec: loopJobSpec{Kind: "pr-loop", Dir: dir, Numbers: []int{42}, Options: testPRLoopOptions()}}
-			if err := saveLoopJSON(loopJobPath(dir, id, ".job.json"), job); err != nil {
+			s := &loopServer{dir: dir, wake: make(chan struct{}, 1)}
+			options := testPRLoopOptions()
+			options.Observe = true
+			r, err := s.request(loopRequest{Action: "submit", Spec: &loopJobSpec{Kind: "pr-loop", Dir: dir, Numbers: []int{42}, Options: options}})
+			if err != nil {
 				t.Fatal(err)
+			}
+			id := r.ID
+			job, _, cancel, err := s.take(context.Background())
+			if cancel != nil {
+				defer cancel()
+			}
+			if err != nil || job.ID != id {
+				t.Fatalf("take = %q, %v", job.ID, err)
 			}
 			if err := saveLoopJSON(loopJobPath(dir, id, ".progress.json"), loopProgress{Item: 42, PR: 42, Phase: string(test.phase)}); err != nil {
 				t.Fatal(err)
 			}
-			var out bytes.Buffer
-			err := runLoopWorker(context.Background(), &out, dir, id)
-			calls, _ := os.ReadFile(ghLog)
-			stopped := err != nil && strings.Contains(err.Error(), "jobs resume --confirmed --retry")
-			if stopped != test.stopped || stopped == (len(calls) > 0) {
-				t.Fatalf("worker = %v, stopped = %v, GitHub calls:\n%s\noutput:\n%s", err, stopped, calls, &out)
+			if _, err := s.request(loopRequest{Action: "stop", ID: id}); err != nil {
+				t.Fatal(err)
 			}
-			// GitHub failed for every case, so the next resume must still see
-			// the phase that the item reached.
-			var saved loopProgress
-			if err := readLoopJSON(loopJobPath(dir, id, ".progress.json"), &saved); err != nil || saved.Phase != string(test.phase) {
-				t.Fatalf("saved progress = %+v, %v; want phase %q", saved, err, test.phase)
+			if err := s.finish(id, false, context.Canceled); err != nil {
+				t.Fatal(err)
+			}
+			_, err = s.request(loopRequest{Action: "resume", ID: id, Confirm: test.confirm, Retry: test.retry})
+			if !test.retry {
+				if err == nil || !strings.Contains(err.Error(), "jobs resume ID --confirmed --retry") || s.jobs[0].State != jobStopped {
+					t.Fatalf("resume = %v, job = %+v; want the confirmed retry instruction", err, s.jobs[0])
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if job, _, cancel, err := s.take(context.Background()); err != nil || job.ID != id {
+				t.Fatalf("take after resume = %q, %v", job.ID, err)
+			} else {
+				defer cancel()
+			}
+			var out bytes.Buffer
+			err = runLoopWorker(context.Background(), &out, dir, id)
+			calls, _ := os.ReadFile(ghLog)
+			// The retry reads GitHub and skips no initial dispatch.
+			if err == nil || len(calls) == 0 || strings.Contains(out.String(), "observ") {
+				t.Fatalf("worker = %v, GitHub calls:\n%s\noutput:\n%s", err, calls, &out)
 			}
 		})
+	}
+}
+
+// Without a server state directory there is no server to coordinate with, so
+// a foreground loop runs as it did before background jobs existed.
+func TestForegroundLoopWithoutWritableStateDir(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(root, 0o700) })
+	t.Setenv("XDG_STATE_HOME", root)
+	if os.WriteFile(filepath.Join(root, "probe"), nil, 0o600) == nil {
+		t.Skip("the state directory is writable by this user")
+	}
+	lock, err := lockForegroundLoop()
+	if err != nil || lock != nil {
+		t.Fatalf("lockForegroundLoop = %v, %v; want no lock and no error", lock, err)
 	}
 }

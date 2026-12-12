@@ -43,7 +43,6 @@ type loopJob struct {
 	ID, State, Detail string
 	Created           time.Time
 	Spec              loopJobSpec
-	Resume            string
 	Hold              bool
 }
 
@@ -269,16 +268,12 @@ func (s *loopServer) change(job *loopJob, req loopRequest) error {
 		if job.State != jobStopped && job.State != jobInterrupted && job.State != jobFailed {
 			return fmt.Errorf("job %s is %s", job.ID, job.State)
 		}
-		if (job.Hold || job.Resume != "") && !req.Confirm {
-			return errors.New("inspect the job log and agent pane, then use --confirmed")
+		// A resumed job does not take over the agents it left: it runs the
+		// current item again from the GitHub state. Automatic resume is #89.
+		if !req.Confirm || !req.Retry {
+			return errors.New("check the job log and the retained panes and agent work, then use jobs resume ID --confirmed --retry to run the current item again from the GitHub state")
 		}
 		next.State, next.Detail = jobQueued, ""
-		if job.Hold || job.Resume != "" {
-			next.Resume = "observe"
-			if req.Retry {
-				next.Resume = "retry"
-			}
-		}
 	case "release":
 		if !job.Hold || (job.State != jobStopped && job.State != jobFailed && job.State != jobInterrupted) {
 			return fmt.Errorf("job %s does not hold the queue", job.ID)
@@ -287,8 +282,7 @@ func (s *loopServer) change(job *loopJob, req loopRequest) error {
 			return errors.New("inspect the job log and stop any remaining agent, then use --confirmed")
 		}
 		next.Hold = false
-		next.Detail = "Queue released by the user. A later resume still starts in observe mode."
-		next.Resume = "observe"
+		next.Detail = "Queue released by the user. Resume with --confirmed --retry after checking the retained work."
 	}
 	if err := s.persist(job, next); err != nil {
 		return err

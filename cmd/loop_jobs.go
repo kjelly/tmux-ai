@@ -158,6 +158,11 @@ func lockForegroundLoop() (*os.File, error) {
 		return nil, err
 	}
 	if err := prepareLoopDir(dir); err != nil {
+		if _, statErr := os.Stat(dir); errors.Is(statErr, os.ErrNotExist) {
+			// The state directory cannot be created, so no server keeps jobs
+			// there and there is nothing to coordinate with.
+			return nil, nil
+		}
 		return nil, err
 	}
 	lock, err := lockLoopFile(filepath.Join(dir, "runner.lock"), syscall.LOCK_SH)
@@ -342,19 +347,10 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 	// merge even after the pane or tmux server went away. The runner checks
 	// the targets before it uses a pane or starts an agent.
 	options.verifyJobTargets = verifyTargets
-	if progress.Item != 0 && job.Resume != "" {
-		// --observe restores only Draft tasks. Once the item reached Ready, a
-		// Ready agent may still be working or may have left reports that the
-		// runner would not read, so the user checks it and retries. Taking
-		// over a delivered Ready task is follow-up issue #89.
-		switch prPhase(progress.Phase) {
-		case prReady, prQueued, prMerged:
-			if job.Resume == "observe" {
-				return fmt.Errorf("item %d reached the %s phase before the job stopped, and an observe resume restores only Draft tasks; check the Ready agent, then use jobs resume --confirmed --retry to continue from the GitHub state", progress.Item, progress.Phase)
-			}
-		}
-		options.Observe = job.Resume == "observe"
-		options.jobObserving = options.Observe
+	if progress.Item != 0 {
+		// A confirmed retry runs the saved item again from the GitHub state,
+		// like a fresh run of that item. Automatic resume is #89.
+		options.Observe = false
 	}
 	return executeLoop(ctx, out, options, job.Spec.Numbers[progress.Index:], job.Spec.Kind == "issue-loop", job.Spec.IssueAgent)
 }
@@ -403,7 +399,7 @@ func newLoopJobsCommand() *cobra.Command {
 		sub := loopCommand(action+" ID", map[string]string{
 			"show": "Show a job's repository, stage and progress", "logs": "Print runner output",
 			"pane": "Locate the last recorded pane", "stop": "Stop a queued or running job",
-			"resume": "Resume a stopped or interrupted job", "release": "Release the queue after checking retained work",
+			"resume": "Run the current item of a stopped or interrupted job again (requires --confirmed --retry)", "release": "Release the queue after checking retained work",
 		}[action])
 		sub.Args = cobra.ExactArgs(1)
 		switch action {
@@ -560,7 +556,7 @@ func newLoopMonitorCommand() *cobra.Command {
 		}
 		input := bufio.NewScanner(cmd.InOrStdin())
 		for {
-			fmt.Fprint(out, "\n[r] refresh  [show|logs|pane|stop ID]  [resume|release ID confirmed]  [q] quit\n> ")
+			fmt.Fprint(out, "\n[r] refresh  [show|logs|pane|stop ID]  [resume ID confirmed (retry)|release ID confirmed]  [q] quit\n> ")
 			if !input.Scan() {
 				return input.Err()
 			}
@@ -571,7 +567,9 @@ func newLoopMonitorCommand() *cobra.Command {
 			case fields[0] == "q":
 				return nil
 			case len(fields) == 2 || (len(fields) == 3 && fields[2] == "confirmed"):
-				err = runLoopJobAction(ctx, out, dir, loopRequest{Action: fields[0], ID: fields[1], Confirm: len(fields) == 3}, false)
+				// A confirmed resume is a retry; see jobs resume --confirmed --retry.
+				confirmed := len(fields) == 3
+				err = runLoopJobAction(ctx, out, dir, loopRequest{Action: fields[0], ID: fields[1], Confirm: confirmed, Retry: confirmed && fields[0] == "resume"}, false)
 			default:
 				err = errors.New("enter an action and its job ID")
 			}

@@ -55,7 +55,6 @@ type prLoopOptions struct {
 	ArchiveSessions                  bool
 	jobProgress                      *loopProgress
 	saveJobProgress                  func() error
-	jobObserving                     bool
 	jobStartIndex                    int
 	// verifyJobTargets checks the tmux server and panes a server job was
 	// submitted with. The runner calls it once it knows that an item needs a
@@ -174,7 +173,9 @@ Example:
 				if err != nil {
 					return err
 				}
-				defer lock.Close()
+				if lock != nil {
+					defer lock.Close()
+				}
 			}
 			return executeLoop(ctx, out, runOptions, numbers, issues, issueAgent)
 		},
@@ -341,19 +342,13 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	for index, item := range numbers {
 		if p := options.jobProgress; p != nil {
 			p.Index = options.jobStartIndex + index
-			// A resumed item keeps its saved phase until GitHub is read: a
-			// failed recheck must not hide that the item reached Ready.
-			if index > 0 || p.Item != item {
-				p.Phase = "checking GitHub"
-			}
-			p.Item, p.PR = item, 0
+			p.Item, p.PR, p.Phase = item, 0, "checking GitHub"
 			if err := options.saveJobProgress(); err != nil {
 				return err
 			}
 		}
 		number := item
 		if issues != nil {
-			issues.options.jobObserving = options.jobObserving && index == 0
 			fmt.Fprintf(out, "[%d/%d] Issue #%d\n", index+1, len(numbers), number)
 			resolved, err := issues.resolve(ctx, item)
 			if err != nil {

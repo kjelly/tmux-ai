@@ -1185,7 +1185,7 @@ tmux-ai monitor
 `--background` 回傳任務 ID。離開提交指令或 monitor 後，server 會繼續跑任務。
 用 `tmux-ai jobs logs ID --follow` 追蹤輸出，或用 `tmux-ai jobs pane ID` 查找 agent。
 背景 loop 依序執行，派工前會等前景 loop 結束。停止或中斷後，可先檢查保留的 pane，再接續或釋放佇列。
-一般接續（`jobs resume ID --confirmed`）只還原 Draft 任務；項目已到 Ready 之後，先查看 Ready agent，再用 `jobs resume ID --confirmed --retry` 從 GitHub 現況繼續。接手已送出的 Ready 任務見 [#89](https://github.com/kjelly/tmux-ai/issues/89)。
+接續一律用 `jobs resume ID --confirmed --retry`：先查看保留的工作，runner 再從 GitHub 現況重跑目前項目，不接手先前派出的 agent。背景任務的自動接續（Draft 或 Ready）見 [#89](https://github.com/kjelly/tmux-ai/issues/89)。
 
 [指令、恢復方式與狀態目錄](docs/superpowers/specs/2026-12-11-tmux-ai-server-design.md)
 
