@@ -198,7 +198,7 @@ func TestPRPreparedCommandUsesExistingWorktree(t *testing.T) {
 			}
 			var out bytes.Buffer
 			deliver := func(ctx context.Context, pane, prompt string) error {
-				return sendNativePRCommand(ctx, ex, pane, prompt, 0)
+				return sendNativePRCommand(ctx, ex, pane, prompt, prLoopOptions{})
 			}
 			if err := sendPreparedPRCommand(context.Background(), ex, "%1", "owner/repo", 333, "$pr-ready 333", deliver, &out); err != nil {
 				t.Fatal(err)

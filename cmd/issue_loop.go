@@ -359,11 +359,6 @@ func (l *issueLoop) resolve(ctx context.Context, number int) (int, error) {
 			number, l.agent, checkout, issueLoopBranch(number))
 		return 0, nil
 	}
-	if l.options.verifyJobTargets != nil {
-		if err := l.options.verifyJobTargets(ctx, issueImplementation); err != nil {
-			return 0, err
-		}
-	}
 	pr, err = l.implement(ctx, number, status.Issue.URL)
 	if err != nil {
 		if pr.URL != "" {

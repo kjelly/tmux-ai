@@ -336,7 +336,7 @@ esac
 			options.SubmitDelay = 0
 			err = task.send(ctx, ex, "%1", "review PR 33", options, io.Discard, record)
 		} else {
-			err = submitNativePRCommand(ctx, ex, "%1", "review PR 33", 0, nil, record)
+			err = submitNativePRCommand(ctx, ex, "%1", "review PR 33", prLoopOptions{}, nil, record)
 		}
 		if _, statErr := os.Stat(filepath.Join(dir, "submitted")); statErr != nil {
 			t.Fatalf("test did not reach Enter: %v", statErr)
@@ -431,7 +431,7 @@ esac
 			ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 			defer cancel()
 			started := time.Now()
-			err := submitNativePRCommand(ctx, tmux.NewExecutor(), "%1", "review PR 33", 0, nil, func() error { return nil })
+			err := submitNativePRCommand(ctx, tmux.NewExecutor(), "%1", "review PR 33", prLoopOptions{}, nil, func() error { return nil })
 			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errPRSubmitRejected) || time.Since(started) > time.Second {
 				t.Fatalf("%s: unexpected submission result after %s: %v", command, time.Since(started), err)
 			}

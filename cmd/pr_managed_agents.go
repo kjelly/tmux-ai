@@ -495,8 +495,9 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	// Launch the agent in the tmux server the job was submitted with.
 	if a.options.verifyJobTargets != nil {
-		if err := a.options.verifyJobTargets(ctx, phase); err != nil {
+		if err := a.options.verifyJobTargets(ctx, ""); err != nil {
 			return "", err
 		}
 	}

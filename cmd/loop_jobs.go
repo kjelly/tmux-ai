@@ -300,35 +300,36 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 	options.saveJobProgress = func() error { return saveLoopJSON(path, progress) }
 	options.legacyPaneDiagnostics = job.Spec.LegacyDiagnostics
 	model, ollamaHost = job.Spec.Model, job.Spec.Host
-	// verifyTargets checks the saved tmux server and the submitted pane that
-	// phase uses: the Draft pane for Draft, the Ready pane for Ready, and both
-	// for any other phase. A pane that the next action does not use may be gone.
-	// The pane identity is read again at every use, so a pane replaced after
-	// an earlier check is not used.
-	serverVerified := false
-	verifyTargets := func(ctx context.Context, phase prPhase) error {
-		if !serverVerified {
-			expected := job.Spec.Server
-			if progress.Identity != "" {
-				if index := strings.LastIndexByte(progress.Identity, '\t'); index >= 0 {
-					expected = progress.Identity[:index]
-				}
+	// The server resolved both panes when the job was submitted, so the runner
+	// can use one of them without the other.
+	options.jobPinnedPanes = job.Spec.DraftIdentity != "" && job.Spec.ReadyIdentity != ""
+	// A queued or merged PR needs no pane, so a confirmed retry accepts the
+	// merge even after the pane or tmux server went away.
+	options.verifyJobTargets = loopJobTargets(job, &progress)
+	return executeLoop(ctx, out, options, job.Spec.Numbers[progress.Index:], job.Spec.Kind == "issue-loop", job.Spec.IssueAgent)
+}
+
+// loopJobTargets checks the saved tmux server and, when pane is one of the
+// submitted panes, that its identity is unchanged. It reads both again at
+// every call, right before keys are sent to the pane.
+func loopJobTargets(job loopJob, progress *loopProgress) func(context.Context, string) error {
+	return func(ctx context.Context, pane string) error {
+		expected := job.Spec.Server
+		if progress.Identity != "" {
+			if index := strings.LastIndexByte(progress.Identity, '\t'); index >= 0 {
+				expected = progress.Identity[:index]
 			}
-			if expected != "" {
-				actual, err := tmux.NewExecutor().ExecContext(ctx, "display-message", "-p", tmuxServerFormat)
-				if err != nil || strings.TrimSpace(actual) != expected {
-					return fmt.Errorf("saved tmux server is unavailable or was replaced; inspect the retained work and submit a new job")
-				}
-			}
-			serverVerified = true
 		}
-		for _, target := range []struct {
-			phase          prPhase
-			pane, identity string
-		}{
-			{prDraft, options.DraftPane, job.Spec.DraftIdentity}, {prReady, options.ReadyPane, job.Spec.ReadyIdentity},
+		if expected != "" {
+			actual, err := tmux.NewExecutor().ExecContext(ctx, "display-message", "-p", tmuxServerFormat)
+			if err != nil || strings.TrimSpace(actual) != expected {
+				return fmt.Errorf("saved tmux server is unavailable or was replaced; inspect the retained work and submit a new job")
+			}
+		}
+		for _, target := range []struct{ pane, identity string }{
+			{job.Spec.Options.DraftPane, job.Spec.DraftIdentity}, {job.Spec.Options.ReadyPane, job.Spec.ReadyIdentity},
 		} {
-			if target.identity == "" || (phase == prDraft || phase == prReady) && phase != target.phase {
+			if target.identity == "" || target.pane != pane {
 				continue
 			}
 			actual, err := readLoopPaneIdentity(ctx, tmux.NewExecutor(), target.pane)
@@ -341,14 +342,6 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 		}
 		return nil
 	}
-	// The server resolved both panes when the job was submitted, so the runner
-	// can use one of them without the other.
-	options.jobPinnedPanes = job.Spec.DraftIdentity != "" && job.Spec.ReadyIdentity != ""
-	// A queued or merged PR needs no pane, so a confirmed retry accepts the
-	// merge even after the pane or tmux server went away. The runner checks
-	// the targets before it uses a pane or starts an agent.
-	options.verifyJobTargets = verifyTargets
-	return executeLoop(ctx, out, options, job.Spec.Numbers[progress.Index:], job.Spec.Kind == "issue-loop", job.Spec.IssueAgent)
 }
 
 func recordLoopPane(ctx context.Context, ex tmux.Executor, options prLoopOptions, pane string) error {

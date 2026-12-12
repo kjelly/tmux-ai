@@ -5,10 +5,11 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/llmore/tmux-ai/internal/tmux"
 )
 
 func TestLoopServerHoldsQueueAfterInterruptedDispatch(t *testing.T) {
@@ -405,67 +406,64 @@ func TestForegroundLoopWithoutWritableStateDir(t *testing.T) {
 	}
 }
 
-// The runner reads the submitted pane identity at every use. A pane replaced
-// after an earlier successful check, for example while a supplemental review
-// ran, is rejected before the Ready command is sent to it.
-func TestLoopJobRecheckSubmittedPaneAtEveryUse(t *testing.T) {
+// Every delivery checks the submitted pane right before it sends keys. A
+// pane that respawned after an earlier check, for example during branch
+// checkout or prompt preparation, is rejected before any key reaches it.
+func TestLoopJobRechecksSubmittedPaneBeforeKeys(t *testing.T) {
 	bin := t.TempDir()
-	const gh = `#!/bin/sh
-case "$*" in
-  *'--json number,state,isDraft,labels'*) printf '{"number":42,"state":"OPEN","isDraft":false,"labels":[]}';;
-  *) exit 42;;
-esac
-`
-	// The first identity read reports pane PID 401; later reads report
-	// $TMUXAI_TEST_LATER_PID.
 	const tmuxShim = `#!/bin/sh
+printf '%s\n' "$*" >> "$TMUXAI_TEST_TMUX_LOG"
 case "$*" in
-  'display-message -p -t %7 '*'#{socket_path}'*)
-    count=$(cat "$TMUXAI_TEST_COUNT" 2>/dev/null || echo 0)
-    echo $((count + 1)) > "$TMUXAI_TEST_COUNT"
-    pid=401
-    [ "$count" -eq 0 ] || pid=$TMUXAI_TEST_LATER_PID
-    printf '/tmp/tmux/socket\t100\t%s\n' "$pid";;
-  *) exit 1;;
+  'display-message -p -t %7 '*'#{socket_path}'*) printf '/tmp/tmux/socket\t100\t%s\n' "$(cat "$TMUXAI_TEST_PID")";;
+  'display-message -p -t %7 '*) printf '0|0||claude\n';;
+  'display-message -p '*) printf '/tmp/tmux/socket\t100\n';;
+  *) exit 0;;
 esac
 `
-	for name, script := range map[string]string{"gh": gh, "tmux": tmuxShim} {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(tmuxShim), 0o700); err != nil {
+		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	previousModel, previousHost := model, ollamaHost
-	t.Cleanup(func() { model, ollamaHost = previousModel, previousHost })
 	for _, test := range []struct {
 		name     string
 		laterPID string
 		replaced bool
 	}{
-		{"an unchanged pane is used", "401", false},
-		{"a pane replaced after an earlier check is rejected", "402", true},
+		{"an unchanged pane receives the task", "401", false},
+		{"a pane respawned after an earlier check gets no keys", "402", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			count := filepath.Join(t.TempDir(), "count")
-			t.Setenv("TMUXAI_TEST_COUNT", count)
-			t.Setenv("TMUXAI_TEST_LATER_PID", test.laterPID)
-			const id = "0000000000000001"
-			dir := t.TempDir()
-			options := testPRLoopOptions()
-			options.DraftPane, options.ReadyPane = "%6", "%7"
-			job := loopJob{ID: id, State: jobRunning, Spec: loopJobSpec{Kind: "pr-loop", Dir: dir, Numbers: []int{42}, Options: options,
-				DraftIdentity: "/tmp/tmux/socket\t100\t400", ReadyIdentity: "/tmp/tmux/socket\t100\t401"}}
-			if err := saveLoopJSON(loopJobPath(dir, id, ".job.json"), job); err != nil {
+			state := t.TempDir()
+			log, pid := filepath.Join(state, "tmux.log"), filepath.Join(state, "pid")
+			t.Setenv("TMUXAI_TEST_TMUX_LOG", log)
+			t.Setenv("TMUXAI_TEST_PID", pid)
+			if err := os.WriteFile(pid, []byte("401"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			var out bytes.Buffer
-			err := runLoopWorker(context.Background(), &out, dir, id)
-			data, _ := os.ReadFile(count)
-			reads, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+			options := testPRLoopOptions()
+			options.DraftPane, options.ReadyPane = "%6", "%7"
+			job := loopJob{Spec: loopJobSpec{Options: options, Server: "/tmp/tmux/socket\t100",
+				DraftIdentity: "/tmp/tmux/socket\t100\t400", ReadyIdentity: "/tmp/tmux/socket\t100\t401"}}
+			options.verifyJobTargets = loopJobTargets(job, &loopProgress{})
+			ctx := context.Background()
+			// An earlier use of the pane passed the check.
+			if err := options.verifyJobTargets(ctx, "%7"); err != nil {
+				t.Fatal(err)
+			}
+			// The pane respawns while the branch is checked out and the
+			// prompt is prepared.
+			if err := os.WriteFile(pid, []byte(test.laterPID), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(log); err != nil {
+				t.Fatal(err)
+			}
+			err := sendNativePRCommand(ctx, tmux.NewExecutor(), "%7", "$pr-review-merge 42", options)
+			calls, _ := os.ReadFile(log)
+			keys := strings.Contains(string(calls), "send-keys") || strings.Contains(string(calls), "paste-buffer")
 			replaced := err != nil && strings.Contains(err.Error(), "submitted pane %7 was replaced")
-			// The phase poll checks the pane first; dispatch must read it again.
-			if replaced != test.replaced || reads < 2 {
-				t.Fatalf("worker = %v, identity reads = %d\n%s", err, reads, &out)
+			if replaced != test.replaced || keys == test.replaced {
+				t.Fatalf("send = %v, keys sent = %v; tmux calls:\n%s", err, keys, calls)
 			}
 		})
 	}
