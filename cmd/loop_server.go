@@ -18,6 +18,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/llmore/tmux-ai/internal/tmux"
 )
 
 const (
@@ -48,6 +50,9 @@ type loopJob struct {
 type loopProgress struct {
 	Index, Item, PR       int
 	Phase, Pane, Identity string
+	// ReadyPane and ReadyIdentity name the Ready agent the job launched for
+	// the current item, which a resume in the Ready phase closes.
+	ReadyPane, ReadyIdentity string `json:",omitempty"`
 }
 
 type loopRequest struct {
@@ -142,6 +147,8 @@ type loopServer struct {
 	jobs   []*loopJob
 	wake   chan struct{}
 	active context.CancelFunc
+	// executor runs tmux for a resume; nil uses the default tmux.
+	executor tmux.Executor
 }
 
 func (s *loopServer) persist(job *loopJob, next loopJob) error {
@@ -268,9 +275,11 @@ func (s *loopServer) change(job *loopJob, req loopRequest) error {
 			return fmt.Errorf("job %s is %s", job.ID, job.State)
 		}
 		// A resumed job does not take over the agents it left: it runs the
-		// current item again from the GitHub state. Automatic resume is #89.
+		// current item again from the GitHub state.
 		if !req.Confirm || !req.Retry {
-			return errors.New("check the job log and the retained panes and agent work, then use jobs resume ID --confirmed --retry to run the current item again from the GitHub state")
+			if err := s.resumeReady(job); err != nil {
+				return err
+			}
 		}
 		next.State, next.Detail = jobQueued, ""
 		// --retry allows the dispatch that --observe would skip.

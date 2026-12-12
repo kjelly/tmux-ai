@@ -328,6 +328,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		if p := options.jobProgress; p != nil {
 			p.Index = options.jobStartIndex + index
 			p.Item, p.PR, p.Phase = item, 0, "checking GitHub"
+			p.ReadyPane, p.ReadyIdentity = "", ""
 			if err := options.saveJobProgress(); err != nil {
 				return err
 			}

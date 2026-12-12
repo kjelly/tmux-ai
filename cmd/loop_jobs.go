@@ -323,13 +323,14 @@ func recordLoopPane(ctx context.Context, ex tmux.Executor, options prLoopOptions
 	if p := options.jobProgress; p == nil || p.Pane == pane {
 		return nil
 	}
-	return refreshLoopPane(ctx, ex, options, pane)
+	return refreshLoopPane(ctx, ex, options, pane, "")
 }
 
 // refreshLoopPane reads the pane's identity even when the pane ID is
 // unchanged: a managed agent launched in a new tmux server can get the same
-// pane ID, such as %0, as the closed pane before it (#89).
-func refreshLoopPane(ctx context.Context, ex tmux.Executor, options prLoopOptions, pane string) error {
+// pane ID, such as %0, as the closed pane before it (#89). A Ready agent's
+// pane is also recorded as the job's Ready agent.
+func refreshLoopPane(ctx context.Context, ex tmux.Executor, options prLoopOptions, pane string, phase prPhase) error {
 	p := options.jobProgress
 	if p == nil {
 		return nil
@@ -338,10 +339,14 @@ func refreshLoopPane(ctx context.Context, ex tmux.Executor, options prLoopOption
 	if err != nil {
 		return err
 	}
-	if p.Pane == pane && p.Identity == identity {
+	ready := phase == prReady
+	if p.Pane == pane && p.Identity == identity && (!ready || p.ReadyPane == pane && p.ReadyIdentity == identity) {
 		return nil
 	}
 	p.Pane, p.Identity = pane, identity
+	if ready {
+		p.ReadyPane, p.ReadyIdentity = pane, identity
+	}
 	return options.saveJobProgress()
 }
 
