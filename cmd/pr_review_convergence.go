@@ -188,24 +188,53 @@ func (g *draftReadyGate) escalation(ctx context.Context, round reviewRound) (*re
 	return nil, nil
 }
 
+// scopeCheckRounds is the number of consecutive blocking reviews in the same
+// code after which the Draft agent must decide on the PR's scope before it
+// repairs again. PR #81 took 24 rounds because a reminder at two rounds was
+// advice the agent could pass over, and each repair opened the next case.
+const scopeCheckRounds = 3
+
+// scopeCheckNotice asks for that decision. A scope proposal is reported as a
+// blocker, so the existing needs-human flow posts it for a person; the person
+// records the decision in the PR description, which a later task follows.
+const scopeCheckNotice = "Scope check: case-by-case repair of this code has not converged. Before changing any code, decide whether these findings come from a mechanism this PR adds that its linked issue does not require. " +
+	"If the PR description already records a person's scope decision for this code, follow it. " +
+	"Otherwise, if such a mechanism exists, do not repair it: make the blocker report your only report for this task, with a single-line reason that starts with \"Scope proposal:\" and names the mechanism to remove, the simpler rule that replaces it, and the follow-up issue for the rest. " +
+	"Here a scope proposal is a valid blocker: tmux-ai posts it on the PR for a person to decide. " +
+	"If the findings do not come from such a mechanism, repair as usual and add one sentence to the PR description on why the code they hit is required."
+
+// sameCodeRounds counts the latest consecutive blocking reviews whose
+// findings each name a file that the one before named.
+func sameCodeRounds(rounds []reviewRound) int {
+	n := 0
+	for i := len(rounds) - 1; i >= 0 && rounds[i].Outcome == reviewNeedsFix; i-- {
+		if n > 0 && len(sharedFindingFiles(rounds[i].Reason, rounds[i+1].Reason)) == 0 {
+			break
+		}
+		n++
+	}
+	return n
+}
+
 // repairHint asks the Draft agent to reconsider its approach when the last
-// two blocking findings named the same files.
+// two blocking findings named the same files, and requires a scope decision
+// when scopeCheckRounds of them did.
 func (g *draftReadyGate) repairHint() (string, error) {
 	rounds, err := g.reviewRounds()
-	if err != nil || len(rounds) < 2 {
+	if err != nil {
 		return "", err
 	}
-	last, previous := rounds[len(rounds)-1], rounds[len(rounds)-2]
-	if last.Outcome != reviewNeedsFix || previous.Outcome != reviewNeedsFix {
+	same := sameCodeRounds(rounds)
+	if same < 2 {
 		return "", nil
 	}
-	shared := sharedFindingFiles(previous.Reason, last.Reason)
-	if len(shared) == 0 {
-		return "", nil
+	shared := sharedFindingFiles(rounds[len(rounds)-2].Reason, rounds[len(rounds)-1].Reason)
+	hint := fmt.Sprintf("\n\nThe last %d independent reviews each found a new defect in the same code (%s). ", same, strings.Join(shared, ", "))
+	if same == scopeCheckRounds {
+		return hint + scopeCheckNotice, nil
 	}
-	return fmt.Sprintf("\n\nThe last %d independent reviews each found a new defect in the same code (%s). Before another case-by-case repair, "+
-		"check whether the approach itself is wrong, for example state that is inferred instead of recorded, or whether the PR should narrow to what its linked issue asks and leave the rest to a follow-up issue.",
-		blockingCount(rounds), strings.Join(shared, ", ")), nil
+	return hint + "Before another case-by-case repair, check whether the approach itself is wrong, for example state that is inferred instead of recorded, " +
+		"or whether the PR should narrow to what its linked issue asks and leave the rest to a follow-up issue.", nil
 }
 
 type convergenceRound struct {

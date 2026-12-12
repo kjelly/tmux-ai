@@ -1259,7 +1259,12 @@ crash，或破壞 live base 上可用的行為）、`major`（沒有達成關聯
 上限或 System One 讓 runner 停下時，觸發的那一輪會標上 `escalated`，`next_action` 記為交給人處理，
 不會再指示 Draft agent 修正。System One 的停止只作用於當次執行，你決定繼續時重跑即可。
 連續兩輪阻擋的發現提到相同檔案時，runner 在下一個 Draft 任務提醒 agent 先檢查做法本身或範圍是否需要調整，
-再逐案修正。
+再逐案修正。連續三輪都落在相同檔案（每輪與前一輪至少有一個相同檔案）時，提醒改為必須先做的範圍檢查：
+agent 修改程式前要判斷這些發現是否來自 PR 新增、但關聯 issue 並不需要的機制。若是，就不修補，
+改寫一份以 `Scope proposal:` 開頭的 `blocker.json`，寫明要移除的機制、取代它的簡單規則和後續 issue，
+runner 會照下方的 blocker 流程在 PR 留言、加上 label 並停下，由你決定。若不是，agent 照常修正，並在 PR 說明補一句
+這段程式為何必要。PR 說明已記錄你的範圍決定時，agent 依該決定進行。每段連續輪次只在第三輪檢查一次，之後恢復一般提醒，
+`--max-review-rounds` 仍是最後的上限。
 
 runner 因上限或 System One 停下時，會在 PR 留一則留言，寫明停止原因、連續阻擋輪數、最後一個阻擋發現與
 `review-rounds.json` 的位置，並加上 `--needs-human-label` 指定的 label（預設 `needs-human`；repo 沒有這個 label 時

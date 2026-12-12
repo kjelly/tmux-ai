@@ -329,3 +329,71 @@ func TestFindingsChangedIsNotABlockingReview(t *testing.T) {
 		})
 	}
 }
+
+// PR #81 repaired the same code for 24 rounds: a reminder at two rounds was
+// advice the Draft agent passed over. At scopeCheckRounds it must decide on
+// the scope first, once per streak.
+func TestRepairHintScopeCheck(t *testing.T) {
+	const head, base = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	rejected := func(reason string) reviewRound {
+		return reviewRound{Head: head, Base: base, Outcome: reviewNeedsFix, ReviewerRejected: true, Reason: reason, Next: "fix"}
+	}
+	passed := reviewRound{Head: head, Base: base, Outcome: reviewPassed, Reason: "ok", Next: "ready"}
+	for _, tc := range []struct {
+		name       string
+		reasons    []reviewRound
+		wantHint   bool
+		wantScope  bool
+		wantPrefix string
+	}{
+		{name: "one rejection", reasons: []reviewRound{rejected("cmd/a.go:1 one")}},
+		{name: "two rejections in different code", reasons: []reviewRound{rejected("cmd/a.go:1 one"), rejected("cmd/b.go:2 two")}},
+		{name: "two rejections in the same code remind", reasons: []reviewRound{rejected("cmd/a.go:1 one"), rejected("cmd/a.go:9 two")},
+			wantHint: true, wantPrefix: "The last 2 independent reviews"},
+		{name: "three rejections in the same code require a scope decision",
+			reasons:  []reviewRound{rejected("cmd/a.go:1 one"), rejected("cmd/a.go:9 and cmd/b.go:3 two"), rejected("cmd/b.go:7 three")},
+			wantHint: true, wantScope: true, wantPrefix: "The last 3 independent reviews each found a new defect in the same code (cmd/b.go)"},
+		{name: "a rejection in other code breaks the streak",
+			reasons:  []reviewRound{rejected("cmd/a.go:1 one"), rejected("cmd/c.go:2 two"), rejected("cmd/a.go:9 three")},
+			wantHint: false},
+		{name: "a passed review breaks the streak",
+			reasons:  []reviewRound{rejected("cmd/a.go:1 one"), rejected("cmd/a.go:2 two"), passed, rejected("cmd/a.go:3 three"), rejected("cmd/a.go:4 four")},
+			wantHint: true, wantPrefix: "The last 2 independent reviews"},
+		{name: "after the scope check the reminder returns",
+			reasons:  []reviewRound{rejected("cmd/a.go:1 one"), rejected("cmd/a.go:2 two"), rejected("cmd/a.go:3 three"), rejected("cmd/a.go:4 four")},
+			wantHint: true, wantPrefix: "The last 4 independent reviews"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			gate, err := newDraftReadyGate("https://github.com/owner/repo/pull/104", 104)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, round := range tc.reasons {
+				if err := gate.recordReviewRound(round, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hint, err := gate.repairHint()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (hint != "") != tc.wantHint {
+				t.Fatalf("hint = %q, want hint %v", hint, tc.wantHint)
+			}
+			if strings.Contains(hint, "Scope check:") != tc.wantScope {
+				t.Fatalf("hint = %q, want scope check %v", hint, tc.wantScope)
+			}
+			if !strings.HasPrefix(strings.TrimSpace(hint), tc.wantPrefix) {
+				t.Fatalf("hint = %q, want prefix %q", hint, tc.wantPrefix)
+			}
+			if tc.wantScope {
+				for _, want := range []string{"\"Scope proposal:\"", "blocker report", "PR description already records a person's scope decision"} {
+					if !strings.Contains(hint, want) {
+						t.Errorf("scope check lacks %q: %q", want, hint)
+					}
+				}
+			}
+		})
+	}
+}
