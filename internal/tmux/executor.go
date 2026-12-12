@@ -34,6 +34,9 @@ var ErrClientNotStarted = errors.New("tmux client did not start")
 type executorImpl struct {
 	options Options
 	command func(args ...string) (string, error)
+	// guard runs before each tmux command; when it fails, the command is not
+	// run.
+	guard func(ctx context.Context, args []string) error
 }
 
 // Options tunes how a prompt is pasted into a pane. The defaults are
@@ -75,11 +78,23 @@ func NewExecutorWithOptions(options Options) Executor {
 	return &executorImpl{options: options.normalized()}
 }
 
+// NewGuardedExecutor returns an executor that calls guard with the arguments
+// of each tmux command before running it, and does not run a command that
+// guard refuses. Every method runs its commands through ExecContext.
+func NewGuardedExecutor(options Options, guard func(ctx context.Context, args []string) error) Executor {
+	return &executorImpl{options: options.normalized(), guard: guard}
+}
+
 func (e *executorImpl) exec(args ...string) (string, error) {
 	return e.ExecContext(context.Background(), args...)
 }
 
 func (e *executorImpl) ExecContext(ctx context.Context, args ...string) (string, error) {
+	if e.guard != nil {
+		if err := e.guard(ctx, args); err != nil {
+			return "", err
+		}
+	}
 	if e.command != nil {
 		return e.command(args...)
 	}

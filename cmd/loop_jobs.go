@@ -242,6 +242,9 @@ func submitLoopJob(ctx context.Context, out io.Writer, kind string, options prLo
 				return err
 			}
 			spec.Options.DraftPane, spec.Options.ReadyPane = draft, ready
+			if spec.Panes, err = pinLoopPanes(ctx, ex, draft, ready); err != nil {
+				return err
+			}
 		}
 	}
 	result, err := loopCall(ctx, dir, loopRequest{Action: "submit", Spec: &spec})
@@ -295,15 +298,16 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 	// A queued or merged PR needs no pane, so a confirmed retry accepts the
 	// merge even after the pane or tmux server went away.
 	options.verifyJobTargets = loopJobServer(job)
+	options.pinnedPanes = job.Spec.Panes
 	return executeLoop(ctx, out, options, job.Spec.Numbers[progress.Index:], job.Spec.Kind == "issue-loop", job.Spec.IssueAgent)
 }
 
 // loopJobServer checks that the tmux server the job was submitted with is
 // still running. Pane IDs are unique within one server's lifetime, so a pane
 // ID can only name another pane after a server restart. A pane respawned
-// under the same ID is not detected, the same as in the foreground loop; pane
-// pinning is #89. A job submitted without a tmux server launches managed
-// agents in whichever server runs, since it names no pane of its own.
+// under the same ID is caught by loopPaneGuard. A job submitted without a
+// tmux server launches managed agents in whichever server runs, since it
+// names no pane of its own.
 func loopJobServer(job loopJob) func(context.Context) error {
 	return func(ctx context.Context) error {
 		if expected := job.Spec.Server; expected != "" {

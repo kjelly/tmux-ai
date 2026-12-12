@@ -60,6 +60,9 @@ type prLoopOptions struct {
 	// with is still running. Pane IDs are unique within one server's lifetime,
 	// so the runner checks it before it uses a pane or starts an agent.
 	verifyJobTargets func(context.Context) error
+	// pinnedPanes maps each pane a server job was submitted with to its
+	// identity; the runner refuses a tmux command for a pane that changed.
+	pinnedPanes map[string]string
 }
 
 func init() { rootCmd.AddCommand(newPRLoopCommand(), newIssueLoopCommand()) }
@@ -256,7 +259,7 @@ func executeLoop(ctx context.Context, out io.Writer, options prLoopOptions, numb
 
 func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issues *issueLoop, out io.Writer) (runErr error) {
 	runOptions := options
-	ex := tmux.NewExecutor()
+	ex := loopExecutor(options)
 	var diagnose func(context.Context, string) (prPaneDiagnosis, error)
 	var systemOne prSystemOneDiagnoser
 	var advisor *loopSystemOne
