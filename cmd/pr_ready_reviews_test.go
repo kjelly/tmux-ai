@@ -114,6 +114,41 @@ printf '%s\n' "$@" >> "$REVIEW_TEST_LOG"
 	}
 }
 
+// A label added during a review command pauses the PR before a review agent
+// is launched.
+func TestPRReadyReviewsPauseBeforeReviewAgent(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls.log")
+	for name, script := range map[string]string{
+		"gh": `#!/bin/sh
+case "$*" in
+  *number,state,isDraft,labels*) printf '%s' '{"number":333,"state":"OPEN","isDraft":false,"labels":[],"headRefOid":"` + supplementalTestHead + `","url":"https://github.com/owner/repo/pull/333"}' ;;
+  *"--json labels"*) printf 'gh labels\n' >> "` + log + `"; printf '%s' '{"labels":[{"name":"needs-human"}]}' ;;
+  *) exit 2 ;;
+esac
+`,
+		"tmux": "#!/bin/sh\nprintf 'tmux %s\\n' \"$1\" >> \"" + log + "\"\nexit 2\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	o := testPRLoopOptions()
+	o.NeedsHumanLabel = "needs-human"
+	o.ReviewCommands = []string{"printf 'review command\\n' >> '" + log + "'"}
+	o.ReviewAgents = []string{"test-coding-agent"}
+	r := prReadyReviews{options: o, executor: tmux.NewExecutor(), out: io.Discard}
+	err := r.run(context.Background())
+	var pause *personPause
+	if !errors.As(err, &pause) {
+		t.Fatalf("run() = %v, want a person's pause", err)
+	}
+	if data, _ := os.ReadFile(log); string(data) != "review command\ngh labels\n" {
+		t.Fatalf("calls = %q, want the review command and a label check, without a tmux launch", data)
+	}
+}
+
 func TestLivePRLoopSupplementalReviewAgent(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to test with real tmux")

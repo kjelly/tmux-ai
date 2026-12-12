@@ -85,6 +85,11 @@ func (r *prReadyReviews) run(ctx context.Context) error {
 		}
 	}
 	for i, program := range r.options.ReviewAgents {
+		// A review agent is another agent: a label added during the run,
+		// even during a review command, pauses the PR before it starts.
+		if err := checkPersonPause(ctx, r.options, r.options.Number, r.out); err != nil {
+			return err
+		}
 		fmt.Fprintf(r.out, "PR #%d review agent %d/%d started for %s.\n", r.options.Number, i+1, len(r.options.ReviewAgents), view.Head)
 		if err := r.runAgent(ctx, program); err != nil {
 			return fmt.Errorf("review agent %d: %w", i+1, err)
