@@ -316,14 +316,30 @@ func loopJobServer(job loopJob) func(context.Context) error {
 	}
 }
 
+// recordLoopPane records the pane a job uses and its identity when the pane
+// changes. It runs on every poll, so a recorded pane that has since closed
+// must not fail it.
 func recordLoopPane(ctx context.Context, ex tmux.Executor, options prLoopOptions, pane string) error {
+	if p := options.jobProgress; p == nil || p.Pane == pane {
+		return nil
+	}
+	return refreshLoopPane(ctx, ex, options, pane)
+}
+
+// refreshLoopPane reads the pane's identity even when the pane ID is
+// unchanged: a managed agent launched in a new tmux server can get the same
+// pane ID, such as %0, as the closed pane before it (#89).
+func refreshLoopPane(ctx context.Context, ex tmux.Executor, options prLoopOptions, pane string) error {
 	p := options.jobProgress
-	if p == nil || p.Pane == pane {
+	if p == nil {
 		return nil
 	}
 	identity, err := readLoopPaneIdentity(ctx, ex, pane)
 	if err != nil {
 		return err
+	}
+	if p.Pane == pane && p.Identity == identity {
+		return nil
 	}
 	p.Pane, p.Identity = pane, identity
 	return options.saveJobProgress()
