@@ -573,7 +573,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					}
 					if err := next.send(ctx, ex, pane, prompt, runOptions, out, func() error {
 						if rejection != nil {
-							if err := rejection.verifyDraft(ctx, draftGate); err != nil {
+							if err := rejection.verifyDraft(ctx, draftGate, runOptions, out); err != nil {
 								return fmt.Errorf("verify rejected Draft assignment before retry: %w", err)
 							}
 						}

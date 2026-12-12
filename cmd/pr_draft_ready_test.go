@@ -130,6 +130,7 @@ case "$1 $2" in
     case "$*" in
       *'--json number,url,headRefName') printf '%s' '{"number":104,"url":"https://github.com/owner/repo/pull/104","headRefName":"fix"}';;
       *'--json number,state,isDraft,labels') printf '%s' '{"number":104,"state":"OPEN","isDraft":true,"labels":[]}';;
+      *'--json labels'*) printf '{"labels":%s}' "${TMUXAI_GATE_PR_LABELS:-[]}";;
       *) exit 42;;
     esac;;
   "pr ready")
@@ -2498,9 +2499,18 @@ esac
 					if err != nil || !strings.Contains(findings, "review outcome") {
 						t.Fatalf("rejected finding not saved: %q, %v", findings, err)
 					}
-					if err := rejection.verifyDraft(ctx, gate); err != nil {
+					if err := rejection.verifyDraft(ctx, gate, testPRLoopOptions(), io.Discard); err != nil {
 						t.Fatalf("current Draft should accept a follow-up: %v", err)
 					}
+					t.Run("a person pauses during the final verification", func(t *testing.T) {
+						t.Setenv("TMUXAI_GATE_PR_LABELS", `[{"name":"needs-human"}]`)
+						options := testPRLoopOptions()
+						options.NeedsHumanLabel = "needs-human"
+						var pause *personPause
+						if err := rejection.verifyDraft(ctx, gate, options, io.Discard); !errors.As(err, &pause) || pause.pr != gate.number {
+							t.Fatalf("follow-up after a pause = %v", err)
+						}
+					})
 					for _, change := range []struct{ key, value string }{
 						{"TMUXAI_GATE_HEAD", advanced},
 						{"TMUXAI_GATE_BASE", advanced},
@@ -2509,7 +2519,7 @@ esac
 					} {
 						t.Run(change.key, func(t *testing.T) {
 							t.Setenv(change.key, change.value)
-							if err := rejection.verifyDraft(ctx, gate); err == nil {
+							if err := rejection.verifyDraft(ctx, gate, testPRLoopOptions(), io.Discard); err == nil {
 								t.Fatal("follow-up accepted a changed Draft")
 							}
 						})
@@ -3304,7 +3314,7 @@ exit 1
 			if err := restarted.reviewRoundsExhausted(); err != nil {
 				t.Fatalf("the replay counted toward the review round limit: %v", err)
 			}
-			if err := rejection.verifyDraft(ctx, restarted); err != nil {
+			if err := rejection.verifyDraft(ctx, restarted, testPRLoopOptions(), io.Discard); err != nil {
 				t.Fatalf("the repair task cannot be sent: %v", err)
 			}
 		})
