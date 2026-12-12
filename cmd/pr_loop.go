@@ -341,7 +341,12 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	for index, item := range numbers {
 		if p := options.jobProgress; p != nil {
 			p.Index = options.jobStartIndex + index
-			p.Item, p.PR, p.Phase = item, 0, "checking GitHub"
+			// A resumed item keeps its saved phase until GitHub is read: a
+			// failed recheck must not hide that the item reached Ready.
+			if index > 0 || p.Item != item {
+				p.Phase = "checking GitHub"
+			}
+			p.Item, p.PR = item, 0
 			if err := options.saveJobProgress(); err != nil {
 				return err
 			}

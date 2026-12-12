@@ -323,6 +323,12 @@ func TestLoopWorkerObserveResumeOnlyFromDraft(t *testing.T) {
 			if stopped != test.stopped || stopped == (len(calls) > 0) {
 				t.Fatalf("worker = %v, stopped = %v, GitHub calls:\n%s\noutput:\n%s", err, stopped, calls, &out)
 			}
+			// GitHub failed for every case, so the next resume must still see
+			// the phase that the item reached.
+			var saved loopProgress
+			if err := readLoopJSON(loopJobPath(dir, id, ".progress.json"), &saved); err != nil || saved.Phase != string(test.phase) {
+				t.Fatalf("saved progress = %+v, %v; want phase %q", saved, err, test.phase)
+			}
 		})
 	}
 }
