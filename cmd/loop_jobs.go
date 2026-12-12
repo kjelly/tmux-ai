@@ -303,8 +303,9 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 	// verifyTargets checks the saved tmux server and the submitted pane that
 	// phase uses: the Draft pane for Draft, the Ready pane for Ready, and both
 	// for any other phase. A pane that the next action does not use may be gone.
+	// The pane identity is read again at every use, so a pane replaced after
+	// an earlier check is not used.
 	serverVerified := false
-	verifiedPanes := map[string]bool{}
 	verifyTargets := func(ctx context.Context, phase prPhase) error {
 		if !serverVerified {
 			expected := job.Spec.Server
@@ -327,7 +328,7 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 		}{
 			{prDraft, options.DraftPane, job.Spec.DraftIdentity}, {prReady, options.ReadyPane, job.Spec.ReadyIdentity},
 		} {
-			if target.identity == "" || verifiedPanes[target.pane] || (phase == prDraft || phase == prReady) && phase != target.phase {
+			if target.identity == "" || (phase == prDraft || phase == prReady) && phase != target.phase {
 				continue
 			}
 			actual, err := readLoopPaneIdentity(ctx, tmux.NewExecutor(), target.pane)
@@ -337,7 +338,6 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 			if actual != target.identity {
 				return fmt.Errorf("submitted pane %s was replaced; submit a new job with the intended targets", target.pane)
 			}
-			verifiedPanes[target.pane] = true
 		}
 		return nil
 	}
