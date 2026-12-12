@@ -381,7 +381,7 @@ func newLoopJobsCommand() *cobra.Command {
 		sub := loopCommand(action+" ID", map[string]string{
 			"show": "Show a job's repository, stage and progress", "logs": "Print runner output",
 			"pane": "Locate the last recorded pane", "stop": "Stop a queued or running job",
-			"resume": "Run the current item of a stopped or interrupted job again (requires --confirmed --retry)", "release": "Release the queue after checking retained work",
+			"resume": "Run the current item of a stopped or interrupted job again (requires --confirmed --retry unless the job launched its own Ready agent and stopped in the Ready phase)", "release": "Release the queue after checking retained work",
 		}[action])
 		sub.Args = cobra.ExactArgs(1)
 		switch action {
