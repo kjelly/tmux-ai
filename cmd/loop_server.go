@@ -36,8 +36,10 @@ type loopJobSpec struct {
 	Kind, Dir, TMUX, TMUXPane, Server string
 	IssueAgent, Model, Host           string
 	LegacyDiagnostics                 bool
-	Numbers                           []int
-	Options                           prLoopOptions
+	// Panes pins the identity of each pane the job was submitted with.
+	Panes   map[string]string `json:",omitempty"`
+	Numbers []int
+	Options prLoopOptions
 }
 
 type loopJob struct {
