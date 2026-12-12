@@ -768,17 +768,15 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 				return false, err
 			}
 			if escalation == nil {
-				var keep string
-				keep, escalation, err = g.reviewScope(ctx, blocked, out)
+				round.ScopeReview, escalation, err = g.reviewScope(ctx, blocked, out)
 				if err != nil {
 					return false, err
 				}
-				if keep != "" || escalation != nil {
-					if err := recheck("scope review"); err != nil {
-						return false, err
-					}
-				}
-				round.ScopeReview = keep
+			}
+			// System One and the scope review can take minutes: nothing from
+			// this round is saved unless the revision is still the one reviewed.
+			if err := recheck("System One or scope review"); err != nil {
+				return false, err
 			}
 			if err := g.recordFinding(genericPRBlocker{PR: g.number, Head: candidate.Head, Reason: result.Reason}); err != nil {
 				return false, err

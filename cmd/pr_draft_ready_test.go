@@ -3026,6 +3026,7 @@ exit 1
 				wantHint: "Issue 42 requires resuming paused dispatches", unwantHint: "Scope check:"},
 			{name: "a failed review leaves the decision to the Draft agent", err: errors.New("reviewer returned without a verdict"), wantHint: "Scope check:"},
 			{name: "a verdict for a base that moved during the review is discarded", verdict: scopeVerdict{Decision: scopeNarrow, Reason: "Remove the dispatch cache"}, baseMoves: true},
+			{name: "a failed review while the base moved saves no finding", err: errors.New("invalid scope review verdict"), baseMoves: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				gate, task, _ := seed(t)
@@ -3066,7 +3067,7 @@ exit 1
 					rounds, rerr := gate.reviewRounds()
 					findings, _, ferr := gate.findings()
 					if !errors.As(err, &changed) || rerr != nil || ferr != nil || len(rounds) != 3 ||
-						rounds[2].Outcome != reviewRevisionChanged || rounds[2].Escalated || strings.Contains(findings, "drops the planning dispatch") {
+						rounds[2].Outcome != reviewRevisionChanged || rounds[2].Escalated || rounds[2].ScopeReview != "" || strings.Contains(findings, "drops the planning dispatch") {
 						t.Fatalf("err = %v, rounds = %+v, findings = %q", err, rounds, findings)
 					}
 					return
