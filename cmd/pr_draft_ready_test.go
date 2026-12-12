@@ -3011,6 +3011,82 @@ exit 1
 			t.Fatalf("accept: %v", err)
 		}
 	})
+	t.Run("a scope review decides the scope at the third rejection in the same code", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			verdict    scopeVerdict
+			err        error
+			escalate   bool
+			wantHint   string
+			unwantHint string
+		}{
+			{name: "narrow stops for a person", verdict: scopeVerdict{Decision: scopeNarrow, Reason: "Remove the dispatch cache; read attempts each time; track caching in a follow-up"}, escalate: true},
+			{name: "keep carries the reason to the repair", verdict: scopeVerdict{Decision: scopeKeep, Reason: "Issue 42 requires resuming paused dispatches"},
+				wantHint: "Issue 42 requires resuming paused dispatches", unwantHint: "Scope check:"},
+			{name: "a failed review leaves the decision to the Draft agent", err: errors.New("reviewer returned without a verdict"), wantHint: "Scope check:"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				gate, task, _ := seed(t)
+				if err := gate.beginDraft(); err != nil {
+					t.Fatal(err)
+				}
+				var asked [][]reviewRound
+				gate.scopeReview = func(_ context.Context, streak []reviewRound) (scopeVerdict, error) {
+					asked = append(asked, streak)
+					last := streak[len(streak)-1]
+					v := tc.verdict
+					v.PR, v.Head = last.PR, last.Head
+					return v, tc.err
+				}
+				var out bytes.Buffer
+				var err error
+				for i, reason := range []string{
+					"internal/inspect/attempts.go:92-106 assigns the receipt to the paused dispatch",
+					"internal/inspect/workers.go:450 skips fanout receipts, so attempts.go:105 hides a dispatch",
+					"internal/inspect/attempts.go:46-56 drops the planning dispatch",
+				} {
+					if i > 0 {
+						task = repairTask(t, task)
+					}
+					_, err = gate.accept(ctx, task, classified(false, reason, reviewMajor, reviewInScope), &out)
+					if i < 2 && len(asked) != 0 {
+						t.Fatalf("scope review ran after %d rounds", i+1)
+					}
+				}
+				if len(asked) != 1 || len(asked[0]) != scopeCheckRounds || asked[0][2].PR != gate.number || asked[0][2].Round != 3 {
+					t.Fatalf("scope review input = %+v", asked)
+				}
+				var escalation *reviewEscalation
+				if tc.escalate != errors.As(err, &escalation) {
+					t.Fatalf("escalate = %v, err = %v", tc.escalate, err)
+				}
+				rounds, rerr := gate.reviewRounds()
+				if rerr != nil || len(rounds) != 3 || rounds[2].Escalated != tc.escalate {
+					t.Fatalf("rounds = %+v, %v", rounds, rerr)
+				}
+				if tc.escalate {
+					if !strings.Contains(err.Error(), "the scope review proposes narrowing the PR: Remove the dispatch cache") {
+						t.Fatalf("err = %v", err)
+					}
+					if comment := escalation.personComment("needs-human"); !strings.Contains(comment, "Remove the dispatch cache") {
+						t.Fatalf("comment lacks the proposal: %q", comment)
+					}
+					return
+				}
+				var rejection *draftReadyRejection
+				if !errors.As(err, &rejection) {
+					t.Fatalf("err = %v", err)
+				}
+				if got := rounds[2].ScopeReview; got != tc.verdict.Reason {
+					t.Fatalf("scope review recorded = %q", got)
+				}
+				hint, herr := gate.repairHint()
+				if herr != nil || !strings.Contains(hint, tc.wantHint) || tc.unwantHint != "" && strings.Contains(hint, tc.unwantHint) {
+					t.Fatalf("repair hint = %q, %v", hint, herr)
+				}
+			})
+		}
+	})
 	t.Run("System One stops a review loop that keeps hitting the same code", func(t *testing.T) {
 		for _, tc := range []struct {
 			name       string

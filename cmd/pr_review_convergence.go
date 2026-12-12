@@ -232,6 +232,9 @@ func (g *draftReadyGate) repairHint() (string, error) {
 	shared := sharedFindingFiles(streak[len(streak)-2].Reason, streak[len(streak)-1].Reason)
 	hint := fmt.Sprintf("\n\nThe last %d independent reviews each found a new defect in the same code (%s). ", same, strings.Join(shared, ", "))
 	if same == scopeCheckRounds {
+		if keep := streak[len(streak)-1].ScopeReview; keep != "" {
+			return hint + scopeKeepNotice(keep), nil
+		}
 		return hint + scopeCheckNotice, nil
 	}
 	return hint + "Before another case-by-case repair, check whether the approach itself is wrong, for example state that is inferred instead of recorded, " +

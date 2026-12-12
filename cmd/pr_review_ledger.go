@@ -81,6 +81,9 @@ type reviewRound struct {
 	// Escalated marks a blocking round that stopped the runner for a person;
 	// Next records the takeover instead of another repair.
 	Escalated bool `json:"escalated,omitempty"`
+	// ScopeReview is the scope review's reason to keep the code this round's
+	// finding hit; the next repair task carries it.
+	ScopeReview string `json:"scope_review,omitempty"`
 	// Submission identifies the Draft task report the round reviewed, so a
 	// rerun that restores the same task does not review it again.
 	Submission string `json:"submission,omitempty"`
