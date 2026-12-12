@@ -13,7 +13,8 @@ import (
 )
 
 // A job that launches its own Ready agent resumes in the Ready phase without
-// confirmation, after closing the Ready agent it launched (#89).
+// confirmation once the Ready agent it launched is gone, and never closes a
+// pane itself (#89).
 func TestLoopJobResumesReadyPhase(t *testing.T) {
 	socket := filepath.Join(t.TempDir(), "tmux-socket")
 	if err := os.WriteFile(socket, nil, 0o600); err != nil {
@@ -27,10 +28,9 @@ func TestLoopJobResumesReadyPhase(t *testing.T) {
 		panes      string
 		listErr    error
 		wantErr    bool
-		wantKill   bool
 	}{
 		{name: "the Ready agent still runs", readyAgent: "codex", progress: loopProgress{Phase: "ready", ReadyPane: "%7", ReadyIdentity: identity},
-			panes: "%1\t" + socket + "\t1700000000\t11\n%7\t" + identity + "\n", wantKill: true},
+			panes: "%1\t" + socket + "\t1700000000\t11\n%7\t" + identity + "\n", wantErr: true},
 		{name: "the pane ID names another process", readyAgent: "codex", progress: loopProgress{Phase: "ready", ReadyPane: "%7", ReadyIdentity: identity},
 			panes: "%7\t" + socket + "\t1700000000\t9999\n"},
 		{name: "the Ready agent pane closed", readyAgent: "codex", progress: loopProgress{Phase: "ready", ReadyPane: "%7", ReadyIdentity: identity}, panes: "%1\t" + socket + "\t1700000000\t11\n"},
@@ -77,9 +77,8 @@ func TestLoopJobResumesReadyPhase(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, err = s.request(loopRequest{Action: "resume", ID: r.ID})
-			killed := slices.ContainsFunc(calls, func(args []string) bool { return slices.Equal(args, []string{"-S", socket, "kill-pane", "-t", "%7"}) })
-			if killed != tc.wantKill {
-				t.Fatalf("killed = %v, tmux calls = %q", killed, calls)
+			if slices.ContainsFunc(calls, func(args []string) bool { return !slices.Contains(args, "list-panes") }) {
+				t.Fatalf("tmux calls = %q, want only list-panes", calls)
 			}
 			saved, perr := s.progress(s.jobs[0])
 			if tc.wantErr {
@@ -88,7 +87,7 @@ func TestLoopJobResumesReadyPhase(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || s.jobs[0].State != jobQueued || perr != nil || saved.ReadyPane != "" || saved.ReadyIdentity != "" || saved.Phase != "ready" {
+			if err != nil || s.jobs[0].State != jobQueued || perr != nil || saved != tc.progress {
 				t.Fatalf("resume = %v, job = %+v, progress = %+v", err, s.jobs[0], saved)
 			}
 		})

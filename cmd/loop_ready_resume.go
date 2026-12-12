@@ -14,11 +14,12 @@ import (
 const loopResumeConfirmation = "check the job log and the retained panes and agent work, then use jobs resume ID --confirmed --retry to run the current item again from the GitHub state"
 
 // resumeReady lets a job that launches its own Ready agent resume in the
-// Ready phase without confirmation (#89). The Ready agent does not change the
-// code, so the runner closes the one the job launched and runs the item again
-// from the GitHub state, which launches a new one. A Draft agent may hold
-// work that is not pushed, so the other phases still need a person, and so
-// does progress without a recorded Ready agent: progress saved before this
+// Ready phase without confirmation once the Ready agent it launched is gone
+// (#89): the runner then runs the item again from the GitHub state, and no PR
+// gets two Ready agents. The server does not close the agent itself, since
+// closing a pane can also end its session or tmux server. A Draft agent may
+// hold work that is not pushed, so the other phases still need a person, and
+// so does progress without a recorded Ready agent: progress saved before this
 // record existed, or a stop while a Ready agent was starting, cannot show that
 // no Ready agent runs.
 func (s *loopServer) resumeReady(job *loopJob) error {
@@ -35,17 +36,16 @@ func (s *loopServer) resumeReady(job *loopJob) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := closeLoopReadyPane(ctx, executor, p); err != nil {
+	if err := checkLoopReadyAgentGone(ctx, executor, p); err != nil {
 		return fmt.Errorf("%w; %s", err, loopResumeConfirmation)
 	}
-	p.ReadyPane, p.ReadyIdentity = "", ""
-	return saveLoopJSON(loopJobPath(s.dir, job.ID, ".progress.json"), p)
+	return nil
 }
 
-// closeLoopReadyPane closes the Ready agent pane the job launched while the
-// pane still runs that agent. A pane closed since, or one whose ID now names
-// another process, is not the job's and is left alone.
-func closeLoopReadyPane(ctx context.Context, ex tmux.Executor, p loopProgress) error {
+// checkLoopReadyAgentGone reports whether the Ready agent pane the job
+// launched may still run that agent. The agent is gone when its tmux server
+// exited, its pane closed, or the pane ID now names another process.
+func checkLoopReadyAgentGone(ctx context.Context, ex tmux.Executor, p loopProgress) error {
 	socket, _, _ := strings.Cut(p.ReadyIdentity, "\t")
 	if _, err := os.Stat(socket); errors.Is(err, os.ErrNotExist) {
 		return nil // its tmux server exited
@@ -55,13 +55,9 @@ func closeLoopReadyPane(ctx context.Context, ex tmux.Executor, p loopProgress) e
 		return fmt.Errorf("check the Ready agent pane %s the job launched: %w", p.ReadyPane, err)
 	}
 	for _, line := range strings.Split(panes, "\n") {
-		if line != p.ReadyPane+"\t"+p.ReadyIdentity {
-			continue
+		if line == p.ReadyPane+"\t"+p.ReadyIdentity {
+			return fmt.Errorf("the Ready agent the job launched is still open in pane %s; close that pane to resume without confirmation", p.ReadyPane)
 		}
-		if _, err := ex.ExecContext(ctx, "-S", socket, "kill-pane", "-t", p.ReadyPane); err != nil {
-			return fmt.Errorf("close the Ready agent pane %s the job launched: %w", p.ReadyPane, err)
-		}
-		return nil
 	}
 	return nil
 }

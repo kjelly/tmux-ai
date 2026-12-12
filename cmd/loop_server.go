@@ -51,7 +51,8 @@ type loopProgress struct {
 	Index, Item, PR       int
 	Phase, Pane, Identity string
 	// ReadyPane and ReadyIdentity name the Ready agent the job launched for
-	// the current item, which a resume in the Ready phase closes.
+	// the current item, which must be gone for a resume in the Ready phase
+	// without confirmation.
 	ReadyPane, ReadyIdentity string `json:",omitempty"`
 }
 
