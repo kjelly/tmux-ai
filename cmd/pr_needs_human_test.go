@@ -3,8 +3,10 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -177,6 +179,48 @@ func TestPausedForPerson(t *testing.T) {
 			}
 			if tc.label == "" && len(ghCalls(t, log)) != 0 {
 				t.Fatalf("a disabled label queried GitHub: %v", ghCalls(t, log))
+			}
+		})
+	}
+}
+
+func TestCheckPersonPause(t *testing.T) {
+	for _, tc := range []struct {
+		name, label, labels string
+		dryRun              bool
+		fail                []string
+		wantPause           bool
+		wantOut             string
+		wantCalls           []string
+	}{
+		{name: "a label added during the run pauses without a comment", label: "needs-human", labels: `{"name":"Needs-Human"}`,
+			wantPause: true, wantCalls: []string{"pr view"}},
+		{name: "an unlabeled PR continues", label: "needs-human", labels: `{"name":"bug"}`, wantCalls: []string{"pr view"}},
+		{name: "a failed lookup continues", label: "needs-human", fail: []string{"pr view"},
+			wantOut: "could not check label", wantCalls: []string{"pr view"}},
+		{name: "a disabled label never queries", label: "", labels: `{"name":"needs-human"}`},
+		{name: "a dry run never queries", label: "needs-human", labels: `{"name":"needs-human"}`, dryRun: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := fakeLabelGH(t, tc.labels, tc.fail...)
+			var out bytes.Buffer
+			err := checkPersonPause(context.Background(), prLoopOptions{NeedsHumanLabel: tc.label, DryRun: tc.dryRun}, 7, &out)
+			var pause *personPause
+			if got := errors.As(err, &pause); got != tc.wantPause {
+				t.Fatalf("paused = %v (%v), want %v", got, err, tc.wantPause)
+			}
+			if !tc.wantPause && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !strings.Contains(out.String(), tc.wantOut) {
+				t.Fatalf("output = %q, want %q", &out, tc.wantOut)
+			}
+			if calls := ghCalls(t, log); !slices.Equal(calls, tc.wantCalls) {
+				t.Fatalf("gh calls = %v, want %v", calls, tc.wantCalls)
+			}
+			var stop personStop
+			if errors.As(err, &stop) {
+				t.Fatal("a person's pause must not comment on or label the PR again")
 			}
 		})
 	}

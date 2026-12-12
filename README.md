@@ -1293,7 +1293,7 @@ Draft agent 的反駁與 reviewer 的理由、加上 label，不等連續阻擋�
 runner 因上限或 System One 停下時，會在 PR 留一則留言，寫明停止原因、連續阻擋輪數、最後一個阻擋發現與
 `review-rounds.json` 的位置，並加上 `--needs-human-label` 指定的 label（預設 `needs-human`；repo 沒有這個 label 時
 會先建立）。PR 維持 Draft。這個 label 也是暫停開關：pr-loop 與 issue-loop 遇到帶有它的 PR 會跳過，不派送任務也不審查，
-issue-loop 會繼續處理下一個 issue。你決定好之後移除 label 再重跑即可繼續；若是上限讓 runner 停下，還需要提高
+issue-loop 會繼續處理下一個 issue。runner 執行中由你加上這個 label 時，runner 會在下一次把 PR 交給另一個 agent（派送 Draft／Ready 任務、啟動獨立審查或範圍審查）前停下並以錯誤結束，不再留言；已在工作的 agent 會做完手上的任務。查詢 label 失敗時照常繼續。你決定好之後移除 label 再重跑即可繼續；若是上限讓 runner 停下，還需要提高
 `--max-review-rounds`。PR 已經帶有這個 label 時不會再留言。`--needs-human-label ""` 停用留言、label 與暫停。
 Draft 或 Ready agent 回報 blocker（`blocker.json`）時也一樣：runner 在 PR 留言貼出 blocker 內容與 HEAD，加上同一個
 label 並停下。請決定如何繼續，並把範圍決定或接受的限制寫進 PR 說明，讓獨立審查可以依據；之後移除 label，

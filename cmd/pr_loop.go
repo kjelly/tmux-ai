@@ -396,6 +396,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		// withReviewer runs a read-only review task in the Ready pane, or in a
 		// fresh Ready agent that is closed afterwards.
 		withReviewer := func(ctx context.Context, run func(ctx context.Context, pane string) error) error {
+			if err := checkPersonPause(ctx, runOptions, number, out); err != nil {
+				return err
+			}
 			if managed == nil {
 				pane, err := paneForPhase(ctx, prReady)
 				if err != nil {
@@ -445,6 +448,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			// Every Draft task, first dispatch, repair or rerun alike, passes
 			// here: a PR that used its review rounds goes to a person before an
 			// agent can repair or push again.
+			if err := checkPersonPause(ctx, runOptions, number, out); err != nil {
+				return err
+			}
 			if phase == prDraft && draftGate != nil {
 				if err := draftGate.reviewRoundsExhausted(); err != nil {
 					return err
