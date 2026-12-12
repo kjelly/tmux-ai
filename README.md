@@ -1218,7 +1218,8 @@ tmux-ai pr-loop 333 334 335 --repo owner/repo \
 
 內建提示詞會指定完整的 GitHub PR URL，要求 draft agent 修正並驗證後提交 Ready 候選版本，
 ready agent 則依 repo 規則審查、合併或入列。Draft 候選須先由 Ready agent 獨立審查，
-啟動模式會為這次審查另開工作階段。Runner 向 GitHub 核對 head、live base 與送審所需的
+啟動模式會在這支 PR 的 tmux session 另開視窗，啟動新的 reviewer agent 做這次審查，審查完關閉；
+範圍審查與 `--review-agent` 也一樣。Runner 向 GitHub 核對 head、live base 與送審所需的
 CI，驗收通過後才轉 Ready。若 PR 提早轉 Ready，runner 會停止並顯示原因。
 基底分支的 GitHub 必要 checks 由 runner 自行讀取。內建提示詞要求 agent 不要查詢 branch
 protection 設定；token 沒有管理權限時，讀不到這些設定不算缺少證據。

@@ -385,7 +385,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		var reviews *prReadyReviews
 		var reviewReady func(context.Context) error
 		if len(runOptions.ReviewCommands) > 0 || len(runOptions.ReviewAgents) > 0 {
-			reviews = &prReadyReviews{options: runOptions, executor: ex, out: out, diagnose: diagnose, systemOne: systemOne}
+			reviews = &prReadyReviews{options: runOptions, executor: ex, out: out, diagnose: diagnose, systemOne: systemOne, managed: managed}
 			reviewReady = reviews.run
 		}
 		var promptURL string
@@ -414,7 +414,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			if err := checkPersonPause(ctx, runOptions, number, out); err != nil {
 				return err
 			}
-			reviewer := managedPRAgents{executor: ex, options: runOptions, out: out, checkout: managed.checkout, ownedCheckout: managed.ownedCheckout}
+			// The reviewer opens a window in the PR's session, so one PR keeps
+			// its agents together; it is still a fresh agent, closed afterwards.
+			reviewer := managedPRAgents{executor: ex, options: runOptions, out: out, checkout: managed.checkout, ownedCheckout: managed.ownedCheckout, session: managed.session}
 			pane, err := reviewer.launchAgent(ctx, number, prSupplementalReview, runOptions.ReadyAgent)
 			if pane := reviewer.panes[prSupplementalReview]; pane != "" {
 				defer func() {

@@ -570,6 +570,9 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	if len(ids) != 1 || !strings.HasPrefix(ids[0], "%") {
 		return "", fmt.Errorf("unexpected tmux pane ID: %q", response)
 	}
+	if a.panes == nil {
+		a.panes = make(map[prPhase]string, 2)
+	}
 	pane := ids[0]
 	a.panes[phase] = pane
 	fmt.Fprintf(a.out, "%s #%d %s agent %s started in pane %s.\n", kind, number, phase, program, pane)
