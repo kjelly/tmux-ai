@@ -518,7 +518,7 @@ func TestRecordLoopPaneRefreshesIdentity(t *testing.T) {
 			progress := tc.saved
 			saves := 0
 			options := prLoopOptions{jobProgress: &progress, saveJobProgress: func() error { saves++; return nil }}
-			if err := recordLoopPane(context.Background(), ex, options, tc.pane); err != nil {
+			if err := refreshLoopPane(context.Background(), ex, options, tc.pane); err != nil {
 				t.Fatal(err)
 			}
 			if progress.Pane != tc.pane || progress.Identity != tc.identity {
@@ -528,5 +528,28 @@ func TestRecordLoopPaneRefreshesIdentity(t *testing.T) {
 				t.Fatalf("saves = %d, want %d", saves, tc.wantSaves)
 			}
 		})
+	}
+}
+
+// Polling records the pane on every query. A prestarted Ready pane can close
+// after merging while GitHub still reports Ready; tmux then returns an empty
+// pane PID, and the poll must go on to observe the merge.
+func TestRecordLoopPaneKeepsPollingAfterRecordedPaneCloses(t *testing.T) {
+	ex := tmux.NewFakeExecutor()
+	lookups := 0
+	ex.ExecHook = func(args []string) (string, bool, error) {
+		if len(args) > 0 && args[0] == "display-message" {
+			lookups++
+			return "/tmp/a\t\t100\n", true, nil
+		}
+		return "", false, nil
+	}
+	progress := loopProgress{Pane: "%1", Identity: "/tmp/a\t1\t100"}
+	options := prLoopOptions{jobProgress: &progress, saveJobProgress: func() error { t.Fatal("saved progress"); return nil }}
+	if err := recordLoopPane(context.Background(), ex, options, "%1"); err != nil {
+		t.Fatal(err)
+	}
+	if lookups != 0 || progress.Identity != "/tmp/a\t1\t100" {
+		t.Fatalf("lookups = %d, identity %q", lookups, progress.Identity)
 	}
 }
