@@ -289,19 +289,6 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 	if progress.Index < 0 || progress.Index >= len(job.Spec.Numbers) {
 		return errors.New("invalid saved loop position")
 	}
-	if progress.Done {
-		fmt.Fprintf(out, "Item %d finished before the job stopped; continuing after it.\n", progress.Item)
-		progress = loopProgress{Index: progress.Index + 1}
-		if progress.Index == len(job.Spec.Numbers) {
-			progress = loopProgress{Index: progress.Index - 1, Phase: "done", Done: true}
-		}
-		if err := saveLoopJSON(path, progress); err != nil {
-			return err
-		}
-		if progress.Done {
-			return nil
-		}
-	}
 	options.jobProgress = &progress
 	options.jobStartIndex = progress.Index
 	options.saveJobProgress = func() error { return saveLoopJSON(path, progress) }
@@ -351,15 +338,19 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 	// The server resolved both panes when the job was submitted, so the runner
 	// can use one of them without the other.
 	options.jobPinnedPanes = job.Spec.DraftIdentity != "" && job.Spec.ReadyIdentity != ""
-	// A queued or merged PR needs no pane, and its saved Ready reports must be
-	// checked, or a confirmed retry must accept the merge, even after the pane
-	// or tmux server went away. The runner checks the targets before it uses
-	// a pane or starts an agent.
+	// A queued or merged PR needs no pane, so a confirmed retry accepts the
+	// merge even after the pane or tmux server went away. The runner checks
+	// the targets before it uses a pane or starts an agent.
 	options.verifyJobTargets = verifyTargets
 	if progress.Item != 0 && job.Resume != "" {
-		if job.Resume == "observe" {
-			if err := retainedReadyTaskError(progress); err != nil {
-				return err
+		// --observe restores only Draft tasks. Once the item reached Ready, a
+		// Ready agent may still be working or may have left reports that the
+		// runner would not read, so the user checks it and retries. Taking
+		// over a delivered Ready task is follow-up issue #89.
+		switch prPhase(progress.Phase) {
+		case prReady, prQueued, prMerged:
+			if job.Resume == "observe" {
+				return fmt.Errorf("item %d reached the %s phase before the job stopped, and an observe resume restores only Draft tasks; check the Ready agent, then use jobs resume --confirmed --retry to continue from the GitHub state", progress.Item, progress.Phase)
 			}
 		}
 		options.Observe = job.Resume == "observe"

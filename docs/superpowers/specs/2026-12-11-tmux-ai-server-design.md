@@ -36,9 +36,7 @@ tmux-ai monitor
 
 Server 透過私有目錄下的 Unix socket 接收請求。任務、進度和 runner 輸出保存在 `${XDG_STATE_HOME:-~/.local/state}/tmux-ai/server`。會修改狀態的背景 loop 依序執行。背景工作取得獨占鎖前會等前景 loop 結束。多個前景 loop 可以同時執行。背景 runner 使用啟動 server 時的 `PATH`、GitHub 登入和其他環境設定，工作目錄、tmux 目標與 loop 選項則在提交時記錄。
 
-每個項目完成、Ready 報告檢查過之後，worker 先把「這個項目已完成」寫進進度並清掉 Ready 任務紀錄，再移除交接目錄。Server 若在記下 worker 結果前結束，接續時會從下一個項目繼續，或在最後一個項目已完成時直接結束。
-
-Server 重啟後保留排隊項目，將尚未報告結果的工作標為中斷。Server 意外退出時，背景 runner 偵測到連線關閉後停止派工。Runner 已開始處理項目後，如果停止或失敗，先保留佇列供使用者檢查。Runner 還沒存下任何項目進度就中斷時（例如還在等前景 loop 結束），沒有派出任何工作，不保留佇列。`--dry-run` 不派工，中斷後不保留佇列，可直接接續，執行中也不擋前景 loop。用 `jobs release ID --confirmed` 釋放佇列，或用 `jobs resume ID --confirmed` 接續。一般接續會從保存的項目重新查 GitHub，且略過該 PR 的初始派送。若中斷前任務已對目前項目送出 Ready 任務，一般接續會在讀 GitHub 前停下，列出該任務的 pane 與交接目錄。Runner 從外部無法確認 pane 裡哪個 process 是收到任務的 agent（pane、前景 process group 與 launcher 都可能在 agent 結束或被換掉後原樣留著），原 agent 也可能已寫下 GitHub 看不到的阻礙、修正交接或可合併報告，所以接續不接手這個任務，由使用者查看 agent 與報告。確認後用 `--retry` 從 GitHub 的現況繼續：PR 已合併就結束這個項目，仍在 Draft 或 Ready 就重新派發。任務因錯誤或停止結束時保留該交接目錄，供使用者檢查。已入列或已合併的 PR 不需要 pane，提交時指定的 pane 或 tmux server 已不在，`--retry` 也能接受已合併的結果。Runner 要用到 pane 時才核對這些目標（PR 在 Draft 或 Ready，或 Issue 需要啟動 agent），而且只核對那個動作要用的 pane。若 Issue 仍無關聯 PR，接續也會停下來。確認舊 agent 與保留的工作後，可用 `jobs resume ID --confirmed --retry` 允許重新派送目前項目。
+Server 重啟後保留排隊項目，將尚未報告結果的工作標為中斷。Server 意外退出時，背景 runner 偵測到連線關閉後停止派工。Runner 已開始處理項目後，如果停止或失敗，先保留佇列供使用者檢查。Runner 還沒存下任何項目進度就中斷時（例如還在等前景 loop 結束），沒有派出任何工作，不保留佇列。`--dry-run` 不派工，中斷後不保留佇列，可直接接續，執行中也不擋前景 loop。用 `jobs release ID --confirmed` 釋放佇列，或用 `jobs resume ID --confirmed` 接續。一般接續會從保存的項目重新查 GitHub，且略過該 PR 的初始派送。`--observe` 只還原 Draft 任務，所以一般接續只適用於進度最後記在 Draft 的項目。進度顯示項目已到 Ready、已入列或已合併時，一般接續在讀 GitHub 前停下，請使用者查看 Ready agent，再用 `jobs resume ID --confirmed --retry` 從 GitHub 的現況繼續：PR 已合併就結束這個項目，仍在 Draft 或 Ready 就重新派發。接手或接續已送出的 Ready 任務（讀取原 Ready agent 的阻礙、修正交接與可合併報告）留待後續 issue #89。已入列或已合併的 PR 不需要 pane，提交時指定的 pane 或 tmux server 已不在，`--retry` 也能接受已合併的結果。Runner 要用到 pane 時才核對這些目標（PR 在 Draft 或 Ready，或 Issue 需要啟動 agent），而且只核對那個動作要用的 pane。若 Issue 仍無關聯 PR，接續也會停下來。確認舊 agent 與保留的工作後，可用 `jobs resume ID --confirmed --retry` 允許重新派送目前項目。
 
 用 `tmux-ai server stop` 收尾背景服務，或用 `tmux-ai server serve` 在終端前景啟動服務。歷史任務與 log 存在同一個狀態目錄，目前由使用者管理保留時間。
 
@@ -48,5 +46,5 @@ Server 重啟後保留排隊項目，將尚未報告結果的工作標為中斷�
 - 會修改狀態的背景任務等候前景 loop 結束後再執行。
 - 在目前項目中斷時保留進度與佇列，重啟後由使用者決定是否接續。
 - Server 重啟時，中斷的 `--dry-run` 任務不擋住排隊中的任務與前景 loop。
-- 中斷前已送出 Ready 任務時，接續停下並指出該任務的 pane 與交接目錄；確認後 `--retry` 從 GitHub 現況繼續。
+- 項目已到 Ready、已入列或已合併時，一般接續停下；確認後 `--retry` 從 GitHub 現況繼續。接手已送出的 Ready 任務見 #89。
 - 接續過程核對 tmux server 與預先指定的 pane，並沿用現有 runner 的 GitHub 查詢、CI 與獨立審查。

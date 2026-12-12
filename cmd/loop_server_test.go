@@ -1,9 +1,11 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -270,5 +272,57 @@ func TestLoopServerRestartDoesNotHoldJobWithoutItemProgress(t *testing.T) {
 	}
 	if _, err := s.request(loopRequest{Action: "resume", ID: waiting}); err != nil {
 		t.Fatalf("a job that dispatched nothing needs no confirmation: %v", err)
+	}
+}
+
+// --observe restores only Draft tasks, so an observe resume continues only an
+// item that was last saved in Draft. Once the item reached Ready the user
+// checks the Ready agent and retries from the GitHub state.
+func TestLoopWorkerObserveResumeOnlyFromDraft(t *testing.T) {
+	bin := t.TempDir()
+	ghLog := filepath.Join(bin, "gh.log")
+	for name, script := range map[string]string{
+		"gh":   "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TMUXAI_TEST_GH_LOG\"\nexit 42\n",
+		"tmux": "#!/bin/sh\nexit 1\n",
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMUXAI_TEST_GH_LOG", ghLog)
+	previousModel, previousHost := model, ollamaHost
+	t.Cleanup(func() { model, ollamaHost = previousModel, previousHost })
+	for _, test := range []struct {
+		phase   prPhase
+		resume  string
+		stopped bool
+	}{
+		{prDraft, "observe", false},
+		{prReady, "observe", true},
+		{prQueued, "observe", true},
+		{prMerged, "observe", true},
+		{prReady, "retry", false},
+	} {
+		t.Run(string(test.phase)+" "+test.resume, func(t *testing.T) {
+			os.Remove(ghLog)
+			const id = "0000000000000001"
+			dir := t.TempDir()
+			job := loopJob{ID: id, State: jobRunning, Resume: test.resume,
+				Spec: loopJobSpec{Kind: "pr-loop", Dir: dir, Numbers: []int{42}, Options: testPRLoopOptions()}}
+			if err := saveLoopJSON(loopJobPath(dir, id, ".job.json"), job); err != nil {
+				t.Fatal(err)
+			}
+			if err := saveLoopJSON(loopJobPath(dir, id, ".progress.json"), loopProgress{Item: 42, PR: 42, Phase: string(test.phase)}); err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			err := runLoopWorker(context.Background(), &out, dir, id)
+			calls, _ := os.ReadFile(ghLog)
+			stopped := err != nil && strings.Contains(err.Error(), "jobs resume --confirmed --retry")
+			if stopped != test.stopped || stopped == (len(calls) > 0) {
+				t.Fatalf("worker = %v, stopped = %v, GitHub calls:\n%s\noutput:\n%s", err, stopped, calls, &out)
+			}
+		})
 	}
 }

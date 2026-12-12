@@ -50,12 +50,6 @@ type loopJob struct {
 type loopProgress struct {
 	Index, Item, PR       int
 	Phase, Pane, Identity string
-	// Ready is the Ready task last delivered for the current item.
-	Ready *loopReadyTask
-	// Done records that the item at Index finished. It is saved before the
-	// item's task directory is removed, so a job that is resumed after its
-	// result was lost continues with the next item.
-	Done bool
 }
 
 type loopRequest struct {

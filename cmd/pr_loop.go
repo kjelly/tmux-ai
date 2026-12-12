@@ -302,12 +302,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			return
 		}
-		if p := options.jobProgress; runErr != nil && genericTask != nil && p != nil && p.Ready != nil && p.Ready.Dir == genericTask.dir {
-			// The stopped job still refers to this task. Its reports are the
-			// evidence the user checks before resuming the job.
-			fmt.Fprintf(out, "PR #%d: kept Ready task directory %q; check its reports before resuming the job.\n", genericTask.number, genericTask.dir)
-			return
-		}
 		genericTask.cleanup(out)
 		if managed != nil {
 			managed.clearDraftCI()
@@ -347,7 +341,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	for index, item := range numbers {
 		if p := options.jobProgress; p != nil {
 			p.Index = options.jobStartIndex + index
-			p.Item, p.PR, p.Phase, p.Done = item, 0, "checking GitHub", false
+			p.Item, p.PR, p.Phase = item, 0, "checking GitHub"
 			if err := options.saveJobProgress(); err != nil {
 				return err
 			}
@@ -559,9 +553,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 							if err := rejection.verifyDraft(ctx, draftGate); err != nil {
 								return fmt.Errorf("verify rejected Draft assignment before retry: %w", err)
 							}
-						}
-						if err := recordLoopReadyTask(options, next, pane); err != nil {
-							return err
 						}
 						if saveReceipt != nil {
 							if err := saveReceipt(); err != nil {
@@ -879,18 +870,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				return err
 			}
 			return fmt.Errorf("PR #%d [%d/%d]: %w", number, index+1, len(numbers), err)
-		}
-		if p := options.jobProgress; p != nil && !runOptions.DryRun {
-			// The item is complete and its Ready reports were checked. Record
-			// that before the task directory is removed: a job whose result is
-			// lost is resumed after this item and must not stop for its Ready
-			// task.
-			ready := p.Ready
-			p.Done, p.Ready = true, nil
-			if err := options.saveJobProgress(); err != nil {
-				p.Done, p.Ready = false, ready
-				return fmt.Errorf("after PR #%d: %w", number, err)
-			}
 		}
 		if managed != nil {
 			if err := managed.finishPR(ctx); err != nil {
