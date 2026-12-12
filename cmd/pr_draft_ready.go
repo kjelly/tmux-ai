@@ -1083,7 +1083,7 @@ func runDraftReadyReview(ctx context.Context, ex tmux.Executor, pane string, can
 		"Atomically write %q as {\"pr\":%d,\"head_sha\":%q,\"base_sha\":%q,\"approved\":true or false,\"reason\":\"single-line verdict with evidence or concrete finding\",\"severity\":\"blocker, major or minor\",\"scope\":\"regression, in_scope or edge_case\"}; severity and scope are required when approved is false and classify the most serious finding. "+
 		"Reject when a saved finding is still blocking under these rules or you find a blocking defect in the change; report a finding the rules above leave to a follow-up with approved false and its classification, so tmux-ai records it as a follow-up without holding the Draft. Return to your prompt after reporting. Saved findings:%s",
 		prURL, candidate.Head, candidate.Base, path, candidate.PR, candidate.Head, candidate.Base, findings)
-	if err := sendAgentTask(ctx, ex, pane, dir, "Draft acceptance review", prompt, options, out, nil, false); err != nil {
+	if err := sendAgentTask(ctx, ex, pane, dir, "Draft acceptance review", prompt, "", options, out, nil, false); err != nil {
 		return result, err
 	}
 	fmt.Fprintf(out, "PR #%d: pane %s confirmed receipt; waiting for the independent Draft review verdict.\n", candidate.PR, pane)

@@ -108,7 +108,7 @@ func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt
 	if t.phase == prReady && options.ReadyToMergeLabel != "" {
 		prompt += t.readyToMergeInstructions()
 	}
-	err := sendAgentTask(ctx, ex, pane, t.dir, "generic PR", prompt, options, out, beforeEnter, t.phase == prDraft && beforeEnter != nil)
+	err := sendAgentTask(ctx, ex, pane, t.dir, "generic PR", prompt, t.mergeAuthorization(options), options, out, beforeEnter, t.phase == prDraft && beforeEnter != nil)
 	if t.phase == prReady && errors.Is(err, errTaskAgentExited) {
 		// A Ready agent can acknowledge and exit after queuing the PR. Draft
 		// tasks must stay associated with the process that received them.
@@ -232,7 +232,7 @@ var errTaskUnpublished = errors.New("submitted task file could not be published"
 // sample following Enter still shows the recorded agent. tmux cannot keep a
 // replacement process from reading the pasted pointer and Enter, so a
 // replacement detected after Enter finds no task to carry out.
-func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, prompt string, options prLoopOptions, out io.Writer, beforeEnter func() error, publishAfterEnter bool) error {
+func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, prompt, note string, options prLoopOptions, out io.Writer, beforeEnter func() error, publishAfterEnter bool) error {
 	path := filepath.Join(dir, "prompt.txt")
 	staged := path
 	if publishAfterEnter {
@@ -243,7 +243,7 @@ func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, promp
 	if err := os.WriteFile(staged, []byte(agentTaskDocument(prompt, receipt)), 0o600); err != nil {
 		return fmt.Errorf("write %s task: %w", kind, err)
 	}
-	pointer := agentTaskPointer(kind, path, publishAfterEnter)
+	pointer := agentTaskPointer(kind, path, note, publishAfterEnter)
 	guard, reachedEnter := beforeEnter, false
 	if publishAfterEnter {
 		guard = func() error {
@@ -292,12 +292,26 @@ func agentTaskDocument(prompt, receipt string) string {
 		"\n\nReminder: if the directory " + quoted + " does not exist yet, create it now, before continuing.\n"
 }
 
+// mergeAuthorization is pasted with a Ready task that may merge. An agent's
+// approval reviewer, such as Codex's auto review, judges a command that leaves
+// its sandbox by the user message alone; a merge authorized only in the task
+// file was refused as unauthorized (PR #90). A label-only Ready task and a
+// Draft task get none.
+func (t *genericPRTask) mergeAuthorization(options prLoopOptions) string {
+	if t.phase != prReady || options.ReadyToMergeLabel != "" {
+		return ""
+	}
+	return fmt.Sprintf(" I authorize you to merge or enqueue PR #%d (%s) at the HEAD you review, with gh pr merge --match-head-commit as the task describes, once it qualifies.", t.number, t.url)
+}
+
 // agentTaskPointer is the short text pasted into the pane. It names the
 // receipt step so an agent that skims the file still confirms receipt first.
-func agentTaskPointer(kind, path string, publishAfterEnter bool) string {
+// note carries what the agent's approval reviewer must see in the user
+// message itself.
+func agentTaskPointer(kind, path, note string, publishAfterEnter bool) string {
 	promptKind := strings.TrimPrefix(kind, "generic ")
 	pointer := "Read the entire tmux-ai " + promptKind + " task at " + strconv.Quote(path) +
-		" and follow its instructions; confirm receipt as its first step says before any other work."
+		" and follow its instructions; confirm receipt as its first step says before any other work." + note
 	if publishAfterEnter {
 		pointer += " If the file does not exist yet, wait up to one minute for it; if it never appears, do nothing and return to the input prompt."
 	}

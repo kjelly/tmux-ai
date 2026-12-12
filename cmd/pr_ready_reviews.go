@@ -169,7 +169,7 @@ func (r *prReadyReviews) runAgent(ctx context.Context, program string) (result e
 		"After confirming the review was published, create the empty directory %q as your last action and return to the input prompt. "+
 		"If publishing fails or the head changes, write a short explanation to %q and leave the publication directory absent.",
 		r.target.URL, r.target.Head, receipt, blocked)
-	if err := sendAgentTask(ctx, r.executor, pane, dir, "PR review", prompt, r.options, r.out, nil, false); err != nil {
+	if err := sendAgentTask(ctx, r.executor, pane, dir, "PR review", prompt, "", r.options, r.out, nil, false); err != nil {
 		return err
 	}
 
