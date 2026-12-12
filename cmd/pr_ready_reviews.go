@@ -28,7 +28,8 @@ type prReadyReviews struct {
 	systemOne prSystemOneDiagnoser
 	target    prWorkflowView
 	// managed, when set, holds the PR's tmux session for review agents.
-	managed *managedPRAgents
+	managed   *managedPRAgents
+	readyPane func(context.Context) (string, error)
 }
 
 func showPRReviewPlan(o prLoopOptions, out io.Writer) {
@@ -157,7 +158,24 @@ func (r *prReadyReviews) runAgent(ctx context.Context, program string) (result e
 	}
 	agent := managedPRAgents{executor: r.executor, options: r.options, out: r.out, checkout: cwd}
 	if r.managed != nil {
+		if err := r.managed.holdPRSession(ctx, r.target.URL, r.options.Number); err != nil {
+			return err
+		}
 		agent.session = r.managed.session
+		agent.prURL = r.target.URL
+	} else if r.readyPane != nil {
+		pane, err := r.readyPane(ctx)
+		if err != nil {
+			return err
+		}
+		session, err := r.executor.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{session_id}")
+		if err != nil {
+			return fmt.Errorf("read Ready pane %s session: %w", pane, err)
+		}
+		agent.session = strings.TrimSpace(session)
+		if !strings.HasPrefix(agent.session, "$") {
+			return fmt.Errorf("unexpected Ready pane %s session ID: %q", pane, session)
+		}
 	}
 	agent.options.GenericPrompts = true
 	defer func() {

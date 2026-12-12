@@ -347,6 +347,7 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 
 func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	t.Helper()
+	ex := useIsolatedPRTestTmux(t)
 	dir := fakePRGH(t)
 	repo := initPRCheckoutRepository(t, filepath.Join(dir, "repo"))
 	checkoutGit(t, repo, "branch", "pr-334")
@@ -743,9 +744,16 @@ while True:
 	agentArgs := " " + shellQuote(state) + " " + shellQuote(logPath) + " " + shellQuote(repo) + " " + mode
 	draftAgent := "TMUXAI_TEST_AGENT_MODE='draft mode' " + agentCommand + "draft" + agentArgs
 	readyAgent := agentCommand + "ready" + agentArgs
-	ex := tmux.NewExecutor()
+	sessionName := func(number int) string {
+		t.Helper()
+		name, err := prTmuxSessionName(fmt.Sprintf("https://github.com/owner/repo/pull/%d", number), number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return name
+	}
 	for _, number := range []int{333, 334} {
-		name := fmt.Sprintf("tmux-ai-pr-%d-%d", number, os.Getpid())
+		name := sessionName(number)
 		t.Cleanup(func() { _, _ = ex.Exec("kill-session", "-t", "="+name) })
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
@@ -805,7 +813,7 @@ while True:
 			!strings.Contains(out.String(), "rerun with --observe") {
 			t.Fatalf("receipt timeout did not keep the Draft task for --observe: %v\n%s", err, &out)
 		}
-		name := fmt.Sprintf("tmux-ai-pr-333-%d", os.Getpid())
+		name := sessionName(333)
 		pane, err := ex.Exec("list-panes", "-s", "-t", "="+name, "-F", "#{pane_id}")
 		if err != nil || len(strings.Fields(pane)) != 1 {
 			t.Fatalf("expected one Draft pane after receipt timeout: %q, %v", pane, err)
@@ -841,7 +849,7 @@ while True:
 		if err := waitForTaskReceipt(ctx, ex, pane, saved.Dir, "generic PR", receiptOptions, saved.Submitted, io.Discard); err != nil {
 			t.Fatal(err)
 		}
-		observed := &managedPRAgents{options: prLoopOptions{IsolatedCheckout: true}}
+		observed := &managedPRAgents{executor: ex, options: prLoopOptions{IsolatedCheckout: true}}
 		if task, err := gate.resumeDraftTask(ctx, ex, pane, observed, receiptOptions, io.Discard); err != nil || task.dir != saved.Dir || observed.draftCI == nil {
 			t.Fatalf("could not adopt the received Draft task and CI in copy mode: %v", err)
 		}
@@ -908,7 +916,7 @@ while True:
 		if err == nil || !strings.Contains(err.Error(), "PR has a merge conflict") {
 			t.Fatalf("expected verified blocker, got %v\n%s", err, &out)
 		}
-		name := fmt.Sprintf("tmux-ai-pr-%d-%d", 333, os.Getpid())
+		name := sessionName(333)
 		if _, err := ex.Exec("list-panes", "-t", "="+name); err != nil {
 			t.Fatalf("blocker should leave the reviewer pane for inspection: %v", err)
 		}
@@ -916,7 +924,7 @@ while True:
 	}
 	if err != nil {
 		for _, number := range []int{333, 334} {
-			name := fmt.Sprintf("tmux-ai-pr-%d-%d", number, os.Getpid())
+			name := sessionName(number)
 			panes, _ := ex.Exec("list-panes", "-s", "-t", "="+name, "-F", "#{pane_id}")
 			for _, pane := range strings.Fields(panes) {
 				if screen, captureErr := ex.CaptureScreenClean(pane); captureErr == nil {

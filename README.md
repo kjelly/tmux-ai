@@ -356,8 +356,9 @@ tmux-ai sessions
 ```
 
 列出 `pr-loop`、`issue-loop` 和補充 reviewer 建立的 session。符合命名格式的舊 session 也會列出。
-`CANDIDATE` 排在最前面，表示所有 pane 的程序都已退出、無 client 連線，且 session 名稱裡的
-runner PID 已不存在。有活 pane、仍有 client、PID 仍存在或無法確認狀態時，會標示 `KEEP` 並顯示原因。
+`CANDIDATE` 排在最前面，表示所有 pane 的程序都已退出、無 client 連線，且相關 runner
+PID 都已不存在。共用的 PR session 從各 pane 讀取 runner PID，舊 session 則從名稱讀取。
+有活 pane、仍有 client、PID 仍存在或無法確認狀態時，會標示 `KEEP` 並顯示原因。
 
 這個指令只讀取當下狀態。關閉前請重新查看清單，再用 `tmux choose-tree -s` 選取要清理的 session。
 
@@ -1415,6 +1416,10 @@ runner 也會嘗試加上儲存庫中已有的標籤。加標籤失敗時會顯�
 fast-forward 與 PR head 相容的分支。有未提交變更、目標分支含本機獨有提交，或
 目標分支已在另一個 worktree 使用時，runner 會停止並回報原因。
 
+在同一個 tmux server 上，`pr-loop` 和 `issue-loop` 對同一 repository 的同一支 PR
+共用 session。Draft、Ready 和互動 reviewer 各有自己的 window，PR 一開始就是 Ready 時也適用。
+使用既有 pane 時，`--review-agent` 會在 Ready pane 所在的 session 開啟 window。
+
 Pi 可透過 `--draft-agent 'pi --provider openai --model gpt-6.2-sol'` 啟動。Runner 會在
 Pi 的預設輸入框可接收指令時送出通用提示詞。
 
@@ -1713,7 +1718,8 @@ agent 會驗證變更、push 並建立以預設分支為目標的 Draft PR。PR 
 `Closes #<number>` 建立關聯，並記錄原始失敗、預期結果、已執行的驗收案例，以及這支 PR 不做的事與已知限制。
 實作提示詞也要求 agent 不為 Issue 沒要求的罕見輸入新增保存的狀態、旗標、選項或特例，改列為已知限制；獨立審查依 PR 說明寫明的限制，把範圍外的情況列為 follow-up 而不阻擋。省略 `--issue-agent` 時使用 `--draft-agent` 的啟動指令。
 
-GitHub 確認 PR 與 Issue 的關聯，且實作 agent 收尾後，同一次執行會接著跑
+實作 agent 先在 Issue 的 session 啟動。GitHub 確認新 Draft PR 與 Issue 的關聯後，
+runner 將實作 agent 的 window 移入 PR 的 session。實作 agent 收尾後，同一次執行接著跑
 [`pr-loop`](#pr-loop--依-pr-狀態派工) 的流程，包含 Draft、Ready 與 merge train。
 派送各階段指令前會重新核對關聯。候選 PR 來自 Issue 的關閉連結，或同一 repository 中
 `tmux-ai/issue-N` 分支的 PR；不要求 PR 寫 `Closes #N`，一支 PR 也可以同時關閉清單中的多個 Issue。

@@ -487,11 +487,14 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 		return nil, fmt.Errorf("PR #%d saved Draft handoff changed during verification; rerun with --observe to check the current task", g.number)
 	}
 	if managed != nil {
+		if err := managed.adoptPRSession(ctx, g.url, g.number, receipt.Pane); err != nil {
+			return nil, fmt.Errorf("adopt saved Draft pane %s: %w", receipt.Pane, err)
+		}
 		if receipt.CIDir != "" {
 			managed.draftCI = &prDraftCI{dir: receipt.CIDir}
 		}
 		managed.adoptCheckout(receipt.Checkout, receipt.Isolated, g.number, receipt.CheckoutSequence)
-		managed.session, managed.activePane = receipt.Session, receipt.Pane
+		managed.activePane = receipt.Pane
 		managed.panes = map[prPhase]string{prDraft: receipt.Pane}
 		if managed.options.ArchiveSessions {
 			managed.adoptAgentSession(ctx, receipt.Pane)

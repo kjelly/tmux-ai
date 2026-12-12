@@ -652,6 +652,11 @@ esac
 		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
 		const identityCommand = "display-message -p -t %33 #{socket_path}\n#{pane_id}\n#{pane_pid}"
 		ex.ExecResult[identityCommand] = "/tmp/tmux/socket\n$42\n401"
+		sessionName, err := prTmuxSessionName(prURL, gate.number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ex.ExecResult["display-message -p -t %33 #{session_id} #{session_name}"] = "$42 " + sessionName
 		ciDir, err := os.MkdirTemp("", "tmux-ai-pr-ci-")
 		if err != nil {
 			t.Fatal(err)
@@ -708,7 +713,7 @@ esac
 			opts.TaskReceiptTimeout = 200 * time.Millisecond
 			checkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
-			observed := &managedPRAgents{options: agents.options}
+			observed := &managedPRAgents{executor: ex, options: agents.options}
 			resumed, err := gate.resumeDraftTask(checkCtx, ex, task.pane, observed, opts, io.Discard)
 			if err != nil || resumed.dir != task.dir || observed.draftCI == nil || observed.draftCI.dir != ciDir {
 				t.Fatalf("could not resume acknowledged Draft after GitHub verification: %v", err)
@@ -865,7 +870,7 @@ esac
 				return "", false, nil
 			}
 			defer func() { ex.ExecHook = nil }()
-			observed := &managedPRAgents{options: agents.options}
+			observed := &managedPRAgents{executor: ex, options: agents.options}
 			resumed, err := gate.resumeDraftTask(ctx, ex, task.pane, observed, pendingOptions, io.Discard)
 			if err != nil || paneChecks != 3 {
 				t.Fatalf("resume did not finish its final pane check: checks=%d, err=%v", paneChecks, err)
@@ -890,7 +895,7 @@ esac
 			return "", false, nil
 		}
 		var resumeOut bytes.Buffer
-		lateAgents := &managedPRAgents{options: agents.options}
+		lateAgents := &managedPRAgents{executor: ex, options: agents.options}
 		late, err := gate.resumeDraftTask(ctx, ex, task.pane, lateAgents, pendingOptions, &resumeOut)
 		ex.ExecHook = nil
 		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
@@ -1101,7 +1106,7 @@ esac
 		if err != nil {
 			t.Fatal(err)
 		}
-		restoredAgents := &managedPRAgents{}
+		restoredAgents := &managedPRAgents{executor: ex}
 		resumed, err := restarted.resumeDraftTask(ctx, ex, task.pane, restoredAgents, testPRLoopOptions(), io.Discard)
 		if err != nil {
 			t.Fatal(err)
