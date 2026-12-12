@@ -495,6 +495,12 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	// Launch the agent in the tmux server the job was submitted with.
+	if a.options.verifyJobTargets != nil {
+		if err := a.options.verifyJobTargets(ctx); err != nil {
+			return "", err
+		}
+	}
 	kind := "PR"
 	switch phase {
 	case issueImplementation:
@@ -567,6 +573,9 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 		if err := a.bindAgentSession(ctx, record, name, pane); err != nil {
 			return "", err
 		}
+	}
+	if err := recordLoopPane(ctx, a.executor, a.options, pane); err != nil {
+		return "", err
 	}
 	if err := a.waitForStartup(ctx, pane); err != nil {
 		return "", err

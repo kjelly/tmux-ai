@@ -32,6 +32,7 @@ tmux-ai 是一人使用的工具：`pr-loop` 與 `issue-loop` 預設作者、審
   - [ask](#ask--直接問-pane-裡的-agent)
   - [template](#template--儲存常用指令範本)
   - [follow](#follow--即時串流-pane-輸出)
+  - [背景任務](#背景任務--server--monitor)
   - [pr-loop](#pr-loop--依-pr-狀態派工)
   - [issue-loop](#issue-loop--逐一實作-issue-並處理-pr)
   - [pingpong](#pingpong--兩個-agent-交替執行)
@@ -1171,6 +1172,24 @@ tmux-ai follow %25 --from-start | tee build-$(date +%s).log
 ```
 
 > `follow` 與 `watch` 的差異：`follow` 輸出新增的行（streaming），`watch` 只在 pattern 出現時觸發動作（event-driven）。
+
+### 背景任務 — server / monitor
+
+```bash
+tmux-ai server start
+tmux-ai pr-loop 80 --repo owner/repo --draft-agent claude --ready-agent codex --background
+tmux-ai issue-loop 12 15 --repo owner/repo --draft-agent claude --ready-agent codex --background
+tmux-ai monitor
+```
+
+`--background` 回傳任務 ID。離開提交指令或 monitor 後，server 會繼續跑任務。
+用 `tmux-ai jobs logs ID --follow` 追蹤輸出，或用 `tmux-ai jobs pane ID` 查找 agent。
+背景 loop 依序執行，派工前會等前景 loop 結束。停止或中斷後，可先檢查保留的 pane，再接續或釋放佇列。
+接續一律用 `jobs resume ID --confirmed --retry`：先查看保留的工作，runner 再從 GitHub 現況重跑目前項目，不接手先前派出的 agent。背景任務的自動接續（Draft 或 Ready）見 [#89](https://github.com/kjelly/tmux-ai/issues/89)。
+
+[指令、恢復方式與狀態目錄](docs/superpowers/specs/2026-12-11-tmux-ai-server-design.md)
+
+---
 
 ### `pr-loop` — 依 PR 狀態派工
 
