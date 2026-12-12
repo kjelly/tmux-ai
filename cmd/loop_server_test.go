@@ -8,6 +8,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/llmore/tmux-ai/internal/tmux"
 )
 
 func TestLoopServerHoldsQueueAfterInterruptedDispatch(t *testing.T) {
@@ -405,8 +407,10 @@ func TestForegroundLoopWithoutWritableStateDir(t *testing.T) {
 }
 
 // Pane IDs are unique within one tmux server's lifetime, so a job checks that
-// the tmux server it was submitted with still runs before it uses a pane. A
-// replaced or missing server rejects the job before any key is sent.
+// the tmux server it was submitted with still runs before it uses a pane or
+// launches an agent. A replaced or missing server rejects the job before any
+// key is sent. A job submitted without a server names no pane of its own, so
+// its managed agents start in whichever server runs.
 func TestLoopJobRejectsReplacedTmuxServer(t *testing.T) {
 	bin := t.TempDir()
 	const gh = `#!/bin/sh
@@ -430,13 +434,26 @@ esac
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	previousModel, previousHost := model, ollamaHost
 	t.Cleanup(func() { model, ollamaHost = previousModel, previousHost })
+	const submitted = "/tmp/tmux/socket\t100"
 	for _, test := range []struct {
-		name, server string
-		rejected     bool
+		name string
+		// managed: an issue-loop job with managed agents; its Draft agent
+		// is launched. Otherwise a pr-loop job with explicit panes runs.
+		managed bool
+		// submitted is the server saved with the job, server the one that
+		// runs now ("" for none).
+		submitted, server string
+		rejected          bool
 	}{
-		{"the submitted server is used", "/tmp/tmux/socket\t100", false},
-		{"a restarted server is rejected", "/tmp/tmux/socket\t200", true},
-		{"a missing server is rejected", "", true},
+		{"explicit panes on the submitted server are used", false, submitted, submitted, false},
+		{"explicit panes on a restarted server are rejected", false, submitted, "/tmp/tmux/socket\t200", true},
+		{"explicit panes without a server are rejected", false, submitted, "", true},
+		// The job was submitted with no tmux server running. Its managed
+		// issue pane created the Draft PR and closed, which shut down the
+		// server that pane started; the Draft agent starts in a new one.
+		{"a managed job submitted without a server launches in a new one", true, "", "/tmp/tmux/socket\t200", false},
+		{"a managed job on a restarted server is rejected", true, submitted, "/tmp/tmux/socket\t200", true},
+		{"a managed job without its server is rejected", true, submitted, "", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			log := filepath.Join(t.TempDir(), "tmux.log")
@@ -445,21 +462,30 @@ esac
 			const id = "0000000000000001"
 			dir := t.TempDir()
 			options := testPRLoopOptions()
-			options.DraftPane, options.ReadyPane = "%6", "%7"
 			job := loopJob{ID: id, State: jobRunning, Spec: loopJobSpec{Kind: "pr-loop", Dir: dir, Numbers: []int{42},
-				Options: options, Server: "/tmp/tmux/socket\t100"}}
-			if err := saveLoopJSON(loopJobPath(dir, id, ".job.json"), job); err != nil {
-				t.Fatal(err)
-			}
+				Options: options, Server: test.submitted}}
+			var err error
 			var out bytes.Buffer
-			err := runLoopWorker(context.Background(), &out, dir, id)
+			if test.managed {
+				job.Spec.Kind, job.Spec.Numbers = "issue-loop", []int{7}
+				options.verifyJobTargets = loopJobServer(job)
+				agents := &managedPRAgents{executor: tmux.NewExecutor(), options: options, out: &out, checkout: dir}
+				_, err = agents.launchAgent(context.Background(), 42, prDraft, "claude")
+			} else {
+				job.Spec.Options.DraftPane, job.Spec.Options.ReadyPane = "%6", "%7"
+				if err := saveLoopJSON(loopJobPath(dir, id, ".job.json"), job); err != nil {
+					t.Fatal(err)
+				}
+				err = runLoopWorker(context.Background(), &out, dir, id)
+			}
 			calls, _ := os.ReadFile(log)
 			rejected := err != nil && strings.Contains(err.Error(), "saved tmux server is unavailable or was replaced")
 			keys := strings.Contains(string(calls), "send-keys") || strings.Contains(string(calls), "paste-buffer")
-			// A job on the submitted server goes on to use its panes.
-			used := strings.Contains(string(calls), "%6") || strings.Contains(string(calls), "%7")
+			// A job that passes the check goes on to use its panes or to
+			// start its agent.
+			used := strings.Contains(string(calls), "%6") || strings.Contains(string(calls), "%7") || strings.Contains(string(calls), "new-session")
 			if rejected != test.rejected || keys || used == test.rejected {
-				t.Fatalf("worker = %v, keys sent = %v; tmux calls:\n%s\noutput:\n%s", err, keys, calls, &out)
+				t.Fatalf("job = %v, keys sent = %v; tmux calls:\n%s\noutput:\n%s", err, keys, calls, &out)
 			}
 		})
 	}

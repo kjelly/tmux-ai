@@ -294,24 +294,19 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 	model, ollamaHost = job.Spec.Model, job.Spec.Host
 	// A queued or merged PR needs no pane, so a confirmed retry accepts the
 	// merge even after the pane or tmux server went away.
-	options.verifyJobTargets = loopJobServer(job, &progress)
+	options.verifyJobTargets = loopJobServer(job)
 	return executeLoop(ctx, out, options, job.Spec.Numbers[progress.Index:], job.Spec.Kind == "issue-loop", job.Spec.IssueAgent)
 }
 
-// loopJobServer checks that the tmux server the job was submitted with, or
-// that its first pane was recorded in, is still running. Pane IDs are unique
-// within one server's lifetime, so a pane ID can only name another pane after
-// a server restart. A pane respawned under the same ID is not detected, the
-// same as in the foreground loop; pane pinning is #89.
-func loopJobServer(job loopJob, progress *loopProgress) func(context.Context) error {
+// loopJobServer checks that the tmux server the job was submitted with is
+// still running. Pane IDs are unique within one server's lifetime, so a pane
+// ID can only name another pane after a server restart. A pane respawned
+// under the same ID is not detected, the same as in the foreground loop; pane
+// pinning is #89. A job submitted without a tmux server launches managed
+// agents in whichever server runs, since it names no pane of its own.
+func loopJobServer(job loopJob) func(context.Context) error {
 	return func(ctx context.Context) error {
-		expected := job.Spec.Server
-		if progress.Identity != "" {
-			if index := strings.LastIndexByte(progress.Identity, '\t'); index >= 0 {
-				expected = progress.Identity[:index]
-			}
-		}
-		if expected != "" {
+		if expected := job.Spec.Server; expected != "" {
 			actual, err := tmux.NewExecutor().ExecContext(ctx, "display-message", "-p", tmuxServerFormat)
 			if err != nil || strings.TrimSpace(actual) != expected {
 				return fmt.Errorf("saved tmux server is unavailable or was replaced; inspect the retained work and submit a new job")
