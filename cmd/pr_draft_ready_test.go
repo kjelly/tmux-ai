@@ -3027,6 +3027,7 @@ exit 1
 			{name: "a failed review leaves the decision to the Draft agent", err: errors.New("reviewer returned without a verdict"), wantHint: "Scope check:"},
 			{name: "a verdict for a base that moved during the review is discarded", verdict: scopeVerdict{Decision: scopeNarrow, Reason: "Remove the dispatch cache"}, baseMoves: true},
 			{name: "a failed review while the base moved saves no finding", err: errors.New("invalid scope review verdict"), baseMoves: true},
+			{name: "a keep verdict for a base that moved is not recorded", verdict: scopeVerdict{Decision: scopeKeep, Reason: "Issue 42 requires resuming paused dispatches"}, baseMoves: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				gate, task, _ := seed(t)

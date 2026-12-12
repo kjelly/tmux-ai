@@ -767,8 +767,9 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 			if err != nil {
 				return false, err
 			}
+			var keep string
 			if escalation == nil {
-				round.ScopeReview, escalation, err = g.reviewScope(ctx, blocked, out)
+				keep, escalation, err = g.reviewScope(ctx, blocked, out)
 				if err != nil {
 					return false, err
 				}
@@ -778,6 +779,7 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 			if err := recheck("System One or scope review"); err != nil {
 				return false, err
 			}
+			round.ScopeReview = keep
 			if err := g.recordFinding(genericPRBlocker{PR: g.number, Head: candidate.Head, Reason: result.Reason}); err != nil {
 				return false, err
 			}
