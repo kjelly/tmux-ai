@@ -242,14 +242,6 @@ func submitLoopJob(ctx context.Context, out io.Writer, kind string, options prLo
 				return err
 			}
 			spec.Options.DraftPane, spec.Options.ReadyPane = draft, ready
-			spec.DraftIdentity, err = readLoopPaneIdentity(ctx, ex, draft)
-			if err != nil {
-				return err
-			}
-			spec.ReadyIdentity, err = readLoopPaneIdentity(ctx, ex, ready)
-			if err != nil {
-				return err
-			}
 		}
 	}
 	result, err := loopCall(ctx, dir, loopRequest{Action: "submit", Spec: &spec})
@@ -300,20 +292,19 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 	options.saveJobProgress = func() error { return saveLoopJSON(path, progress) }
 	options.legacyPaneDiagnostics = job.Spec.LegacyDiagnostics
 	model, ollamaHost = job.Spec.Model, job.Spec.Host
-	// The server resolved both panes when the job was submitted, so the runner
-	// can use one of them without the other.
-	options.jobPinnedPanes = job.Spec.DraftIdentity != "" && job.Spec.ReadyIdentity != ""
 	// A queued or merged PR needs no pane, so a confirmed retry accepts the
 	// merge even after the pane or tmux server went away.
-	options.verifyJobTargets = loopJobTargets(job, &progress)
+	options.verifyJobTargets = loopJobServer(job, &progress)
 	return executeLoop(ctx, out, options, job.Spec.Numbers[progress.Index:], job.Spec.Kind == "issue-loop", job.Spec.IssueAgent)
 }
 
-// loopJobTargets checks the saved tmux server and, when pane is one of the
-// submitted panes, that its identity is unchanged. It reads both again at
-// every call, right before keys are sent to the pane.
-func loopJobTargets(job loopJob, progress *loopProgress) func(context.Context, string) error {
-	return func(ctx context.Context, pane string) error {
+// loopJobServer checks that the tmux server the job was submitted with, or
+// that its first pane was recorded in, is still running. Pane IDs are unique
+// within one server's lifetime, so a pane ID can only name another pane after
+// a server restart. A pane respawned under the same ID is not detected, the
+// same as in the foreground loop; pane pinning is #89.
+func loopJobServer(job loopJob, progress *loopProgress) func(context.Context) error {
+	return func(ctx context.Context) error {
 		expected := job.Spec.Server
 		if progress.Identity != "" {
 			if index := strings.LastIndexByte(progress.Identity, '\t'); index >= 0 {
@@ -324,20 +315,6 @@ func loopJobTargets(job loopJob, progress *loopProgress) func(context.Context, s
 			actual, err := tmux.NewExecutor().ExecContext(ctx, "display-message", "-p", tmuxServerFormat)
 			if err != nil || strings.TrimSpace(actual) != expected {
 				return fmt.Errorf("saved tmux server is unavailable or was replaced; inspect the retained work and submit a new job")
-			}
-		}
-		for _, target := range []struct{ pane, identity string }{
-			{job.Spec.Options.DraftPane, job.Spec.DraftIdentity}, {job.Spec.Options.ReadyPane, job.Spec.ReadyIdentity},
-		} {
-			if target.identity == "" || target.pane != pane {
-				continue
-			}
-			actual, err := readLoopPaneIdentity(ctx, tmux.NewExecutor(), target.pane)
-			if err != nil {
-				return err
-			}
-			if actual != target.identity {
-				return fmt.Errorf("submitted pane %s was replaced; submit a new job with the intended targets", target.pane)
 			}
 		}
 		return nil

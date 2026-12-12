@@ -288,7 +288,7 @@ func TestNativePRCommandDelivery(t *testing.T) {
 			}
 			return "", false, nil
 		}
-		if err := sendNativePRCommand(context.Background(), ex, "%1", text, prLoopOptions{}); err != nil {
+		if err := sendNativePRCommand(context.Background(), ex, "%1", text, 0); err != nil {
 			t.Fatal(err)
 		}
 		if len(ex.SendLinesCalls) != 1 || ex.SendLinesCalls[0].Content != text || ex.SendLinesCalls[0].PaneID != "%1" {
@@ -363,7 +363,7 @@ func TestNativePRCommandRefusesInvalidPaneOrChangedForeground(t *testing.T) {
 	for _, state := range []string{"", "0|0||bash", "0|1||claude", "1|0|copy-mode|claude", "0|0||"} {
 		ex := tmux.NewFakeExecutor()
 		ex.ExecHook = func([]string) (string, bool, error) { return state, true, nil }
-		err := sendNativePRCommand(context.Background(), ex, "%1", "/pr-ready 333", prLoopOptions{})
+		err := sendNativePRCommand(context.Background(), ex, "%1", "/pr-ready 333", 0)
 		if err == nil || len(ex.SendLinesCalls) != 0 {
 			t.Fatalf("state %q: pasted into invalid pane; err=%v", state, err)
 		}
@@ -380,7 +380,7 @@ func TestNativePRCommandRefusesInvalidPaneOrChangedForeground(t *testing.T) {
 		}
 		return "0|0||bash", true, nil
 	}
-	if err := sendNativePRCommand(context.Background(), ex, "%1", "/pr-ready 333", prLoopOptions{}); err == nil {
+	if err := sendNativePRCommand(context.Background(), ex, "%1", "/pr-ready 333", 0); err == nil {
 		t.Fatal("pressed Enter after agent exited")
 	}
 }
@@ -401,7 +401,7 @@ func TestPRLoopCancellation(t *testing.T) {
 	ex := tmux.NewFakeExecutor()
 	ex.ExecHook = func([]string) (string, bool, error) { return "0|0||claude", true, nil }
 	cancel()
-	if err := sendNativePRCommand(ctx, ex, "%1", "/pr-ready 333", prLoopOptions{}); !errors.Is(err, context.Canceled) || len(ex.SendLinesCalls) != 0 {
+	if err := sendNativePRCommand(ctx, ex, "%1", "/pr-ready 333", 0); !errors.Is(err, context.Canceled) || len(ex.SendLinesCalls) != 0 {
 		t.Fatalf("cancel before paste: err=%v, sends=%v", err, ex.SendLinesCalls)
 	}
 	if err := waitPRPoll(ctx, time.Hour); !errors.Is(err, context.Canceled) {
@@ -416,7 +416,7 @@ func TestPRLoopCancellation(t *testing.T) {
 
 	ctx, cancel = context.WithCancel(context.Background())
 	defer cancel()
-	err = sendNativePRCommand(ctx, cancelAfterPRPaste{ex, cancel}, "%1", "/pr-ready 333", prLoopOptions{SubmitDelay: time.Hour})
+	err = sendNativePRCommand(ctx, cancelAfterPRPaste{ex, cancel}, "%1", "/pr-ready 333", time.Hour)
 	if !errors.Is(err, context.Canceled) || len(ex.SendLinesCalls) != 1 {
 		t.Fatalf("cancel after paste: err=%v, sends=%v", err, ex.SendLinesCalls)
 	}
@@ -730,7 +730,7 @@ func TestLivePRLoopNativeCommands(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, text := range []string{"/pr-ready 333", "$pr-review-merge 333"} {
-		if err := sendNativePRCommand(ctx, ex, target, text, prLoopOptions{SubmitDelay: 300 * time.Millisecond}); err != nil {
+		if err := sendNativePRCommand(ctx, ex, target, text, 300*time.Millisecond); err != nil {
 			t.Fatal(err)
 		}
 		for {
@@ -774,7 +774,7 @@ func TestLiveRecordedPRPromptRejectsChangedPane(t *testing.T) {
 			}
 			waitCat()
 
-			err = submitNativePRCommand(ctx, ex, pane, "read the saved Draft task", prLoopOptions{}, nil, func() error {
+			err = submitNativePRCommand(ctx, ex, pane, "read the saved Draft task", 0, nil, func() error {
 				// Change the pane after the client's final probe, as it records the task.
 				if change == "copy-mode" {
 					_, err := ex.ExecContext(ctx, "copy-mode", "-t", pane)
@@ -839,7 +839,7 @@ func TestLiveRecordedPRPromptRejectsChangedForegroundGroup(t *testing.T) {
 		}
 	}
 	original := waitForCat(pid)
-	err = submitNativePRCommand(ctx, ex, pane, "read the saved Draft task", prLoopOptions{}, nil, func() error {
+	err = submitNativePRCommand(ctx, ex, pane, "read the saved Draft task", 0, nil, func() error {
 		process, err := os.FindProcess(original)
 		if err != nil {
 			return err

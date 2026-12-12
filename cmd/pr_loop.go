@@ -56,13 +56,10 @@ type prLoopOptions struct {
 	jobProgress                      *loopProgress
 	saveJobProgress                  func() error
 	jobStartIndex                    int
-	// verifyJobTargets checks the tmux server a server job was submitted
-	// with and, when pane is one of its submitted panes, that pane's identity.
-	// submitNativePRCommand calls it right before it sends keys to a pane.
-	verifyJobTargets func(ctx context.Context, pane string) error
-	// jobPinnedPanes: DraftPane and ReadyPane are the pane IDs a server job
-	// was submitted with.
-	jobPinnedPanes bool
+	// verifyJobTargets checks that the tmux server a server job was submitted
+	// with is still running. Pane IDs are unique within one server's lifetime,
+	// so the runner checks it before it uses a pane or starts an agent.
+	verifyJobTargets func(context.Context) error
 }
 
 func init() { rootCmd.AddCommand(newPRLoopCommand(), newIssueLoopCommand()) }
@@ -309,13 +306,10 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		}
 	}()
 	paneForPhase := func(ctx context.Context, phase prPhase) (string, error) {
-		if options.jobPinnedPanes {
-			// The pane for this phase is used; the other one may be gone.
-			pane := runOptions.ReadyPane
-			if phase == prDraft {
-				pane = runOptions.DraftPane
+		if options.verifyJobTargets != nil {
+			if err := options.verifyJobTargets(ctx); err != nil {
+				return "", err
 			}
-			return pane, recordLoopPane(ctx, ex, runOptions, pane)
 		}
 		if draftPane == "" {
 			draft, ready, err := resolvePRLoopTargets(ctx, ex, aliases.Resolve, runOptions.DraftPane, runOptions.ReadyPane, os.Getenv("TMUX_PANE"))
@@ -470,7 +464,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if err != nil {
 					return err
 				}
-				return sendNativePRCommand(ctx, ex, pane, prompt, runOptions)
+				return sendNativePRCommand(ctx, ex, pane, prompt, runOptions.SubmitDelay)
 			}
 			if runOptions.GenericPrompts {
 				if promptURL == "" {
@@ -1352,7 +1346,7 @@ func resetPRPane(ctx context.Context, ex tmux.Executor, pane string, o prLoopOpt
 		return waitForPRPaneScreen(ctx, ex, pane, poll, promptEchoTimeout, "show /new in its input prompt", io.Discard,
 			func(screen string) (bool, error) { return prNewInput.MatchString(screen), nil })
 	}
-	if err := submitNativePRCommand(ctx, ex, pane, prNewSessionCommand, o, confirmPaste, nil); err != nil {
+	if err := submitNativePRCommand(ctx, ex, pane, prNewSessionCommand, o.SubmitDelay, confirmPaste, nil); err != nil {
 		return err
 	}
 	sawWorktreePicker, selected := false, false
@@ -1425,8 +1419,8 @@ func waitForPRPaneScreen(ctx context.Context, ex tmux.Executor, pane string, pol
 	return fmt.Errorf("waiting for pane %s to %s: %w", pane, expectation, ctx.Err())
 }
 
-func sendNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text string, options prLoopOptions) error {
-	return submitNativePRCommand(ctx, ex, pane, text, options, nil, nil)
+func sendNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text string, delay time.Duration) error {
+	return submitNativePRCommand(ctx, ex, pane, text, delay, nil, nil)
 }
 
 var errPRSubmitRejected = errors.New("tmux rejected prompt submission")
@@ -1435,7 +1429,7 @@ var errPRSubmitRejected = errors.New("tmux rejected prompt submission")
 // process changed around it, so a replacement may have read the task.
 var errPRSubmitForegroundChanged = errors.New("pane foreground process changed during prompt submission")
 
-func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text string, options prLoopOptions, confirmPaste, beforeEnter func() error) error {
+func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text string, delay time.Duration, confirmPaste, beforeEnter func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1459,18 +1453,10 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 	if err != nil {
 		return err
 	}
-	// Every delivery of a server job passes here, after branch checkout and
-	// prompt preparation. A submitted pane replaced between this check and
-	// the keystrokes below is not detected; see #89.
-	if options.verifyJobTargets != nil {
-		if err := options.verifyJobTargets(ctx, pane); err != nil {
-			return err
-		}
-	}
 	if err := ex.SendTextContext(ctx, pane, text); err != nil {
 		return err
 	}
-	if err := waitPRPoll(ctx, options.SubmitDelay); err != nil {
+	if err := waitPRPoll(ctx, delay); err != nil {
 		return err
 	}
 	if confirmPaste != nil {

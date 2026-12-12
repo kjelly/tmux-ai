@@ -8,8 +8,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-
-	"github.com/llmore/tmux-ai/internal/tmux"
 )
 
 func TestLoopServerHoldsQueueAfterInterruptedDispatch(t *testing.T) {
@@ -406,64 +404,62 @@ func TestForegroundLoopWithoutWritableStateDir(t *testing.T) {
 	}
 }
 
-// Every delivery checks the submitted pane right before it sends keys. A
-// pane that respawned after an earlier check, for example during branch
-// checkout or prompt preparation, is rejected before any key reaches it.
-func TestLoopJobRechecksSubmittedPaneBeforeKeys(t *testing.T) {
+// Pane IDs are unique within one tmux server's lifetime, so a job checks that
+// the tmux server it was submitted with still runs before it uses a pane. A
+// replaced or missing server rejects the job before any key is sent.
+func TestLoopJobRejectsReplacedTmuxServer(t *testing.T) {
 	bin := t.TempDir()
+	const gh = `#!/bin/sh
+case "$*" in
+  *'--json number,state,isDraft,labels'*) printf '{"number":42,"state":"OPEN","isDraft":false,"labels":[]}';;
+  *) exit 42;;
+esac
+`
 	const tmuxShim = `#!/bin/sh
 printf '%s\n' "$*" >> "$TMUXAI_TEST_TMUX_LOG"
 case "$*" in
-  'display-message -p -t %7 '*'#{socket_path}'*) printf '/tmp/tmux/socket\t100\t%s\n' "$(cat "$TMUXAI_TEST_PID")";;
-  'display-message -p -t %7 '*) printf '0|0||claude\n';;
-  'display-message -p '*) printf '/tmp/tmux/socket\t100\n';;
-  *) exit 0;;
+  'display-message -p #{socket_path}'*) [ -n "$TMUXAI_TEST_SERVER" ] || exit 1; printf '%s\n' "$TMUXAI_TEST_SERVER";;
+  *) exit 1;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(tmuxShim), 0o700); err != nil {
-		t.Fatal(err)
+	for name, script := range map[string]string{"gh": gh, "tmux": tmuxShim} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	previousModel, previousHost := model, ollamaHost
+	t.Cleanup(func() { model, ollamaHost = previousModel, previousHost })
 	for _, test := range []struct {
-		name     string
-		laterPID string
-		replaced bool
+		name, server string
+		rejected     bool
 	}{
-		{"an unchanged pane receives the task", "401", false},
-		{"a pane respawned after an earlier check gets no keys", "402", true},
+		{"the submitted server is used", "/tmp/tmux/socket\t100", false},
+		{"a restarted server is rejected", "/tmp/tmux/socket\t200", true},
+		{"a missing server is rejected", "", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			state := t.TempDir()
-			log, pid := filepath.Join(state, "tmux.log"), filepath.Join(state, "pid")
+			log := filepath.Join(t.TempDir(), "tmux.log")
 			t.Setenv("TMUXAI_TEST_TMUX_LOG", log)
-			t.Setenv("TMUXAI_TEST_PID", pid)
-			if err := os.WriteFile(pid, []byte("401"), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			t.Setenv("TMUXAI_TEST_SERVER", test.server)
+			const id = "0000000000000001"
+			dir := t.TempDir()
 			options := testPRLoopOptions()
 			options.DraftPane, options.ReadyPane = "%6", "%7"
-			job := loopJob{Spec: loopJobSpec{Options: options, Server: "/tmp/tmux/socket\t100",
-				DraftIdentity: "/tmp/tmux/socket\t100\t400", ReadyIdentity: "/tmp/tmux/socket\t100\t401"}}
-			options.verifyJobTargets = loopJobTargets(job, &loopProgress{})
-			ctx := context.Background()
-			// An earlier use of the pane passed the check.
-			if err := options.verifyJobTargets(ctx, "%7"); err != nil {
+			job := loopJob{ID: id, State: jobRunning, Spec: loopJobSpec{Kind: "pr-loop", Dir: dir, Numbers: []int{42},
+				Options: options, Server: "/tmp/tmux/socket\t100"}}
+			if err := saveLoopJSON(loopJobPath(dir, id, ".job.json"), job); err != nil {
 				t.Fatal(err)
 			}
-			// The pane respawns while the branch is checked out and the
-			// prompt is prepared.
-			if err := os.WriteFile(pid, []byte(test.laterPID), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Remove(log); err != nil {
-				t.Fatal(err)
-			}
-			err := sendNativePRCommand(ctx, tmux.NewExecutor(), "%7", "$pr-review-merge 42", options)
+			var out bytes.Buffer
+			err := runLoopWorker(context.Background(), &out, dir, id)
 			calls, _ := os.ReadFile(log)
+			rejected := err != nil && strings.Contains(err.Error(), "saved tmux server is unavailable or was replaced")
 			keys := strings.Contains(string(calls), "send-keys") || strings.Contains(string(calls), "paste-buffer")
-			replaced := err != nil && strings.Contains(err.Error(), "submitted pane %7 was replaced")
-			if replaced != test.replaced || keys == test.replaced {
-				t.Fatalf("send = %v, keys sent = %v; tmux calls:\n%s", err, keys, calls)
+			// A job on the submitted server goes on to use its panes.
+			used := strings.Contains(string(calls), "%6") || strings.Contains(string(calls), "%7")
+			if rejected != test.rejected || keys || used == test.rejected {
+				t.Fatalf("worker = %v, keys sent = %v; tmux calls:\n%s\noutput:\n%s", err, keys, calls, &out)
 			}
 		})
 	}

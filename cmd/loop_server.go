@@ -32,7 +32,6 @@ const (
 
 type loopJobSpec struct {
 	Kind, Dir, TMUX, TMUXPane, Server string
-	DraftIdentity, ReadyIdentity      string
 	IssueAgent, Model, Host           string
 	LegacyDiagnostics                 bool
 	Numbers                           []int
