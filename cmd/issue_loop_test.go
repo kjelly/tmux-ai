@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -558,5 +559,69 @@ esac
 				t.Fatalf("paused = %v, planned = %v, want skipped %v:\n%s", paused, planned, tc.skipped, &out)
 			}
 		})
+	}
+}
+
+func newDraftWaitFixture(t *testing.T, gh string) (*issueLoop, *tmux.FakeExecutor, *bytes.Buffer) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("DRAFT_WAIT_COUNT", filepath.Join(dir, "count"))
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(gh), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ex := tmux.NewFakeExecutor()
+	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||claude"
+	var out bytes.Buffer
+	loop := &issueLoop{
+		repo:         issueLoopRepository{ID: "repo", URL: "https://github.com/owner/repo", host: "github.com", path: "owner/repo"},
+		out:          &out,
+		queryTimeout: 200 * time.Millisecond,
+		options:      prLoopOptions{PollInterval: time.Millisecond},
+	}
+	loop.repo.Default.Name = "main"
+	return loop, ex, &out
+}
+
+// The first query hangs past its own deadline; the next one sees the Draft PR.
+const draftWaitGH = `#!/bin/sh
+n=$(cat "$DRAFT_WAIT_COUNT" 2>/dev/null || echo 0)
+echo $((n + 1)) > "$DRAFT_WAIT_COUNT"
+if [ "$n" -lt "$DRAFT_WAIT_HANG" ]; then exec sleep 5; fi
+printf '%s' '{"data":{"node":{"issue":{"number":12,"url":"https://github.com/owner/repo/issues/12","state":"OPEN",
+  "closedByPullRequestsReferences":{"totalCount":1,"nodes":[{"number":40,"url":"https://github.com/owner/repo/pull/40","state":"OPEN","isDraft":true,
+  "baseRefName":"main","headRefName":"tmux-ai/issue-12","baseRepository":{"id":"repo"},"headRepository":{"id":"repo"},
+  "closingIssuesReferences":{"totalCount":1,"nodes":[{"number":12,"repository":{"id":"repo"}}]}}]}}}}}'
+`
+
+func TestIssueLoopWaitForDraftPRRetriesQueryTimeout(t *testing.T) {
+	t.Setenv("DRAFT_WAIT_HANG", "1")
+	loop, ex, out := newDraftWaitFixture(t, draftWaitGH)
+	pr, err := loop.waitForDraftPR(context.Background(), 12, ex, "%1", filepath.Join(t.TempDir(), "blocker"))
+	if err != nil || pr.Number != 40 {
+		t.Fatalf("pr = %+v, err = %v\n%s", pr, err, out)
+	}
+	if !strings.Contains(out.String(), "query GitHub issue #12 timed out after 200ms: context deadline exceeded (1/3); retrying") {
+		t.Fatalf("retry was not reported:\n%s", out)
+	}
+}
+
+func TestIssueLoopWaitForDraftPRStopsAfterRepeatedQueryTimeouts(t *testing.T) {
+	t.Setenv("DRAFT_WAIT_HANG", "99")
+	loop, ex, _ := newDraftWaitFixture(t, draftWaitGH)
+	_, err := loop.waitForDraftPR(context.Background(), 12, ex, "%1", filepath.Join(t.TempDir(), "blocker"))
+	if err == nil || !strings.Contains(err.Error(), "timed out 3 consecutive times") || !strings.Contains(err.Error(), "query GitHub issue #12 timed out after 200ms") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestIssueLoopWaitForDraftPRStopsOnPhaseDeadline(t *testing.T) {
+	t.Setenv("DRAFT_WAIT_HANG", "99")
+	loop, ex, _ := newDraftWaitFixture(t, draftWaitGH)
+	loop.queryTimeout = 10 * time.Second
+	loop.options.PhaseTimeout = 100 * time.Millisecond
+	_, err := loop.waitForDraftPR(context.Background(), 12, ex, "%1", filepath.Join(t.TempDir(), "blocker"))
+	if err == nil || !strings.Contains(err.Error(), "phase deadline or cancellation") || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v", err)
 	}
 }

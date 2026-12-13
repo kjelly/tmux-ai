@@ -147,18 +147,35 @@ type issueLoop struct {
 	out       io.Writer
 	systemOne prSystemOneDiagnoser
 	advisor   *loopSystemOne
+	// queryTimeout bounds one GitHub issue query; zero means issueLoopQueryTimeout.
+	queryTimeout time.Duration
 }
+
+const (
+	issueLoopQueryTimeout = 30 * time.Second
+	// issueLoopMaxQueryTimeouts is how many consecutive per-query timeouts
+	// waitForDraftPR tolerates before it gives up.
+	issueLoopMaxQueryTimeouts = 3
+)
 
 func issueLoopBranch(number int) string { return fmt.Sprintf("tmux-ai/issue-%d", number) }
 
 func (l *issueLoop) query(ctx context.Context, number int) (issueLoopStatus, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	timeout := l.queryTimeout
+	if timeout <= 0 {
+		timeout = issueLoopQueryTimeout
+	}
+	parent := ctx
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	data, err := runPRCheckoutCommand(ctx, "", "gh", "api", "graphql", "--hostname", l.repo.host,
 		"-f", "query="+issueLoopQuery, "-f", "repo="+l.repo.ID, "-F", "issue="+strconv.Itoa(number),
 		"-f", "branch="+issueLoopBranch(number))
 	if err != nil {
-		return issueLoopStatus{}, err
+		if errors.Is(err, context.DeadlineExceeded) && parent.Err() == nil {
+			return issueLoopStatus{}, &issueQueryTimeout{number: number, timeout: timeout, err: err}
+		}
+		return issueLoopStatus{}, fmt.Errorf("query GitHub issue #%d: %w", number, err)
 	}
 	var response struct {
 		Data   struct{ Node issueLoopStatus }
@@ -176,6 +193,20 @@ func (l *issueLoop) query(ctx context.Context, number int) (issueLoopStatus, err
 	}
 	return status, nil
 }
+
+// issueQueryTimeout marks a single GitHub issue query that exceeded its own
+// deadline while the surrounding context was still live.
+type issueQueryTimeout struct {
+	number  int
+	timeout time.Duration
+	err     error
+}
+
+func (e *issueQueryTimeout) Error() string {
+	return fmt.Sprintf("query GitHub issue #%d timed out after %s: %v", e.number, e.timeout, e.err)
+}
+
+func (e *issueQueryTimeout) Unwrap() error { return e.err }
 
 func (l *issueLoop) selectPR(status issueLoopStatus) (issueLoopPR, error) {
 	issue := status.Issue
@@ -582,11 +613,28 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, ex tmux.Exec
 	watch := prPaneWatch{executor: ex, number: number, out: l.out, quiet: !l.options.WatchPane,
 		diagnoseAfter: l.options.DiagnoseIdleAfter, systemOne: l.systemOne}
 	defer watch.resetSystemOne()
+	timeouts := 0
 	for {
 		status, err := l.query(ctx, number)
 		if err != nil {
-			return issueLoopPR{}, err
+			var timedOut *issueQueryTimeout
+			if !errors.As(err, &timedOut) {
+				if ctx.Err() != nil {
+					return issueLoopPR{}, fmt.Errorf("waiting for a Draft PR for issue #%d stopped by the phase deadline or cancellation: %w", number, ctx.Err())
+				}
+				return issueLoopPR{}, err
+			}
+			timeouts++
+			if timeouts >= issueLoopMaxQueryTimeouts {
+				return issueLoopPR{}, fmt.Errorf("waiting for a Draft PR: GitHub issue query timed out %d consecutive times: %w", timeouts, err)
+			}
+			fmt.Fprintf(l.out, "Issue #%d: %v (%d/%d); retrying.\n", number, err, timeouts, issueLoopMaxQueryTimeouts)
+			if err := waitPRPoll(ctx, l.options.PollInterval); err != nil {
+				return issueLoopPR{}, fmt.Errorf("waiting for a Draft PR: %w", err)
+			}
+			continue
 		}
+		timeouts = 0
 		pr, err := l.selectPR(status)
 		if err != nil {
 			return issueLoopPR{}, err
