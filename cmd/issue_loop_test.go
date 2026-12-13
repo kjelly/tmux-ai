@@ -103,6 +103,61 @@ esac
 	}
 }
 
+func TestIssueLoopTrackingDryRun(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	const gh = `#!/bin/sh
+case "$1 $2" in
+  'repo view') printf '%s' '{"id":"repo","url":"https://github.com/owner/repo","defaultBranchRef":{"name":"main"}}' ;;
+  'api graphql')
+    n=${10#issue=}
+    case "$n" in
+      124) fields='"state":"CLOSED","timelineItems":{"nodes":[{"closer":{"number":148,"state":"MERGED","baseRepository":{"id":"repo"}}}]}' ;;
+      136) fields='"state":"OPEN","subIssues":{"totalCount":4}' ;;
+      137) fields='"state":"OPEN","labels":{"nodes":[{"name":"Tracking"}]}' ;;
+      138) fields='"state":"CLOSED","labels":{"nodes":[{"name":"tracking"}]}' ;;
+      130) fields='"state":"OPEN"' ;;
+      *) exit 2 ;;
+    esac
+    printf '{"data":{"node":{"issue":{"number":%s,"url":"https://github.com/owner/repo/issues/%s",%s}}}}' "$n" "$n" "$fields" ;;
+  'api --hostname')
+    case "$5" in
+      */136/sub_issues\?*) printf '%s\n' '[{"state":"closed","html_url":"https://github.com/owner/repo/issues/139"}]' '[{"state":"open","html_url":"https://github.com/owner/repo/issues/140"}]' ;;
+      */136/dependencies/blocked_by\?*) printf '%s' '[{"state":"open","html_url":"https://github.com/other/repo/issues/140"}]' ;;
+      */137/dependencies/blocked_by\?*) printf '%s' '[]' ;;
+      *) exit 2 ;;
+    esac ;;
+  *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(gh), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	command := newIssueLoopCommand()
+	command.SetArgs([]string{"124", "136", "137", "138", "130", "--repo", "owner/repo", "--draft-agent", "claude", "--ready-agent", "codex", "--dry-run"})
+	var out bytes.Buffer
+	command.SetOut(&out)
+	err := command.Execute()
+	var batch deferredIssueBatch
+	if !errors.As(err, &batch) || batch.Error() != "tracking issues deferred: #136, #137; run them again after checking their acceptance criteria" {
+		t.Fatalf("unexpected batch result: %v\n%s", err, &out)
+	}
+	for _, want := range []string{
+		"Issue #124 was resolved by merged PR #148",
+		"Tracking issue #136 deferred: open sub-issues: https://github.com/owner/repo/issues/140; open blocking issues: https://github.com/other/repo/issues/140",
+		"Tracking issue #137 deferred: review the tracking issue's acceptance criteria",
+		"Tracking issue #138 is closed; skipping",
+		"Would implement issue #130",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q in:\n%s", want, &out)
+		}
+	}
+	if strings.Contains(out.String(), "Would implement issue #136") || strings.Contains(out.String(), "/issues/139") {
+		t.Fatalf("unexpected tracking issue action:\n%s", &out)
+	}
+}
+
 func TestIssueLoopCurrentCheckoutRejectsUnsafeWorktree(t *testing.T) {
 	dir := initPRCheckoutRepository(t, filepath.Join(t.TempDir(), "repo"))
 	useManagedPRWorkingDirectory(t, dir)
@@ -210,7 +265,7 @@ func TestLiveIssueLoop(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live issue loop tests")
 	}
-	for _, mode := range []string{"success", "success-current", "unlink-during-draft", "merged-without-closing"} {
+	for _, mode := range []string{"success", "success-current", "success-deferred", "unlink-during-draft", "merged-without-closing"} {
 		t.Run(mode, func(t *testing.T) { testLiveIssueLoop(t, mode) })
 	}
 }
@@ -298,9 +353,12 @@ elif action == ["repo", "clone"]:
     subprocess.run(["git", "clone", "-q", root / "source", args[3]], check=True)
 elif action == ["api", "graphql"]:
     n = int(next(arg.split("=")[1] for arg in args if arg.startswith("issue=")))
-    assert n in (12, 15)
+    assert n in (12, 15, 136)
     issue = dict(number=n, url=f"{repo}/issues/{n}", state="OPEN")
-    if n == 15:
+    if n == 136:
+        assert mode == "success-deferred" and (root / "first-closure-verified").exists()
+        issue["subIssues"] = dict(totalCount=1)
+    elif n == 15:
         (root / "second-issue-queried").touch()
         assert (root / "merge-confirmed").exists(), "queried next issue before first PR merged"
         # An issue left open after its merge only earns a warning.
@@ -325,6 +383,13 @@ elif action == ["api", "graphql"]:
             issue["closedByPullRequestsReferences"] = dict(totalCount=1, nodes=[pr(40, 12)])
         (root / "draft-observed").touch()
     print(json.dumps(dict(data=dict(node=dict(issue=issue)))))
+elif action == ["api", "--hostname"]:
+    assert mode == "success-deferred" and args[3] == "--paginate"
+    if args[4] == "repos/owner/repo/issues/136/sub_issues?per_page=100":
+        print(json.dumps([dict(state="open", html_url=f"{repo}/issues/140")]))
+    else:
+        assert args[4] == "repos/owner/repo/issues/136/dependencies/blocked_by?per_page=100"
+        print("[]")
 elif action == ["pr", "view"] and args[2] == repo + "/pull/40":
     head = subprocess.check_output(["git", "-C", root / "source", "rev-parse", "refs/heads/tmux-ai/issue-12"], text=True).strip()
     if args[-1] == "headRefOid":
@@ -430,6 +495,9 @@ input("> ")
 	if mode != "success-current" {
 		args = append(args, "--isolated-checkout")
 	}
+	if mode == "success-deferred" {
+		args = append([]string{"12", "136"}, args[1:]...)
+	}
 	timeout := 20 * time.Second
 	if mode == "merged-without-closing" {
 		// The open issue is rechecked for issueMergeVerificationTimeout first.
@@ -443,6 +511,14 @@ input("> ")
 	var out bytes.Buffer
 	command.SetOut(&out)
 	err = command.Execute()
+	if mode == "success-deferred" {
+		var batch deferredIssueBatch
+		if !errors.As(err, &batch) || len(batch) != 1 || batch[0] != 136 ||
+			!strings.Contains(out.String(), "Tracking issue #136 deferred: open sub-issues: "+"https://github.com/owner/repo/issues/140") {
+			t.Fatalf("expected tracking issue deferral: %v\n%s", err, &out)
+		}
+		err = nil
+	}
 	if !strings.HasPrefix(mode, "success") && mode != "merged-without-closing" {
 		want := "could not verify OPEN PR #40 for issue #12"
 		if err == nil || !strings.Contains(err.Error(), want) {
@@ -497,6 +573,9 @@ input("> ")
 	}
 	if mode == "merged-without-closing" {
 		// Issue #12 stays open here, so a restart would not skip it.
+		return
+	}
+	if mode == "success-deferred" {
 		return
 	}
 	command = newIssueLoopCommand()

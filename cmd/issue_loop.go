@@ -94,8 +94,12 @@ type issueLoopStatus struct {
 		Number int
 		URL    string
 		State  string
-		Linked issueLoopConnection `json:"closedByPullRequestsReferences"`
-		Events struct {
+		Labels struct {
+			Nodes []struct{ Name string }
+		}
+		SubIssues struct{ TotalCount int }
+		Linked    issueLoopConnection `json:"closedByPullRequestsReferences"`
+		Events    struct {
 			Nodes []struct{ Closer issueLoopCloser }
 		} `json:"timelineItems"`
 	}
@@ -108,6 +112,8 @@ query($repo: ID!, $issue: Int!, $branch: String!) {
     ... on Repository {
       issue(number: $issue) {
         number url state
+        labels(first: 100) { nodes { name } }
+        subIssues(first: 1) { totalCount }
         closedByPullRequestsReferences(first: 10) { totalCount nodes { ...IssueLoopPR } }
         timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) {
           nodes {
@@ -369,6 +375,17 @@ func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRA
 	if err != nil {
 		return 0, err
 	}
+	tracking := slices.ContainsFunc(status.Issue.Labels.Nodes, func(label struct{ Name string }) bool {
+		return strings.EqualFold(label.Name, "tracking")
+	})
+	hasChildren := status.Issue.SubIssues.TotalCount > 0
+	if status.Issue.State == "CLOSED" && (tracking || hasChildren) {
+		fmt.Fprintf(l.out, "Tracking issue #%d is closed; skipping.\n", number)
+		return 0, nil
+	}
+	if status.Issue.State == "OPEN" && tracking {
+		return 0, l.deferTrackingIssue(ctx, number, hasChildren)
+	}
 	pr, err := l.selectPR(status)
 	if err != nil {
 		return 0, err
@@ -380,6 +397,9 @@ func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRA
 	if pr.Number != 0 {
 		fmt.Fprintf(l.out, "Issue #%d -> existing PR %s\n", number, pr.URL)
 		return pr.Number, nil
+	}
+	if hasChildren {
+		return 0, l.deferTrackingIssue(ctx, number, true)
 	}
 	if l.options.DryRun {
 		checkout := "the current working directory"

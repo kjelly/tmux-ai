@@ -52,11 +52,14 @@ type loopJob struct {
 type loopProgress struct {
 	Index, Item, PR       int
 	Phase, Pane, Identity string
+	DeferredIssues        []int `json:",omitempty"`
 	// ReadyPane and ReadyIdentity name the Ready agent the job launched for
 	// the current item, which must be gone for a resume in the Ready phase
 	// without confirmation.
 	ReadyPane, ReadyIdentity string `json:",omitempty"`
 }
+
+const loopPhaseBatchDeferred = "batch finished with deferred tracking issues"
 
 type loopRequest struct {
 	Action, ID string
@@ -187,6 +190,10 @@ func (s *loopServer) load() error {
 			p, err := s.progress(job)
 			next.State, next.Detail = jobInterrupted, "Server exited before the runner reported its result. Inspect the log and pane before resuming."
 			next.Hold = !job.Spec.Options.DryRun && (err != nil || p.Item != 0)
+			if err == nil && p.Phase == loopPhaseBatchDeferred {
+				next.State, next.Detail = jobFailed, deferredIssueBatch(p.DeferredIssues).Error()
+				next.Hold = false
+			}
 			if err := s.persist(job, next); err != nil {
 				return err
 			}
@@ -362,6 +369,10 @@ func (s *loopServer) finish(id string, interrupted bool, runErr error) error {
 			return err
 		}
 		next.Hold = next.State != jobDone && !job.Spec.Options.DryRun && p.Item != 0
+		if next.State == jobFailed && p.Phase == loopPhaseBatchDeferred {
+			next.Detail = deferredIssueBatch(p.DeferredIssues).Error()
+			next.Hold = false
+		}
 		return s.persist(job, next)
 	}
 	return fmt.Errorf("missing running job %s", id)

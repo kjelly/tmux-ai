@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -186,6 +187,7 @@ Example:
 		command.Long = `Process GitHub issues in the given order. Reuse an existing linked PR or
 launch an agent to implement the issue and create a Draft PR. Run the same
 Draft, Ready and merge flow as pr-loop before starting the next issue.
+Defer tracking issues and continue the batch.
 The issue agent defaults to --draft-agent.
 Issue implementation, Draft and Ready use the current working directory by default.
 Issue implementation requires a clean checkout with origin pointing to the target repository.
@@ -258,6 +260,15 @@ func executeLoop(ctx context.Context, out io.Writer, options prLoopOptions, numb
 }
 
 func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issues *issueLoop, out io.Writer) (runErr error) {
+	var deferred deferredIssueBatch
+	if p := options.jobProgress; p != nil {
+		deferred = p.DeferredIssues
+	}
+	defer func() {
+		if runErr == nil && len(deferred) > 0 {
+			runErr = deferred
+		}
+	}()
 	runOptions := options
 	ex := loopExecutor(options)
 	var diagnose func(context.Context, string) (prPaneDiagnosis, error)
@@ -355,14 +366,31 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		if issues != nil {
 			fmt.Fprintf(out, "[%d/%d] Issue #%d\n", index+1, len(numbers), number)
 			resolved, err := issues.resolve(ctx, item, managed)
-			if err != nil {
+			var waiting deferredTrackingIssue
+			isDeferred := errors.As(err, &waiting)
+			if err != nil && !isDeferred {
 				return fmt.Errorf("Issue #%d [%d/%d]: %w", number, index+1, len(numbers), err)
+			}
+			if isDeferred {
+				fmt.Fprintf(out, "Tracking issue #%d deferred: %s. Continuing the batch.\n", item, waiting.reason)
+				if !slices.Contains(deferred, item) {
+					deferred = append(deferred, item)
+				}
+			} else if i := slices.Index(deferred, item); i >= 0 {
+				deferred = slices.Delete(deferred, i, i+1)
+			}
+			if p := options.jobProgress; p != nil {
+				p.DeferredIssues = deferred
 			}
 			if resolved == 0 {
 				if p := options.jobProgress; p != nil {
-					p.Phase = "no PR work needed"
-					if runOptions.DryRun {
+					switch {
+					case isDeferred:
+						p.Phase = "tracking issue deferred"
+					case runOptions.DryRun:
 						p.Phase = "preview complete"
+					default:
+						p.Phase = "no PR work needed"
 					}
 					if err := options.saveJobProgress(); err != nil {
 						return err

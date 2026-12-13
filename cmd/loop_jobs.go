@@ -299,7 +299,20 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 	// merge even after the pane or tmux server went away.
 	options.verifyJobTargets = loopJobServer(job)
 	options.pinnedPanes = job.Spec.Panes
-	return executeLoop(ctx, out, options, job.Spec.Numbers[progress.Index:], job.Spec.Kind == "issue-loop", job.Spec.IssueAgent)
+	if progress.Phase == loopPhaseBatchDeferred {
+		progress.Phase = "checking GitHub"
+		if err := options.saveJobProgress(); err != nil {
+			return err
+		}
+	}
+	err := executeLoop(ctx, out, options, job.Spec.Numbers[progress.Index:], job.Spec.Kind == "issue-loop", job.Spec.IssueAgent)
+	if _, ok := err.(deferredIssueBatch); ok {
+		progress.Phase = loopPhaseBatchDeferred
+		if saveErr := options.saveJobProgress(); saveErr != nil {
+			return errors.Join(err, saveErr)
+		}
+	}
+	return err
 }
 
 // loopJobServer checks that the tmux server the job was submitted with is
