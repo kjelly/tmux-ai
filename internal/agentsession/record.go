@@ -76,6 +76,10 @@ type Record struct {
 	Status        Status    `json:"status"`
 	Error         string    `json:"error,omitempty"`
 	Sessions      []Session `json:"sessions,omitempty"`
+	// SessionsComplete means Sessions holds every thread the launch verifiably
+	// created, saved before the first archive, so a retry needs no discovery
+	// from archived rollouts.
+	SessionsComplete bool `json:"sessions_complete,omitempty"`
 
 	dir string
 }
