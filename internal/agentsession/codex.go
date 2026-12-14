@@ -246,6 +246,10 @@ type candidate struct {
 	spawnedBy map[string]bool
 	created   time.Time
 	owned     bool
+	// unreported marks a launch's root thread that the launch never reported:
+	// the notifier fires when a turn completes, and the agent exited before
+	// the root turn did. Its turns have no completion time to bound a child.
+	unreported bool
 }
 
 func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) {
@@ -282,7 +286,25 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 		case archived != "":
 			// An earlier attempt may have archived it before saving the record.
 			if s := rec.Session(id); s != nil {
-				candidates = append(candidates, &candidate{session: *s, owned: true})
+				c := &candidate{session: *s, owned: true}
+				// Keep its parent links, so a retry still finds an
+				// unreported root the earlier attempt left unarchived.
+				if !strings.HasSuffix(archived, ".zst") {
+					meta, err := readCodexSessionMeta(archived)
+					if err != nil {
+						return nil, err
+					}
+					c.created, c.parents = meta.Timestamp, meta.parents()
+					if len(c.parents) > 0 {
+						if c.first, err = codexFirstTurn(archived); err != nil {
+							return nil, err
+						}
+						if c.spawnedBy, err = codexSpawnTurns(archived); err != nil {
+							return nil, err
+						}
+					}
+				}
+				candidates = append(candidates, c)
 				continue
 			}
 			if strings.HasSuffix(archived, ".zst") {
@@ -316,6 +338,28 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 			}
 		}
 		candidates = append(candidates, c)
+	}
+	// The notifier reports a turn only when it completes. A sub-agent's turn
+	// can complete, and be reported, while the root turn that spawned it never
+	// does, so the root thread is absent from the launch's reports.
+	for _, c := range candidates {
+		if c.spawnedBy == nil {
+			continue
+		}
+		for _, parent := range c.parents {
+			if seen[parent] {
+				continue
+			}
+			p, err := codexUnreportedRoot(rec, parent, c)
+			if err != nil {
+				return nil, err
+			}
+			if p != nil {
+				seen[parent] = true
+				candidates = append(candidates, p)
+				break
+			}
+		}
 	}
 	// A thread that the launch's thread forked or spawned as a sub-agent
 	// belongs to the launch, even though its first turn ran under the parent.
@@ -411,18 +455,52 @@ const codexRunSlack = time.Second
 func codexCreatedDuringLaunchTurn(parent, child *candidate, reported map[string]time.Time) bool {
 	for turn := range child.spawnedBy {
 		end := reported[turn]
-		if end.IsZero() {
+		if end.IsZero() && !parent.unreported {
 			continue
 		}
 		start, err := codexTurnStart(parent.session.Source, turn)
 		if err != nil || start.IsZero() {
 			continue
 		}
-		if !child.created.Before(start.Add(-codexRunSlack)) && !child.created.After(end.Add(codexRunSlack)) {
+		if !child.created.Before(start.Add(-codexRunSlack)) && (end.IsZero() || !child.created.After(end.Add(codexRunSlack))) {
 			return true
 		}
 	}
 	return false
+}
+
+// codexUnreportedRoot returns the launch's root thread when a reported child
+// names it as its parent although the launch never reported that thread. The
+// child's turn was reported by this launch's notifier, so the child ran in this
+// launch, and a sub-agent runs in its spawner's process. The parent counts only
+// when it is a top-level thread created after the launch started in the launch
+// directory, and the turn the child names as its creation turn started in the
+// parent after the launch began. It returns nil when any of that fails, which
+// leaves the child unowned and the archive refused.
+//
+// Known limit: Codex records no creating process, so a top-level thread that
+// another process created in the launch directory after the launch started, and
+// whose sub-agent the launch resumed, is indistinguishable.
+func codexUnreportedRoot(rec *Record, id string, child *candidate) (*candidate, error) {
+	active, _, err := codexRollouts(id)
+	if err != nil || active == "" {
+		return nil, err
+	}
+	meta, err := verifyCodexLaunch(rec, id, active)
+	if err != nil || len(meta.parents()) > 0 {
+		return nil, nil // not a thread of this launch; the child stays unowned
+	}
+	p := &candidate{session: Session{ID: id, Source: active}, created: meta.Timestamp, owned: true, unreported: true}
+	for turn := range child.spawnedBy {
+		start, err := codexTurnStart(active, turn)
+		if err != nil {
+			return nil, err
+		}
+		if !start.IsZero() && !start.Before(rec.StartedAt.Add(-codexRunSlack)) {
+			return p, nil
+		}
+	}
+	return nil, nil
 }
 
 // codexTurnStart returns when a turn started, per its task_started line.
