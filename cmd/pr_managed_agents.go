@@ -565,7 +565,7 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	}
 	var response string
 	if a.session == "" {
-		response, err = a.startSessionWindow(ctx, name, launchWindow, a.checkout, shared, command)
+		response, err = a.startSessionWindow(ctx, name, launchWindow, a.checkout, shared, "", command)
 	} else {
 		response, err = a.executor.ExecContext(ctx, "new-window", "-d", "-P", "-F", "#{pane_id}",
 			"-t", a.session+":", "-n", launchWindow, "-c", a.checkout, "--", command)

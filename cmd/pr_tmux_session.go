@@ -21,22 +21,28 @@ func prTmuxSessionName(prURL string, number int) (string, error) {
 	return fmt.Sprintf("tmux-ai-pr-%d-repo-%x", number, hash[:12]), nil
 }
 
-// startSessionWindow either creates the named session or adds a window to
-// the session a concurrent runner created. tmux enforces name uniqueness.
-func (a *managedPRAgents) startSessionWindow(ctx context.Context, name, window, dir string, shared bool, command ...string) (string, error) {
+// startSessionWindow creates or renames a session, or joins the session a
+// concurrent runner already created. tmux enforces name uniqueness.
+func (a *managedPRAgents) startSessionWindow(ctx context.Context, name, window, dir string, shared bool, renameFrom string, command ...string) (string, error) {
 	const format = "#{session_id} #{pane_id}"
 	create := append([]string{"new-session", "-d", "-P", "-F", format, "-s", name, "-n", window, "-c", dir, "--"}, command...)
+	if renameFrom != "" {
+		create = []string{"rename-session", "-t", renameFrom, name}
+	}
 	join := append([]string{"new-window", "-d", "-P", "-F", format, "-t", "=" + name + ":", "-n", window, "-c", dir, "--"}, command...)
 	for attempt := 0; attempt < 3; attempt++ {
 		output, err := a.executor.ExecContext(ctx, create...)
-		if err == nil || !shared || ctx.Err() != nil || !strings.Contains(err.Error(), "duplicate session: "+name) {
+		if err == nil && renameFrom == "" {
+			return output, nil
+		}
+		if err != nil && (!shared || ctx.Err() != nil || !strings.Contains(err.Error(), "duplicate session: "+name)) {
 			return output, err
 		}
 		output, err = a.executor.ExecContext(ctx, join...)
 		if err == nil || ctx.Err() != nil || (!strings.Contains(err.Error(), "can't find session") && !isTmuxServerAbsent(err)) {
 			return output, err
 		}
-		// The last window can close between the duplicate error and our join.
+		// A concurrent runner can close its last window before we join.
 	}
 	return "", fmt.Errorf("tmux session %s kept closing during launch", name)
 }
@@ -55,8 +61,9 @@ func (a *managedPRAgents) markLoopRunner(ctx context.Context, pane string) error
 }
 
 // holdPRSession keeps a session open across a handoff where the outgoing
-// agent can close before the first PR agent starts.
-func (a *managedPRAgents) holdPRSession(ctx context.Context, prURL string, number int) error {
+// agent can close before the first PR agent starts. An Issue session can take
+// the canonical name if another runner has not already claimed it.
+func (a *managedPRAgents) holdPRSession(ctx context.Context, prURL string, number int, issueSession string) error {
 	if a.session != "" {
 		return nil
 	}
@@ -80,7 +87,7 @@ func (a *managedPRAgents) holdPRSession(ctx context.Context, prURL string, numbe
 		return err
 	}
 	command := fmt.Sprintf("while kill -0 %d 2>/dev/null; do sleep 1; done", os.Getpid())
-	output, err := a.startSessionWindow(ctx, name, window, dir, true, "/bin/sh", "-c", command)
+	output, err := a.startSessionWindow(ctx, name, window, dir, true, issueSession, "/bin/sh", "-c", command)
 	if err != nil {
 		if ctx.Err() != nil {
 			a.removeInterruptedLaunch(ctx, name, window)
@@ -115,13 +122,19 @@ func (a *managedPRAgents) releasePRSessionHold(ctx context.Context) error {
 	return nil
 }
 
-func (a *managedPRAgents) moveIssueAgentToPRSession(ctx context.Context, pr *managedPRAgents, prURL string, number int) error {
-	if err := pr.holdPRSession(ctx, prURL, number); err != nil {
+func (a *managedPRAgents) handoffIssueAgentToPRSession(ctx context.Context, pr *managedPRAgents, prURL string, number int) error {
+	if err := pr.holdPRSession(ctx, prURL, number, a.session); err != nil {
 		return err
 	}
 	pane := a.activePane
-	if err := pr.moveManagedAgentWindow(ctx, pane); err != nil {
-		return fmt.Errorf("move issue agent pane %s to PR #%d session: %w", pane, number, err)
+	var err error
+	if a.session == pr.session {
+		err = pr.markLoopRunner(ctx, pane)
+	} else {
+		err = pr.moveManagedAgentWindow(ctx, pane)
+	}
+	if err != nil {
+		return fmt.Errorf("hand off issue agent pane %s to PR #%d session: %w", pane, number, err)
 	}
 	a.session = pr.session
 	if rec := a.launches[pane]; rec != nil {
@@ -174,7 +187,7 @@ func (a *managedPRAgents) adoptPRSession(ctx context.Context, prURL string, numb
 			}
 		}
 	}
-	if err := a.holdPRSession(ctx, prURL, number); err != nil {
+	if err := a.holdPRSession(ctx, prURL, number, ""); err != nil {
 		return err
 	}
 	return a.moveManagedAgentWindow(ctx, pane)

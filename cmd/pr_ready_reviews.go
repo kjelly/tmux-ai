@@ -158,7 +158,7 @@ func (r *prReadyReviews) runAgent(ctx context.Context, program string) (result e
 	}
 	agent := managedPRAgents{executor: r.executor, options: r.options, out: r.out, checkout: cwd}
 	if r.managed != nil {
-		if err := r.managed.holdPRSession(ctx, r.target.URL, r.options.Number); err != nil {
+		if err := r.managed.holdPRSession(ctx, r.target.URL, r.options.Number, ""); err != nil {
 			return err
 		}
 		agent.session = r.managed.session
