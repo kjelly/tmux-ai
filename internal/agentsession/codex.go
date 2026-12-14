@@ -111,8 +111,35 @@ func (m codexSessionMeta) parents() []string {
 	return ids
 }
 
+// openCodexRollout opens a rollout, decompressing an archived .zst one with
+// the zstd command. Closing it also stops that command.
+func openCodexRollout(path string) (io.ReadCloser, error) {
+	if !strings.HasSuffix(path, ".zst") {
+		return os.Open(path)
+	}
+	cmd := exec.Command("zstd", "-dc", "--", path)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("read compressed rollout %s: %w", path, err)
+	}
+	return zstdReader{out, cmd}, nil
+}
+
+type zstdReader struct {
+	io.Reader
+	cmd *exec.Cmd
+}
+
+func (z zstdReader) Close() error {
+	_ = z.cmd.Process.Kill()
+	return z.cmd.Wait()
+}
+
 func readCodexSessionMeta(path string) (codexSessionMeta, error) {
-	f, err := os.Open(path)
+	f, err := openCodexRollout(path)
 	if err != nil {
 		return codexSessionMeta{}, err
 	}
@@ -144,7 +171,7 @@ func samePath(a, b string) bool {
 
 // codexFirstTurn returns the ID of the first turn saved in a rollout.
 func codexFirstTurn(path string) (string, error) {
-	f, err := os.Open(path)
+	f, err := openCodexRollout(path)
 	if err != nil {
 		return "", err
 	}
@@ -181,7 +208,7 @@ func codexFirstTurn(path string) (string, error) {
 // ancestors, never of the thread's own parent. A thread forked by another
 // process names none of the launch's turns.
 func codexSpawnTurns(path string) (map[string]bool, error) {
-	f, err := os.Open(path)
+	f, err := openCodexRollout(path)
 	if err != nil {
 		return nil, err
 	}
@@ -290,30 +317,12 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 			// An earlier attempt may have archived it before saving the record.
 			if s := rec.Session(id); s != nil {
 				c := &candidate{session: *s, owned: true}
-				if !rec.SessionsComplete {
-					c.blind = fmt.Errorf("archived Codex thread %s cannot be read to find its parent, and this launch did not save its full thread list", id)
-				}
-				// Keep its parent links, so a retry still finds an
-				// unreported root the earlier attempt left unarchived.
-				if !strings.HasSuffix(archived, ".zst") {
-					meta, err := readCodexSessionMeta(archived)
-					if err != nil {
-						if c.blind != nil {
-							c.blind = fmt.Errorf("%w: %w", c.blind, err)
-						}
-						candidates = append(candidates, c)
-						continue
-					}
-					c.blind = nil
-					c.created, c.parents = meta.Timestamp, meta.parents()
-					if len(c.parents) > 0 {
-						if c.first, err = codexFirstTurn(archived); err != nil {
-							return nil, err
-						}
-						if c.spawnedBy, err = codexSpawnTurns(archived); err != nil {
-							return nil, err
-						}
-					}
+				// Keep its parent links, so a retry still finds an unreported
+				// root the earlier attempt left unarchived. A launch that saved
+				// its thread list needs none; otherwise unreadable links are an
+				// error the caller reports after archiving what is certain.
+				if err := codexArchivedLinks(archived, c); err != nil && !rec.SessionsComplete {
+					c.blind = fmt.Errorf("archived Codex thread %s cannot be read to find its parent, and this launch did not save its full thread list: %w", id, err)
 				}
 				candidates = append(candidates, c)
 				continue
@@ -498,6 +507,22 @@ func codexCreatedDuringLaunchTurn(parent, child *candidate, reported map[string]
 // Known limit: Codex records no creating process, so a top-level thread that
 // another process created in the launch directory after the launch started, and
 // whose sub-agent the launch resumed, is indistinguishable.
+func codexArchivedLinks(path string, c *candidate) error {
+	meta, err := readCodexSessionMeta(path)
+	if err != nil {
+		return err
+	}
+	c.created, c.parents = meta.Timestamp, meta.parents()
+	if len(c.parents) == 0 {
+		return nil
+	}
+	if c.first, err = codexFirstTurn(path); err != nil {
+		return err
+	}
+	c.spawnedBy, err = codexSpawnTurns(path)
+	return err
+}
+
 func codexUnreportedRoot(rec *Record, id string, child *candidate) (*candidate, error) {
 	active, _, err := codexRollouts(id)
 	if err != nil || active == "" {
