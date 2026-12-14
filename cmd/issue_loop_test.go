@@ -33,6 +33,10 @@ func TestIssueLoopSelectPR(t *testing.T) {
 		{"reuse", `{"issue":{"number":12,"state":"OPEN","closedByPullRequestsReferences":{"totalCount":1,"nodes":[` + linked + `]}}}`, "", 40},
 		{"deduplicate branch result", `{"issue":{"number":12,"state":"OPEN","closedByPullRequestsReferences":{"totalCount":1,"nodes":[` + linked + `]}},
 			"pullRequests":{"totalCount":1,"nodes":[` + strings.Replace(linked, `"baseRepository"`, `"headRepository":{"id":"repo"},"baseRepository"`, 1) + `]}}`, "", 40},
+		{"parent ignores closed PR", `{"issue":{"number":12,"state":"OPEN","subIssues":{"totalCount":1}},"pullRequests":{"totalCount":1,"nodes":[` +
+			strings.Replace(strings.Replace(linked, `"state":"OPEN"`, `"state":"CLOSED"`, 1), `"baseRepository"`, `"headRepository":{"id":"repo"},"baseRepository"`, 1) + `]}}`, "", 0},
+		{"closed PR without children", `{"issue":{"number":12,"state":"OPEN"},"pullRequests":{"totalCount":1,"nodes":[` +
+			strings.Replace(strings.Replace(linked, `"state":"OPEN"`, `"state":"CLOSED"`, 1), `"baseRepository"`, `"headRepository":{"id":"repo"},"baseRepository"`, 1) + `]}}`, "is CLOSED while issue #12 is open", 0},
 		{"multiple PRs", `{"issue":{"number":12,"state":"OPEN","closedByPullRequestsReferences":{"totalCount":2,"nodes":[` + linked + `,` +
 			strings.ReplaceAll(linked, "40", "41") + `]}}}`, "multiple candidate PRs", 0},
 		{"PR shared with another queued issue", `{"issue":{"number":12,"state":"OPEN","closedByPullRequestsReferences":{"totalCount":1,"nodes":[` +

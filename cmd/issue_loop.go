@@ -237,6 +237,11 @@ func (l *issueLoop) selectPR(status issueLoopStatus) (issueLoopPR, error) {
 			candidates = append(candidates, pr)
 		}
 	}
+	if issue.SubIssues.TotalCount > 0 {
+		// A parent tracks its children; a PR closed without merging is not
+		// work to resume, so it must not stop the deferral.
+		candidates = slices.DeleteFunc(candidates, func(pr issueLoopPR) bool { return pr.State == "CLOSED" })
+	}
 	switch len(candidates) {
 	case 0:
 		return issueLoopPR{}, nil
