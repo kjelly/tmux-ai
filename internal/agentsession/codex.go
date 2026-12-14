@@ -292,7 +292,11 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 				if !strings.HasSuffix(archived, ".zst") {
 					meta, err := readCodexSessionMeta(archived)
 					if err != nil {
-						return nil, err
+						if !rec.SessionsComplete {
+							return nil, fmt.Errorf("cannot read archived Codex thread %s to find its parent, and this launch did not save its full thread list: %w", id, err)
+						}
+						candidates = append(candidates, c)
+						continue
 					}
 					c.created, c.parents = meta.Timestamp, meta.parents()
 					if len(c.parents) > 0 {
@@ -303,6 +307,9 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 							return nil, err
 						}
 					}
+				}
+				if strings.HasSuffix(archived, ".zst") && !rec.SessionsComplete {
+					return nil, fmt.Errorf("archived Codex thread %s is compressed at %s, so its parent cannot be checked, and this launch did not save its full thread list", id, archived)
 				}
 				candidates = append(candidates, c)
 				continue

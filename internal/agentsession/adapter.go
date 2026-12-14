@@ -160,12 +160,17 @@ func ArchiveAll(ctx context.Context, rec *Record) error {
 		if rec.Session(found.ID) == nil {
 			rec.Sessions = append(rec.Sessions, found)
 		}
-		s := rec.Session(found.ID)
+	}
+	// Save the confirmed set before archiving anything, so a retry can finish
+	// it even when an archived rollout can no longer be read.
+	rec.SessionsComplete = true
+	if err := rec.Save(); err != nil {
+		return err
+	}
+	for i := range rec.Sessions {
+		s := &rec.Sessions[i]
 		if s.Archive != nil {
 			continue
-		}
-		if s.Source == "" {
-			s.Source = found.Source
 		}
 		archive, err := adapter.Archive(ctx, rec, *s)
 		if err != nil {
