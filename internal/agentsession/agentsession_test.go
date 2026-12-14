@@ -1118,3 +1118,45 @@ func TestCodexRetryArchivesRootAfterChildArchiveBecameUnreadable(t *testing.T) {
 		})
 	}
 }
+
+// A legacy launch whose child archive is compressed still archives a root the
+// notifier reported, since that root needs no parent evidence from the child.
+func TestCodexLegacyRetryArchivesReportedRootAfterChildArchiveCompressed(t *testing.T) {
+	setupState(t)
+	codex := newFakeCodex(t)
+	work := t.TempDir()
+	rec := newRecord(t, work)
+	rec.Agent, rec.Executable = "codex", codex.path
+	main := "019b0000-0000-7000-8000-000000000001"
+	sub := "019b0000-0000-7000-8000-000000000002"
+	rec.StartedAt = time.Now().Add(-time.Hour)
+	at := rec.StartedAt.Add(time.Second)
+	codex.rollout(t, main, work, at, "task")
+	codex.childRollout(t, sub, work, at.Add(time.Minute), `"forked_from_id":"`+main+`","source":{"subagent":{"thread_spawn":{"parent_thread_id":"`+main+`","agent_path":"/root/review"}}}`, "turn-sub-first", "turn-"+main)
+	hook(t, rec, map[string]string{"thread-id": sub, "turn-id": "turn-sub"})
+	hook(t, rec, map[string]string{"thread-id": main, "turn-id": "turn-" + main})
+	t.Setenv("FAKE_CODEX_FAIL", "failed to archive session")
+	t.Setenv("FAKE_CODEX_FAIL_ID", main)
+	if err := ArchiveAll(context.Background(), rec); err == nil {
+		t.Fatal("ArchiveAll succeeded although the root failed to archive")
+	} else {
+		t.Log(err)
+	}
+	t.Setenv("FAKE_CODEX_FAIL", "")
+	_, archived, _ := codexRollouts(sub)
+	if err := os.Rename(archived, archived+".zst"); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded.SessionsComplete = false
+	reloaded.Sessions = []Session{{ID: sub, Archive: &Archive{Kind: KindNative, Location: archived + ".zst"}}}
+	if err := ArchiveAll(context.Background(), reloaded); err != nil {
+		t.Fatal(err)
+	}
+	if active, _, _ := codexRollouts(main); active != "" {
+		t.Fatal("root stayed active")
+	}
+}

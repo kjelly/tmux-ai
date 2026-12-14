@@ -250,6 +250,9 @@ type candidate struct {
 	// the notifier fires when a turn completes, and the agent exited before
 	// the root turn did. Its turns have no completion time to bound a child.
 	unreported bool
+	// blind is why an archived thread's parents could not be read on a launch
+	// that never saved its thread list.
+	blind error
 }
 
 func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) {
@@ -287,17 +290,21 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 			// An earlier attempt may have archived it before saving the record.
 			if s := rec.Session(id); s != nil {
 				c := &candidate{session: *s, owned: true}
+				if !rec.SessionsComplete {
+					c.blind = fmt.Errorf("archived Codex thread %s cannot be read to find its parent, and this launch did not save its full thread list", id)
+				}
 				// Keep its parent links, so a retry still finds an
 				// unreported root the earlier attempt left unarchived.
 				if !strings.HasSuffix(archived, ".zst") {
 					meta, err := readCodexSessionMeta(archived)
 					if err != nil {
-						if !rec.SessionsComplete {
-							return nil, fmt.Errorf("cannot read archived Codex thread %s to find its parent, and this launch did not save its full thread list: %w", id, err)
+						if c.blind != nil {
+							c.blind = fmt.Errorf("%w: %w", c.blind, err)
 						}
 						candidates = append(candidates, c)
 						continue
 					}
+					c.blind = nil
 					c.created, c.parents = meta.Timestamp, meta.parents()
 					if len(c.parents) > 0 {
 						if c.first, err = codexFirstTurn(archived); err != nil {
@@ -307,9 +314,6 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 							return nil, err
 						}
 					}
-				}
-				if strings.HasSuffix(archived, ".zst") && !rec.SessionsComplete {
-					return nil, fmt.Errorf("archived Codex thread %s is compressed at %s, so its parent cannot be checked, and this launch did not save its full thread list", id, archived)
 				}
 				candidates = append(candidates, c)
 				continue
@@ -366,6 +370,20 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 				candidates = append(candidates, p)
 				break
 			}
+		}
+	}
+	// An archived thread whose parents cannot be read may hide an unreported
+	// root. Only a reported, readable root thread rules that out.
+	for _, c := range candidates {
+		if c.blind == nil {
+			continue
+		}
+		found := false
+		for _, r := range candidates {
+			found = found || r.blind == nil && r.owned && len(r.parents) == 0
+		}
+		if !found {
+			return nil, c.blind
 		}
 	}
 	// A thread that the launch's thread forked or spawned as a sub-agent
