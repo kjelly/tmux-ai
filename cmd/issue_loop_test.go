@@ -316,7 +316,7 @@ func TestLiveIssueLoop(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live issue loop tests")
 	}
-	for _, mode := range []string{"success", "success-current", "success-deferred", "unlink-during-draft", "merged-without-closing"} {
+	for _, mode := range []string{"success", "success-existing-session", "success-current", "success-deferred", "unlink-during-draft", "merged-without-closing"} {
 		t.Run(mode, func(t *testing.T) { testLiveIssueLoop(t, mode) })
 	}
 }
@@ -348,6 +348,11 @@ func testLiveIssueLoop(t *testing.T, mode string) {
 	t.Setenv("ISSUE_TEST_SOCKET", filepath.Join(socketDir, "tmux"))
 	t.Setenv("ISSUE_TEST_DIR", dir)
 	t.Setenv("ISSUE_TEST_MODE", mode)
+	prSessionName, err := prTmuxSessionName("https://github.com/owner/repo/pull/40", 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ISSUE_TEST_PR_SESSION", prSessionName)
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
 	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -495,11 +500,12 @@ def set_state(state):
     tmp = root / "agent-state"
     tmp.write_text(state)
     tmp.replace(root / "pr-state")
-def record_session():
+def record_session(label):
     session = subprocess.check_output(["tmux", "display-message", "-p", "-t",
                                        os.environ["TMUX_PANE"], "#{session_id}"], text=True)
-    (root / (role + "-session")).write_text(session)
+    (root / (label + "-session")).write_text(session)
 if role == "issue":
+    record_session("issue-before")
     task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0])).read_text()
     assert "https://github.com/owner/repo/issues/12" in task and "Closes #12" in task
     assert "what the PR does not do and its known limitations" in task, task
@@ -510,6 +516,11 @@ if role == "issue":
     subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                     "-c", "commit.gpgsign=false", "commit", "-qm", "fix issue 12"], check=True)
     subprocess.run(["git", "push", "-u", "origin", branch, "HEAD:refs/pull/40/head"], check=True)
+    pr_session = os.environ["ISSUE_TEST_PR_SESSION"]
+    if mode == "success-existing-session":
+        existing = subprocess.check_output(["tmux", "new-session", "-d", "-s", pr_session,
+                                            "-P", "-F", "#{session_id}", "sleep", "30"], text=True)
+        (root / "existing-pr-session").write_text(existing)
     print("working (esc to interrupt)")
     set_state("draft")
     deadline = time.monotonic() + 8
@@ -519,20 +530,21 @@ if role == "issue":
     while True:
         session = subprocess.check_output(["tmux", "display-message", "-p", "-t",
                                            os.environ["TMUX_PANE"], "#{session_name}"], text=True)
-        if session.startswith("tmux-ai-pr-40-repo-"):
+        if session.strip() == pr_session:
             break
         assert time.monotonic() < deadline
         time.sleep(0.02)
-    record_session()
+    assert subprocess.check_output(["tmux", "list-sessions", "-F", "#{session_name}"], text=True).strip() == pr_session
+    record_session(role)
     subprocess.run(["clear"], check=True)
     (root / "issue-agent-finished").touch(exist_ok=False)
 elif role == "draft":
     assert prompt == "/draft 40", prompt
-    record_session()
+    record_session(role)
     set_state("ready")
 elif role == "ready":
     assert prompt == "/ready 40", prompt
-    record_session()
+    record_session(role)
     (root / "ready-prompt-received").touch()
     set_state("queued")
 else:
@@ -594,16 +606,18 @@ input("> ")
 		}
 		t.Fatalf("issue loop: %v\n%s", err, &out)
 	}
-	var issueSession string
+	wantSessionFile := "issue-before-session"
+	if mode == "success-existing-session" {
+		wantSessionFile = "existing-pr-session"
+	}
+	wantSession, err := os.ReadFile(filepath.Join(dir, wantSessionFile))
+	if err != nil || !strings.HasPrefix(string(wantSession), "$") {
+		t.Fatalf("%s = %q, %v", wantSessionFile, wantSession, err)
+	}
 	for _, role := range []string{"issue", "draft", "ready"} {
 		session, err := os.ReadFile(filepath.Join(dir, role+"-session"))
-		if err != nil || !strings.HasPrefix(string(session), "$") {
-			t.Fatalf("%s tmux session = %q, %v", role, session, err)
-		}
-		if role == "issue" {
-			issueSession = string(session)
-		} else if string(session) != issueSession {
-			t.Fatalf("%s tmux session = %q, issue used %q", role, session, issueSession)
+		if err != nil || !bytes.Equal(session, wantSession) {
+			t.Fatalf("%s tmux session = %q, want %q, err = %v", role, session, wantSession, err)
 		}
 	}
 	if mode == "merged-without-closing" && !strings.Contains(out.String(), "Warning: PR #40 merged but issue #12 is OPEN") {

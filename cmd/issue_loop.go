@@ -500,7 +500,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 		return pr, err
 	}
 	fmt.Fprintf(l.out, "Verified Draft PR %s for issue #%d; waiting for the issue agent to finish.\n", pr.URL, number)
-	if err := agent.moveIssueAgentToPRSession(ctx, managed, pr.URL, pr.Number); err != nil {
+	if err := agent.handoffIssueAgentToPRSession(ctx, managed, pr.URL, pr.Number); err != nil {
 		return pr, err
 	}
 	if err := agent.finishPR(ctx); err != nil {
