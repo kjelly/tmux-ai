@@ -1121,7 +1121,7 @@ func TestCodexRetryArchivesRootAfterChildArchiveBecameUnreadable(t *testing.T) {
 
 // A legacy launch whose child archive is compressed still archives a root the
 // notifier reported, since that root needs no parent evidence from the child.
-func TestCodexLegacyRetryArchivesReportedRootAfterChildArchiveCompressed(t *testing.T) {
+func TestCodexLegacyRetryArchivesReportedRootButStaysIncomplete(t *testing.T) {
 	setupState(t)
 	codex := newFakeCodex(t)
 	work := t.TempDir()
@@ -1153,10 +1153,14 @@ func TestCodexLegacyRetryArchivesReportedRootAfterChildArchiveCompressed(t *test
 	}
 	reloaded.SessionsComplete = false
 	reloaded.Sessions = []Session{{ID: sub, Archive: &Archive{Kind: KindNative, Location: archived + ".zst"}}}
-	if err := ArchiveAll(context.Background(), reloaded); err != nil {
-		t.Fatal(err)
+	err = ArchiveAll(context.Background(), reloaded)
+	if err == nil || !strings.Contains(err.Error(), "did not save its full thread list") {
+		t.Fatalf("err = %v, want the unresolved-parent error", err)
 	}
 	if active, _, _ := codexRollouts(main); active != "" {
-		t.Fatal("root stayed active")
+		t.Fatal("reported root stayed active")
+	}
+	if reloaded.Status == StatusArchived {
+		t.Fatal("launch marked archived although the child's parent is unknown")
 	}
 }

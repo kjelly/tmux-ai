@@ -372,20 +372,6 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 			}
 		}
 	}
-	// An archived thread whose parents cannot be read may hide an unreported
-	// root. Only a reported, readable root thread rules that out.
-	for _, c := range candidates {
-		if c.blind == nil {
-			continue
-		}
-		found := false
-		for _, r := range candidates {
-			found = found || r.blind == nil && r.owned && len(r.parents) == 0
-		}
-		if !found {
-			return nil, c.blind
-		}
-	}
 	// A thread that the launch's thread forked or spawned as a sub-agent
 	// belongs to the launch, even though its first turn ran under the parent.
 	byID := map[string]*candidate{}
@@ -417,13 +403,19 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 		}
 	}
 	var sessions []Session
+	var blind error
 	for _, c := range candidates {
 		if !c.owned {
 			return nil, fmt.Errorf("the agent opened Codex thread %s, whose first turn was not run by this launch; archive or close it yourself", c.session.ID)
 		}
 		sessions = append(sessions, c.session)
+		if blind == nil {
+			blind = c.blind
+		}
 	}
-	return sessions, nil
+	// With blind set, sessions holds only the threads the launch's own
+	// evidence accounts for; the caller archives them and still reports it.
+	return sessions, blind
 }
 
 func (codexAdapter) Archive(ctx context.Context, rec *Record, s Session) (Archive, error) {
