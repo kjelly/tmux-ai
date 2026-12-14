@@ -228,7 +228,7 @@ func newFakeCodex(t *testing.T) fakeCodex {
 		t.Fatal(err)
 	}
 	path := writeExecutable(t, t.TempDir(), "codex", fmt.Sprintf(`echo "$*" >> %q
-[ -n "$FAKE_CODEX_FAIL" ] && { echo "$FAKE_CODEX_FAIL" >&2; exit 1; }
+[ -n "$FAKE_CODEX_FAIL" ] && [ -z "$FAKE_CODEX_FAIL_ID" -o "$FAKE_CODEX_FAIL_ID" = "$2" ] && { echo "$FAKE_CODEX_FAIL" >&2; exit 1; }
 for f in %q/sessions/*/*/*/rollout-*-"$2".jsonl; do mv "$f" %q/archived_sessions/; done
 `, calls, home, home))
 	return fakeCodex{home: home, calls: calls, path: path}
@@ -948,6 +948,40 @@ func TestCodexArchivesRootThreadWhoseTurnWasNeverReported(t *testing.T) {
 	}
 	if rec.Status != StatusArchived || len(rec.Sessions) != 2 {
 		t.Fatalf("record = %+v", rec)
+	}
+	for _, id := range []string{main, sub} {
+		if active, archived, _ := codexRollouts(id); active != "" || archived == "" {
+			t.Fatalf("thread %s: active %q archived %q", id, active, archived)
+		}
+	}
+}
+
+// A failed archive of the root is retried: the child archived by the first
+// attempt must still lead the retry to the root it left behind.
+func TestCodexRetryArchivesRootAfterChildWasArchived(t *testing.T) {
+	setupState(t)
+	codex := newFakeCodex(t)
+	work := t.TempDir()
+	rec := newRecord(t, work)
+	rec.Agent, rec.Executable = "codex", codex.path
+	main := "019b0000-0000-7000-8000-000000000001"
+	sub := "019b0000-0000-7000-8000-000000000002"
+	at := rec.StartedAt.Add(time.Second)
+	codex.rollout(t, main, work, at, "task")
+	codex.childRollout(t, sub, work, at.Add(40*time.Second), `"forked_from_id":"`+main+`","source":{"subagent":{"thread_spawn":{"parent_thread_id":"`+main+`","agent_path":"/root/review"}}}`, "turn-sub-first", "turn-"+main)
+	hook(t, rec, map[string]string{"thread-id": sub, "turn-id": "turn-sub"})
+	t.Setenv("FAKE_CODEX_FAIL", "failed to archive session")
+	t.Setenv("FAKE_CODEX_FAIL_ID", main)
+	if err := ArchiveAll(context.Background(), rec); err == nil {
+		t.Fatal("ArchiveAll succeeded although the root failed to archive")
+	}
+	t.Setenv("FAKE_CODEX_FAIL", "")
+	reloaded, err := Load(rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ArchiveAll(context.Background(), reloaded); err != nil {
+		t.Fatal(err)
 	}
 	for _, id := range []string{main, sub} {
 		if active, archived, _ := codexRollouts(id); active != "" || archived == "" {

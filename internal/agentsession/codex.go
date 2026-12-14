@@ -286,7 +286,25 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 		case archived != "":
 			// An earlier attempt may have archived it before saving the record.
 			if s := rec.Session(id); s != nil {
-				candidates = append(candidates, &candidate{session: *s, owned: true})
+				c := &candidate{session: *s, owned: true}
+				// Keep its parent links, so a retry still finds an
+				// unreported root the earlier attempt left unarchived.
+				if !strings.HasSuffix(archived, ".zst") {
+					meta, err := readCodexSessionMeta(archived)
+					if err != nil {
+						return nil, err
+					}
+					c.created, c.parents = meta.Timestamp, meta.parents()
+					if len(c.parents) > 0 {
+						if c.first, err = codexFirstTurn(archived); err != nil {
+							return nil, err
+						}
+						if c.spawnedBy, err = codexSpawnTurns(archived); err != nil {
+							return nil, err
+						}
+					}
+				}
+				candidates = append(candidates, c)
 				continue
 			}
 			if strings.HasSuffix(archived, ".zst") {
@@ -325,7 +343,7 @@ func (codexAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) 
 	// can complete, and be reported, while the root turn that spawned it never
 	// does, so the root thread is absent from the launch's reports.
 	for _, c := range candidates {
-		if c.owned {
+		if c.spawnedBy == nil {
 			continue
 		}
 		for _, parent := range c.parents {
