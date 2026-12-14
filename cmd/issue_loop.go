@@ -375,7 +375,7 @@ func (l *issueLoop) waitForIssueClosure(ctx context.Context, issue, number int) 
 
 // resolve runs for just the current batch item. Zero means that no PR work is
 // needed, either because the issue was resolved or this is a creation preview.
-func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRAgents) (int, error) {
+func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRAgents, observe bool) (int, error) {
 	status, err := l.query(ctx, number)
 	if err != nil {
 		return 0, err
@@ -405,6 +405,9 @@ func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRA
 	}
 	if hasChildren {
 		return 0, l.deferTrackingIssue(ctx, number, true)
+	}
+	if observe {
+		return 0, fmt.Errorf("--observe requires an existing open PR for the first issue; omit --observe to start implementation")
 	}
 	if l.options.DryRun {
 		checkout := "the current working directory"

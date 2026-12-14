@@ -1736,9 +1736,13 @@ runner 將實作 agent 的 window 移入 PR 的 session。實作 agent 收尾後
 背景執行會保留延後的編號供摘要，結束後會放行下一個背景工作。要重新檢查先前延後的項目，
 請以這些編號另跑一批。
 
-有多支候選 PR、處理前 Issue 已關閉但無法核實對應的合併 PR，或流程失敗時，整批會停止。恢復前先確認先前的 agent 已停止，再從當前
-Issue 和後續編號重跑。Runner 會先查 GitHub，以接回已建立的 PR。遇到失敗時會保留
-既有的 agent pane 與 checkout 供檢查。
+有多支候選 PR、處理前 Issue 已關閉但無法核實對應的合併 PR，或流程失敗時，整批會停止。
+從當前 Issue 和後續編號重跑。同一份 Draft 任務仍由原 agent 處理時，在相同的 tmux server
+及暫存根目錄下使用 `--observe`，接回清單第一個 Issue 的 PR 交接，並略過該 PR 的初始派工。
+後續 Issue 照常處理。第一個 Issue 若需要建立 PR，`--observe` 會停止並提示移除此旗標才能開始實作。
+要重新派工時，先確認先前的 agent 已停止。遇到失敗時會保留既有的 agent pane 與 checkout 供檢查。
+
+`--review-command` 與 `--review-agent` 可重複指定，在每支 PR 派送 Ready 指令前執行額外審查。
 
 此指令需要受管理的 `--draft-agent` 與 `--ready-agent`。需要建立 PR 時，實作 agent
 也需要 repo 的 push 與建立 PR 權限。Draft／Ready 階段也預設使用目前工作目錄。
