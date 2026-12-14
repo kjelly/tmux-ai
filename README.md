@@ -1727,6 +1727,15 @@ runner 將實作 agent 的 window 移入 PR 的 session。實作 agent 收尾後
 記錄的是 commit，runner 會核對該 commit 是否關聯到同一 repository 中唯一一支已合併、
 且具有該 Issue 關閉連結的 PR。已能核實合併關係的關閉 Issue 會跳過。
 
+`tracking` 標籤表示該 Issue 用來追蹤工作與驗收。具有 GitHub 原生子 Issue、且沒有可接續 PR
+的母 Issue 也會視為追蹤單。開啟中的追蹤單會列出仍開啟的子 Issue 和 GitHub `blocked by` 依賴，
+延後處理並繼續同批後續項目。若兩者都已結案或沒有登記關係，會提示檢查母 Issue 的結案條件。
+請直接對要實作的子 Issue 執行 `issue-loop`。已關閉的追蹤單會跳過。
+
+有追蹤單延後時，整批跑完才以非零狀態結束並列出延後的編號，`--dry-run` 也會顯示相同判斷。
+背景執行會保留延後的編號供摘要，結束後會放行下一個背景工作。要重新檢查先前延後的項目，
+請以這些編號另跑一批。
+
 有多支候選 PR、處理前 Issue 已關閉但無法核實對應的合併 PR，或流程失敗時，整批會停止。恢復前先確認先前的 agent 已停止，再從當前
 Issue 和後續編號重跑。Runner 會先查 GitHub，以接回已建立的 PR。遇到失敗時會保留
 既有的 agent pane 與 checkout 供檢查。

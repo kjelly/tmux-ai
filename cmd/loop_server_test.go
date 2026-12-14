@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,36 @@ import (
 
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
+
+func TestLoopServerDeferredBatchReleasesQueue(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		dir := t.TempDir()
+		id := "0000000000000001"
+		job := &loopJob{ID: id, State: jobRunning, Spec: loopJobSpec{Kind: "issue-loop", Numbers: []int{136, 130}}}
+		if err := saveLoopJSON(loopJobPath(dir, id, ".job.json"), job); err != nil {
+			t.Fatal(err)
+		}
+		if err := saveLoopJSON(loopJobPath(dir, id, ".progress.json"), loopProgress{
+			Index: 1, Item: 130, Phase: loopPhaseBatchDeferred, DeferredIssues: []int{136},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		s := &loopServer{dir: dir}
+		if restart {
+			if err := s.load(); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			s.jobs = []*loopJob{job}
+			if err := s.finish(id, false, errors.New("exit status 1")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := s.jobs[0]; got.Hold || got.State != jobFailed || !strings.Contains(got.Detail, "#136") {
+			t.Fatalf("restart=%v: unexpected job %+v", restart, got)
+		}
+	}
+}
 
 func TestLoopServerHoldsQueueAfterInterruptedDispatch(t *testing.T) {
 	dir := t.TempDir()

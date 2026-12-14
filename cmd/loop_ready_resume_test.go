@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -88,7 +89,7 @@ func TestLoopJobResumesReadyPhase(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || s.jobs[0].State != jobQueued || perr != nil || saved != tc.progress {
+			if err != nil || s.jobs[0].State != jobQueued || perr != nil || !reflect.DeepEqual(saved, tc.progress) {
 				t.Fatalf("resume = %v, job = %+v, progress = %+v", err, s.jobs[0], saved)
 			}
 		})
@@ -143,7 +144,7 @@ func TestPRBatchKeepsResumedItemProgressWhenGitHubFails(t *testing.T) {
 			if err := runPRBatch(context.Background(), options, []int{42}, nil, io.Discard); err == nil {
 				t.Fatal("runPRBatch succeeded without GitHub")
 			}
-			if progress != tc.want {
+			if !reflect.DeepEqual(progress, tc.want) {
 				t.Fatalf("progress = %+v, want %+v", progress, tc.want)
 			}
 		})
