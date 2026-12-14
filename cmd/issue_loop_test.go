@@ -79,31 +79,78 @@ case "$1 $2" in
   'api graphql')
     case "${10}" in
       issue=12) printf '%s' '{"data":{"node":{"issue":{"number":12,"url":"https://github.com/owner/repo/issues/12","state":"OPEN"}}}}' ;;
-      issue=15) printf '%s' '{"data":{"node":{"issue":{"number":15,"url":"https://github.com/owner/repo/issues/15","state":"OPEN",
-        "closedByPullRequestsReferences":{"totalCount":1,"nodes":[{"number":40,"url":"https://github.com/owner/repo/pull/40","state":"OPEN",
-        "baseRepository":{"id":"repo"},"closingIssuesReferences":{"totalCount":1,"nodes":[{"number":15,"repository":{"id":"repo"}}]}}]}}}}}' ;;
+      issue=15|issue=19)
+        n=${10#issue=}
+        pr=$((n + 25))
+        printf '{"data":{"node":{"issue":{"number":%s,"url":"https://github.com/owner/repo/issues/%s","state":"OPEN","closedByPullRequestsReferences":{"totalCount":1,"nodes":[{"number":%s,"url":"https://github.com/owner/repo/pull/%s","state":"OPEN","baseRepository":{"id":"repo"}}]}}}}}' "$n" "$n" "$pr" "$pr" ;;
       *) exit 2 ;;
     esac ;;
-  'pr view') printf '%s' '{"number":40,"state":"OPEN","isDraft":true}' ;;
+  'pr view')
+    case "$3" in
+      40) printf '%s' '{"number":40,"state":"OPEN","isDraft":true}' ;;
+      44) printf '%s' '{"number":44,"state":"OPEN","isDraft":false}' ;;
+      *) exit 2 ;;
+    esac ;;
   *) exit 2 ;;
 esac
 `
 	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(gh), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	command := newIssueLoopCommand()
-	command.SetArgs([]string{"12", "15", "--repo", "owner/repo", "--draft-agent", "claude", "--ready-agent", "codex",
-		"--dry-run", "--stable-polls", "1"})
-	var out bytes.Buffer
-	command.SetOut(&out)
-	if err := command.Execute(); err != nil {
-		t.Fatalf("dry run: %v\n%s", err, &out)
-	}
-	before, after, ok := strings.Cut(out.String(), "[2/2] Issue #15")
-	if !ok || !strings.Contains(before, "Would implement issue #12 with claude in the current working directory") ||
-		!strings.Contains(after, "existing PR https://github.com/owner/repo/pull/40") || !strings.Contains(after, "built-in draft prompt") ||
-		!strings.Contains(after, "Would check out the PR in the current working directory") {
-		t.Fatalf("unexpected plan:\n%s", &out)
+	for _, tc := range []struct {
+		name       string
+		args       []string
+		want       []string
+		unexpected string
+		wantError  string
+	}{
+		{
+			name: "default dispatch",
+			args: []string{"12", "15"},
+			want: []string{"Would implement issue #12 with claude in the current working directory",
+				"[2/2] Issue #15", "existing PR https://github.com/owner/repo/pull/40",
+				"built-in draft prompt", "Would check out the PR in the current working directory"},
+		},
+		{
+			name: "observe first issue and plan reviewers for the next",
+			args: []string{"15", "19", "--observe", "--review-command", "review script",
+				"--review-command", "second script", "--review-agent", "review agent"},
+			want: []string{"PR github.com/owner/repo#40: observing draft; initial command skipped.",
+				"[2/2] Issue #19", "Would run review command 1: review script",
+				"Would run review command 2: second script", "Would launch review agent 1: review agent",
+				"PR github.com/owner/repo#44: ready -> codex: built-in ready prompt"},
+			unexpected: "built-in draft prompt",
+		},
+		{
+			name:       "observe requires an existing PR",
+			args:       []string{"12", "15", "--observe"},
+			wantError:  "--observe requires an existing open PR for the first issue",
+			unexpected: "[2/2]",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			command := newIssueLoopCommand()
+			command.SetArgs(append([]string{"--repo", "owner/repo", "--draft-agent", "claude",
+				"--ready-agent", "codex", "--dry-run", "--stable-polls", "1"}, tc.args...))
+			var out bytes.Buffer
+			command.SetOut(&out)
+			command.SetErr(&out)
+			err := command.Execute()
+			if tc.wantError == "" && err != nil || tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
+				t.Fatalf("dry run: %v\n%s", err, &out)
+			}
+			remaining := out.String()
+			for _, want := range tc.want {
+				var found bool
+				_, remaining, found = strings.Cut(remaining, want)
+				if !found {
+					t.Fatalf("missing %q in plan:\n%s", want, &out)
+				}
+			}
+			if tc.unexpected != "" && strings.Contains(out.String(), tc.unexpected) {
+				t.Fatalf("unexpected %q in plan:\n%s", tc.unexpected, &out)
+			}
+		})
 	}
 }
 
