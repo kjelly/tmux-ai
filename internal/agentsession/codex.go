@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // codexAdapter configures the launched Codex TUI's notifier, which reports
@@ -111,31 +113,28 @@ func (m codexSessionMeta) parents() []string {
 	return ids
 }
 
-// openCodexRollout opens a rollout, decompressing an archived .zst one with
-// the zstd command. Closing it also stops that command.
+// openCodexRollout opens a rollout, decompressing an archived .zst one.
 func openCodexRollout(path string) (io.ReadCloser, error) {
-	if !strings.HasSuffix(path, ".zst") {
-		return os.Open(path)
+	f, err := os.Open(path)
+	if err != nil || !strings.HasSuffix(path, ".zst") {
+		return f, err
 	}
-	cmd := exec.Command("zstd", "-dc", "--", path)
-	out, err := cmd.StdoutPipe()
+	d, err := zstd.NewReader(f)
 	if err != nil {
-		return nil, err
-	}
-	if err := cmd.Start(); err != nil {
+		f.Close()
 		return nil, fmt.Errorf("read compressed rollout %s: %w", path, err)
 	}
-	return zstdReader{out, cmd}, nil
+	return zstdReader{d, f}, nil
 }
 
 type zstdReader struct {
-	io.Reader
-	cmd *exec.Cmd
+	*zstd.Decoder
+	f *os.File
 }
 
 func (z zstdReader) Close() error {
-	_ = z.cmd.Process.Kill()
-	return z.cmd.Wait()
+	z.Decoder.Close()
+	return z.f.Close()
 }
 
 func readCodexSessionMeta(path string) (codexSessionMeta, error) {

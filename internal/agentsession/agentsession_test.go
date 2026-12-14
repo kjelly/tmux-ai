@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 func setupState(t *testing.T) {
@@ -1168,9 +1170,6 @@ func TestCodexLegacyRetryArchivesReportedRootButStaysIncomplete(t *testing.T) {
 // A legacy launch whose child archive is compressed still archives a root the
 // notifier reported, since that root needs no parent evidence from the child.
 func TestCodexLegacyRetryFinishesAfterChildArchiveZstd(t *testing.T) {
-	if _, err := exec.LookPath("zstd"); err != nil {
-		t.Skip("zstd not installed")
-	}
 	setupState(t)
 	codex := newFakeCodex(t)
 	work := t.TempDir()
@@ -1193,8 +1192,16 @@ func TestCodexLegacyRetryFinishesAfterChildArchiveZstd(t *testing.T) {
 	}
 	t.Setenv("FAKE_CODEX_FAIL", "")
 	_, archived, _ := codexRollouts(sub)
-	if out, err := exec.Command("zstd", "-q", "--rm", archived, "-o", archived+".zst").CombinedOutput(); err != nil {
-		t.Fatalf("zstd: %v: %s", err, out)
+	raw, err := os.ReadFile(archived)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, _ := zstd.NewWriter(nil)
+	if err := os.WriteFile(archived+".zst", enc.EncodeAll(raw, nil), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(archived); err != nil {
+		t.Fatal(err)
 	}
 	reloaded, err := Load(rec.ID)
 	if err != nil {
