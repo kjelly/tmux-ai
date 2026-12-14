@@ -927,3 +927,72 @@ func TestPiLastTurnFollowsTheActiveBranch(t *testing.T) {
 		t.Fatalf("LastTurn = %+v, %v", turn, err)
 	}
 }
+
+// Codex notifies only when a turn completes. When the agent exits before its
+// root turn does, the launch holds a sub-agent's report but none for the root
+// thread or for the turn that spawned the sub-agent (issue #113).
+func TestCodexArchivesRootThreadWhoseTurnWasNeverReported(t *testing.T) {
+	setupState(t)
+	codex := newFakeCodex(t)
+	work := t.TempDir()
+	rec := newRecord(t, work)
+	rec.Agent, rec.Executable = "codex", codex.path
+	main := "019b0000-0000-7000-8000-000000000001"
+	sub := "019b0000-0000-7000-8000-000000000002"
+	at := rec.StartedAt.Add(time.Second)
+	codex.rollout(t, main, work, at, "task")
+	codex.childRollout(t, sub, work, at.Add(40*time.Second), `"forked_from_id":"`+main+`","source":{"subagent":{"thread_spawn":{"parent_thread_id":"`+main+`","agent_path":"/root/review"}}}`, "turn-sub-first", "turn-"+main)
+	hook(t, rec, map[string]string{"thread-id": sub, "turn-id": "turn-sub"})
+	if err := ArchiveAll(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Status != StatusArchived || len(rec.Sessions) != 2 {
+		t.Fatalf("record = %+v", rec)
+	}
+	for _, id := range []string{main, sub} {
+		if active, archived, _ := codexRollouts(id); active != "" || archived == "" {
+			t.Fatalf("thread %s: active %q archived %q", id, active, archived)
+		}
+	}
+}
+
+// The ownership of an unreported parent must still be proven: a thread that
+// predates the launch, runs elsewhere, was not the child's spawning turn, or is
+// itself a fork stays with the user.
+func TestCodexRejectsChildrenOfUnreportedThreadsNotProvenToBeTheLaunchs(t *testing.T) {
+	setupState(t)
+	codex := newFakeCodex(t)
+	work := t.TempDir()
+	for _, tc := range []struct {
+		name       string
+		cwd        string
+		created    time.Duration
+		parentTurn string
+	}{
+		{name: "resumed older thread", cwd: work, created: -time.Hour, parentTurn: "turn-%s"},
+		{name: "other directory", cwd: t.TempDir(), created: time.Second, parentTurn: "turn-%s"},
+		{name: "unknown spawning turn", cwd: work, created: time.Second, parentTurn: "turn-elsewhere"},
+		{name: "no spawning turn", cwd: work, created: time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := newRecord(t, work)
+			rec.Agent, rec.Executable = "codex", codex.path
+			n := len(tc.name)
+			main := fmt.Sprintf("019b0000-0000-7000-8000-%012d", n)
+			sub := fmt.Sprintf("019b0000-0000-7000-8000-%012d", n+100)
+			codex.rollout(t, main, tc.cwd, rec.StartedAt.Add(tc.created), "mine")
+			parentTurn := tc.parentTurn
+			if strings.Contains(parentTurn, "%s") {
+				parentTurn = fmt.Sprintf(parentTurn, main)
+			}
+			codex.childRollout(t, sub, work, rec.StartedAt.Add(time.Minute), `"forked_from_id":"`+main+`"`, "turn-sub-first", parentTurn)
+			hook(t, rec, map[string]string{"thread-id": sub, "turn-id": "turn-sub"})
+			if err := ArchiveAll(context.Background(), rec); err == nil {
+				t.Fatal("ArchiveAll accepted a child of a thread the launch did not create")
+			}
+			if codex.callCount(t) != 0 {
+				t.Fatal("codex archive ran for threads the launch did not create")
+			}
+		})
+	}
+}
