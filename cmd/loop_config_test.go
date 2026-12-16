@@ -116,6 +116,8 @@ loop:
   ready_agent: codex
   reviewer_agent: pi-openai
   scope_agent: opencode run {prompt}
+  system_one_model: clef:cloud
+  diagnose_idle_after: 0s
 `
 	for _, tc := range []struct {
 		name, config          string
@@ -145,6 +147,9 @@ loop:
 			if err := root.Execute(); err != nil || !strings.Contains(out.String(), "Would implement issue #12 with "+tc.want+" in") {
 				t.Fatalf("issue: %v %s", err, &out)
 			}
+			if tc.config != "" && !strings.Contains(out.String(), "System One: clef:cloud (workflow advice, diagnose-idle-after=0s)") {
+				t.Fatalf("issue-loop lost System One defaults: %s", &out)
+			}
 			if !strings.Contains(out.String(), "Draft acceptance reviewer: "+tc.reviewer+"\nScope reviewer (if needed): "+tc.scope+"\n") {
 				t.Fatalf("unexpected reviewers: %s", &out)
 			}
@@ -173,5 +178,49 @@ func TestSavedReviewAgents(t *testing.T) {
 	var missing reviewAgent
 	if got := missing.withReady(opts); got.Program != opts.ReadyAgent || got.Mode != opts.ReadyAgentMode {
 		t.Fatalf("old job lost Ready defaults: %+v", got)
+	}
+}
+
+func TestLoopSystemOneConfig(t *testing.T) {
+	dir := fakePRGH(t)
+	t.Setenv("TMUXAI_TEST_PR_JSON", `{"number":333,"state":"OPEN","isDraft":true}`)
+	saved := configPath
+	t.Cleanup(func() { configPath = saved })
+	configPath = filepath.Join(dir, "config.yaml")
+	const modelConfig = "  system_one_model: clef:cloud\n"
+	const idleConfig = "  diagnose_idle_after: 42s\n"
+	for _, tc := range []struct {
+		name, config string
+		flags        []string
+		want         string
+		fail         bool
+	}{
+		{"disabled by default", "", nil, "", false},
+		{"configured", modelConfig, nil, "clef:cloud (workflow advice, diagnose-idle-after=1m0s)", false},
+		{"idle config", modelConfig + idleConfig, nil, "clef:cloud (workflow advice, diagnose-idle-after=42s)", false},
+		{"explicit zero", modelConfig + "  diagnose_idle_after: 0s\n", nil, "clef:cloud (workflow advice, diagnose-idle-after=0s)", false},
+		{"cli model", idleConfig, []string{"--system-one-model", "other"}, "other (workflow advice, diagnose-idle-after=42s)", false},
+		{"cli disable", modelConfig, []string{"--system-one-model="}, "", false},
+		{"cli overrides", modelConfig + idleConfig, []string{"--system-one-model", "other", "--diagnose-idle-after", "0"}, "other (workflow advice, diagnose-idle-after=0s)", false},
+		{"legacy", modelConfig, []string{"--diagnose-systemone-model", "old"}, "old (pane only, diagnose-idle-after=1m0s)", false},
+		{"both flags", modelConfig, []string{"--diagnose-systemone-model", "old", "--system-one-model", "new"}, "new (workflow advice, diagnose-idle-after=1m0s)", false},
+		{"invalid duration", "  diagnose_idle_after: nope\n", nil, "parse config", true},
+		{"negative", "  diagnose_idle_after: -1s\n", nil, "loop.diagnose_idle_after", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(configPath, []byte("loop:\n  agent: codex\n"+tc.config), 0600); err != nil {
+				t.Fatal(err)
+			}
+			root := &cobra.Command{Use: "tmux-ai", PersistentPreRunE: loadAndApplyUserConfig}
+			root.AddCommand(newPRLoopCommand())
+			root.SetArgs(append([]string{"pr-loop", "333", "--repo", "owner/repo", "--dry-run", "--stable-polls", "1"}, tc.flags...))
+			var out bytes.Buffer
+			root.SetOut(&out)
+			root.SetErr(&out)
+			err := root.Execute()
+			if (err != nil) != tc.fail || !strings.Contains(out.String(), tc.want) || (tc.want == "" && strings.Contains(out.String(), "System One:")) {
+				t.Fatalf("want %q, got %v: %s", tc.want, err, &out)
+			}
+		})
 	}
 }

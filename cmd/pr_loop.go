@@ -128,13 +128,22 @@ Example:
 				return err
 			}
 			runOptions := options
+			cfg, _ := cmd.Context().Value(userConfigKey{}).(userConfig)
 			if !cmd.Flags().Changed("system-one-model") {
-				runOptions.SystemOneModel = legacySystemOneModel
-				runOptions.legacyPaneDiagnostics = true
+				if cmd.Flags().Changed("diagnose-systemone-model") {
+					runOptions.SystemOneModel = legacySystemOneModel
+					runOptions.legacyPaneDiagnostics = true
+				} else {
+					runOptions.SystemOneModel = cfg.Loop.SystemOneModel
+				}
 			}
 			runOptions.SystemOneModel = strings.TrimSpace(runOptions.SystemOneModel)
-			if runOptions.SystemOneModel != "" && !cmd.Flags().Changed("diagnose-idle-after") {
-				runOptions.DiagnoseIdleAfter = time.Minute
+			if !cmd.Flags().Changed("diagnose-idle-after") {
+				if cfg.Loop.DiagnoseIdleAfter != nil {
+					runOptions.DiagnoseIdleAfter = *cfg.Loop.DiagnoseIdleAfter
+				} else if runOptions.SystemOneModel != "" {
+					runOptions.DiagnoseIdleAfter = time.Minute
+				}
 			}
 			customDraft := cmd.Flags().Changed("draft-command")
 			customReady := cmd.Flags().Changed("ready-command")
@@ -159,7 +168,6 @@ Example:
 					runOptions.ReadyCommand = genericLabelReadyPRPrompt
 				}
 			}
-			cfg, _ := cmd.Context().Value(userConfigKey{}).(userConfig)
 			issueAgent, err := runOptions.resolveAgents(cfg, sharedAgent, configuredIssueAgent, issues, cmd.Flags().Changed)
 			if err != nil {
 				return err
@@ -257,8 +265,8 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	flags.IntVar(&options.MaxReviewRounds, "max-review-rounds", 6, "Consecutive blocking independent Draft reviews before the runner stops for a person (0 disables)")
 	flags.StringVar(&options.NeedsHumanLabel, "needs-human-label", defaultNeedsHumanLabel, "Label and comment on a PR the runner stops for a person, and skip PRs with this label until it is removed (empty disables)")
 	flags.BoolVar(&options.WatchPane, "watch-pane", false, "Report visible activity in the active agent pane and alert when it may need attention")
-	flags.DurationVar(&options.DiagnoseIdleAfter, "diagnose-idle-after", 0, "Ask Ollama for a diagnostic after this long without visible pane progress (0 disables)")
-	flags.StringVar(&options.SystemOneModel, "system-one-model", "", "Ollama decision model for workflow advice and idle diagnostics (default idle interval 1m)")
+	flags.DurationVar(&options.DiagnoseIdleAfter, "diagnose-idle-after", 0, "Idle interval for Ollama diagnostics (loop.diagnose_idle_after, 1m with System One, 0 disables)")
+	flags.StringVar(&options.SystemOneModel, "system-one-model", "", "Ollama decision model for workflow advice and idle diagnostics (loop.system_one_model, empty disables System One)")
 	flags.StringVar(&legacySystemOneModel, "diagnose-systemone-model", "", "Legacy pane-only System One model")
 	_ = flags.MarkHidden("diagnose-systemone-model")
 	if issues {
@@ -298,6 +306,13 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	runOptions := options
 	runOptions.Reviewer = options.Reviewer.withReady(options)
 	runOptions.Scope = options.Scope.withReady(options)
+	if runOptions.DryRun && runOptions.SystemOneModel != "" {
+		mode := "workflow advice"
+		if runOptions.legacyPaneDiagnostics {
+			mode = "pane only"
+		}
+		fmt.Fprintf(out, "System One: %s (%s, diagnose-idle-after=%s)\n", runOptions.SystemOneModel, mode, runOptions.DiagnoseIdleAfter)
+	}
 	if runOptions.DryRun && runOptions.GenericPrompts {
 		showDraftReviewPlan(runOptions, out)
 	}
