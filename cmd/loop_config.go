@@ -12,13 +12,31 @@ type agentPreset struct {
 }
 
 type loopDefaults struct {
-	Agent string `yaml:"agent"`
-	Draft string `yaml:"draft_agent"`
-	Ready string `yaml:"ready_agent"`
-	Issue string `yaml:"issue_agent"`
+	Agent    string `yaml:"agent"`
+	Draft    string `yaml:"draft_agent"`
+	Ready    string `yaml:"ready_agent"`
+	Issue    string `yaml:"issue_agent"`
+	Reviewer string `yaml:"reviewer_agent"`
+	Scope    string `yaml:"scope_agent"`
 }
 
 type userConfigKey struct{}
+
+type reviewAgent struct {
+	Program string
+	Mode    string
+}
+
+// A missing role in an older saved job also inherits Ready.
+func (a reviewAgent) withReady(o prLoopOptions) reviewAgent {
+	if a.Program == "" {
+		a.Program = o.ReadyAgent
+		if a.Mode == "" {
+			a.Mode = o.ReadyAgentMode
+		}
+	}
+	return a
+}
 
 // Resolve before submitting a background job. Its worker must use the same
 // commands and modes even if the user's config changes while it is queued.
@@ -66,6 +84,33 @@ func (o *prLoopOptions) resolveAgents(cfg userConfig, shared, issue string, issu
 			return "", err
 		}
 		*r.program = command
+	}
+	for _, r := range []struct {
+		role, configured string
+		agent            *reviewAgent
+	}{
+		{"reviewer", defaults.Reviewer, &o.Reviewer},
+		{"scope", defaults.Scope, &o.Scope},
+	} {
+		a := r.agent
+		if !changed(r.role+"-agent") && !changed("agent") {
+			a.Program = r.configured
+		}
+		if a.Program == "" && !changed(r.role+"-agent") {
+			if !changed(r.role + "-agent-mode") {
+				a.Mode = ""
+			}
+			*a = a.withReady(*o)
+			continue
+		}
+		if strings.TrimSpace(a.Program) == "" || strings.ContainsRune(a.Program, 0) {
+			return "", fmt.Errorf("--%s-agent requires a nonempty command or preset name without NUL characters", r.role)
+		}
+		command, err := resolve(r.role, a.Program, &a.Mode)
+		if err != nil {
+			return "", err
+		}
+		a.Program = command
 	}
 	if issues {
 		if !changed("issue-agent") && !changed("agent") {

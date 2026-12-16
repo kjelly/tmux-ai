@@ -36,6 +36,7 @@ type prLoopOptions struct {
 	Number                           int
 	Repo, DraftPane, ReadyPane       string
 	DraftAgent, ReadyAgent           string
+	Reviewer, Scope                  reviewAgent
 	DraftAgentMode, ReadyAgentMode   string
 	IssueAgentMode, ReviewAgentMode  string
 	ReviewAgents, ReviewCommands     []string
@@ -226,9 +227,13 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	flags.StringArrayVar(&options.ReviewAgents, "review-agent", nil, "Command or preset for an agent that posts its review before the Ready prompt (repeatable)")
 	flags.StringVar(&options.Repo, "repo", "", "GitHub repository: [HOST/]OWNER/REPO (default: gh's current repository)")
 	flags.StringVar(&options.DraftAgentMode, "draft-agent-mode", "auto", agentModeHelp)
-	flags.StringVar(&options.ReadyAgentMode, "ready-agent-mode", "auto", agentModeHelp+" (also independent reviewers)")
+	flags.StringVar(&options.ReadyAgentMode, "ready-agent-mode", "auto", agentModeHelp+" (default for Draft acceptance and scope reviews)")
 	flags.StringVar(&options.ReviewAgentMode, "review-agent-mode", "auto", agentModeHelp+" (all supplemental review agents)")
 	flags.StringVar(&options.DraftAgent, "draft-agent", "", "Command or preset for draft PRs")
+	flags.StringVar(&options.Reviewer.Program, "reviewer-agent", "", "Independent Draft acceptance command or preset (defaults to Ready)")
+	flags.StringVar(&options.Scope.Program, "scope-agent", "", "Scope review command or preset (defaults to Ready)")
+	flags.StringVar(&options.Reviewer.Mode, "reviewer-agent-mode", "auto", agentModeHelp+" (independent Draft review)")
+	flags.StringVar(&options.Scope.Mode, "scope-agent-mode", "auto", agentModeHelp+" (scope review)")
 	flags.StringVar(&options.ReadyAgent, "ready-agent", "", "Command or preset for ready PRs")
 	flags.BoolVar(&options.WaitDraftCI, "wait-draft-ci", false, "Poll CI after the managed draft agent hands off a verified revision")
 	checkoutHelp := "Use a dedicated clone for managed PR agents"
@@ -291,6 +296,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		}
 	}()
 	runOptions := options
+	runOptions.Reviewer = options.Reviewer.withReady(options)
+	runOptions.Scope = options.Scope.withReady(options)
+	if runOptions.DryRun && runOptions.GenericPrompts {
+		showDraftReviewPlan(runOptions, out)
+	}
 	ex := loopExecutor(options)
 	var diagnose func(context.Context, string) (prPaneDiagnosis, error)
 	var systemOne prSystemOneDiagnoser
@@ -473,12 +483,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		var draftGate *draftReadyGate
 		var draftReviewFollowup *draftReadyRejection
 		retriedReviews := make(map[draftReadyRejection]bool)
-		// withReviewer runs a read-only review task in the Ready pane, or in a
-		// fresh Ready agent that is closed afterwards.
+		// Reuse a prestarted Ready pane only when no separate agent was requested.
 		// A reviewer's task checks the needs-human label in sendAgentTask; a
 		// fresh reviewer is also checked before it starts.
-		withReviewer := func(ctx context.Context, run func(ctx context.Context, pane string) error) error {
-			if managed == nil {
+		withReviewer := func(ctx context.Context, agent reviewAgent, run func(ctx context.Context, pane string) error) error {
+			if agent.Program == "" {
 				pane, err := paneForPhase(ctx, prReady)
 				if err != nil {
 					return err
@@ -496,9 +505,20 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			// The reviewer opens a window in the PR's session, so one PR keeps
 			// its agents together; it is still a fresh agent, closed afterwards.
-			reviewer := managedPRAgents{executor: ex, options: runOptions, out: out, checkout: managed.checkout, ownedCheckout: managed.ownedCheckout, session: managed.session, prURL: managed.prURL}
-			reviewer.options.ReviewAgentMode = runOptions.ReadyAgentMode
-			pane, err := reviewer.launchAgent(ctx, number, prSupplementalReview, runOptions.ReadyAgent)
+			reviewer := managedPRAgents{executor: ex, options: runOptions, out: out}
+			if managed != nil {
+				reviewer.checkout, reviewer.ownedCheckout = managed.checkout, managed.ownedCheckout
+				reviewer.session, reviewer.prURL = managed.session, managed.prURL
+			} else {
+				ready, err := paneForPhase(ctx, prReady)
+				if err != nil {
+					return err
+				}
+				if err := reviewer.useReadySession(ctx, ready); err != nil {
+					return err
+				}
+			}
+			pane, err := reviewer.launchReviewer(ctx, number, agent)
 			if pane := reviewer.panes[prSupplementalReview]; pane != "" {
 				defer func() {
 					if err := killPRPane(ctx, ex, pane); err != nil {
@@ -516,7 +536,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		}
 		reviewDraft := func(ctx context.Context, candidate draftReadyCandidate, findings string) (draftReadyReview, error) {
 			var result draftReadyReview
-			err := withReviewer(ctx, func(ctx context.Context, pane string) error {
+			err := withReviewer(ctx, runOptions.Reviewer, func(ctx context.Context, pane string) error {
 				var err error
 				result, err = runDraftReadyReview(ctx, ex, pane, candidate, promptURL, findings, runOptions, out)
 				return err
@@ -525,7 +545,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		}
 		reviewScope := func(ctx context.Context, streak []reviewRound) (scopeVerdict, error) {
 			var verdict scopeVerdict
-			err := withReviewer(ctx, func(ctx context.Context, pane string) error {
+			err := withReviewer(ctx, runOptions.Scope, func(ctx context.Context, pane string) error {
 				var err error
 				verdict, err = runScopeReview(ctx, ex, pane, promptURL, streak, runOptions, out)
 				return err
@@ -1088,6 +1108,8 @@ func (o prLoopOptions) validateAgentModes(issueAgent string, issues bool) error 
 	}{
 		{"draft", o.DraftAgentMode, []string{o.DraftAgent}},
 		{"ready", o.ReadyAgentMode, []string{o.ReadyAgent}},
+		{"reviewer", o.Reviewer.Mode, []string{o.Reviewer.Program}},
+		{"scope", o.Scope.Mode, []string{o.Scope.Program}},
 		{"review", o.ReviewAgentMode, o.ReviewAgents},
 		{"issue", o.IssueAgentMode, []string{issueAgent}},
 	}
@@ -1095,7 +1117,7 @@ func (o prLoopOptions) validateAgentModes(issueAgent string, issues bool) error 
 		if r.role == "issue" && !issues {
 			continue
 		}
-		if r.mode != "auto" && (len(r.programs) == 0 || r.programs[0] == "") {
+		if r.mode != "" && r.mode != "auto" && (len(r.programs) == 0 || r.programs[0] == "") {
 			return fmt.Errorf("--%s-agent-mode requires --%s-agent", r.role, r.role)
 		}
 		for i, program := range r.programs {

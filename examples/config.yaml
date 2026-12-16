@@ -18,4 +18,6 @@ verbose: false
 #   issue_agent: pi-openai
 #   draft_agent: pi-openai
 #   ready_agent: codex
-#   # Alternatively, set agent: pi-openai for both roles.
+#   # Both review roles independently inherit Ready when omitted.
+#   reviewer_agent: opencode-local
+#   scope_agent: codex

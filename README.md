@@ -148,7 +148,7 @@ export OLLAMA_HOST=http://localhost:11434
 
 在 `~/.config/tmux-ai/config.yaml` 的 `agents` 定義常用指令，並在 `loop` 指定
 `pr-loop` 與 `issue-loop` 的預設角色。以下範例讓 Pi 負責 Issue 實作與 Draft 修正，
-Codex 負責 Ready 和獨立審查。請將 direnv 目錄改成你已授權的路徑。
+Codex 負責 Ready 和範圍審查，OpenCode 負責 Draft 候選版本的獨立審查。請將 direnv 目錄改成你已授權的路徑。
 
 ```yaml
 agents:
@@ -163,12 +163,15 @@ loop:
   issue_agent: pi-openai
   draft_agent: pi-openai
   ready_agent: codex
+  reviewer_agent: opencode-local
+  scope_agent: codex
 ```
 
 ```bash
 tmux-ai pr-loop 333
 tmux-ai issue-loop 12 15
 tmux-ai pr-loop 333 --agent pi-openai --dry-run
+tmux-ai pr-loop 333 --reviewer-agent opencode-local --scope-agent codex --dry-run
 tmux-ai issue-loop 12 --agent 'pi -p {prompt}' --ready-agent codex
 ```
 
@@ -176,6 +179,10 @@ tmux-ai issue-loop 12 --agent 'pi -p {prompt}' --ready-agent codex
   `loop.ready_agent`、`loop.agent`。若兩個角色相同，只需設定 `loop.agent`。
 - Issue 實作預設沿用選定的 Draft 指令與模式。可在 `loop.issue_agent` 單獨指定。
   `--agent` 會略過這個設定，`--issue-agent` 優先於兩者。
+- 內建 Draft 驗收使用 `--reviewer-agent` 或 `loop.reviewer_agent`，範圍審查使用
+  `--scope-agent` 或 `loop.scope_agent`。兩者各自預設沿用 Ready 的指令和模式。
+  只改 reviewer 時，scope 仍跟隨 Ready。`--agent` 會略過兩個角色的設定檔預設值，
+  各角色的 CLI 旗標優先。`--dry-run` 會顯示這兩個角色，範圍審查只在符合觸發條件時執行。
 - 以上值和 `--review-agent` 都能填 preset 名稱或啟動指令。完全符合 `agents` 中的名稱時
   才展開一次。補充審查仍須明確指定 `--review-agent`。指定既有 pane 時跳過 `loop` 的預設值。
 - 每個 preset 只需填 `command`。Pi 和 OpenCode 的非互動指令用 `{prompt}` 標出提示詞位置，
@@ -1276,10 +1283,11 @@ tmux-ai pr-loop 333 --repo owner/repo \
   --ready-agent 'direnv exec . ollama launch opencode --model qwen3-coder -- run --standalone {prompt}'
 ```
 
-各角色可用 `--issue-agent-mode`（僅 Issue）、`--draft-agent-mode`、`--ready-agent-mode`
-和 `--review-agent-mode` 指定模式。省略 `--issue-agent` 時，實作階段沿用 Draft 的指令與模式，
-仍可單獨覆寫 Issue 模式。獨立審查和範圍審查沿用 Ready 的設定，補充審查共用
-`--review-agent-mode`，混用不同工具時建議保留 `auto`。
+Draft 和 Ready 可用 `--draft-agent-mode`、`--ready-agent-mode` 指定模式。
+Issue 實作預設沿用 Draft，可用 `--issue-agent-mode` 覆寫。
+獨立審查和範圍審查可分別用 `--reviewer-agent-mode`、`--scope-agent-mode` 覆寫模式。
+為角色指定其他指令時，使用該 preset 的模式或 `auto`。補充審查共用 `--review-agent-mode`，
+混用不同工具時建議保留 `auto`。
 
 | 模式 | 行為 |
 |---|---|
@@ -1318,7 +1326,7 @@ runner 不會自動開啟免確認模式。請讓 runner 指定 session 和工�
 若 CLI 連到獨立的背景服務，請另外確認服務端的工作狀態。
 
 內建提示詞會指定完整的 GitHub PR URL，要求 draft agent 修正並驗證後提交 Ready 候選版本，
-ready agent 則依 repo 規則審查、合併或入列。Draft 候選須先由 Ready agent 獨立審查，
+ready agent 則依 repo 規則審查、合併或入列。Draft 候選須先通過獨立審查，
 啟動模式會在這支 PR 的 tmux session 另開視窗，啟動新的 reviewer agent 做這次審查，審查完關閉；
 範圍審查與 `--review-agent` 也一樣。Runner 向 GitHub 核對 head、live base 與送審所需的
 CI，驗收通過後才轉 Ready。若 PR 提早轉 Ready，runner 會停止並顯示原因。
@@ -1376,8 +1384,7 @@ reviewer 會在候選 HEAD 與 live base 跑同一個重現案例，把它分類
 不會再指示 Draft agent 修正。System One 的停止只作用於當次執行，你決定繼續時重跑即可。
 連續兩輪阻擋的發現提到相同檔案時，runner 在下一個 Draft 任務提醒 agent 先檢查做法本身或範圍是否需要調整，
 再逐案修正。連續三輪阻擋都落在相同檔案（每輪與前一輪至少有一個相同檔案；中止或版本已變的輪次不計數也不中斷）時，
-runner 在記錄第三輪前先做範圍審查：在獨立 reviewer 使用的同一個位置（`--ready-agent` 的新 pane，或指定的 Ready pane）
-派一個只讀不寫的 agent，讀 PR 說明、關聯 issue、diff 與這三輪發現，判斷發現是否來自 PR 新增、但關聯 issue 並不需要的機制，
+runner 在記錄第三輪前先做範圍審查。範圍審查 agent 只讀不寫，讀 PR 說明、關聯 issue、diff 與這三輪發現，判斷發現是否來自 PR 新增、但關聯 issue 並不需要的機制，
 寫出 `{"decision":"narrow" 或 "keep","reason":"…"}`。寫程式的 Draft agent 傾向繼續修補自己的機制，所以由另一個 agent 判斷。
 
 - `narrow`：理由要寫明要移除的機制、取代它的簡單規則和後續 issue。runner 照下方 System One 停止的流程在 PR 留言貼出提案、
@@ -1527,7 +1534,8 @@ Runner 透過 tmux session 環境變數 `TMUX_AI_REPO_HASH` 辨識 repository。
 會另外建立 `ai-issue-12-2-tmux-ai-1`，保留原本的 pane。
 
 Draft、Ready 和補充 reviewer 各有自己的 window，PR 一開始就是 Ready 時也適用。
-使用既有 pane 時，`--review-agent` 會在 Ready pane 所在的 session 開啟 window。
+使用既有 pane 時，獨立審查與範圍審查預設使用 Ready pane。明確指定 `--reviewer-agent`、
+`--scope-agent` 或 `--review-agent` 時，該角色會在 Ready pane 所在的 session 另開 window。
 
 Pi 可透過 `--draft-agent 'pi --provider openai --model gpt-6.2-sol'` 啟動。Runner 會在
 Pi 的預設輸入框可接收指令時送出通用提示詞。
@@ -1682,6 +1690,8 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--repo` | 目前 repo | 選填；`[HOST/]OWNER/REPO`，省略時由 `gh` 判斷 |
 | `--agent` | 設定檔 | 共用的 agent 指令或 preset，可由個別角色旗標覆寫 |
 | `--draft-agent` / `--ready-agent` | 設定檔 | 草稿修正／Ready 審查的啟動指令或 preset，與 pane 參數擇一組 |
+| `--reviewer-agent` | Ready | 內建 Draft 候選版本的獨立審查指令或 preset |
+| `--scope-agent` | Ready | 連續阻擋時的範圍審查指令或 preset |
 | `--review-command` | 空 | 在 runner 的目錄執行並將審查結果發佈到 PR 的 shell 命令，可重複指定 |
 | `--review-agent` | 空 | 將審查結果發佈到 PR 的 coding agent 啟動指令，可重複指定 |
 | `--wait-draft-ci` | `false` | draft agent 交接已驗證的候選版本後，由 runner 等待 CI |
