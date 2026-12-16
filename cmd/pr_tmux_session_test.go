@@ -155,6 +155,98 @@ func TestLiveIndependentPRRunnersShareTmuxSession(t *testing.T) {
 	}
 }
 
+// Pause each runner after its first server snapshot so both try to create a session.
+type firstSessionListBarrier struct {
+	tmux.Executor
+	arrived chan<- struct{}
+	resume  <-chan struct{}
+	listed  bool
+}
+
+func (ex *firstSessionListBarrier) ExecContext(ctx context.Context, args ...string) (string, error) {
+	out, err := ex.Executor.ExecContext(ctx, args...)
+	if args[0] == "list-sessions" && !ex.listed {
+		ex.listed = true
+		ex.arrived <- struct{}{}
+		select {
+		case <-ex.resume:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	return out, err
+}
+
+func TestLiveConcurrentPRSessionFromDifferentDirectories(t *testing.T) {
+	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
+		t.Skip("set TMUXAI_LIVE_TMUX=1 to test with real tmux")
+	}
+	ex := useIsolatedPRTestTmux(t)
+	root := t.TempDir()
+	type launch struct {
+		dir    string
+		target prSessionTarget
+	}
+	var launches []launch
+	for _, basename := range []string{"first 'worktree'", "second $worktree"} {
+		dir := filepath.Join(root, basename)
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		useManagedPRWorkingDirectory(t, dir)
+		target, err := prSessionIdentity("https://github.com/owner/repo/pull/17", 17)
+		if err != nil {
+			t.Fatal(err)
+		}
+		launches = append(launches, launch{dir, target})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	arrived, resume := make(chan struct{}, 2), make(chan struct{})
+	type result struct {
+		ids, dir string
+		err      error
+	}
+	results := make(chan result, 2)
+	for _, l := range launches {
+		go func(l launch) {
+			barrier := &firstSessionListBarrier{Executor: ex, arrived: arrived, resume: resume}
+			a := &managedPRAgents{executor: barrier}
+			ids, err := a.startSessionWindow(ctx, &l.target, "agent", l.dir, "", "exec cat")
+			results <- result{ids, l.dir, err}
+		}(l)
+	}
+	for range launches {
+		select {
+		case <-arrived:
+		case <-ctx.Done():
+			t.Fatal("runners did not reach session discovery")
+		}
+	}
+	close(resume)
+	want := ""
+	for range launches {
+		r := <-results
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		id, pane, err := tmuxSessionPaneIDs(r.ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want != "" && id != want {
+			t.Fatalf("runners created two sessions: %s and %s", want, id)
+		}
+		want = id
+		if dir, err := ex.Exec("display-message", "-p", "-t", pane, "#{pane_current_path}"); err != nil || strings.TrimSpace(dir) != r.dir {
+			t.Fatalf("pane directory = %q, want %q, err = %v", dir, r.dir, err)
+		}
+	}
+	if sessions, err := ex.Exec("list-sessions", "-F", "#{session_id} #{session_windows}"); err != nil || strings.TrimSpace(sessions) != want+" 2" {
+		t.Fatalf("expected one session with two windows, got %q, err = %v", sessions, err)
+	}
+}
+
 func TestLivePRSessionRepoCollision(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to test with real tmux")

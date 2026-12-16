@@ -23,7 +23,7 @@ var sharedPRSessionName = regexp.MustCompile(`^(?:ai-pr-[1-9][0-9]*-[0-9a-f]{12}
 var namedLoopSession = regexp.MustCompile(`^ai-(?:pr|issue)-[1-9][0-9]*-[\p{L}\p{Nd}_-]+$`)
 var repoHash = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-const loopSessionPaneFormat = "#{session_name}\t#{session_attached}\t#{pane_dead}\t#{" + loopRunnerPaneOption + "}\t#{" + prRepoOption + "}"
+const loopSessionPaneFormat = "#{session_name}\t#{session_attached}\t#{pane_dead}\t#{" + loopRunnerPaneOption + "}\t#{" + loopSessionRepoEnv + "}"
 
 type loopSession struct {
 	name         string

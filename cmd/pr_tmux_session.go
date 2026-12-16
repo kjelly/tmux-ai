@@ -14,8 +14,8 @@ import (
 
 const loopRunnerPaneOption = "@tmux-ai-runner-pid"
 
-const prRepoOption = "@tmux-ai-repo-hash"
-const prSessionFormat = "#{session_id}\t#{session_name}\t#{" + prRepoOption + "}"
+const loopSessionRepoEnv = "TMUX_AI_REPO_HASH"
+const prSessionFormat = "#{session_id}\t#{session_name}\t#{" + loopSessionRepoEnv + "}"
 
 type prSessionTarget struct {
 	name, id, hash string
@@ -87,7 +87,25 @@ func (a *managedPRAgents) findLoopSession(ctx context.Context, base prSessionTar
 	return base, nil
 }
 
-// Publish the session option in the same tmux command sequence as creation.
+const retryPRSessionDiscovery = "retry-pr-session-discovery"
+
+// Recheck PR identity inside the server command queue before publishing a PR
+// session. The hash must already be set when the PR name becomes visible, since
+// an after-new-session or after-rename-session hook can yield to another client.
+func (a *managedPRAgents) publishPRSession(ctx context.Context, target prSessionTarget, commands ...[]string) (string, error) {
+	parts := make([]string, len(commands))
+	for i, args := range commands {
+		for j, arg := range args {
+			args[j] = shellQuote(arg)
+		}
+		parts[i] = strings.Join(args, " ")
+	}
+	condition := "#{S:#{?#{&&:#{m:" + target.prefix + "*,#{session_name}},#{==:" +
+		target.hash + ",#{" + loopSessionRepoEnv + "}}},1,}}"
+	return a.executor.ExecContext(ctx, "start-server", ";", "if-shell", "-F", condition,
+		"display-message -p "+retryPRSessionDiscovery, strings.Join(parts, "; "))
+}
+
 // A concurrent creator retries discovery and joins only a verified session ID.
 func (a *managedPRAgents) startSessionWindow(ctx context.Context, target *prSessionTarget, window, dir, issueSession string, command ...string) (string, error) {
 	const format = "#{session_id} #{pane_id}"
@@ -102,8 +120,12 @@ func (a *managedPRAgents) startSessionWindow(ctx context.Context, target *prSess
 		}
 		// Preserve attached clients when the Issue session can take the PR name.
 		if target.id == "" && issueSession != "" {
-			_, err := a.executor.ExecContext(ctx, "rename-session", "-t", issueSession, target.name,
-				";", "set-option", "-t", issueSession, prRepoOption, target.hash)
+			output, err := a.publishPRSession(ctx, *target,
+				[]string{"set-environment", "-t", issueSession, loopSessionRepoEnv, target.hash},
+				[]string{"rename-session", "-t", issueSession, target.name})
+			if err == nil && strings.TrimSpace(output) == retryPRSessionDiscovery {
+				continue
+			}
 			if err != nil {
 				if ctx.Err() == nil && strings.Contains(err.Error(), "duplicate session: "+target.name) {
 					continue
@@ -120,11 +142,21 @@ func (a *managedPRAgents) startSessionWindow(ctx context.Context, target *prSess
 			}
 			return output, err
 		}
-		create := append([]string{"new-session", "-d", "-P", "-F", format, "-s", target.name, "-n", window, "-c", dir, "--"}, command...)
+		create := []string{"new-session", "-d", "-P", "-F", format, "-s", target.name, "-n", window, "-c", dir}
 		if base.hash != "" {
-			create = append(create, ";", "set-option", "-t", target.name, prRepoOption, base.hash)
+			create = append(create, "-e", loopSessionRepoEnv+"="+base.hash)
 		}
-		output, err := a.executor.ExecContext(ctx, create...)
+		create = append(append(create, "--"), command...)
+		var output string
+		var err error
+		if target.shared {
+			output, err = a.publishPRSession(ctx, *target, create)
+			if err == nil && strings.TrimSpace(output) == retryPRSessionDiscovery {
+				continue
+			}
+		} else {
+			output, err = a.executor.ExecContext(ctx, create...)
+		}
 		if err == nil || base.hash == "" || ctx.Err() != nil || !strings.Contains(err.Error(), "duplicate session: "+target.name) {
 			return output, err
 		}

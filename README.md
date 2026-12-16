@@ -1418,7 +1418,7 @@ fast-forward 與 PR head 相容的分支。有未提交變更、目標分支含�
 共用 session。名稱優先使用啟動 loop 時的目錄名稱，例如在 `tmux-ai-1` 目錄啟動時，
 PR #163 的 session 為 `ai-pr-163-tmux-ai-1`。沒有可用的目錄名稱時才使用 repo 名稱。
 名稱保留字母、數字、連字號和底線，其他字元換成底線。
-Runner 透過 tmux session 屬性 `@tmux-ai-repo-hash` 辨識 repository。若名稱已被占用，
+Runner 透過 tmux session 環境變數 `TMUX_AI_REPO_HASH` 辨識 repository。若名稱已被占用，
 會在目錄名稱前加上序號，例如 `ai-pr-163-2-tmux-ai-1`。
 從其他目錄啟動同一支 PR 時，仍會沿用原有的 session。
 建立 PR 前，Issue agent 也使用目錄名稱，例如 `ai-issue-12-tmux-ai-1`。若重跑時原 session 還在，

@@ -521,7 +521,7 @@ if role == "issue":
     if mode == "success-existing-session":
         existing = subprocess.check_output(["tmux", "new-session", "-d", "-s", pr_session,
                                             "-P", "-F", "#{session_id}", "sleep", "30"], text=True)
-        subprocess.run(["tmux", "set-option", "-t", existing.strip(), "@tmux-ai-repo-hash",
+        subprocess.run(["tmux", "set-environment", "-t", existing.strip(), "TMUX_AI_REPO_HASH",
                         os.environ["ISSUE_TEST_REPO_HASH"]], check=True)
         (root / "existing-pr-session").write_text(existing)
     print("working (esc to interrupt)")
