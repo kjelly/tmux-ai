@@ -79,31 +79,78 @@ case "$1 $2" in
   'api graphql')
     case "${10}" in
       issue=12) printf '%s' '{"data":{"node":{"issue":{"number":12,"url":"https://github.com/owner/repo/issues/12","state":"OPEN"}}}}' ;;
-      issue=15) printf '%s' '{"data":{"node":{"issue":{"number":15,"url":"https://github.com/owner/repo/issues/15","state":"OPEN",
-        "closedByPullRequestsReferences":{"totalCount":1,"nodes":[{"number":40,"url":"https://github.com/owner/repo/pull/40","state":"OPEN",
-        "baseRepository":{"id":"repo"},"closingIssuesReferences":{"totalCount":1,"nodes":[{"number":15,"repository":{"id":"repo"}}]}}]}}}}}' ;;
+      issue=15|issue=19)
+        n=${10#issue=}
+        pr=$((n + 25))
+        printf '{"data":{"node":{"issue":{"number":%s,"url":"https://github.com/owner/repo/issues/%s","state":"OPEN","closedByPullRequestsReferences":{"totalCount":1,"nodes":[{"number":%s,"url":"https://github.com/owner/repo/pull/%s","state":"OPEN","baseRepository":{"id":"repo"}}]}}}}}' "$n" "$n" "$pr" "$pr" ;;
       *) exit 2 ;;
     esac ;;
-  'pr view') printf '%s' '{"number":40,"state":"OPEN","isDraft":true}' ;;
+  'pr view')
+    case "$3" in
+      40) printf '%s' '{"number":40,"state":"OPEN","isDraft":true}' ;;
+      44) printf '%s' '{"number":44,"state":"OPEN","isDraft":false}' ;;
+      *) exit 2 ;;
+    esac ;;
   *) exit 2 ;;
 esac
 `
 	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(gh), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	command := newIssueLoopCommand()
-	command.SetArgs([]string{"12", "15", "--repo", "owner/repo", "--draft-agent", "claude", "--ready-agent", "codex",
-		"--dry-run", "--stable-polls", "1"})
-	var out bytes.Buffer
-	command.SetOut(&out)
-	if err := command.Execute(); err != nil {
-		t.Fatalf("dry run: %v\n%s", err, &out)
-	}
-	before, after, ok := strings.Cut(out.String(), "[2/2] Issue #15")
-	if !ok || !strings.Contains(before, "Would implement issue #12 with claude in the current working directory") ||
-		!strings.Contains(after, "existing PR https://github.com/owner/repo/pull/40") || !strings.Contains(after, "built-in draft prompt") ||
-		!strings.Contains(after, "Would check out the PR in the current working directory") {
-		t.Fatalf("unexpected plan:\n%s", &out)
+	for _, tc := range []struct {
+		name       string
+		args       []string
+		want       []string
+		unexpected string
+		wantError  string
+	}{
+		{
+			name: "default dispatch",
+			args: []string{"12", "15"},
+			want: []string{"Would implement issue #12 with claude in the current working directory",
+				"[2/2] Issue #15", "existing PR https://github.com/owner/repo/pull/40",
+				"built-in draft prompt", "Would check out the PR in the current working directory"},
+		},
+		{
+			name: "observe first issue and plan reviewers for the next",
+			args: []string{"15", "19", "--observe", "--review-command", "review script",
+				"--review-command", "second script", "--review-agent", "review agent"},
+			want: []string{"PR github.com/owner/repo#40: observing draft; initial command skipped.",
+				"[2/2] Issue #19", "Would run review command 1: review script",
+				"Would run review command 2: second script", "Would launch review agent 1: review agent",
+				"PR github.com/owner/repo#44: ready -> codex: built-in ready prompt"},
+			unexpected: "built-in draft prompt",
+		},
+		{
+			name:       "observe requires an existing PR",
+			args:       []string{"12", "15", "--observe"},
+			wantError:  "--observe requires an existing open PR for the first issue",
+			unexpected: "[2/2]",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			command := newIssueLoopCommand()
+			command.SetArgs(append([]string{"--repo", "owner/repo", "--draft-agent", "claude",
+				"--ready-agent", "codex", "--dry-run", "--stable-polls", "1"}, tc.args...))
+			var out bytes.Buffer
+			command.SetOut(&out)
+			command.SetErr(&out)
+			err := command.Execute()
+			if tc.wantError == "" && err != nil || tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
+				t.Fatalf("dry run: %v\n%s", err, &out)
+			}
+			remaining := out.String()
+			for _, want := range tc.want {
+				var found bool
+				_, remaining, found = strings.Cut(remaining, want)
+				if !found {
+					t.Fatalf("missing %q in plan:\n%s", want, &out)
+				}
+			}
+			if tc.unexpected != "" && strings.Contains(out.String(), tc.unexpected) {
+				t.Fatalf("unexpected %q in plan:\n%s", tc.unexpected, &out)
+			}
+		})
 	}
 }
 
@@ -269,7 +316,7 @@ func TestLiveIssueLoop(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live issue loop tests")
 	}
-	for _, mode := range []string{"success", "success-current", "success-deferred", "unlink-during-draft", "merged-without-closing"} {
+	for _, mode := range []string{"success", "success-existing-session", "success-current", "success-deferred", "unlink-during-draft", "merged-without-closing"} {
 		t.Run(mode, func(t *testing.T) { testLiveIssueLoop(t, mode) })
 	}
 }
@@ -332,6 +379,12 @@ else
 fi
 `)
 	}
+	prTarget, err := prSessionIdentity("https://github.com/owner/repo/pull/40", 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ISSUE_TEST_PR_SESSION", prTarget.name)
+	t.Setenv("ISSUE_TEST_REPO_HASH", prTarget.hash)
 	t.Cleanup(func() {
 		_, _ = tmux.NewExecutor().Exec("kill-server")
 	})
@@ -448,11 +501,12 @@ def set_state(state):
     tmp = root / "agent-state"
     tmp.write_text(state)
     tmp.replace(root / "pr-state")
-def record_session():
+def record_session(label):
     session = subprocess.check_output(["tmux", "display-message", "-p", "-t",
                                        os.environ["TMUX_PANE"], "#{session_id}"], text=True)
-    (root / (role + "-session")).write_text(session)
+    (root / (label + "-session")).write_text(session)
 if role == "issue":
+    record_session("issue-before")
     task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0])).read_text()
     assert "https://github.com/owner/repo/issues/12" in task and "Closes #12" in task
     assert "what the PR does not do and its known limitations" in task, task
@@ -463,6 +517,13 @@ if role == "issue":
     subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                     "-c", "commit.gpgsign=false", "commit", "-qm", "fix issue 12"], check=True)
     subprocess.run(["git", "push", "-u", "origin", branch, "HEAD:refs/pull/40/head"], check=True)
+    pr_session = os.environ["ISSUE_TEST_PR_SESSION"]
+    if mode == "success-existing-session":
+        existing = subprocess.check_output(["tmux", "new-session", "-d", "-s", pr_session,
+                                            "-P", "-F", "#{session_id}", "sleep", "30"], text=True)
+        subprocess.run(["tmux", "set-option", "-t", existing.strip(), "@tmux-ai-repo-hash",
+                        os.environ["ISSUE_TEST_REPO_HASH"]], check=True)
+        (root / "existing-pr-session").write_text(existing)
     print("working (esc to interrupt)")
     set_state("draft")
     deadline = time.monotonic() + 8
@@ -472,20 +533,21 @@ if role == "issue":
     while True:
         session = subprocess.check_output(["tmux", "display-message", "-p", "-t",
                                            os.environ["TMUX_PANE"], "#{session_name}"], text=True)
-        if session.startswith("ai-pr-40-"):
+        if session.strip() == pr_session:
             break
         assert time.monotonic() < deadline
         time.sleep(0.02)
-    record_session()
+    assert subprocess.check_output(["tmux", "list-sessions", "-F", "#{session_name}"], text=True).strip() == pr_session
+    record_session(role)
     subprocess.run(["clear"], check=True)
     (root / "issue-agent-finished").touch(exist_ok=False)
 elif role == "draft":
     assert prompt == "/draft 40", prompt
-    record_session()
+    record_session(role)
     set_state("ready")
 elif role == "ready":
     assert prompt == "/ready 40", prompt
-    record_session()
+    record_session(role)
     (root / "ready-prompt-received").touch()
     set_state("queued")
 else:
@@ -547,16 +609,18 @@ input("> ")
 		}
 		t.Fatalf("issue loop: %v\n%s", err, &out)
 	}
-	var issueSession string
+	wantSessionFile := "issue-before-session"
+	if mode == "success-existing-session" {
+		wantSessionFile = "existing-pr-session"
+	}
+	wantSession, err := os.ReadFile(filepath.Join(dir, wantSessionFile))
+	if err != nil || !strings.HasPrefix(string(wantSession), "$") {
+		t.Fatalf("%s = %q, %v", wantSessionFile, wantSession, err)
+	}
 	for _, role := range []string{"issue", "draft", "ready"} {
 		session, err := os.ReadFile(filepath.Join(dir, role+"-session"))
-		if err != nil || !strings.HasPrefix(string(session), "$") {
-			t.Fatalf("%s tmux session = %q, %v", role, session, err)
-		}
-		if role == "issue" {
-			issueSession = string(session)
-		} else if string(session) != issueSession {
-			t.Fatalf("%s tmux session = %q, issue used %q", role, session, issueSession)
+		if err != nil || !bytes.Equal(session, wantSession) {
+			t.Fatalf("%s tmux session = %q, want %q, err = %v", role, session, wantSession, err)
 		}
 	}
 	if mode == "merged-without-closing" && !strings.Contains(out.String(), "Warning: PR #40 merged but issue #12 is OPEN") {

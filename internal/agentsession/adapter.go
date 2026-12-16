@@ -149,9 +149,11 @@ func ArchiveAll(ctx context.Context, rec *Record) error {
 		}
 		return errors.New(reason)
 	}
-	sessions, err := adapter.Sessions(ctx, rec)
-	if err != nil {
-		return err
+	// A non-nil err with sessions means the thread list may be incomplete:
+	// archive the threads that are certain, then still report err.
+	sessions, incomplete := adapter.Sessions(ctx, rec)
+	if incomplete != nil && len(sessions) == 0 {
+		return incomplete
 	}
 	if len(sessions) == 0 {
 		return errors.New("the agent reported no saved session for this launch")
@@ -160,12 +162,17 @@ func ArchiveAll(ctx context.Context, rec *Record) error {
 		if rec.Session(found.ID) == nil {
 			rec.Sessions = append(rec.Sessions, found)
 		}
-		s := rec.Session(found.ID)
+	}
+	// Save the confirmed set before archiving anything, so a retry can finish
+	// it even when an archived rollout can no longer be read.
+	rec.SessionsComplete = incomplete == nil
+	if err := rec.Save(); err != nil {
+		return err
+	}
+	for i := range rec.Sessions {
+		s := &rec.Sessions[i]
 		if s.Archive != nil {
 			continue
-		}
-		if s.Source == "" {
-			s.Source = found.Source
 		}
 		archive, err := adapter.Archive(ctx, rec, *s)
 		if err != nil {
@@ -175,6 +182,9 @@ func ArchiveAll(ctx context.Context, rec *Record) error {
 		if err := rec.Save(); err != nil {
 			return err
 		}
+	}
+	if incomplete != nil {
+		return incomplete
 	}
 	rec.Status, rec.Error = StatusArchived, ""
 	return rec.Save()

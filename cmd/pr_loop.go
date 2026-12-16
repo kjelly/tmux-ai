@@ -192,20 +192,23 @@ The issue agent defaults to --draft-agent.
 Issue implementation, Draft and Ready use the current working directory by default.
 Issue implementation requires a clean checkout with origin pointing to the target repository.
 Use --isolated-checkout for dedicated clones in all stages.
+Use --observe to resume the existing PR for the first listed issue without resending its initial command.
+Repeat --review-command and --review-agent to add reviewers before the Ready prompt.
 Use --dry-run to query GitHub and show the plan without launching agents.`
 	}
 	flags := command.Flags()
 	flags.BoolVar(&background, "background", false, "Submit this loop to the local tmux-ai server")
 	if issues {
 		flags.StringVar(&issueAgent, "issue-agent", "", "Shell command to launch for issue implementation (default: --draft-agent)")
+		flags.BoolVar(&options.Observe, "observe", false, "Observe the first listed issue's existing PR and resume its saved Draft task without resending the initial command")
 	} else {
 		flags.StringVar(&options.DraftPane, "draft-pane", "", "Prestarted agent for draft PRs: window number, alias, %ID, or session:window.pane")
 		flags.StringVar(&options.ReadyPane, "ready-pane", "", "Prestarted agent for ready PRs: window number, alias, %ID, or session:window.pane")
 		flags.BoolVar(&options.Observe, "observe", false, "Skip the first listed PR's initial command and wait for a state change; resume its saved Draft task, even before receipt")
 		flags.StringVar(&options.ReadyToMergeLabel, "ready-to-merge-label", "", "Use built-in prompts and apply this existing GitHub label after review for manual merge")
-		flags.StringArrayVar(&options.ReviewCommands, "review-command", nil, "Run a shell command that posts its review to the PR before the Ready prompt (repeatable)")
-		flags.StringArrayVar(&options.ReviewAgents, "review-agent", nil, "Launch an interactive coding agent that posts its review to the PR before the Ready prompt (repeatable)")
 	}
+	flags.StringArrayVar(&options.ReviewCommands, "review-command", nil, "Run a shell command that posts its review to the PR before the Ready prompt (repeatable)")
+	flags.StringArrayVar(&options.ReviewAgents, "review-agent", nil, "Launch an interactive coding agent that posts its review to the PR before the Ready prompt (repeatable)")
 	flags.StringVar(&options.Repo, "repo", "", "GitHub repository: [HOST/]OWNER/REPO (default: gh's current repository)")
 	flags.StringVar(&options.DraftAgent, "draft-agent", "", "Shell command to launch for draft PRs, e.g. claude")
 	flags.StringVar(&options.ReadyAgent, "ready-agent", "", "Shell command to launch for ready PRs, e.g. codex")
@@ -363,9 +366,10 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 		}
 		number := item
+		runOptions.Observe = options.Observe && index == 0
 		if issues != nil {
 			fmt.Fprintf(out, "[%d/%d] Issue #%d\n", index+1, len(numbers), number)
-			resolved, err := issues.resolve(ctx, item, managed)
+			resolved, err := issues.resolve(ctx, item, managed, runOptions.Observe)
 			var waiting deferredTrackingIssue
 			isDeferred := errors.As(err, &waiting)
 			if err != nil && !isDeferred {
@@ -422,7 +426,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 		}
 		runOptions.Number = number
-		runOptions.Observe = options.Observe && index == 0
 		if issues == nil && len(numbers) > 1 {
 			fmt.Fprintf(out, "[%d/%d] PR #%d\n", index+1, len(numbers), number)
 		}
@@ -437,6 +440,14 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				}
 			}
 			reviewReady = reviews.run
+			if issues != nil {
+				reviewReady = func(ctx context.Context) error {
+					if err := issues.verifyHandoff(ctx, item, number); err != nil {
+						return fmt.Errorf("%w: %w", errIssuePRHandoff, err)
+					}
+					return reviews.run(ctx)
+				}
+			}
 		}
 		var promptURL string
 		var lastDispatch prPhase

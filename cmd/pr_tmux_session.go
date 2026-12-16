@@ -89,7 +89,7 @@ func (a *managedPRAgents) findLoopSession(ctx context.Context, base prSessionTar
 
 // Publish the session option in the same tmux command sequence as creation.
 // A concurrent creator retries discovery and joins only a verified session ID.
-func (a *managedPRAgents) startSessionWindow(ctx context.Context, target *prSessionTarget, window, dir string, command ...string) (string, error) {
+func (a *managedPRAgents) startSessionWindow(ctx context.Context, target *prSessionTarget, window, dir, issueSession string, command ...string) (string, error) {
 	const format = "#{session_id} #{pane_id}"
 	base := *target
 	for attempt := 0; attempt < 3; attempt++ {
@@ -99,6 +99,18 @@ func (a *managedPRAgents) startSessionWindow(ctx context.Context, target *prSess
 				return "", err
 			}
 			*target = found
+		}
+		// Preserve attached clients when the Issue session can take the PR name.
+		if target.id == "" && issueSession != "" {
+			_, err := a.executor.ExecContext(ctx, "rename-session", "-t", issueSession, target.name,
+				";", "set-option", "-t", issueSession, prRepoOption, target.hash)
+			if err != nil {
+				if ctx.Err() == nil && strings.Contains(err.Error(), "duplicate session: "+target.name) {
+					continue
+				}
+				return "", err
+			}
+			target.id = issueSession
 		}
 		if target.id != "" {
 			join := append([]string{"new-window", "-d", "-P", "-F", format, "-t", target.id + ":", "-n", window, "-c", dir, "--"}, command...)
@@ -134,8 +146,9 @@ func (a *managedPRAgents) markLoopRunner(ctx context.Context, pane string) error
 }
 
 // holdPRSession keeps a session open across a handoff where the outgoing
-// agent can close before the first PR agent starts.
-func (a *managedPRAgents) holdPRSession(ctx context.Context, prURL string, number int) error {
+// agent can close before the first PR agent starts. An Issue session can take
+// the canonical name if another runner has not already claimed it.
+func (a *managedPRAgents) holdPRSession(ctx context.Context, prURL string, number int, issueSession string) error {
 	if a.session != "" {
 		return nil
 	}
@@ -159,7 +172,7 @@ func (a *managedPRAgents) holdPRSession(ctx context.Context, prURL string, numbe
 		return err
 	}
 	command := fmt.Sprintf("while kill -0 %d 2>/dev/null; do sleep 1; done", os.Getpid())
-	output, err := a.startSessionWindow(ctx, &target, window, dir, "/bin/sh", "-c", command)
+	output, err := a.startSessionWindow(ctx, &target, window, dir, issueSession, "/bin/sh", "-c", command)
 	if err != nil {
 		if ctx.Err() != nil {
 			a.removeInterruptedLaunch(ctx, target.name, window)
@@ -195,13 +208,19 @@ func (a *managedPRAgents) releasePRSessionHold(ctx context.Context) error {
 	return nil
 }
 
-func (a *managedPRAgents) moveIssueAgentToPRSession(ctx context.Context, pr *managedPRAgents, prURL string, number int) error {
-	if err := pr.holdPRSession(ctx, prURL, number); err != nil {
+func (a *managedPRAgents) handoffIssueAgentToPRSession(ctx context.Context, pr *managedPRAgents, prURL string, number int) error {
+	if err := pr.holdPRSession(ctx, prURL, number, a.session); err != nil {
 		return err
 	}
 	pane := a.activePane
-	if err := pr.moveManagedAgentWindow(ctx, pane); err != nil {
-		return fmt.Errorf("move issue agent pane %s to PR #%d session: %w", pane, number, err)
+	var err error
+	if a.session == pr.session {
+		err = pr.markLoopRunner(ctx, pane)
+	} else {
+		err = pr.moveManagedAgentWindow(ctx, pane)
+	}
+	if err != nil {
+		return fmt.Errorf("hand off issue agent pane %s to PR #%d session: %w", pane, number, err)
 	}
 	a.session, a.sessionName = pr.session, pr.sessionName
 	if rec := a.launches[pane]; rec != nil {
@@ -256,7 +275,7 @@ func (a *managedPRAgents) adoptPRSession(ctx context.Context, prURL string, numb
 			}
 		}
 	}
-	if err := a.holdPRSession(ctx, prURL, number); err != nil {
+	if err := a.holdPRSession(ctx, prURL, number, ""); err != nil {
 		return err
 	}
 	return a.moveManagedAgentWindow(ctx, pane)

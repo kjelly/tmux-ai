@@ -170,7 +170,7 @@ func TestLivePRSessionRepoCollision(t *testing.T) {
 	hold := func(owner string) *managedPRAgents {
 		t.Helper()
 		a := &managedPRAgents{executor: ex, out: io.Discard}
-		if err := a.holdPRSession(ctx, "https://github.com/"+owner+"/my.repo/pull/17", 17); err != nil {
+		if err := a.holdPRSession(ctx, "https://github.com/"+owner+"/my.repo/pull/17", 17, ""); err != nil {
 			t.Fatal(err)
 		}
 		return a
