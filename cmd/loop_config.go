@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/llmore/tmux-ai/internal/agentsession"
 )
 
 type agentPreset struct {
@@ -43,8 +45,13 @@ func (o *prLoopOptions) resolveAgents(cfg userConfig, shared, issue string, issu
 		if preset.Mode != "" && !changed(role+"-agent-mode") {
 			*mode = preset.Mode
 		}
-		if len(preset.Args) > 0 {
-			command += " " + shellJoin(preset.Args)
+		for _, arg := range preset.Args {
+			if arg == agentsession.PromptPlaceholder {
+				// ParseRun needs the literal token to recognize a prompt slot.
+				command += " " + arg
+			} else {
+				command += " " + shellJoin([]string{arg})
+			}
 		}
 		return command, nil
 	}

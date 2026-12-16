@@ -25,6 +25,9 @@ func TestLoopConfigDryRun(t *testing.T) {
     mode: opencode
   templated:
     command: direnv exec /env pi -p {prompt}
+  template-args:
+    command: opencode run
+    args: ["{prompt}", --model, demo]
   bad:
     command: pi
     mode: invalid
@@ -43,6 +46,7 @@ loop:
 		fail  bool
 	}{
 		{"template preset", true, []string{"--draft-agent", "templated"}, "draft -> direnv exec /env pi -p {prompt}:", false},
+		{"template in preset args", false, []string{"--agent", "template-args"}, "ready -> opencode run {prompt} --model demo:", false},
 		{"template flag", false, []string{"--agent", "opencode run {prompt}"}, "ready -> opencode run {prompt}:", false},
 		{"template review", false, []string{"--review-agent", "templated"}, "review agent 1: direnv exec /env pi -p {prompt}", false},
 		{"draft default", true, nil, "draft -> direnv exec /env pi -p --provider openai --model demo:", false},
