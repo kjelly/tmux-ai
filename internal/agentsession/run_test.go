@@ -41,12 +41,22 @@ func TestRunLaunchers(t *testing.T) {
 	}
 }
 
+func TestInteractivePromptVariable(t *testing.T) {
+	const program = `claude --append-system-prompt "${prompt}"`
+	for _, mode := range []string{"auto", "interactive"} {
+		if run, err := ParseRun(program, mode); err != nil || run != nil {
+			t.Errorf("%s: ParseRun = %v, %v; want interactive command", mode, run, err)
+		}
+	}
+}
+
 func TestInvalidPromptTemplate(t *testing.T) {
 	for _, program := range []string{
 		"pi -p {prompt} {prompt}", "pi -p prefix{prompt}", "pi -p '{prompt}'",
 		"direnv exec {prompt} pi -p", "ollama launch pi --model {prompt} -- -p",
 		"opencode run {prompt} --session old", "pi -p {prompt} ; echo bad",
 		"pi -p {prompt} {other}", "claude -p {prompt}", "codex exec {prompt}",
+		`pi -p "${prompt}"`, `opencode run {prompt} --model "${prompt}"`,
 	} {
 		if _, err := ParseRun(program, "auto"); err == nil {
 			t.Errorf("accepted %q", program)

@@ -51,10 +51,11 @@ func splitLaunch(args []string) launchParts {
 // ParseRun returns nil for interactive commands. An explicit agent mode also
 // works with private wrappers that already implement the one-shot invocation.
 func ParseRun(program, mode string) (*RunCommand, error) {
-	template := strings.Contains(program, PromptPlaceholder)
+	// ${prompt} belongs to the shell, not to the loop's template syntax.
+	slots := strings.Count(program, PromptPlaceholder) - strings.Count(program, "$"+PromptPlaceholder)
 	switch mode {
 	case "interactive":
-		if template {
+		if slots > 0 {
 			return nil, fmt.Errorf("{prompt} requires a non-interactive agent")
 		}
 		return nil, nil
@@ -66,8 +67,8 @@ func ParseRun(program, mode string) (*RunCommand, error) {
 	parts := splitLaunch(args)
 	name := filepath.Base(parts.executable)
 	options := parts.options
-	if template {
-		if strings.Count(program, PromptPlaceholder) != 1 || !slices.Contains(options, PromptPlaceholder) {
+	if slots > 0 {
+		if slots != 1 || !slices.Contains(options, PromptPlaceholder) {
 			return nil, fmt.Errorf("use {prompt} exactly once as a separate agent argument")
 		}
 		if mode == "" || mode == "auto" {
