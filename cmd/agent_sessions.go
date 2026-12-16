@@ -102,10 +102,8 @@ func (a *managedPRAgents) adoptAgentSession(ctx context.Context, pane string) {
 		return
 	}
 	rec.RunnerPID = os.Getpid()
-	if a.prURL != "" {
-		if name, err := prTmuxSessionName(a.prURL, a.checkedOutPR); err == nil {
-			rec.TmuxSession = name
-		}
+	if a.sessionName != "" {
+		rec.TmuxSession = a.sessionName
 	}
 	if err := rec.Save(); err != nil {
 		fmt.Fprintf(a.out, "Could not update launch record %s: %v\n", rec.ID, err)

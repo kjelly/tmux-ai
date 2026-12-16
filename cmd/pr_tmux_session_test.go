@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -44,9 +45,20 @@ func useIsolatedPRTestTmux(t *testing.T) tmux.Executor {
 }
 
 func TestPRTmuxSessionName(t *testing.T) {
-	name, err := prTmuxSessionName("https://github.com/Owner/Repo/pull/17", 17)
+	if got := prSessionSlug("/", "owner/repo"); got != "repo" {
+		t.Fatalf("fallback name = %q", got)
+	}
+	if got := prSessionSlug("/work/專案.A B", "owner/repo"); got != "專案_A_B" {
+		t.Fatalf("directory name = %q", got)
+	}
+	dir := t.TempDir()
+	useManagedPRWorkingDirectory(t, dir)
+	target, err := prSessionIdentity("https://github.com/Owner/Repo/pull/17", 17)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if target.name != "ai-pr-17-"+filepath.Base(dir) || len(target.hash) != 64 {
+		t.Fatalf("unexpected PR session name %+v", target)
 	}
 	for _, test := range []struct {
 		url  string
@@ -56,9 +68,9 @@ func TestPRTmuxSessionName(t *testing.T) {
 		{"https://github.com/other/repo/pull/17", false},
 		{"https://github.example.com/owner/repo/pull/17", false},
 	} {
-		got, err := prTmuxSessionName(test.url, 17)
-		if err != nil || (got == name) != test.same {
-			t.Errorf("session for %s = %q, same as %q wanted %v, err = %v", test.url, got, name, test.same, err)
+		got, err := prSessionIdentity(test.url, 17)
+		if err != nil || (got.hash == target.hash) != test.same {
+			t.Errorf("session for %s = %+v, same as %+v wanted %v, err = %v", test.url, got, target, test.same, err)
 		}
 	}
 }
@@ -127,11 +139,11 @@ func TestLiveIndependentPRRunnersShareTmuxSession(t *testing.T) {
 
 	// A grouped sibling session can be what the pane reports; the pane is
 	// still in the canonical session and must not be moved.
-	name, err := prTmuxSessionName(prURL, 17)
+	target, err := prSessionIdentity(prURL, 17)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ex.ExecContext(ctx, "new-session", "-d", "-s", name+"-eink", "-t", session); err != nil {
+	if _, err := ex.ExecContext(ctx, "new-session", "-d", "-s", target.name+"-eink", "-t", session); err != nil {
 		t.Fatal(err)
 	}
 	grouped := newRunner()
@@ -140,5 +152,66 @@ func TestLiveIndependentPRRunnersShareTmuxSession(t *testing.T) {
 	}
 	if grouped.session != session {
 		t.Fatalf("grouped adoption session = %q, want %q", grouped.session, session)
+	}
+}
+
+func TestLivePRSessionRepoCollision(t *testing.T) {
+	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
+		t.Skip("set TMUXAI_LIVE_TMUX=1 to test with real tmux")
+	}
+	ex := useIsolatedPRTestTmux(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dir := filepath.Join(t.TempDir(), "my.dir")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	useManagedPRWorkingDirectory(t, dir)
+	hold := func(owner string) *managedPRAgents {
+		t.Helper()
+		a := &managedPRAgents{executor: ex, out: io.Discard}
+		if err := a.holdPRSession(ctx, "https://github.com/"+owner+"/my.repo/pull/17", 17); err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	if _, err := ex.Exec("new-session", "-d", "-s", "ai-pr-17-my_dir", "exec cat"); err != nil {
+		t.Fatal(err)
+	}
+	first, second := hold("one"), hold("two")
+	if first.sessionName != "ai-pr-17-2-my_dir" || second.sessionName != "ai-pr-17-3-my_dir" || first.session == second.session {
+		t.Fatalf("unexpected sessions %s and %s", first.sessionName, second.sessionName)
+	}
+	if _, err := ex.Exec("kill-session", "-t", "=ai-pr-17-my_dir"); err != nil {
+		t.Fatal(err)
+	}
+	useManagedPRWorkingDirectory(t, t.TempDir())
+	if again := hold("TWO"); again.session != second.session {
+		t.Fatalf("reopened %s instead of %s", again.sessionName, second.sessionName)
+	}
+}
+
+func TestLiveIssueSessionRetry(t *testing.T) {
+	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
+		t.Skip("set TMUXAI_LIVE_TMUX=1 to test with real tmux")
+	}
+	ex := useIsolatedPRTestTmux(t)
+	dir := t.TempDir()
+	useManagedPRWorkingDirectory(t, dir)
+	shortenPRStartupStable(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, prefix := range []string{"ai-issue-12-", "ai-issue-12-2-"} {
+		a := &managedPRAgents{executor: ex, out: io.Discard, checkout: dir,
+			options: prLoopOptions{Repo: "owner/repo", AgentStartTimeout: 4 * time.Second, PollInterval: 20 * time.Millisecond}}
+		pane, err := a.launchAgent(ctx, 12, issueImplementation, `python3 -c "input('> ')"`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ex.Exec("display-message", "-p", "-t", pane, "#{session_name} #{@tmux-ai-runner-pid}")
+		want := prefix + filepath.Base(dir) + " " + strconv.Itoa(os.Getpid())
+		if err != nil || strings.TrimSpace(got) != want {
+			t.Fatalf("session and PID = %q, want %q, err = %v", got, want, err)
+		}
 	}
 }

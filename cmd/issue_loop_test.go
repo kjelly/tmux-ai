@@ -472,7 +472,7 @@ if role == "issue":
     while True:
         session = subprocess.check_output(["tmux", "display-message", "-p", "-t",
                                            os.environ["TMUX_PANE"], "#{session_name}"], text=True)
-        if session.startswith("tmux-ai-pr-40-repo-"):
+        if session.startswith("ai-pr-40-"):
             break
         assert time.monotonic() < deadline
         time.sleep(0.02)

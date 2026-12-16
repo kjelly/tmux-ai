@@ -183,10 +183,11 @@ input("> ")
 	defer cancel()
 	ex := useIsolatedPRTestTmux(t)
 	const prURL = "https://github.com/owner/repo/pull/333"
-	session, err := prTmuxSessionName(prURL, 333)
+	target, err := prSessionIdentity(prURL, 333)
 	if err != nil {
 		t.Fatal(err)
 	}
+	session := target.name
 	t.Cleanup(func() { _, _ = ex.Exec("kill-session", "-t", "="+session) })
 	options := prLoopOptions{Number: 333, AgentStartTimeout: 5 * time.Second, PollInterval: 20 * time.Millisecond}
 	managed := &managedPRAgents{executor: ex, out: io.Discard, options: options, checkout: dir}

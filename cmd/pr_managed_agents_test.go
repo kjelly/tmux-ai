@@ -746,11 +746,11 @@ while True:
 	readyAgent := agentCommand + "ready" + agentArgs
 	sessionName := func(number int) string {
 		t.Helper()
-		name, err := prTmuxSessionName(fmt.Sprintf("https://github.com/owner/repo/pull/%d", number), number)
+		target, err := prSessionIdentity(fmt.Sprintf("https://github.com/owner/repo/pull/%d", number), number)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return name
+		return target.name
 	}
 	for _, number := range []int{333, 334} {
 		name := sessionName(number)

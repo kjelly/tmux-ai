@@ -30,6 +30,7 @@ type managedPRAgents struct {
 	checkedOutPR     int
 	prURL            string
 	session          string
+	sessionName      string
 	sessionAnchor    string
 	panes            map[prPhase]string
 	activePane       string
@@ -555,24 +556,28 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	if err != nil {
 		return "", fmt.Errorf("identify %s agent launch: %w", phase, err)
 	}
-	name := fmt.Sprintf("tmux-ai-%s-%d-%d", strings.ToLower(kind), number, os.Getpid())
+	var target prSessionTarget
 	shared := phase != issueImplementation && a.prURL != ""
-	if shared {
-		name, err = prTmuxSessionName(a.prURL, number)
+	if phase == issueImplementation {
+		target = loopSessionTarget("issue", number, a.options.Repo)
+	} else if shared {
+		target, err = prSessionIdentity(a.prURL, number)
 		if err != nil {
 			return "", err
 		}
+	} else {
+		target.name = fmt.Sprintf("tmux-ai-%s-%d-%d", strings.ToLower(kind), number, os.Getpid())
 	}
 	var response string
 	if a.session == "" {
-		response, err = a.startSessionWindow(ctx, name, launchWindow, a.checkout, shared, command)
+		response, err = a.startSessionWindow(ctx, &target, launchWindow, a.checkout, command)
 	} else {
 		response, err = a.executor.ExecContext(ctx, "new-window", "-d", "-P", "-F", "#{pane_id}",
 			"-t", a.session+":", "-n", launchWindow, "-c", a.checkout, "--", command)
 	}
 	if err != nil {
 		if ctx.Err() != nil && !errors.Is(err, tmux.ErrClientNotStarted) {
-			a.removeInterruptedLaunch(ctx, name, launchWindow)
+			a.removeInterruptedLaunch(ctx, target.name, launchWindow)
 		}
 		return "", fmt.Errorf("launch %s agent: %w", phase, err)
 	}
@@ -582,7 +587,8 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 		if err != nil {
 			return "", err
 		}
-		fmt.Fprintf(a.out, "%s #%d tmux session: %s\n", kind, number, name)
+		fmt.Fprintf(a.out, "%s #%d tmux session: %s\n", kind, number, target.name)
+		a.sessionName = target.name
 	} else {
 		ids := strings.Fields(response)
 		if len(ids) != 1 || !strings.HasPrefix(ids[0], "%") {
@@ -595,7 +601,7 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	}
 	a.panes[phase] = pane
 	fmt.Fprintf(a.out, "%s #%d %s agent %s started in pane %s.\n", kind, number, phase, program, pane)
-	if shared {
+	if target.hash != "" {
 		if err := a.markLoopRunner(ctx, pane); err != nil {
 			return "", fmt.Errorf("mark %s agent pane %s: %w", phase, pane, err)
 		}
@@ -607,7 +613,7 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 		return "", fmt.Errorf("preserve agent pane %s: %w", pane, err)
 	}
 	if record != nil {
-		if err := a.bindAgentSession(ctx, record, name, pane); err != nil {
+		if err := a.bindAgentSession(ctx, record, a.sessionName, pane); err != nil {
 			return "", err
 		}
 	}
@@ -736,6 +742,7 @@ func (a *managedPRAgents) finishPR(ctx context.Context) error {
 	if err := a.releasePRSessionHold(ctx); err != nil {
 		return err
 	}
+	a.sessionName = ""
 	a.prURL, a.session, a.activePane, a.panes, a.launches = "", "", "", nil, nil
 	a.clearDraftCI()
 	return nil

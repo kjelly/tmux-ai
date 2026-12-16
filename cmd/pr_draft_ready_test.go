@@ -652,11 +652,12 @@ esac
 		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
 		const identityCommand = "display-message -p -t %33 #{socket_path}\n#{pane_id}\n#{pane_pid}"
 		ex.ExecResult[identityCommand] = "/tmp/tmux/socket\n$42\n401"
-		sessionName, err := prTmuxSessionName(prURL, gate.number)
+		sessionTarget, err := prSessionIdentity(prURL, gate.number)
 		if err != nil {
 			t.Fatal(err)
 		}
-		ex.ExecResult["list-panes -s -t ="+sessionName+" -F #{session_id} #{pane_id}"] = "$42 %33"
+		ex.ExecResult["list-sessions -F "+prSessionFormat] = "$42\t" + sessionTarget.name + "\t" + sessionTarget.hash
+		ex.ExecResult["list-panes -s -t $42 -F #{session_id} #{pane_id}"] = "$42 %33"
 		ciDir, err := os.MkdirTemp("", "tmux-ai-pr-ci-")
 		if err != nil {
 			t.Fatal(err)
