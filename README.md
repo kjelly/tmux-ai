@@ -1260,7 +1260,8 @@ tmux-ai pr-loop 333 334 335 --repo owner/repo \
 `issue-loop` 與 `pr-loop` 的 agent 旗標和設定檔共用相同語法。Pi 和 OpenCode 可用
 `{prompt}` 指定每輪提示詞的位置。它必須是獨立參數，只能出現一次，請勿在指令內另加引號。
 Runner 會在該位置前插入 session 參數，並保留提示詞中的換行和引號。
-`pi {prompt}` 和 `opencode {prompt}` 會自動補上 `-p` 和 `run`。
+`{prompt}` 不會切換執行模式；只有 `pi -p`、`pi --print`、`opencode run` 或明確指定非互動模式
+時才會解讀提示詞位置。互動式指令仍原樣交給 shell，不解析 `{prompt}`。
 
 單寫 `opencode` 或 `pi` 會啟動互動介面。既有的 `opencode run`、`pi -p` 和 `pi --print`
 省略 `{prompt}` 時，仍會將提示詞加在最後。兩種寫法都支援 `direnv exec DIR` 和

@@ -11,8 +11,8 @@ import (
 
 func TestRunLaunchers(t *testing.T) {
 	for _, tc := range []struct{ mode, program, agent, want string }{
-		{"auto", "pi {prompt}", "pi", "pi -p {prompt}"},
-		{"auto", "opencode {prompt}", "opencode", "opencode run {prompt}"},
+		{"pi", "pi {prompt}", "pi", "pi -p {prompt}"},
+		{"opencode", "opencode {prompt}", "opencode", "opencode run {prompt}"},
 		{"auto", "direnv exec . pi -p {prompt} --model demo", "pi", "direnv exec . pi -p {prompt} --model demo"},
 		{"auto", "ollama launch opencode --model test -- run {prompt}", "opencode", "ollama launch opencode --model test -- run {prompt}"},
 		{"auto", "direnv exec . pi -p", "pi", "direnv exec . pi -p"},
@@ -41,11 +41,16 @@ func TestRunLaunchers(t *testing.T) {
 	}
 }
 
-func TestInteractivePromptVariable(t *testing.T) {
-	const program = `claude --append-system-prompt "${prompt}"`
-	for _, mode := range []string{"auto", "interactive"} {
-		if run, err := ParseRun(program, mode); err != nil || run != nil {
-			t.Errorf("%s: ParseRun = %v, %v; want interactive command", mode, run, err)
+func TestInteractivePromptText(t *testing.T) {
+	for _, tc := range []struct{ mode, program string }{
+		{"auto", `claude --append-system-prompt "${prompt}"`},
+		{"auto", `claude --append-system-prompt 'Leave the {prompt} placeholder unchanged'`},
+		{"auto", "pi {prompt}"},
+		{"auto", "opencode {prompt}"},
+		{"interactive", "pi -p {prompt}"},
+	} {
+		if run, err := ParseRun(tc.program, tc.mode); err != nil || run != nil {
+			t.Errorf("%s %q: ParseRun = %v, %v; want interactive command", tc.mode, tc.program, run, err)
 		}
 	}
 }
@@ -55,15 +60,12 @@ func TestInvalidPromptTemplate(t *testing.T) {
 		"pi -p {prompt} {prompt}", "pi -p prefix{prompt}", "pi -p '{prompt}'",
 		"direnv exec {prompt} pi -p", "ollama launch pi --model {prompt} -- -p",
 		"opencode run {prompt} --session old", "pi -p {prompt} ; echo bad",
-		"pi -p {prompt} {other}", "claude -p {prompt}", "codex exec {prompt}",
+		"pi -p {prompt} {other}",
 		`pi -p "${prompt}"`, `opencode run {prompt} --model "${prompt}"`,
 	} {
 		if _, err := ParseRun(program, "auto"); err == nil {
 			t.Errorf("accepted %q", program)
 		}
-	}
-	if _, err := ParseRun("pi -p {prompt}", "interactive"); err == nil {
-		t.Fatal("accepted template in interactive mode")
 	}
 }
 

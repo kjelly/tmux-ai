@@ -51,13 +51,8 @@ func splitLaunch(args []string) launchParts {
 // ParseRun returns nil for interactive commands. An explicit agent mode also
 // works with private wrappers that already implement the one-shot invocation.
 func ParseRun(program, mode string) (*RunCommand, error) {
-	// ${prompt} belongs to the shell, not to the loop's template syntax.
-	slots := strings.Count(program, PromptPlaceholder) - strings.Count(program, "$"+PromptPlaceholder)
 	switch mode {
 	case "interactive":
-		if slots > 0 {
-			return nil, fmt.Errorf("{prompt} requires a non-interactive agent")
-		}
 		return nil, nil
 	case "", "auto", "pi", "opencode":
 	default:
@@ -67,19 +62,6 @@ func ParseRun(program, mode string) (*RunCommand, error) {
 	parts := splitLaunch(args)
 	name := filepath.Base(parts.executable)
 	options := parts.options
-	if slots > 0 {
-		if slots != 1 || !slices.Contains(options, PromptPlaceholder) {
-			return nil, fmt.Errorf("use {prompt} exactly once as a separate agent argument")
-		}
-		if mode == "" || mode == "auto" {
-			switch name {
-			case "pi", "opencode":
-				mode = name
-			default:
-				return nil, fmt.Errorf("{prompt} requires a Pi or OpenCode command")
-			}
-		}
-	}
 	run := &RunCommand{Argv: args, Executable: parts.executable}
 	if len(args) == 0 {
 		return nil, nil
@@ -115,6 +97,11 @@ func ParseRun(program, mode string) (*RunCommand, error) {
 			run.Argv = append(slices.Clone(prefix), flag)
 			run.Argv = append(run.Argv, options...)
 		}
+	}
+	// Only a non-interactive invocation has a prompt slot. Interactive
+	// commands keep their original text for the shell.
+	if slots := strings.Count(program, PromptPlaceholder); slots > 0 && (slots != 1 || !slices.Contains(options, PromptPlaceholder)) {
+		return nil, fmt.Errorf("use {prompt} exactly once as a separate agent argument")
 	}
 	if strings.ContainsAny(strings.Replace(program, PromptPlaceholder, "", 1), "'\"\\;|&<>()`$*?[]{}#~\n") {
 		return nil, fmt.Errorf("use plain arguments for %s non-interactive mode", name)
