@@ -25,13 +25,16 @@ func loopRunCommand(run *agentsession.RunCommand, extra []string) (string, error
 	if err != nil {
 		return "", err
 	}
-	if len(extra) == 0 {
+	helper := " loop-run-agent"
+	if filepath.Base(run.Executable) == "agy" {
+		helper += " --agy"
+	} else if len(extra) == 0 {
 		extra, err = agentsession.RunSessionArgs(filepath.Base(run.Executable))
 		if err != nil {
 			return "", err
 		}
 	}
-	command := "exec " + shellQuote(self) + " loop-run-agent -- " + shellQuote(os.TempDir())
+	command := "exec " + shellQuote(self) + helper + " -- " + shellQuote(os.TempDir())
 	// Put managed session flags before the prompt, including for legacy
 	// commands that implicitly take the prompt as their last argument.
 	argv := slices.Clone(run.Argv)
@@ -46,7 +49,8 @@ func loopRunCommand(run *agentsession.RunCommand, extra []string) (string, error
 }
 
 func init() {
-	rootCmd.AddCommand(&cobra.Command{
+	var agy bool
+	command := &cobra.Command{
 		Use:         "loop-run-agent",
 		Annotations: map[string]string{noLLMAnnotation: "true"},
 		Hidden:      true,
@@ -68,9 +72,11 @@ func init() {
 			if out, err := exec.CommandContext(ctx, "tmux", "set-option", "-p", "-t", os.Getenv("TMUX_PANE"), loopRunOption, path).CombinedOutput(); err != nil {
 				return fmt.Errorf("register run pane: %w: %s", err, out)
 			}
-			return serveLoopRuns(ctx, listener, args[1:])
+			return serveLoopRuns(ctx, listener, args[1:], agy)
 		},
-	})
+	}
+	command.Flags().BoolVar(&agy, "agy", false, "Resume AGY using the previous print result")
+	rootCmd.AddCommand(command)
 }
 
 type loopRunRequest struct {
@@ -87,15 +93,21 @@ type loopRunStatus struct {
 
 // Keep the pane PID stable for Draft receipts and --observe. Only the helper
 // owns the socket and the child. No terminal output is interpreted as control.
-func serveLoopRuns(ctx context.Context, listener net.Listener, args []string) error {
+func serveLoopRuns(ctx context.Context, listener net.Listener, args []string, agy bool) error {
 	promptIndex := slices.Index(args, agentsession.PromptPlaceholder)
 	if promptIndex < 0 {
 		promptIndex = len(args)
 		args = append(args, agentsession.PromptPlaceholder)
 	}
+	if agy && promptIndex < 2 {
+		return fmt.Errorf("invalid AGY print command")
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
 	defer stop()
+	// Only one turn runs at a time. Receiving from done synchronizes the
+	// conversation ID before the next command is built.
+	var conversation string
 	var done chan error
 	defer func() {
 		cancel()
@@ -148,14 +160,28 @@ func serveLoopRuns(ctx context.Context, listener net.Listener, args []string) er
 		case req.Prompt != "" && status.Failure == "":
 			argv := slices.Clone(args)
 			argv[promptIndex] = req.Prompt
+			if agy {
+				// AGY consumes the very next argument after -p as its prompt.
+				flags := []string{"--output-format", "json"}
+				if conversation != "" {
+					flags = append(flags, "--conversation", conversation)
+				}
+				argv = slices.Insert(argv, promptIndex-1, flags...)
+			}
 			command := exec.CommandContext(ctx, argv[0], argv[1:]...)
-			command.Stdout, command.Stderr = os.Stdout, os.Stderr
+			command.Stderr = os.Stderr
 			setPRReviewCommandCancellation(command)
 			done = make(chan error, 1)
 			status.Busy = true
 			reply = status
 			go func(result chan error) {
-				err := command.Run()
+				var err error
+				if agy {
+					conversation, err = runAGYTurn(command, conversation)
+				} else {
+					command.Stdout = os.Stdout
+					err = command.Run()
+				}
 				if err != nil {
 					fmt.Println("Loop task failed:", err)
 				} else {
@@ -170,6 +196,35 @@ func serveLoopRuns(ctx context.Context, listener net.Listener, args []string) er
 			return nil
 		}
 	}
+}
+
+// AGY assigns its own conversation ID. Only trust the structured result of
+// this invocation, never the latest conversation in the working directory.
+func runAGYTurn(command *exec.Cmd, previous string) (string, error) {
+	out, err := command.Output()
+	var result struct {
+		ID       string `json:"conversation_id"`
+		Status   string `json:"status"`
+		Response string `json:"response"`
+		Error    string `json:"error"`
+	}
+	if decodeErr := json.Unmarshal(out, &result); decodeErr != nil {
+		if err != nil {
+			return "", err
+		}
+		return "", fmt.Errorf("invalid AGY print result: %w", decodeErr)
+	}
+	fmt.Print(result.Response)
+	if err != nil || result.Status != "SUCCESS" {
+		if err != nil {
+			return "", fmt.Errorf("AGY print: %w: %s", err, result.Error)
+		}
+		return "", fmt.Errorf("AGY print status %q: %s", result.Status, result.Error)
+	}
+	if result.ID == "" || (previous != "" && previous != result.ID) {
+		return "", fmt.Errorf("AGY print result has a missing or changed conversation ID")
+	}
+	return result.ID, nil
 }
 
 // A failed submission may already have reached the helper. Never fall back

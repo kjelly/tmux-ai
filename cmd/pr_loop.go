@@ -209,7 +209,7 @@ Use --observe to resume the existing PR for the first listed issue without resen
 Repeat --review-command and --review-agent to add reviewers before the Ready prompt.
 Use --dry-run to query GitHub and show the plan without launching agents.`
 	}
-	command.Long += "\nUse --agent for a shared command or preset. Role flags override --agent, then loop defaults apply.\nUse 'pi -p {prompt}' or 'opencode run {prompt}' for non-interactive turns. Legacy 'pi -p', 'pi --print' and 'opencode run' still work.\nThe auto mode recognizes 'direnv exec DIR' and 'ollama launch AGENT --model MODEL --' prefixes."
+	command.Long += "\nUse --agent for a shared command or preset. Role flags override --agent, then loop defaults apply.\nUse 'agy -p {prompt}', 'pi -p {prompt}' or 'opencode run {prompt}' for non-interactive turns. Legacy 'pi -p', 'pi --print' and 'opencode run' still work.\nThe auto mode recognizes 'direnv exec DIR' and 'ollama launch AGENT --model MODEL --' prefixes."
 	flags := command.Flags()
 	flags.StringVar(&sharedAgent, "agent", "", "Shared Draft and Ready command or named preset (role flags take precedence)")
 	flags.BoolVar(&background, "background", false, "Submit this loop to the local tmux-ai server")

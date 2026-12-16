@@ -58,6 +58,9 @@ func prepareLaunchSession(ctx context.Context, program, workdir string, owned bo
 	if run != nil {
 		executable = run.Executable
 		adapter = agentsession.Lookup(filepath.Base(executable))
+		if adapter == nil {
+			reason = fmt.Sprintf("no session adapter for %q", filepath.Base(executable))
+		}
 	} else {
 		adapter, executable, reason = agentsession.Detect(program)
 	}

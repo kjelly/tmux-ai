@@ -67,7 +67,7 @@ func ParseRun(program, mode string) (*RunCommand, error) {
 		return nil, nil
 	}
 	if mode != "" && mode != "auto" && name != mode {
-		if name == "pi" || name == "opencode" || name == "claude" || name == "codex" || parts.ollama != nil {
+		if name == "agy" || name == "pi" || name == "opencode" || name == "claude" || name == "codex" || parts.ollama != nil {
 			return nil, fmt.Errorf("agent mode %q does not match %q", mode, name)
 		}
 		// Session maintenance uses the native CLI, never an opaque wrapper.
@@ -75,6 +75,11 @@ func ParseRun(program, mode string) (*RunCommand, error) {
 	} else {
 		var flag string
 		switch name {
+		case "agy":
+			print, err := agyPrintMode(options)
+			if err != nil || !print {
+				return nil, err
+			}
 		case "pi":
 			if !slices.Contains(options, "-p") && !slices.Contains(options, "--print") {
 				flag = "-p"
@@ -118,6 +123,42 @@ func ParseRun(program, mode string) (*RunCommand, error) {
 		}
 	}
 	return run, nil
+}
+
+// Unlike Pi, AGY treats the value immediately after the print flag as
+// the prompt. Keep interactive invocations outside the loop's JSON protocol.
+func agyPrintMode(options []string) (bool, error) {
+	printIndex := -1
+	var conflict string
+	for i, arg := range options {
+		key, _, attached := strings.Cut(arg, "=")
+		if !strings.HasPrefix(key, "-") {
+			continue
+		}
+		switch strings.TrimLeft(key, "-") {
+		case "p", "print", "prompt":
+			if attached || printIndex >= 0 {
+				return false, fmt.Errorf("agy: use a single print flag with a separate prompt")
+			}
+			printIndex = i
+		case "conversation", "continue", "c", "resume", "r", "input-format", "output-format", "prompt-interactive", "i":
+			conflict = key
+		}
+	}
+	if printIndex < 0 {
+		return false, nil
+	}
+	if conflict != "" {
+		return false, fmt.Errorf("agy: the loop manages print mode and conversation selection; omit %s", conflict)
+	}
+	slot := slices.Index(options, PromptPlaceholder)
+	if slot < 0 {
+		slot = len(options)
+	}
+	if slot != printIndex+1 {
+		return false, fmt.Errorf("agy: put {prompt} immediately after the print flag, or put the flag last")
+	}
+	return true, nil
 }
 
 // Version probes and export/import use the native CLI inside the same

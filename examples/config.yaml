@@ -10,6 +10,8 @@ verbose: false
 # agents:
 #   pi-openai:
 #     command: direnv exec /home/me/envrc/openai pi -p {prompt}
+#   agy-headless:
+#     command: agy -p {prompt}
 #   opencode-local:
 #     command: opencode run {prompt}
 #   codex:

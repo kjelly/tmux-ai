@@ -15,6 +15,12 @@ func TestRunLaunchers(t *testing.T) {
 		{"opencode", "opencode {prompt}", "opencode", "opencode run {prompt}"},
 		{"auto", "direnv exec . pi -p {prompt} --model demo", "pi", "direnv exec . pi -p {prompt} --model demo"},
 		{"auto", "ollama launch opencode --model test -- run {prompt}", "opencode", "ollama launch opencode --model test -- run {prompt}"},
+		{"auto", "agy", "", ""},
+		{"auto", "agy --mode plan", "", ""},
+		{"interactive", "agy -p", "", ""},
+		{"auto", "agy -p", "agy", "agy -p"},
+		{"auto", "direnv exec . /bin/agy --model demo --print {prompt}", "/bin/agy", "direnv exec . /bin/agy --model demo --print {prompt}"},
+		{"auto", "agy --prompt {prompt} --mode auto", "agy", "agy --prompt {prompt} --mode auto"},
 		{"auto", "direnv exec . pi -p", "pi", "direnv exec . pi -p"},
 		{"auto", "/bin/direnv exec /env /bin/opencode run", "/bin/opencode", "/bin/direnv exec /env /bin/opencode run"},
 		{"auto", "ollama launch pi --model foo -- --print", "pi", "ollama launch pi --model foo -- --print"},
@@ -57,6 +63,10 @@ func TestInteractivePromptText(t *testing.T) {
 
 func TestInvalidPromptTemplate(t *testing.T) {
 	for _, program := range []string{
+		"agy -p fixed", "agy -p=hello", "agy {prompt} -p", "agy -p {prompt} --print",
+		"agy --continue -p", "agy -r latest -p", "agy --conversation=other -p",
+		"agy --input-format stream-json -p", "agy --output-format text -p",
+		"agy -i hello -p", "agy -p {prompt} {prompt}", "direnv exec . agy -p {prompt} ; exit",
 		"pi -p {prompt} {prompt}", "pi -p prefix{prompt}", "pi -p '{prompt}'",
 		"direnv exec {prompt} pi -p", "ollama launch pi --model {prompt} -- -p",
 		"opencode run {prompt} --session old", "pi -p {prompt} ; echo bad",

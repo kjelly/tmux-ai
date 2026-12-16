@@ -61,6 +61,7 @@ func TestLoopRunPane(t *testing.T) {
 	agentSessionRecorder = func() (string, error) { return shim, nil }
 	t.Cleanup(func() { agentSessionRecorder = prev })
 	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("XDG_STATE_HOME", dir)
 	t.Setenv("XDG_DATA_HOME", dir)
 	t.Setenv("DIRENV_CONFIG", filepath.Join(dir, "direnv"))
 	for _, key := range []string{"DIRENV_DIR", "DIRENV_DIFF", "DIRENV_WATCHES", "LOOP_TEST_MARKER"} {
@@ -69,7 +70,7 @@ func TestLoopRunPane(t *testing.T) {
 	ex := useIsolatedPRTestTmux(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	for _, program := range []string{"opencode run", "pi --print", "pi -p", "opencode run --standalone", "pi --print {prompt} --model demo", "opencode run {prompt}"} {
+	for _, program := range []string{"opencode run", "pi --print", "pi -p", "opencode run --standalone", "pi --print {prompt} --model demo", "opencode run {prompt}", "agy -p {prompt}", "agy --print"} {
 		t.Run(program, func(t *testing.T) {
 			name, _, _ := strings.Cut(program, " ")
 			wrapped := program == "pi -p" || program == "opencode run --standalone"
@@ -91,11 +92,33 @@ case "$4" in
         mkdir "$(dirname "$path")/received";;
 esac
 `
+			if name == "agy" {
+				script = `#!/bin/sh
+set -eu
+[ "$1 $2" = "--output-format json" ] || exit 10
+shift 2
+if [ -f sessions ]; then
+  [ "$1 $2" = "--conversation test-id" ] || exit 11
+  shift 2
+fi
+[ "$#" = 2 ] || exit 12
+case "$1" in -p|--print) ;; *) exit 13;; esac
+echo test-id >> sessions
+printf '%s' "$2" > message
+case "$2" in
+ verdict) echo ok > verdict; sleep 0.1; exit 17;;
+ Read*) path=$(printf '%s' "$2" | cut -d '"' -f 2)
+        mkdir "$(dirname "$path")/received";;
+esac
+echo '{"status":"SUCCESS","conversation_id":"test-id","response":"done"}'
+`
+			}
 			if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0700); err != nil {
 				t.Fatal(err)
 			}
 			cwd := t.TempDir()
 			a := managedPRAgents{executor: ex, checkout: cwd, out: io.Discard, options: prLoopOptions{PollInterval: 20 * time.Millisecond, AgentStartTimeout: 3 * time.Second, PhaseTimeout: 3 * time.Second, TaskReceiptTimeout: 3 * time.Second}}
+			a.options.ArchiveSessions = program == "agy -p {prompt}"
 			launch := dir + "/" + program
 			if wrapped {
 				direnv, err := exec.LookPath("direnv")
@@ -135,6 +158,12 @@ exec "$(dirname "$0")/opencode" "$@"
 				t.Fatalf("%v: %s", err, screen)
 			}
 			defer killPRPane(ctx, ex, pane)
+			if a.options.ArchiveSessions {
+				record := a.launches[pane]
+				if record == nil || record.Unsupported != `no session adapter for "agy"` || !a.archiveAgentSession(ctx, pane) {
+					t.Fatal("AGY should skip archiving without retaining the pane")
+				}
+			}
 			a.activePane = pane
 			prompt := "test {prompt} \"$HOME\" $(exit 13)\nsecond line '中文'"
 			if err := sendNativePRCommand(ctx, ex, pane, prompt, 0); err != nil {
@@ -191,6 +220,17 @@ exec "$(dirname "$0")/opencode" "$@"
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestAGYTurnRejectsInvalidResult(t *testing.T) {
+	for _, output := range []string{
+		"not JSON", `{"status":"SUCCESS"}`, `{"status":"ERROR","conversation_id":"expected"}`,
+		`{"status":"SUCCESS","conversation_id":"different"}`,
+	} {
+		if _, err := runAGYTurn(exec.Command("printf", "%s", output), "expected"); err == nil {
+			t.Errorf("accepted %s", output)
+		}
 	}
 }
 
