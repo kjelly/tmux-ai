@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -65,7 +64,7 @@ func opencodeExport(ctx context.Context, rec *Record, id string) ([]byte, error)
 	}
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
-	cmd := exec.CommandContext(ctx, opencodeExecutable(rec), "session", "export", id)
+	cmd := rec.nativeCommand(ctx, opencodeExecutable(rec), "session", "export", id)
 	var stderr strings.Builder
 	cmd.Stdout = tmp
 	cmd.Stderr = &stderr
@@ -152,8 +151,8 @@ func (opencodeAdapter) Archive(ctx context.Context, rec *Record, s Session) (Arc
 func (opencodeAdapter) Resume(rec *Record, s Session, dir string) [][]string {
 	executable := opencodeExecutable(rec)
 	return [][]string{
-		{executable, "session", "import", "--directory", dir, s.Archive.Location},
-		{executable, "--session", s.ID},
+		rec.sessionArgs(false, executable, "session", "import", "--directory", dir, s.Archive.Location),
+		rec.sessionArgs(true, executable, "--session", s.ID),
 	}
 }
 

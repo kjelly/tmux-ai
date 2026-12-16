@@ -10,8 +10,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"slices"
-	"strings"
 	"syscall"
 	"time"
 
@@ -19,49 +17,21 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// Only plain argv commands opt into one-shot execution. Shell programs keep
-// their existing interactive semantics.
-func loopRunArgs(program string) ([]string, error) {
-	args := strings.Fields(program)
-	if len(args) < 2 {
-		return nil, nil
-	}
-	name := filepath.Base(args[0])
-	if !(name == "opencode" && args[1] == "run" || name == "pi" && (slices.Contains(args[1:], "-p") || slices.Contains(args[1:], "--print"))) {
-		return nil, nil
-	}
-	if strings.ContainsAny(program, "'\"\\;|&<>()`$*?[]{}#~\n") {
-		return nil, fmt.Errorf("use plain arguments for %s non-interactive mode", name)
-	}
-	for _, arg := range args[1:] {
-		key, _, _ := strings.Cut(arg, "=")
-		switch key {
-		case "--session", "--session-id", "--session-dir", "--no-session", "--continue", "-c", "--resume", "-r", "--fork", "--", "--worktree", "-w":
-			return nil, fmt.Errorf("%s: the loop manages the session and checkout; omit %s", name, key)
-		case "-s":
-			if name == "opencode" {
-				return nil, fmt.Errorf("the loop manages OpenCode sessions; omit -s")
-			}
-		}
-	}
-	return args, nil
-}
-
 const loopRunOption = "@tmux_ai_run_socket"
 
-func loopRunCommand(args, extra []string) (string, error) {
+func loopRunCommand(run *agentsession.RunCommand, extra []string) (string, error) {
 	self, err := agentSessionRecorder()
 	if err != nil {
 		return "", err
 	}
 	if len(extra) == 0 {
-		extra, err = agentsession.RunSessionArgs(filepath.Base(args[0]))
+		extra, err = agentsession.RunSessionArgs(filepath.Base(run.Executable))
 		if err != nil {
 			return "", err
 		}
 	}
 	command := "exec " + shellQuote(self) + " loop-run-agent -- " + shellQuote(os.TempDir())
-	for _, arg := range append(args, extra...) {
+	for _, arg := range append(run.Argv, extra...) {
 		command += " " + shellQuote(arg)
 	}
 	return command, nil

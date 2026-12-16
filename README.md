@@ -1215,22 +1215,55 @@ tmux-ai pr-loop 333 334 335 --repo owner/repo \
 如需使用自己的 agent 指令，請同時指定 `--draft-command` 和 `--ready-command`。
 兩者都接受單行文字，runner 會將 `{pr}` 換成 PR 編號。
 
-**非互動派工**。在 `pr-loop` 或 `issue-loop` 的 `--issue-agent`（僅 Issue）、
-`--draft-agent`、`--ready-agent` 和 `--review-agent` 可指定 `opencode run`、
-`pi -p` 或 `pi --print`。每個角色可分別選擇，單寫 `opencode` 或 `pi` 仍啟動互動介面。
+**非互動派工**
+
+`issue-loop` 與 `pr-loop` 可以混用互動和非互動 agent。預設 `auto` 會辨識
+`opencode run`、`pi -p` 和 `pi --print`，也能辨識前面的 `direnv exec DIR` 和
+`ollama launch AGENT ... --`。單寫 `opencode` 或 `pi` 仍啟動互動介面。
 
 ```bash
 tmux-ai issue-loop 12 15 --repo owner/repo \
-  --draft-agent 'opencode run' --ready-agent 'pi -p'
+  --draft-agent 'opencode run' --ready-agent 'direnv exec . pi -p'
 
 tmux-ai pr-loop 333 --repo owner/repo \
-  --draft-agent 'pi --print' --ready-agent codex --review-agent 'opencode run'
+  --draft-agent 'ollama launch pi --model qwen3-coder -- -p' \
+  --ready-agent 'direnv exec . ollama launch opencode --model qwen3-coder -- run --standalone'
 ```
 
-直接寫執行檔名稱或路徑，參數以空白分隔，例如 `'pi -p --provider openai --model gpt-6.2-sol'`。
-非互動模式不解析內層 shell 引號或變數。請先設定登入與工具權限，runner 不會自動開啟免確認模式。
-請讓 runner 指定 session 和工作目錄。同一 pane 的後續修正沿用該角色的 session，
-每次獨立審查會建立新 session。停用封存仍會指定 session ID。
+各角色可用 `--issue-agent-mode`（僅 Issue）、`--draft-agent-mode`、`--ready-agent-mode`
+和 `--review-agent-mode` 指定模式。省略 `--issue-agent` 時，實作階段沿用 Draft 的指令與模式，
+仍可單獨覆寫 Issue 模式。獨立審查和範圍審查沿用 Ready 的設定，補充審查共用
+`--review-agent-mode`，混用不同工具時建議保留 `auto`。
+
+| 模式 | 行為 |
+|---|---|
+| `auto`（預設） | 依啟動指令辨識，未辨識時使用互動模式 |
+| `interactive` | 使用原本的 tmux 輸入框派工，請提供會開啟互動介面的指令 |
+| `pi` | 使用 Pi 的非互動與 session 參數，直接指定 Pi 時自動補上缺少的 `-p` |
+| `opencode` | 使用 OpenCode 的非互動與 session 參數，直接指定 OpenCode 時自動補上缺少的 `run` |
+
+```bash
+tmux-ai pr-loop 333 --repo owner/repo \
+  --draft-agent 'direnv exec . pi' --draft-agent-mode pi \
+  --ready-agent 'ollama launch opencode --model qwen3-coder' --ready-agent-mode opencode \
+  --dry-run
+```
+
+`--dry-run` 可預覽該階段實際使用的指令。Ollama 的模型參數放在 `--` 前，agent 的參數放在後面。
+明確指定 `pi` 或 `opencode` 模式時，runner 也會為 `ollama launch` 補上缺少的 `--`。
+自訂 wrapper 若無法自動辨識，可指定對應的模式。Wrapper 本身要啟動非互動 CLI，並轉交
+runner 附加的 session 參數和最後一個提示詞參數。
+
+`direnv exec .` 每輪從 agent 工作目錄載入環境，適用於既有 tmux server 和 `--background`。
+若使用 `--isolated-checkout`，專用 clone 可能沒有原本的 `.envrc`，可指定固定目錄，
+例如 `--ready-agent 'direnv exec /home/me/project pi -p'`。請先確認該目錄的 `.envrc`
+可信且已獲授權，runner 不會執行 `direnv allow`。查詢版本及 OpenCode 匯出、匯入 session
+也會透過 direnv。恢復對話時，相對路徑以恢復時選用的工作目錄為準。
+
+非互動指令以空白分隔參數，不解析內層 shell 引號或變數。請先設定登入與工具權限，
+runner 不會自動開啟免確認模式。請讓 runner 指定 session 和工作目錄。
+同一 pane 的後續修正沿用該角色的 session，每次獨立審查會建立新 session。
+停用封存仍會指定 session ID。
 
 每次派工在 tmux pane 執行一次 CLI，可以 attach 查看輸出。Runner 透過本機 Unix socket
 將提示詞交給 pane 內的 tmux-ai，再以單一參數傳入 CLI，無須等待輸入框或送 Enter。

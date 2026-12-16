@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/llmore/tmux-ai/internal/agentsession"
 	"github.com/llmore/tmux-ai/internal/ollama"
 	"github.com/llmore/tmux-ai/internal/tmux"
 	"github.com/spf13/cobra"
@@ -35,6 +36,8 @@ type prLoopOptions struct {
 	Number                           int
 	Repo, DraftPane, ReadyPane       string
 	DraftAgent, ReadyAgent           string
+	DraftAgentMode, ReadyAgentMode   string
+	IssueAgentMode, ReviewAgentMode  string
 	ReviewAgents, ReviewCommands     []string
 	DraftCommand, ReadyCommand       string
 	CloseRecommendationLabel         string
@@ -160,10 +163,11 @@ Example:
 			if issues && issueAgent != "" && strings.TrimSpace(issueAgent) == "" {
 				return fmt.Errorf("--issue-agent must be a nonempty shell command")
 			}
-			for _, program := range append([]string{issueAgent, runOptions.DraftAgent, runOptions.ReadyAgent}, runOptions.ReviewAgents...) {
-				if _, err := loopRunArgs(program); err != nil {
-					return err
-				}
+			if issues && issueAgent == "" && !cmd.Flags().Changed("issue-agent-mode") {
+				runOptions.IssueAgentMode = runOptions.DraftAgentMode
+			}
+			if err := runOptions.validateAgentModes(issueAgent, issues); err != nil {
+				return err
 			}
 			if err := runOptions.validate(); err != nil {
 				return err
@@ -201,10 +205,11 @@ Use --observe to resume the existing PR for the first listed issue without resen
 Repeat --review-command and --review-agent to add reviewers before the Ready prompt.
 Use --dry-run to query GitHub and show the plan without launching agents.`
 	}
-	command.Long += "\nUse 'opencode run', 'pi -p' or 'pi --print' for non-interactive agent turns."
+	command.Long += "\nUse 'opencode run', 'pi -p' or 'pi --print' for non-interactive agent turns.\nThe auto mode recognizes 'direnv exec DIR' and 'ollama launch AGENT --model MODEL --' prefixes."
 	flags := command.Flags()
 	flags.BoolVar(&background, "background", false, "Submit this loop to the local tmux-ai server")
 	if issues {
+		flags.StringVar(&options.IssueAgentMode, "issue-agent-mode", "auto", agentModeHelp+" (inherits Draft mode when --issue-agent is omitted)")
 		flags.StringVar(&issueAgent, "issue-agent", "", "Shell command to launch for issue implementation (default: --draft-agent)")
 		flags.BoolVar(&options.Observe, "observe", false, "Observe the first listed issue's existing PR and resume its saved Draft task without resending the initial command")
 	} else {
@@ -216,6 +221,9 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	flags.StringArrayVar(&options.ReviewCommands, "review-command", nil, "Run a shell command that posts its review to the PR before the Ready prompt (repeatable)")
 	flags.StringArrayVar(&options.ReviewAgents, "review-agent", nil, "Launch a coding agent that posts its review to the PR before the Ready prompt (repeatable)")
 	flags.StringVar(&options.Repo, "repo", "", "GitHub repository: [HOST/]OWNER/REPO (default: gh's current repository)")
+	flags.StringVar(&options.DraftAgentMode, "draft-agent-mode", "auto", agentModeHelp)
+	flags.StringVar(&options.ReadyAgentMode, "ready-agent-mode", "auto", agentModeHelp+" (also independent reviewers)")
+	flags.StringVar(&options.ReviewAgentMode, "review-agent-mode", "auto", agentModeHelp+" (all supplemental review agents)")
 	flags.StringVar(&options.DraftAgent, "draft-agent", "", "Shell command to launch for draft PRs, e.g. claude")
 	flags.StringVar(&options.ReadyAgent, "ready-agent", "", "Shell command to launch for ready PRs, e.g. codex")
 	flags.BoolVar(&options.WaitDraftCI, "wait-draft-ci", false, "Poll CI after the managed draft agent hands off a verified revision")
@@ -485,6 +493,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			// The reviewer opens a window in the PR's session, so one PR keeps
 			// its agents together; it is still a fresh agent, closed afterwards.
 			reviewer := managedPRAgents{executor: ex, options: runOptions, out: out, checkout: managed.checkout, ownedCheckout: managed.ownedCheckout, session: managed.session, prURL: managed.prURL}
+			reviewer.options.ReviewAgentMode = runOptions.ReadyAgentMode
 			pane, err := reviewer.launchAgent(ctx, number, prSupplementalReview, runOptions.ReadyAgent)
 			if pane := reviewer.panes[prSupplementalReview]; pane != "" {
 				defer func() {
@@ -1043,6 +1052,57 @@ func resolvePRLoopTargets(ctx context.Context, ex tmux.Executor, alias func(stri
 	return targets[0], targets[1], nil
 }
 
+const agentModeHelp = "Agent mode: auto, interactive, pi or opencode"
+
+func (o prLoopOptions) agentMode(phase prPhase) string {
+	switch phase {
+	case issueImplementation:
+		return o.IssueAgentMode
+	case prDraft:
+		return o.DraftAgentMode
+	case prReady:
+		return o.ReadyAgentMode
+	default:
+		return o.ReviewAgentMode
+	}
+}
+
+func (o prLoopOptions) agentDisplay(phase prPhase, program string) string {
+	if run, err := agentsession.ParseRun(program, o.agentMode(phase)); err == nil && run != nil {
+		return strings.Join(run.Argv, " ")
+	}
+	return program
+}
+
+func (o prLoopOptions) validateAgentModes(issueAgent string, issues bool) error {
+	if issueAgent == "" {
+		issueAgent = o.DraftAgent
+	}
+	roles := []struct {
+		role, mode string
+		programs   []string
+	}{
+		{"draft", o.DraftAgentMode, []string{o.DraftAgent}},
+		{"ready", o.ReadyAgentMode, []string{o.ReadyAgent}},
+		{"review", o.ReviewAgentMode, o.ReviewAgents},
+		{"issue", o.IssueAgentMode, []string{issueAgent}},
+	}
+	for _, r := range roles {
+		if r.role == "issue" && !issues {
+			continue
+		}
+		if r.mode != "auto" && (len(r.programs) == 0 || r.programs[0] == "") {
+			return fmt.Errorf("--%s-agent-mode requires --%s-agent", r.role, r.role)
+		}
+		for _, program := range r.programs {
+			if _, err := agentsession.ParseRun(program, r.mode); err != nil {
+				return fmt.Errorf("--%s-agent-mode: %w", r.role, err)
+			}
+		}
+	}
+	return nil
+}
+
 func (o prLoopOptions) validate() error {
 	if o.IsolatedCheckout && !o.launchAgents() {
 		return fmt.Errorf("--isolated-checkout requires --draft-agent and --ready-agent")
@@ -1325,6 +1385,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 							if phase == prDraft {
 								pane = o.DraftAgent
 							}
+							pane = o.agentDisplay(phase, pane)
 						}
 						text = strings.ReplaceAll(text, "{pr}", strconv.Itoa(o.Number))
 						shown := text

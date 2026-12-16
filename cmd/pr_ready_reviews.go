@@ -37,7 +37,7 @@ func showPRReviewPlan(o prLoopOptions, out io.Writer) {
 		fmt.Fprintf(out, "Would run review command %d: %s\n", i+1, command)
 	}
 	for i, agent := range o.ReviewAgents {
-		fmt.Fprintf(out, "Would launch review agent %d: %s\n", i+1, agent)
+		fmt.Fprintf(out, "Would launch review agent %d: %s\n", i+1, o.agentDisplay(prSupplementalReview, agent))
 	}
 }
 

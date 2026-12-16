@@ -38,6 +38,10 @@ var agentSessionRecorder = os.Executable
 // prepareAgentSession records a launch and returns the options that bind the
 // agent to it. Agents without an adapter are recorded with the reason.
 func prepareAgentSession(ctx context.Context, program, workdir string, owned bool, task string) (*agentsession.Record, []string, error) {
+	return prepareLaunchSession(ctx, program, workdir, owned, task, nil)
+}
+
+func prepareLaunchSession(ctx context.Context, program, workdir string, owned bool, task string, run *agentsession.RunCommand) (*agentsession.Record, []string, error) {
 	if workdir == "" {
 		var err error
 		if workdir, err = os.Getwd(); err != nil {
@@ -49,7 +53,14 @@ func prepareAgentSession(ctx context.Context, program, workdir string, owned boo
 		return nil, nil, err
 	}
 	rec.OwnedCheckout = owned
-	adapter, executable, reason := agentsession.Detect(program)
+	var adapter agentsession.Adapter
+	var executable, reason string
+	if run != nil {
+		executable = run.Executable
+		adapter = agentsession.Lookup(filepath.Base(executable))
+	} else {
+		adapter, executable, reason = agentsession.Detect(program)
+	}
 	if adapter == nil {
 		rec.Unsupported = reason
 		return rec, nil, rec.Save()

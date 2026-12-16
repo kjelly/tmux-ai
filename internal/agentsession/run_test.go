@@ -1,0 +1,78 @@
+package agentsession
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestRunLaunchers(t *testing.T) {
+	for _, tc := range []struct{ mode, program, agent, want string }{
+		{"auto", "direnv exec . pi -p", "pi", "direnv exec . pi -p"},
+		{"auto", "/bin/direnv exec /env /bin/opencode run", "/bin/opencode", "/bin/direnv exec /env /bin/opencode run"},
+		{"auto", "ollama launch pi --model foo -- --print", "pi", "ollama launch pi --model foo -- --print"},
+		{"auto", "direnv exec . ollama launch opencode -m foo -- run --standalone", "opencode", "direnv exec . ollama launch opencode -m foo -- run --standalone"},
+		{"auto", "ollama launch pi --model foo", "", ""},
+		{"auto", "direnv exec . ollama launch claude -- -p", "", ""},
+		{"auto", "direnv exec . pi", "", ""},
+		{"interactive", "direnv exec . pi -p", "", ""},
+		{"pi", "direnv exec . pi --provider foo", "pi", "direnv exec . pi -p --provider foo"},
+		{"pi", "ollama launch pi -m foo", "pi", "ollama launch pi -m foo -- -p"},
+		{"opencode", "direnv exec /env ollama launch opencode --model foo -- --standalone", "opencode", "direnv exec /env ollama launch opencode --model foo -- run --standalone"},
+		{"opencode", "opencode run", "opencode", "opencode run"},
+		{"pi", "my-wrapper --fast", "pi", "my-wrapper --fast"},
+	} {
+		run, err := ParseRun(tc.program, tc.mode)
+		if err != nil || tc.want == "" && run != nil || tc.want != "" && (run == nil || run.Executable != tc.agent || !slices.Equal(run.Argv, strings.Fields(tc.want))) {
+			t.Errorf("%s %q: %+v, %v", tc.mode, tc.program, run, err)
+		}
+	}
+	for _, program := range []string{"ollama launch pi -- --session old -p", "direnv exec . pi -p --no-session", "direnv exec . ollama launch opencode -- run -c", "direnv exec . pi -p ; echo bad"} {
+		if _, err := ParseRun(program, "auto"); err == nil {
+			t.Errorf("accepted %s", program)
+		}
+	}
+}
+
+func TestRunSessionEnvironment(t *testing.T) {
+	setupState(t)
+	work := t.TempDir()
+	bin := t.TempDir()
+	writeExecutable(t, bin, "direnv", `set -eu
+[ "$PWD" = "$EXPECTED_WORK" ] && [ "$1 $2" = "exec ." ] || exit 2
+export TEST_ENV=loaded
+shift 2
+exec "$@"`)
+	writeExecutable(t, bin, "opencode", `set -eu
+[ "$TEST_ENV" = loaded ] || exit 3
+if [ "$1" = --version ]; then echo test-version; exit; fi
+[ "$1 $2" = "session export" ] || exit 4
+printf '{"info":{"id":"%s"}}' "$3"`)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("EXPECTED_WORK", work)
+	rec, err := Create("direnv exec . ollama launch opencode --model test -- run", work, "PR test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := Prepare(ctx, rec, opencodeAdapter{}, "opencode", nil); err != nil || rec.AgentVersion != "test-version" {
+		t.Fatalf("prepare: %q %v", rec.AgentVersion, err)
+	}
+	if err := ArchiveAll(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	cmds := opencodeAdapter{}.Resume(rec, rec.Sessions[0], work)
+	if !slices.Equal(cmds[0], []string{"direnv", "exec", ".", "opencode", "session", "import", "--directory", work, rec.Sessions[0].Archive.Location}) || !slices.Equal(cmds[1], []string{"direnv", "exec", ".", "ollama", "launch", "opencode", "--model", "test", "--", "--session", rec.ExpectedID}) {
+		t.Fatalf("resume: %q", cmds)
+	}
+	rec.Program = "direnv exec /fixed pi --print"
+	rec.Executable = "pi"
+	path := filepath.Join(work, "session.jsonl")
+	pi := piAdapter{}.Resume(rec, Session{Archive: &Archive{Location: path}}, work)
+	if !slices.Equal(pi[0], []string{"direnv", "exec", "/fixed", "pi", "--session", path}) {
+		t.Fatalf("pi resume: %q", pi)
+	}
+}

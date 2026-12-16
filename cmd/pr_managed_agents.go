@@ -529,7 +529,7 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	case prSupplementalReview:
 		kind = "Review"
 	}
-	runArgs, err := loopRunArgs(program)
+	runArgs, err := agentsession.ParseRun(program, a.options.agentMode(phase))
 	if err != nil {
 		return "", err
 	}
@@ -537,7 +537,7 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	var extra []string
 	if a.options.ArchiveSessions && phase != prSupplementalReview {
 		var err error
-		record, extra, err = prepareAgentSession(ctx, program, a.checkout, a.ownedCheckout, fmt.Sprintf("%s #%d %s agent", kind, number, phase))
+		record, extra, err = prepareLaunchSession(ctx, program, a.checkout, a.ownedCheckout, fmt.Sprintf("%s #%d %s agent", kind, number, phase), runArgs)
 		if err != nil {
 			return "", fmt.Errorf("prepare %s agent session record: %w", phase, err)
 		}

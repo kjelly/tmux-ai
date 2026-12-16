@@ -4,26 +4,29 @@ import (
 	"context"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/llmore/tmux-ai/internal/agentsession"
 )
 
 func TestLoopRunArgs(t *testing.T) {
 	for _, program := range []string{"pi", "opencode", "claude -p", "codex exec", "pi --provider openai", "opencode --model abc"} {
-		if args, err := loopRunArgs(program); args != nil || err != nil {
+		if args, err := agentsession.ParseRun(program, "auto"); args != nil || err != nil {
 			t.Errorf("%s: %v, %v", program, args, err)
 		}
 	}
 	for _, program := range []string{"opencode run --model foo/bar", "pi --print", "/bin/pi --provider openai -p"} {
-		if args, err := loopRunArgs(program); !slices.Equal(args, strings.Fields(program)) || err != nil {
+		if args, err := agentsession.ParseRun(program, "auto"); args == nil || !slices.Equal(args.Argv, strings.Fields(program)) || err != nil {
 			t.Errorf("%s: %v, %v", program, args, err)
 		}
 	}
 	for _, program := range []string{"opencode run -c", "pi -p --session-id=old", "pi -p --no-session", "opencode run --session old"} {
-		if _, err := loopRunArgs(program); err == nil {
+		if _, err := agentsession.ParseRun(program, "auto"); err == nil {
 			t.Errorf("accepted %s", program)
 		}
 	}
@@ -58,15 +61,25 @@ func TestLoopRunPane(t *testing.T) {
 	agentSessionRecorder = func() (string, error) { return shim, nil }
 	t.Cleanup(func() { agentSessionRecorder = prev })
 	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("XDG_DATA_HOME", dir)
+	t.Setenv("DIRENV_CONFIG", filepath.Join(dir, "direnv"))
+	for _, key := range []string{"DIRENV_DIR", "DIRENV_DIFF", "DIRENV_WATCHES", "LOOP_TEST_MARKER"} {
+		t.Setenv(key, "")
+	}
 	ex := useIsolatedPRTestTmux(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	for _, program := range []string{"opencode run", "pi --print"} {
+	for _, program := range []string{"opencode run", "pi --print", "pi -p", "opencode run --standalone"} {
 		t.Run(program, func(t *testing.T) {
 			name, _, _ := strings.Cut(program, " ")
+			wrapped := program == "pi -p" || program == "opencode run --standalone"
 			script := `#!/bin/sh
 set -eu
-case "$1:$2" in run:--session|--print:--session-id) ;; *) exit 15;; esac
+if [ "$1" = -p ] || [ "$2" = --standalone ]; then
+  [ "$LOOP_TEST_MARKER" = loaded ] || exit 14
+fi
+if [ "$2" = --standalone ]; then set -- "$1" "$3" "$4" "$5"; fi
+case "$1:$2" in run:--session|--print:--session-id|-p:--session-id) ;; *) exit 15;; esac
 [ "$#" = 4 ] || exit 16
 echo "$3" >> sessions
 printf '%s' "$4" > message
@@ -82,7 +95,40 @@ esac
 			}
 			cwd := t.TempDir()
 			a := managedPRAgents{executor: ex, checkout: cwd, out: io.Discard, options: prLoopOptions{PollInterval: 20 * time.Millisecond, AgentStartTimeout: 3 * time.Second, PhaseTimeout: 3 * time.Second, TaskReceiptTimeout: 3 * time.Second}}
-			pane, err := a.launchAgent(ctx, 1, prDraft, dir+"/"+program)
+			launch := dir + "/" + program
+			if wrapped {
+				direnv, err := exec.LookPath("direnv")
+				if err != nil {
+					t.Skip("requires direnv")
+				}
+				envDir := cwd
+				if name == "opencode" {
+					envDir = t.TempDir()
+				}
+				if err := os.WriteFile(filepath.Join(envDir, ".envrc"), []byte("export LOOP_TEST_MARKER=loaded\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				allow := exec.CommandContext(ctx, direnv, "allow", ".")
+				allow.Dir = envDir
+				if out, err := allow.CombinedOutput(); err != nil {
+					t.Fatalf("allow test env: %v %s", err, out)
+				}
+				if name == "pi" {
+					launch = direnv + " exec . " + dir + "/pi"
+					a.options.DraftAgentMode = "pi"
+				} else {
+					shim := `#!/bin/sh
+[ "$1 $2 $3 $4 $5" = "launch opencode --model fake --" ] || exit 18
+shift 5
+exec "$(dirname "$0")/opencode" "$@"
+`
+					if err := os.WriteFile(filepath.Join(dir, "ollama"), []byte(shim), 0700); err != nil {
+						t.Fatal(err)
+					}
+					launch = direnv + " exec " + envDir + " " + dir + "/ollama launch opencode --model fake -- run --standalone"
+				}
+			}
+			pane, err := a.launchAgent(ctx, 1, prDraft, launch)
 			if err != nil {
 				screen, _ := ex.CaptureScreenClean(a.panes[prDraft])
 				t.Fatalf("%v: %s", err, screen)
@@ -144,5 +190,22 @@ esac
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestLoopJobKeepsAgentModes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "job.json")
+	job := loopJobSpec{Options: prLoopOptions{DraftAgentMode: "pi", ReadyAgentMode: "opencode", IssueAgentMode: "interactive", ReviewAgentMode: "auto"}}
+	if err := saveLoopJSON(path, job); err != nil {
+		t.Fatal(err)
+	}
+	var saved loopJobSpec
+	if err := readLoopJSON(path, &saved); err != nil {
+		t.Fatal(err)
+	}
+	for phase, want := range map[prPhase]string{prDraft: "pi", prReady: "opencode", issueImplementation: "interactive", prSupplementalReview: "auto"} {
+		if got := saved.Options.agentMode(phase); got != want {
+			t.Errorf("phase %s: got mode %q, want %q", phase, got, want)
+		}
 	}
 }
