@@ -37,7 +37,7 @@ func showPRReviewPlan(o prLoopOptions, out io.Writer) {
 		fmt.Fprintf(out, "Would run review command %d: %s\n", i+1, command)
 	}
 	for i, agent := range o.ReviewAgents {
-		fmt.Fprintf(out, "Would launch review agent %d: %s\n", i+1, o.agentDisplay(prSupplementalReview, agent))
+		fmt.Fprintf(out, "Would launch review agent %d: %s\n", i+1, o.reviewOptions(i).agentDisplay(prSupplementalReview, agent))
 	}
 }
 
@@ -94,7 +94,9 @@ func (r *prReadyReviews) run(ctx context.Context) error {
 			return err
 		}
 		fmt.Fprintf(r.out, "PR #%d review agent %d/%d started for %s.\n", r.options.Number, i+1, len(r.options.ReviewAgents), view.Head)
-		if err := r.runAgent(ctx, program); err != nil {
+		reviewer := *r
+		reviewer.options = r.options.reviewOptions(i)
+		if err := reviewer.runAgent(ctx, program); err != nil {
 			return fmt.Errorf("review agent %d: %w", i+1, err)
 		}
 		if err := r.verify(ctx); err != nil {

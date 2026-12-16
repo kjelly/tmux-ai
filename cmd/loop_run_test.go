@@ -69,7 +69,7 @@ func TestLoopRunPane(t *testing.T) {
 	ex := useIsolatedPRTestTmux(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	for _, program := range []string{"opencode run", "pi --print", "pi -p", "opencode run --standalone"} {
+	for _, program := range []string{"opencode run", "pi --print", "pi -p", "opencode run --standalone", "pi --print {prompt} --model demo", "opencode run {prompt}"} {
 		t.Run(program, func(t *testing.T) {
 			name, _, _ := strings.Cut(program, " ")
 			wrapped := program == "pi -p" || program == "opencode run --standalone"
@@ -79,6 +79,7 @@ if [ "$1" = -p ] || [ "$2" = --standalone ]; then
   [ "$LOOP_TEST_MARKER" = loaded ] || exit 14
 fi
 if [ "$2" = --standalone ]; then set -- "$1" "$3" "$4" "$5"; fi
+if [ "$#" = 6 ] && [ "$5 $6" = "--model demo" ]; then set -- "$1" "$2" "$3" "$4"; fi
 case "$1:$2" in run:--session|--print:--session-id|-p:--session-id) ;; *) exit 15;; esac
 [ "$#" = 4 ] || exit 16
 echo "$3" >> sessions
@@ -125,7 +126,7 @@ exec "$(dirname "$0")/opencode" "$@"
 					if err := os.WriteFile(filepath.Join(dir, "ollama"), []byte(shim), 0700); err != nil {
 						t.Fatal(err)
 					}
-					launch = direnv + " exec " + envDir + " " + dir + "/ollama launch opencode --model fake -- run --standalone"
+					launch = direnv + " exec " + envDir + " " + dir + "/ollama launch opencode --model fake -- run --standalone {prompt}"
 				}
 			}
 			pane, err := a.launchAgent(ctx, 1, prDraft, launch)
@@ -135,7 +136,7 @@ exec "$(dirname "$0")/opencode" "$@"
 			}
 			defer killPRPane(ctx, ex, pane)
 			a.activePane = pane
-			prompt := "test \"$HOME\" $(exit 13)\nsecond line '中文'"
+			prompt := "test {prompt} \"$HOME\" $(exit 13)\nsecond line '中文'"
 			if err := sendNativePRCommand(ctx, ex, pane, prompt, 0); err != nil {
 				t.Fatal(err)
 			}

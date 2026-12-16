@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
@@ -31,7 +32,14 @@ func loopRunCommand(run *agentsession.RunCommand, extra []string) (string, error
 		}
 	}
 	command := "exec " + shellQuote(self) + " loop-run-agent -- " + shellQuote(os.TempDir())
-	for _, arg := range append(run.Argv, extra...) {
+	// Put managed session flags before the prompt, including for legacy
+	// commands that implicitly take the prompt as their last argument.
+	argv := slices.Clone(run.Argv)
+	index := slices.Index(argv, agentsession.PromptPlaceholder)
+	if index < 0 {
+		index = len(argv)
+	}
+	for _, arg := range slices.Insert(argv, index, extra...) {
 		command += " " + shellQuote(arg)
 	}
 	return command, nil
@@ -80,6 +88,11 @@ type loopRunStatus struct {
 // Keep the pane PID stable for Draft receipts and --observe. Only the helper
 // owns the socket and the child. No terminal output is interpreted as control.
 func serveLoopRuns(ctx context.Context, listener net.Listener, args []string) error {
+	promptIndex := slices.Index(args, agentsession.PromptPlaceholder)
+	if promptIndex < 0 {
+		promptIndex = len(args)
+		args = append(args, agentsession.PromptPlaceholder)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
 	defer stop()
@@ -133,7 +146,9 @@ func serveLoopRuns(ctx context.Context, listener net.Listener, args []string) er
 		case req.Prompt != "" && status.Busy:
 			reply.Failure = "agent already running"
 		case req.Prompt != "" && status.Failure == "":
-			command := exec.CommandContext(ctx, args[0], append(args[1:], req.Prompt)...)
+			argv := slices.Clone(args)
+			argv[promptIndex] = req.Prompt
+			command := exec.CommandContext(ctx, argv[0], argv[1:]...)
 			command.Stdout, command.Stderr = os.Stdout, os.Stderr
 			setPRReviewCommandCancellation(command)
 			done = make(chan error, 1)

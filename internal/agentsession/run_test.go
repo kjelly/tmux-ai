@@ -11,6 +11,10 @@ import (
 
 func TestRunLaunchers(t *testing.T) {
 	for _, tc := range []struct{ mode, program, agent, want string }{
+		{"auto", "pi {prompt}", "pi", "pi -p {prompt}"},
+		{"auto", "opencode {prompt}", "opencode", "opencode run {prompt}"},
+		{"auto", "direnv exec . pi -p {prompt} --model demo", "pi", "direnv exec . pi -p {prompt} --model demo"},
+		{"auto", "ollama launch opencode --model test -- run {prompt}", "opencode", "ollama launch opencode --model test -- run {prompt}"},
 		{"auto", "direnv exec . pi -p", "pi", "direnv exec . pi -p"},
 		{"auto", "/bin/direnv exec /env /bin/opencode run", "/bin/opencode", "/bin/direnv exec /env /bin/opencode run"},
 		{"auto", "ollama launch pi --model foo -- --print", "pi", "ollama launch pi --model foo -- --print"},
@@ -34,6 +38,22 @@ func TestRunLaunchers(t *testing.T) {
 		if _, err := ParseRun(program, "auto"); err == nil {
 			t.Errorf("accepted %s", program)
 		}
+	}
+}
+
+func TestInvalidPromptTemplate(t *testing.T) {
+	for _, program := range []string{
+		"pi -p {prompt} {prompt}", "pi -p prefix{prompt}", "pi -p '{prompt}'",
+		"direnv exec {prompt} pi -p", "ollama launch pi --model {prompt} -- -p",
+		"opencode run {prompt} --session old", "pi -p {prompt} ; echo bad",
+		"pi -p {prompt} {other}", "claude -p {prompt}", "codex exec {prompt}",
+	} {
+		if _, err := ParseRun(program, "auto"); err == nil {
+			t.Errorf("accepted %q", program)
+		}
+	}
+	if _, err := ParseRun("pi -p {prompt}", "interactive"); err == nil {
+		t.Fatal("accepted template in interactive mode")
 	}
 }
 

@@ -132,7 +132,7 @@ mkdir -p ~/.config/tmux-ai
 cp examples/config.yaml ~/.config/tmux-ai/config.yaml
 ```
 
-可設定 `model`、`host`、`max_iterations`、`timeout`、`verbose`。優先序為：
+可設定 `model`、`host`、`max_iterations`、`timeout`、`verbose`，以及 [loop 的 agent 預設值](#loop-的-agent-預設值)。優先序為：
 `CLI flag` > `環境變數`（模型與 host）> `使用者設定檔` > `內建預設`。工作流的
 角色、prompt 與 handoff 設定仍應放在各自的 preset。
 
@@ -143,6 +143,45 @@ cp examples/config.yaml ~/.config/tmux-ai/config.yaml
 export OLLAMA_MODEL=qwen2.5:14b
 export OLLAMA_HOST=http://localhost:11434
 ```
+
+### Loop 的 agent 預設值
+
+在 `~/.config/tmux-ai/config.yaml` 的 `agents` 定義常用指令，並在 `loop` 指定
+`pr-loop` 與 `issue-loop` 的預設角色。以下範例讓 Pi 負責 Issue 實作與 Draft 修正，
+Codex 負責 Ready 和獨立審查。請將 direnv 目錄改成你已授權的路徑。
+
+```yaml
+agents:
+  pi-openai:
+    command: direnv exec /home/me/envrc/openai pi -p {prompt}
+  opencode-local:
+    command: opencode run {prompt}
+  codex:
+    command: codex
+
+loop:
+  issue_agent: pi-openai
+  draft_agent: pi-openai
+  ready_agent: codex
+```
+
+```bash
+tmux-ai pr-loop 333
+tmux-ai issue-loop 12 15
+tmux-ai pr-loop 333 --agent pi-openai --dry-run
+tmux-ai issue-loop 12 --agent 'pi -p {prompt}' --ready-agent codex
+```
+
+- Draft 和 Ready 依序採用個別角色旗標、`--agent`、`loop.draft_agent` 或
+  `loop.ready_agent`、`loop.agent`。若兩個角色相同，只需設定 `loop.agent`。
+- Issue 實作預設沿用選定的 Draft 指令與模式。可在 `loop.issue_agent` 單獨指定。
+  `--agent` 會略過這個設定，`--issue-agent` 優先於兩者。
+- 以上值和 `--review-agent` 都能填 preset 名稱或啟動指令。完全符合 `agents` 中的名稱時
+  才展開一次。補充審查仍須明確指定 `--review-agent`。指定既有 pane 時跳過 `loop` 的預設值。
+- 每個 preset 只需填 `command`。Pi 和 OpenCode 的非互動指令用 `{prompt}` 標出提示詞位置，
+  例如 `pi --provider openai -p {prompt}`。互動式指令如 `codex` 直接填啟動指令。
+  既有的 `args` 和 `mode` 仍可使用。
+  背景任務在提交時就會決定使用的指令與模式。請透過環境變數或 direnv 提供密鑰。
 
 ---
 
@@ -1202,7 +1241,7 @@ Draft 階段的 agent 可能有尚未推送的工作，仍需人確認。
 
 ### `pr-loop` — 依 PR 狀態派工
 
-指定 Draft 和 Ready 階段的 agent，runner 會依 PR 狀態送出內建提示詞。
+可透過[設定檔](#loop-的-agent-預設值)、共用的 `--agent` 或各階段的旗標指定 agent，runner 會依 PR 狀態送出內建提示詞。
 
 ```bash
 tmux-ai pr-loop 333 334 335 --repo owner/repo \
@@ -1217,17 +1256,22 @@ tmux-ai pr-loop 333 334 335 --repo owner/repo \
 
 **非互動派工**
 
-`issue-loop` 與 `pr-loop` 可以混用互動和非互動 agent。預設 `auto` 會辨識
-`opencode run`、`pi -p` 和 `pi --print`，也能辨識前面的 `direnv exec DIR` 和
-`ollama launch AGENT ... --`。單寫 `opencode` 或 `pi` 仍啟動互動介面。
+`issue-loop` 與 `pr-loop` 的 agent 旗標和設定檔共用相同語法。Pi 和 OpenCode 可用
+`{prompt}` 指定每輪提示詞的位置。它必須是獨立參數，只能出現一次，請勿在指令內另加引號。
+Runner 會在該位置前插入 session 參數，並保留提示詞中的換行和引號。
+`pi {prompt}` 和 `opencode {prompt}` 會自動補上 `-p` 和 `run`。
+
+單寫 `opencode` 或 `pi` 會啟動互動介面。既有的 `opencode run`、`pi -p` 和 `pi --print`
+省略 `{prompt}` 時，仍會將提示詞加在最後。兩種寫法都支援 `direnv exec DIR` 和
+`ollama launch AGENT ... --` 前綴。
 
 ```bash
 tmux-ai issue-loop 12 15 --repo owner/repo \
-  --draft-agent 'opencode run' --ready-agent 'direnv exec . pi -p'
+  --draft-agent 'opencode run {prompt}' --ready-agent 'direnv exec . pi -p {prompt}'
 
 tmux-ai pr-loop 333 --repo owner/repo \
-  --draft-agent 'ollama launch pi --model qwen3-coder -- -p' \
-  --ready-agent 'direnv exec . ollama launch opencode --model qwen3-coder -- run --standalone'
+  --draft-agent 'ollama launch pi --model qwen3-coder -- -p {prompt}' \
+  --ready-agent 'direnv exec . ollama launch opencode --model qwen3-coder -- run --standalone {prompt}'
 ```
 
 各角色可用 `--issue-agent-mode`（僅 Issue）、`--draft-agent-mode`、`--ready-agent-mode`
@@ -1252,7 +1296,7 @@ tmux-ai pr-loop 333 --repo owner/repo \
 `--dry-run` 可預覽該階段實際使用的指令。Ollama 的模型參數放在 `--` 前，agent 的參數放在後面。
 明確指定 `pi` 或 `opencode` 模式時，runner 也會為 `ollama launch` 補上缺少的 `--`。
 自訂 wrapper 若無法自動辨識，可指定對應的模式。Wrapper 本身要啟動非互動 CLI，並轉交
-runner 附加的 session 參數和最後一個提示詞參數。
+runner 附加的 session 參數和提示詞參數。
 
 `direnv exec .` 每輪從 agent 工作目錄載入環境，適用於既有 tmux server 和 `--background`。
 若使用 `--isolated-checkout`，專用 clone 可能沒有原本的 `.envrc`，可指定固定目錄，
@@ -1634,7 +1678,8 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | Flag | 預設 | 說明 |
 |------|------|------|
 | `--repo` | 目前 repo | 選填；`[HOST/]OWNER/REPO`，省略時由 `gh` 判斷 |
-| `--draft-agent` / `--ready-agent` | 空 | 草稿修正／Ready 審查的 shell 啟動指令，與 pane 參數擇一組 |
+| `--agent` | 設定檔 | 共用的 agent 指令或 preset，可由個別角色旗標覆寫 |
+| `--draft-agent` / `--ready-agent` | 設定檔 | 草稿修正／Ready 審查的啟動指令或 preset，與 pane 參數擇一組 |
 | `--review-command` | 空 | 在 runner 的目錄執行並將審查結果發佈到 PR 的 shell 命令，可重複指定 |
 | `--review-agent` | 空 | 將審查結果發佈到 PR 的 coding agent 啟動指令，可重複指定 |
 | `--wait-draft-ci` | `false` | draft agent 交接已驗證的候選版本後，由 runner 等待 CI |
@@ -1811,7 +1856,7 @@ runner 將原本的 session 改為 PR 的共用名稱。若該 PR 已有 session
 
 `--review-command` 與 `--review-agent` 可重複指定，在每支 PR 派送 Ready 指令前執行額外審查。
 
-此指令需要受管理的 `--draft-agent` 與 `--ready-agent`。需要建立 PR 時，實作 agent
+此指令需要受管理的 Draft 與 Ready agent，可用[設定檔](#loop-的-agent-預設值)、`--agent` 或個別角色旗標指定。需要建立 PR 時，實作 agent
 也需要 repo 的 push 與建立 PR 權限。Draft／Ready 階段也預設使用目前工作目錄。
 加上 `--isolated-checkout` 可讓 Issue 實作與 Draft／Ready 分別使用專用 clone。
 Issue 實作 agent 在 Draft PR 經核實後即完成任務，runner 會先封存它的對話再關閉 pane，
