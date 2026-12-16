@@ -17,17 +17,15 @@ func TestLoopConfigDryRun(t *testing.T) {
 	configPath = filepath.Join(dir, "config.yaml")
 	const yaml = `agents:
   pi-openai:
-    command: direnv exec /env pi
+    command: direnv exec /env pi --provider openai --model demo
     mode: pi
-    args: [--provider, openai, --model, demo]
   oc:
     command: opencode
     mode: opencode
   templated:
     command: direnv exec /env pi -p {prompt}
-  template-args:
-    command: opencode run
-    args: ["{prompt}", --model, demo]
+  template-title:
+    command: opencode run {prompt} --title 審查
   bad:
     command: pi
     mode: invalid
@@ -46,7 +44,7 @@ loop:
 		fail  bool
 	}{
 		{"template preset", true, []string{"--draft-agent", "templated"}, "draft -> direnv exec /env pi -p {prompt}:", false},
-		{"template in preset args", false, []string{"--agent", "template-args"}, "ready -> opencode run {prompt} --model demo:", false},
+		{"template with Unicode argument in preset command", false, []string{"--agent", "template-title"}, "ready -> opencode run {prompt} --title 審查:", false},
 		{"template flag", false, []string{"--agent", "opencode run {prompt}"}, "ready -> opencode run {prompt}:", false},
 		{"template review", false, []string{"--review-agent", "templated"}, "review agent 1: direnv exec /env pi -p {prompt}", false},
 		{"draft default", true, nil, "draft -> direnv exec /env pi -p --provider openai --model demo:", false},

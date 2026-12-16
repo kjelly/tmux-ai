@@ -180,8 +180,8 @@ tmux-ai issue-loop 12 --agent 'pi -p {prompt}' --ready-agent codex
   才展開一次。補充審查仍須明確指定 `--review-agent`。指定既有 pane 時跳過 `loop` 的預設值。
 - 每個 preset 只需填 `command`。Pi 和 OpenCode 的非互動指令用 `{prompt}` 標出提示詞位置，
   例如 `pi --provider openai -p {prompt}`。互動式指令如 `codex` 直接填啟動指令。
-  也可把 `{prompt}` 放在 `args` 的一個獨立項目，例如 `args: ["{prompt}", --model, demo]`。
-  非互動模式的其他引數仍須符合下方的純文字引數限制。
+  所有引數都寫在 `command`，例如 `opencode run {prompt} --title 審查`；沒有獨立的 `args` 欄位。
+  非互動引數遵循和 CLI 旗標相同的限制。
   背景任務在提交時就會決定使用的指令與模式。請透過環境變數或 direnv 提供密鑰。
 
 ---
