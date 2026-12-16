@@ -17,10 +17,13 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var loopSessionName = regexp.MustCompile(`^tmux-ai-(?:pr|issue|review)-[1-9][0-9]*-([1-9][0-9]*)$`)
-var sharedPRSessionName = regexp.MustCompile(`^tmux-ai-pr-[1-9][0-9]*-repo-[0-9a-f]{24}$`)
+var loopSessionName = regexp.MustCompile(`^(?:tmux-ai-(?:pr|issue|review)|ai-issue)-[1-9][0-9]*-([1-9][0-9]*)$`)
+var sharedPRSessionName = regexp.MustCompile(`^(?:ai-pr-[1-9][0-9]*-[0-9a-f]{12}|tmux-ai-pr-[1-9][0-9]*-repo-[0-9a-f]{24})$`)
 
-const loopSessionPaneFormat = "#{session_name}\t#{session_attached}\t#{pane_dead}\t#{" + loopRunnerPaneOption + "}"
+var namedLoopSession = regexp.MustCompile(`^ai-(?:pr|issue)-[1-9][0-9]*-[\p{L}\p{Nd}_-]+$`)
+var repoHash = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+const loopSessionPaneFormat = "#{session_name}\t#{session_attached}\t#{pane_dead}\t#{" + loopRunnerPaneOption + "}\t#{" + loopSessionRepoEnv + "}"
 
 type loopSession struct {
 	name         string
@@ -52,8 +55,9 @@ func printLoopSessions(out io.Writer, raw string, probeRunner func(int) error) e
 		fields := strings.Split(line, "\t")
 		name := fields[0]
 		match := loopSessionName.FindStringSubmatch(name)
-		shared := sharedPRSessionName.MatchString(name)
-		if match == nil && !shared {
+		panePID := sharedPRSessionName.MatchString(name) ||
+			len(fields) == 5 && namedLoopSession.MatchString(name) && repoHash.MatchString(fields[4])
+		if match == nil && !panePID {
 			continue
 		}
 		session := sessions[name]
@@ -61,7 +65,7 @@ func printLoopSessions(out io.Writer, raw string, probeRunner func(int) error) e
 			session = &loopSession{name: name, runnerPIDs: make(map[string]struct{})}
 			sessions[name] = session
 		}
-		if len(fields) < 3 || len(fields) > 4 {
+		if len(fields) < 3 || len(fields) > 5 {
 			session.unknownState = true
 			continue
 		}
@@ -70,9 +74,9 @@ func printLoopSessions(out io.Writer, raw string, probeRunner func(int) error) e
 		session.livePane = session.livePane || fields[2] == "0"
 		session.unknownState = session.unknownState || err != nil || attached < 0 ||
 			(fields[2] != "0" && fields[2] != "1")
-		if shared {
+		if panePID {
 			pid := ""
-			if len(fields) == 4 {
+			if len(fields) >= 4 {
 				pid = fields[3]
 			}
 			session.runnerPIDs[pid] = struct{}{}

@@ -42,8 +42,11 @@ func TestPRLoopIsolatedCheckoutFollowsRewrittenForkHead(t *testing.T) {
 			ex.CaptureHook = func(string, int) (string, error) { return "> ", nil }
 			ex.ExecHook = func(args []string) (string, bool, error) {
 				switch args[0] {
-				case "new-session":
-					return "$1 %1", true, nil
+				case "start-server":
+					if len(args) == 7 && args[2] == "if-shell" && strings.HasPrefix(args[6], "'new-session' ") {
+						return "$1 %1", true, nil
+					}
+					return "", true, fmt.Errorf("unexpected tmux session launch: %q", args)
 				case "new-window":
 					if race {
 						t.Setenv("TMUXAI_TEST_PR_HEAD", oldHead)

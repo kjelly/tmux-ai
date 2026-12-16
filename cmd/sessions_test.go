@@ -11,6 +11,13 @@ import (
 
 func TestPrintLoopSessions(t *testing.T) {
 	raw := strings.Join([]string{
+		"ai-pr-163-tmux-ai\t0\t1\t101\t" + strings.Repeat("a", 64),
+		"ai-pr-163-personal\t0\t1\t101\t",
+		"ai-issue-13-101\t0\t1\t104\t" + strings.Repeat("a", 64),
+		"ai-issue-14-work\t0\t1\t101\t" + strings.Repeat("a", 64),
+		"ai-issue-12-101\t0\t1",
+		"ai-pr-17-123456789012\t0\t1\t104",
+		"ai-pr-17-123456789012\t0\t1\t101",
 		"tmux-ai-pr-1-101\t0\t1",
 		"tmux-ai-pr-2-102\t0\t1",
 		"tmux-ai-pr-2-102\t0\t0",
@@ -50,8 +57,13 @@ func TestPrintLoopSessions(t *testing.T) {
 	}
 	want := []string{
 		"STATUS SESSION REASON",
+		"CANDIDATE ai-issue-12-101 all panes exited, no clients attached, runner PID gone",
+		"CANDIDATE ai-issue-14-work all panes exited, no clients attached, runner PID gone",
+		"CANDIDATE ai-pr-163-tmux-ai all panes exited, no clients attached, runner PID gone",
 		"CANDIDATE tmux-ai-pr-1-101 all panes exited, no clients attached, runner PID gone",
 		"CANDIDATE tmux-ai-pr-9-repo-0123456789abcdef01234567 all panes exited, no clients attached, runner PID gone",
+		"KEEP ai-issue-13-101 runner PID still exists",
+		"KEEP ai-pr-17-123456789012 runner PID still exists",
 		"KEEP tmux-ai-issue-3-103 client attached",
 		"KEEP tmux-ai-pr-2-102 pane process still running",
 		"KEEP tmux-ai-pr-5-105 runner PID could not be verified",

@@ -355,7 +355,7 @@ tmux-ai sessions
 
 列出 `pr-loop`、`issue-loop` 和補充 reviewer 建立的 session。符合命名格式的舊 session 也會列出。
 `CANDIDATE` 排在最前面，表示所有 pane 的程序都已退出、無 client 連線，且相關 runner
-PID 都已不存在。共用的 PR session 從各 pane 讀取 runner PID，舊 session 則從名稱讀取。
+PID 都已不存在。新 session 從各 pane 的 `@tmux-ai-runner-pid` 讀取 runner PID，舊版也支援從名稱讀取。
 有活 pane、仍有 client、PID 仍存在或無法確認狀態時，會標示 `KEEP` 並顯示原因。
 
 這個指令只讀取當下狀態。關閉前請重新查看清單，再用 `tmux choose-tree -s` 選取要清理的 session。
@@ -1415,7 +1415,16 @@ fast-forward 與 PR head 相容的分支。有未提交變更、目標分支含�
 目標分支已在另一個 worktree 使用時，runner 會停止並回報原因。
 
 在同一個 tmux server 上，`pr-loop` 和 `issue-loop` 對同一 repository 的同一支 PR
-共用 session。Draft、Ready 和互動 reviewer 各有自己的 window，PR 一開始就是 Ready 時也適用。
+共用 session。名稱優先使用啟動 loop 時的目錄名稱，例如在 `tmux-ai-1` 目錄啟動時，
+PR #163 的 session 為 `ai-pr-163-tmux-ai-1`。沒有可用的目錄名稱時才使用 repo 名稱。
+名稱保留字母、數字、連字號和底線，其他字元換成底線。
+Runner 透過 tmux session 環境變數 `TMUX_AI_REPO_HASH` 辨識 repository。若名稱已被占用，
+會在目錄名稱前加上序號，例如 `ai-pr-163-2-tmux-ai-1`。
+從其他目錄啟動同一支 PR 時，仍會沿用原有的 session。升級時也會以原名稱沿用舊版尚未關閉的共用 PR session。
+建立 PR 前，Issue agent 也使用目錄名稱，例如 `ai-issue-12-tmux-ai-1`。若重跑時原 session 還在，
+會另外建立 `ai-issue-12-2-tmux-ai-1`，保留原本的 pane。
+
+Draft、Ready 和互動 reviewer 各有自己的 window，PR 一開始就是 Ready 時也適用。
 使用既有 pane 時，`--review-agent` 會在 Ready pane 所在的 session 開啟 window。
 
 Pi 可透過 `--draft-agent 'pi --provider openai --model gpt-6.2-sol'` 啟動。Runner 會在

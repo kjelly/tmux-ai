@@ -348,11 +348,6 @@ func testLiveIssueLoop(t *testing.T, mode string) {
 	t.Setenv("ISSUE_TEST_SOCKET", filepath.Join(socketDir, "tmux"))
 	t.Setenv("ISSUE_TEST_DIR", dir)
 	t.Setenv("ISSUE_TEST_MODE", mode)
-	prSessionName, err := prTmuxSessionName("https://github.com/owner/repo/pull/40", 40)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("ISSUE_TEST_PR_SESSION", prSessionName)
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
 	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -384,6 +379,12 @@ else
 fi
 `)
 	}
+	prTarget, err := prSessionIdentity("https://github.com/owner/repo/pull/40", 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ISSUE_TEST_PR_SESSION", prTarget.name)
+	t.Setenv("ISSUE_TEST_REPO_HASH", prTarget.hash)
 	t.Cleanup(func() {
 		_, _ = tmux.NewExecutor().Exec("kill-server")
 	})
@@ -520,6 +521,8 @@ if role == "issue":
     if mode == "success-existing-session":
         existing = subprocess.check_output(["tmux", "new-session", "-d", "-s", pr_session,
                                             "-P", "-F", "#{session_id}", "sleep", "30"], text=True)
+        subprocess.run(["tmux", "set-environment", "-t", existing.strip(), "TMUX_AI_REPO_HASH",
+                        os.environ["ISSUE_TEST_REPO_HASH"]], check=True)
         (root / "existing-pr-session").write_text(existing)
     print("working (esc to interrupt)")
     set_state("draft")
