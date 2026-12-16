@@ -415,7 +415,7 @@ func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRA
 			checkout = "a dedicated clone"
 		}
 		fmt.Fprintf(l.out, "Would implement issue #%d with %s in %s, create a Draft PR from %s and run the PR loop.\n",
-			number, l.agent, checkout, issueLoopBranch(number))
+			number, l.options.agentDisplay(issueImplementation, l.agent), checkout, issueLoopBranch(number))
 		return 0, nil
 	}
 	pr, err = l.implement(ctx, number, status.Issue.URL, managed)
@@ -437,6 +437,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	var lastDispatch prPhase
 	defer func() {
 		if runErr != nil {
+			agent.cancelTimedOutRuns(ctx, runErr)
 			options := l.options
 			options.Number = result.Number
 			l.advisor.recovery(ctx, options, number, lastDispatch, nil, agent, runErr)

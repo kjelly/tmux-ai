@@ -106,11 +106,10 @@ func Supported() []string {
 	return names
 }
 
-// AgentVersion asks the agent executable for its version.
-func AgentVersion(ctx context.Context, executable string) string {
+func (rec *Record) agentVersion(ctx context.Context) string {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, executable, "--version").Output()
+	out, err := rec.nativeCommand(ctx, rec.Executable, "--version").Output()
 	if err != nil {
 		return ""
 	}
@@ -123,7 +122,7 @@ func AgentVersion(ctx context.Context, executable string) string {
 // appends to a file the runner made.
 func Prepare(ctx context.Context, rec *Record, adapter Adapter, executable string, recorder []string) ([]string, error) {
 	rec.Agent, rec.Executable = adapter.Name(), executable
-	rec.AgentVersion = AgentVersion(ctx, executable)
+	rec.AgentVersion = rec.agentVersion(ctx)
 	f, err := os.OpenFile(rec.BindingPath(), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, err
@@ -197,4 +196,17 @@ func ResumeDir(rec *Record, fallback string) string {
 		return rec.WorkDir
 	}
 	return fallback
+}
+
+// RunSessionArgs pins follow-up turns even when no archive is requested.
+func RunSessionArgs(name string) ([]string, error) {
+	switch name {
+	case "pi":
+		id, err := newUUID()
+		return []string{"--session-id", id}, err
+	case "opencode":
+		id, err := newOpencodeSessionID()
+		return []string{"--session", id}, err
+	}
+	return nil, fmt.Errorf("unsupported run agent %q", name)
 }

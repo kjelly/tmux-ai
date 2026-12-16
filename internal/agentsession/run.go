@@ -1,0 +1,133 @@
+package agentsession
+
+import (
+	"context"
+	"fmt"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// RunCommand keeps the full invocation for each turn, but identifies the
+// inner agent for session binding. Only argv after Ollama's -- belongs to it.
+type RunCommand struct {
+	Argv       []string
+	Executable string
+}
+
+type launchParts struct {
+	direnv, ollama []string
+	executable     string
+	options        []string
+}
+
+// splitLaunch recognizes only the documented launcher prefixes. Keep option
+// boundaries intact: e.g. an Ollama model name is never a Pi option.
+func splitLaunch(args []string) launchParts {
+	var parts launchParts
+	if len(args) >= 4 && filepath.Base(args[0]) == "direnv" && args[1] == "exec" {
+		parts.direnv, args = args[:3:3], args[3:]
+	}
+	if len(args) == 0 {
+		return parts
+	}
+	parts.executable, parts.options = args[0], args[1:]
+	if len(args) >= 3 && filepath.Base(args[0]) == "ollama" && args[1] == "launch" {
+		parts.executable = args[2]
+		if sep := slices.Index(args[3:], "--"); sep >= 0 {
+			parts.ollama = args[: sep+4 : sep+4]
+			parts.options = args[sep+4:]
+		} else {
+			parts.ollama = append(slices.Clone(args), "--")
+			parts.options = nil
+		}
+	}
+	return parts
+}
+
+// ParseRun returns nil for interactive commands. An explicit agent mode also
+// works with private wrappers that already implement the one-shot invocation.
+func ParseRun(program, mode string) (*RunCommand, error) {
+	switch mode {
+	case "interactive":
+		return nil, nil
+	case "", "auto", "pi", "opencode":
+	default:
+		return nil, fmt.Errorf("unknown agent mode %q (choose auto, interactive, pi or opencode)", mode)
+	}
+	args := strings.Fields(program)
+	parts := splitLaunch(args)
+	name := filepath.Base(parts.executable)
+	options := parts.options
+	run := &RunCommand{Argv: args, Executable: parts.executable}
+	if len(args) == 0 {
+		return nil, nil
+	}
+	if mode != "" && mode != "auto" && name != mode {
+		if name == "pi" || name == "opencode" || name == "claude" || name == "codex" || parts.ollama != nil {
+			return nil, fmt.Errorf("agent mode %q does not match %q", mode, name)
+		}
+		// Session maintenance uses the native CLI, never an opaque wrapper.
+		name, run.Executable = mode, mode
+	} else {
+		var flag string
+		switch name {
+		case "pi":
+			if !slices.Contains(options, "-p") && !slices.Contains(options, "--print") {
+				flag = "-p"
+			}
+		case "opencode":
+			if len(options) == 0 || options[0] != "run" {
+				flag = "run"
+			}
+		default:
+			return nil, nil
+		}
+		if flag != "" {
+			if mode != name {
+				return nil, nil
+			}
+			prefix := args[:len(args)-len(options)]
+			if parts.ollama != nil {
+				prefix = append(parts.direnv, parts.ollama...)
+			}
+			run.Argv = append(slices.Clone(prefix), flag)
+			run.Argv = append(run.Argv, options...)
+		}
+	}
+	if strings.ContainsAny(program, "'\"\\;|&<>()`$*?[]{}#~\n") {
+		return nil, fmt.Errorf("use plain arguments for %s non-interactive mode", name)
+	}
+	for _, arg := range options {
+		key, _, _ := strings.Cut(arg, "=")
+		switch key {
+		case "--session", "--session-id", "--session-dir", "--no-session", "--continue", "-c", "--resume", "-r", "--fork", "--", "--worktree", "-w":
+			return nil, fmt.Errorf("%s: the loop manages the session and checkout; omit %s", name, key)
+		case "-s":
+			if name == "opencode" {
+				return nil, fmt.Errorf("the loop manages OpenCode sessions; omit -s")
+			}
+		}
+	}
+	return run, nil
+}
+
+// Version probes and export/import use the native CLI inside the same
+// direnv environment. Only reopening the agent needs Ollama's model launcher.
+func (rec *Record) sessionArgs(reopen bool, argv ...string) []string {
+	run := splitLaunch(strings.Fields(rec.Program))
+	if reopen && run.ollama != nil {
+		argv = append(run.ollama, argv[1:]...)
+	}
+	return append(run.direnv, argv...)
+}
+
+func (rec *Record) nativeCommand(ctx context.Context, argv ...string) *exec.Cmd {
+	args := rec.sessionArgs(false, argv...)
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	if filepath.Base(args[0]) == "direnv" {
+		cmd.Dir = rec.WorkDir
+	}
+	return cmd
+}

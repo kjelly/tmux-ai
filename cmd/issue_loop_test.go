@@ -112,6 +112,21 @@ esac
 				"built-in draft prompt", "Would check out the PR in the current working directory"},
 		},
 		{
+			name: "role modes and inherited issue agent",
+			args: []string{"12", "15", "19", "--draft-agent", "direnv exec . pi", "--draft-agent-mode", "pi", "--ready-agent", "ollama launch opencode --model demo", "--ready-agent-mode", "opencode", "--review-agent", "pi", "--review-agent-mode", "pi"},
+			want: []string{"Would implement issue #12 with direnv exec . pi -p in", "draft -> direnv exec . pi -p:", "Would launch review agent 1: pi -p", "ready -> ollama launch opencode --model demo -- run:"},
+		},
+		{
+			name: "issue mode explicitly overrides draft",
+			args: []string{"12", "--draft-agent", "pi", "--draft-agent-mode", "pi", "--issue-agent-mode", "interactive"},
+			want: []string{"Would implement issue #12 with pi in"},
+		},
+		{
+			name:      "invalid mode before dispatch",
+			args:      []string{"12", "--ready-agent-mode", "invalid"},
+			wantError: "--ready-agent-mode: unknown agent mode",
+		},
+		{
 			name: "observe first issue and plan reviewers for the next",
 			args: []string{"15", "19", "--observe", "--review-command", "review script",
 				"--review-command", "second script", "--review-agent", "review agent"},

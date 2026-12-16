@@ -34,6 +34,7 @@ type managedPRAgents struct {
 	sessionAnchor    string
 	panes            map[prPhase]string
 	activePane       string
+	runPanes         map[string]paneState
 	draftCI          *prDraftCI
 	// launches maps each managed pane to its native session record.
 	launches map[string]*agentsession.Record
@@ -528,16 +529,25 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	case prSupplementalReview:
 		kind = "Review"
 	}
+	runArgs, err := agentsession.ParseRun(program, a.options.agentMode(phase))
+	if err != nil {
+		return "", err
+	}
 	var record *agentsession.Record
 	var extra []string
 	if a.options.ArchiveSessions && phase != prSupplementalReview {
 		var err error
-		record, extra, err = prepareAgentSession(ctx, program, a.checkout, a.ownedCheckout, fmt.Sprintf("%s #%d %s agent", kind, number, phase))
+		record, extra, err = prepareLaunchSession(ctx, program, a.checkout, a.ownedCheckout, fmt.Sprintf("%s #%d %s agent", kind, number, phase), runArgs)
 		if err != nil {
 			return "", fmt.Errorf("prepare %s agent session record: %w", phase, err)
 		}
 	}
-	command, err := managedAgentCommand(program, extra...)
+	var command string
+	if runArgs != nil {
+		command, err = loopRunCommand(runArgs, extra)
+	} else {
+		command, err = managedAgentCommand(program, extra...)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -620,7 +630,7 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	if err := refreshLoopPane(ctx, a.executor, a.options, pane, phase); err != nil {
 		return "", err
 	}
-	if err := a.waitForStartup(ctx, pane); err != nil {
+	if err := a.waitForStartupMode(ctx, pane, runArgs != nil); err != nil {
 		return "", err
 	}
 	if err := a.releasePRSessionHold(ctx); err != nil {
@@ -674,6 +684,10 @@ func killPRPane(ctx context.Context, ex tmux.Executor, pane string) error {
 }
 
 func (a *managedPRAgents) waitForStartup(ctx context.Context, pane string) error {
+	return a.waitForStartupMode(ctx, pane, false)
+}
+
+func (a *managedPRAgents) waitForStartupMode(ctx context.Context, pane string, run bool) error {
 	// The timeout bounds the wait for the prompt to appear; the stability
 	// window that confirms it is added on top so short timeouts stay valid.
 	poll := min(a.options.PollInterval, 250*time.Millisecond)
@@ -688,7 +702,18 @@ func (a *managedPRAgents) waitForStartup(ctx context.Context, pane string) error
 		if !state.Known || state.Dead {
 			return fmt.Errorf("agent in pane %s exited or became unavailable during startup", pane)
 		}
-		if state.Command != "" && !state.InMode && !isShellCommand(state.Command) {
+		if run {
+			if state.runSocket != "" {
+				if _, err := state.runRequest(ctx, loopRunRequest{}); err != nil {
+					return err
+				}
+				if a.runPanes == nil {
+					a.runPanes = make(map[string]paneState)
+				}
+				a.runPanes[pane] = state
+				return nil
+			}
+		} else if state.Command != "" && !state.InMode && !isShellCommand(state.Command) {
 			screen, err := a.executor.CaptureScreenCleanContext(ctx, pane)
 			if err != nil {
 				return fmt.Errorf("read agent startup in pane %s: %w", pane, err)
@@ -714,6 +739,9 @@ func (a *managedPRAgents) waitForStartup(ctx context.Context, pane string) error
 }
 
 func (a *managedPRAgents) waitForActiveAgent(ctx context.Context) error {
+	if _, ok := a.runPanes[a.activePane]; ok {
+		return a.waitRunExit(ctx, a.activePane)
+	}
 	if readPaneStateContext(ctx, a.executor, a.activePane).Dead {
 		return nil
 	}
@@ -743,6 +771,7 @@ func (a *managedPRAgents) finishPR(ctx context.Context) error {
 		return err
 	}
 	a.sessionName = ""
+	a.runPanes = nil
 	a.prURL, a.session, a.activePane, a.panes, a.launches = "", "", "", nil, nil
 	a.clearDraftCI()
 	return nil
@@ -836,7 +865,18 @@ func (a *managedPRAgents) checkCheckoutCleanup(ctx context.Context) error {
 // waitForIdleAgent lets a bot-made Draft hand-back wait for the active agent,
 // then the runner confirms the PR state before it starts the next agent.
 func (a *managedPRAgents) waitForIdleAgent(ctx context.Context) (bool, error) {
-	if a.activePane == "" || readPaneStateContext(ctx, a.executor, a.activePane).Dead {
+	if a.activePane == "" {
+		return false, nil
+	}
+	state := readPaneStateContext(ctx, a.executor, a.activePane)
+	if state.runSocket != "" {
+		busy, err := state.runRequest(ctx, loopRunRequest{})
+		if err != nil || !busy {
+			return false, err
+		}
+		return true, a.waitForActiveAgent(ctx)
+	}
+	if state.Dead {
 		return false, nil
 	}
 	if screen, err := a.executor.CaptureScreenCleanContext(ctx, a.activePane); err == nil && managedPRStartupReady(screen) {

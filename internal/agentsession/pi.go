@@ -135,7 +135,7 @@ func (piAdapter) Archive(_ context.Context, rec *Record, s Session) (Archive, er
 // Resume opens the archived file. Pi asks whether to continue in the current
 // directory when the session's original working directory no longer exists.
 func (piAdapter) Resume(rec *Record, s Session, _ string) [][]string {
-	return [][]string{{piExecutable(rec), "--session", s.Archive.Location}}
+	return [][]string{rec.sessionArgs(true, piExecutable(rec), "--session", s.Archive.Location)}
 }
 
 // piLastTurn reads the last turn from a Pi session JSONL file.

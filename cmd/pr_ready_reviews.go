@@ -37,7 +37,7 @@ func showPRReviewPlan(o prLoopOptions, out io.Writer) {
 		fmt.Fprintf(out, "Would run review command %d: %s\n", i+1, command)
 	}
 	for i, agent := range o.ReviewAgents {
-		fmt.Fprintf(out, "Would launch review agent %d: %s\n", i+1, agent)
+		fmt.Fprintf(out, "Would launch review agent %d: %s\n", i+1, o.agentDisplay(prSupplementalReview, agent))
 	}
 }
 
@@ -209,7 +209,7 @@ func (r *prReadyReviews) runAgent(ctx context.Context, program string) (result e
 		info, err := os.Lstat(receipt)
 		switch {
 		case err == nil && info.IsDir():
-			return nil
+			return agent.waitRunExit(ctx, pane)
 		case err == nil:
 			return fmt.Errorf("invalid publication receipt from pane %s", pane)
 		case !os.IsNotExist(err):

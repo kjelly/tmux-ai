@@ -21,10 +21,11 @@ import (
 // paneState is the tmux-reported state that decides whether a pane can receive
 // input at all. Two of these states discard everything the runner sends.
 type paneState struct {
-	InMode  bool
-	Dead    bool
-	Mode    string
-	Command string
+	runSocket string
+	InMode    bool
+	Dead      bool
+	Mode      string
+	Command   string
 	// Known is false when tmux could not be asked. No gate may act on that:
 	// a state the runner cannot read is not evidence of a broken pane.
 	Known bool
@@ -53,7 +54,7 @@ type paneState struct {
 const (
 	paneStateBaseFormat = "#{pane_in_mode}|#{pane_dead}|#{pane_mode}|#{pane_current_command}"
 	paneStateMetaFormat = "#{pane_output_generation}\t#{pane_last_output_time}\t#{history_generation}\t#{history_collected}\t#{pane_width}\t#{pane_height}\t#{alternate_on}\t#{pane_pid}"
-	paneStateFormat     = paneStateBaseFormat + "\t" + paneStateMetaFormat
+	paneStateFormat     = paneStateBaseFormat + "\t" + paneStateMetaFormat + "\t#{" + loopRunOption + "}"
 )
 
 func readPaneState(ex tmux.Executor, paneID string) paneState {
@@ -101,6 +102,10 @@ func parsePaneState(out string) paneState {
 		return state
 	}
 	parts := strings.Split(meta, "\t")
+	if len(parts) == 9 {
+		state.runSocket = parts[8]
+		parts = parts[:8]
+	}
 	// The trailing pane_pid is optional so 7-field output still parses.
 	if len(parts) != 7 && len(parts) != 8 {
 		return state

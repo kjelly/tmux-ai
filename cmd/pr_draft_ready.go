@@ -1150,8 +1150,26 @@ func waitForAgentReport(ctx context.Context, ex tmux.Executor, pane, path, who s
 		if data != nil {
 			return data, nil
 		}
-		if _, err := nativePRPaneStateContext(ctx, ex, pane); err != nil {
+		state, err := nativePRPaneStateContext(ctx, ex, pane)
+		if err != nil {
 			return nil, err
+		}
+		if state.runSocket != "" {
+			busy, err := state.runRequest(ctx, loopRunRequest{})
+			if err != nil {
+				return nil, err
+			}
+			if !busy {
+				data, err := readGenericPRReport(path)
+				if data == nil && err == nil {
+					err = fmt.Errorf("%s in pane %s exited without a verdict", who, pane)
+				}
+				return data, err
+			}
+			if err := waitPRPoll(ctx, min(options.PollInterval, time.Second)); err != nil {
+				break
+			}
+			continue
 		}
 		screen, err := ex.CaptureScreenCleanContext(ctx, pane)
 		if ctx.Err() != nil {

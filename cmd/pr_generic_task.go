@@ -134,7 +134,7 @@ func (t *genericPRTask) checkDraftProgress(ctx context.Context, ex tmux.Executor
 		return nil
 	}
 	state, err := prForegroundAgentPane(ctx, ex, t.pane)
-	if err != nil || state.InMode {
+	if err != nil || state.InMode || state.runSocket != "" {
 		t.draftIdle = prPaneIdle{}
 		return ctx.Err()
 	}
@@ -414,6 +414,16 @@ wait:
 		stop()
 		if probeErr == nil {
 			lastState, known = state, state.Known
+			if state.runSocket != "" {
+				busy, err := state.runRequest(ctx, loopRunRequest{})
+				if err != nil {
+					return fmt.Errorf("%w: %w", errTaskAgentExited, err)
+				}
+				if !busy {
+					agentExited = true
+					continue
+				}
+			}
 			if state.Dead || state.Known && (state.Command == "" || isShellCommand(state.Command)) {
 				// Recheck the receipt in case the agent wrote it before exiting.
 				agentExited = true

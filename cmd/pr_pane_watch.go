@@ -19,6 +19,8 @@ const (
 	prPaneNeedsInput
 	prPanePrompt
 	prPaneReturnedToPrompt
+	prRunBusy
+	prRunFinished
 	prPaneExited
 	prPaneShell
 	prPaneInMode
@@ -270,6 +272,24 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 	case isShellCommand(state.Command):
 		unavailable = prPaneShell
 	}
+	if unavailable == 0 && state.runSocket != "" {
+		busy, err := state.runRequest(ctx, loopRunRequest{})
+		if err != nil {
+			return fmt.Errorf("pane %s: %w", paneID, err)
+		}
+		if busy {
+			w.unavailable = 0
+			w.report(phase, paneID, prRunBusy)
+			return nil
+		}
+		// Query GitHub and reports once more after a successful exit.
+		w.unavailable++
+		w.report(phase, paneID, prRunFinished)
+		if w.unavailable >= 2 {
+			return fmt.Errorf("%s pane %s exited successfully without a verified handoff", w.label(phase), paneID)
+		}
+		return nil
+	}
 	if unavailable != 0 {
 		w.resetSystemOne()
 		w.report(phase, paneID, unavailable)
@@ -427,6 +447,10 @@ func (w *prPaneWatch) report(phase prPhase, paneID string, activity prPaneActivi
 	var message string
 	var alert bool
 	switch activity {
+	case prRunBusy:
+		message = "non-interactive agent running"
+	case prRunFinished:
+		message = "agent exited successfully; checking the handoff again"
 	case prPaneWorking:
 		message = "agent shows a running indicator"
 	case prPaneNeedsInput:
