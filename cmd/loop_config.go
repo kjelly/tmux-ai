@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 )
 
 type agentPreset struct {
@@ -12,12 +13,14 @@ type agentPreset struct {
 }
 
 type loopDefaults struct {
-	Agent    string `yaml:"agent"`
-	Draft    string `yaml:"draft_agent"`
-	Ready    string `yaml:"ready_agent"`
-	Issue    string `yaml:"issue_agent"`
-	Reviewer string `yaml:"reviewer_agent"`
-	Scope    string `yaml:"scope_agent"`
+	SystemOneModel    string         `yaml:"system_one_model"`
+	DiagnoseIdleAfter *time.Duration `yaml:"diagnose_idle_after"`
+	Agent             string         `yaml:"agent"`
+	Draft             string         `yaml:"draft_agent"`
+	Ready             string         `yaml:"ready_agent"`
+	Issue             string         `yaml:"issue_agent"`
+	Reviewer          string         `yaml:"reviewer_agent"`
+	Scope             string         `yaml:"scope_agent"`
 }
 
 type userConfigKey struct{}

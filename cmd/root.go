@@ -112,6 +112,9 @@ func loadUserConfig(path string) (userConfig, bool, error) {
 	if config.Timeout != nil && *config.Timeout < 0 {
 		return userConfig{}, false, appendYAMLCommandHint(fmt.Errorf("config %q: timeout must not be negative", path), data, "global config")
 	}
+	if config.Loop.DiagnoseIdleAfter != nil && *config.Loop.DiagnoseIdleAfter < 0 {
+		return userConfig{}, false, appendYAMLCommandHint(fmt.Errorf("config %q: loop.diagnose_idle_after must not be negative", path), data, "global config")
+	}
 	return config, true, nil
 }
 

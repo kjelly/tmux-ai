@@ -17,6 +17,9 @@ verbose: false
 #   codex:
 #     command: codex
 # loop:
+#   # Optional System One advice. Omit the interval for 1m, or use 0s to disable idle diagnostics.
+#   system_one_model: clef:cloud
+#   diagnose_idle_after: 45s
 #   issue_agent: pi-openai
 #   draft_agent: pi-openai
 #   ready_agent: codex

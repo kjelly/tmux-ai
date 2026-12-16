@@ -132,7 +132,7 @@ mkdir -p ~/.config/tmux-ai
 cp examples/config.yaml ~/.config/tmux-ai/config.yaml
 ```
 
-可設定 `model`、`host`、`max_iterations`、`timeout`、`verbose`，以及 [loop 的 agent 預設值](#loop-的-agent-預設值)。優先序為：
+可設定 `model`、`host`、`max_iterations`、`timeout`、`verbose`，以及 [loop 的 agent 預設值](#loop-的-agent-預設值)和 [System One 設定](#loop-的-system-one-設定)。優先序為：
 `CLI flag` > `環境變數`（模型與 host）> `使用者設定檔` > `內建預設`。工作流的
 角色、prompt 與 handoff 設定仍應放在各自的 preset。
 
@@ -186,12 +186,27 @@ tmux-ai issue-loop 12 --agent 'pi -p {prompt}' --ready-agent codex
   只改 reviewer 時，scope 仍跟隨 Ready。`--agent` 會略過兩個角色的設定檔預設值，
   各角色的 CLI 旗標優先。`--dry-run` 會顯示這兩個角色，範圍審查只在符合觸發條件時執行。
 - 以上值和 `--review-agent` 都能填 preset 名稱或啟動指令。完全符合 `agents` 中的名稱時
-  才展開一次。補充審查仍須明確指定 `--review-agent`。指定既有 pane 時跳過 `loop` 的預設值。
+  才展開一次。補充審查仍須明確指定 `--review-agent`。指定既有 pane 時跳過 `loop` 的 agent 預設值。
 - 每個 preset 只需填 `command`。Pi、OpenCode 和 AGY 的非互動指令用 `{prompt}` 標出提示詞位置，
   例如 `pi --provider openai -p {prompt}`。互動式指令如 `codex` 直接填啟動指令。
   所有引數都寫在 `command`，例如 `opencode run {prompt} --title 審查`；沒有獨立的 `args` 欄位。
   非互動引數遵循和 CLI 旗標相同的限制。
   背景任務在提交時就會決定使用的指令與模式。請透過環境變數或 direnv 提供密鑰。
+
+### Loop 的 System One 設定
+
+在同一個 `loop` 區塊加入以下欄位，讓 `pr-loop` 和 `issue-loop` 共用設定。
+
+```yaml
+loop:
+  system_one_model: clef:cloud
+  # diagnose_idle_after: 45s
+```
+
+- `system_one_model` 預設為空。啟用後，流程建議會將 Issue、PR、diff 或 CI 的節錄送到設定的 Ollama 服務。選用雲端模型前，請確認這些資料適合傳送。
+- `diagnose_idle_after` 使用帶單位的時間，例如 `45s`、`2m`。省略時，啟用 System One 預設為 `1m`，否則停用。設為 `0s` 只關閉閒置畫面診斷，仍保留流程建議。
+- CLI 逐項覆寫設定檔。`--system-one-model ""` 可單次停用 System One。若另設了正的閒置時間，仍會由一般 Ollama 模型診斷，兩者都要停用時再加 `--diagnose-idle-after 0`。
+- `--dry-run` 會在選用 System One 時顯示模型與閒置時間，不會呼叫模型。背景任務沿用提交時的設定。
 
 ---
 
@@ -1762,7 +1777,7 @@ tmux-ai pr-loop 333 --draft-agent claude --ready-agent codex \
   --watch-pane --diagnose-idle-after 5m --phase-timeout 2h
 ```
 
-若設定 `--system-one-model`，`pr-loop` 和 `issue-loop` 會用設定的 Ollama `--host`
+若設定 `--system-one-model` 或 `loop.system_one_model`，`pr-loop` 和 `issue-loop` 會用設定的 Ollama `--host`
 呼叫 `/v1/systemone`。從監看 pane 的第一個有效畫面或最後一次可辨識的輸出／狀態變化
 開始計時，預設滿一分鐘後在下一次輪詢觸發。會送出兩張有長度限制的近期可見畫面：
 開始停滯時的畫面和現在的畫面。每一段持續停滯只查一次，已辨識出人工核准提示、
@@ -1808,7 +1823,7 @@ go run ./examples/systemone-eval --host http://rog:11434 --model tev1:4b
 這些建議會將上述摘錄送到 `--host` 設定的 Ollama 服務。模型錯誤或逾時會略過建議，
 原有驗證和派工規則繼續生效。個別流程分析最多等 10 秒。使用 `--diagnose-idle-after 0`
 可啟用流程建議和收件逾時判斷，並停用閒置畫面診斷。`--dry-run` 不呼叫模型。舊的 `--diagnose-systemone-model` 保留原本的
-pane 診斷行為。兩個參數同時指定時，以 `--system-one-model` 為準。
+pane 診斷行為。模型優先順序為 `--system-one-model`、`--diagnose-systemone-model`、`loop.system_one_model`。
 
 runner 預設每階段最多等待 24 小時。手動關閉等待上限的用法如下。
 
