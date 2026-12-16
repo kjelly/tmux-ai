@@ -156,6 +156,8 @@ agents:
     command: direnv exec /home/me/envrc/openai pi -p {prompt}
   opencode-local:
     command: opencode run {prompt}
+  agy-headless:
+    command: agy -p {prompt}
   codex:
     command: codex
 
@@ -185,7 +187,7 @@ tmux-ai issue-loop 12 --agent 'pi -p {prompt}' --ready-agent codex
   各角色的 CLI 旗標優先。`--dry-run` 會顯示這兩個角色，範圍審查只在符合觸發條件時執行。
 - 以上值和 `--review-agent` 都能填 preset 名稱或啟動指令。完全符合 `agents` 中的名稱時
   才展開一次。補充審查仍須明確指定 `--review-agent`。指定既有 pane 時跳過 `loop` 的預設值。
-- 每個 preset 只需填 `command`。Pi 和 OpenCode 的非互動指令用 `{prompt}` 標出提示詞位置，
+- 每個 preset 只需填 `command`。Pi、OpenCode 和 AGY 的非互動指令用 `{prompt}` 標出提示詞位置，
   例如 `pi --provider openai -p {prompt}`。互動式指令如 `codex` 直接填啟動指令。
   所有引數都寫在 `command`，例如 `opencode run {prompt} --title 審查`；沒有獨立的 `args` 欄位。
   非互動引數遵循和 CLI 旗標相同的限制。
@@ -434,12 +436,9 @@ agent 類型與版本、原生 session ID、工作目錄、tmux pane、任務名
 | OpenCode | 以 `--session ses_…` 指定本次啟動自選的 session ID（OpenCode 會以該 ID 建立 session），只封存這個 ID，不用「最新 session」推測 | 匯出備份：`opencode session export <id>` 的原生 JSON，核對 `info.id` 後存在啟動紀錄目錄 | `opencode session import --directory <目錄> <封存檔>`（session 仍在時為無動作）後 `opencode --session <id>` |
 | Pi | 以 `--session-dir` 指定本次啟動專用的 session 目錄、`--session-id` 指定自選的 UUID，只封存目錄內檔名與標頭 `id` 都符合該 ID 的 JSONL，不用「最新 session」推測 | 匯出備份：核對標頭 `id` 後複製原生 JSONL 到啟動紀錄目錄 | `pi --session <封存檔>`。原工作目錄已移除時，Pi 會問是否改在目前目錄繼續：選 `Continue` 沿用同一個 session（下次仍會再問），選 `Fork` 則另開新 session ID |
 
-**AGY 不支援封存，也不計畫支援**（以 agy 1.5.27 查證）：封存需要用可驗證的 ID 綁定本次啟動，並有可靠的方式取出對話。
-agy 的啟動參數沒有指定新對話 ID 的選項（只有 `--conversation` 恢復既有對話），`conversations` 子指令只有
-`list`、`clean`、`compact`，沒有匯出或封存。因此 tmux-ai 無法判斷哪個對話屬於本次啟動，只能用「最新的對話」推測，
-這正是其他轉接器明確避免的做法。agy 的 `--settings` 是否能回報對話 ID 尚未驗證，因為決定不做這項功能，所以沒有繼續研究。
-用 agy 啟動的 agent 與沒有轉接器的 agent 相同：任務完成後印出一行說明，照舊關閉 pane，不封存。
-想保留 agy 對話時，請在 agy 內自行處理，或改用有轉接器的 agent。若 agy 日後提供可指定的對話 ID 與匯出方式，再重新評估。
+**AGY 不支援封存**。以 agy 1.5.32 查證，`agy conversations` 提供 `list`、`clean` 和 `compact`，
+沒有原生匯出指令。非互動派工可用 CLI 回傳的對話 ID 在同一個 pane 續接。
+任務完成後 runner 會說明已略過封存並關閉 pane。請在 AGY 內管理對話。
 
 Runner 從啟動指令的執行檔名稱選擇轉接器，例如 `claude --dangerously-skip-permissions`
 或 Codex 執行檔的完整路徑。使用 shell 語法（引號、管線、`$VAR` 等）的啟動指令無法安全
@@ -1264,13 +1263,13 @@ tmux-ai pr-loop 333 334 335 --repo owner/repo \
 
 **非互動派工**
 
-`issue-loop` 與 `pr-loop` 的 agent 旗標和設定檔共用相同語法。Pi 和 OpenCode 可用
+`issue-loop` 與 `pr-loop` 的 agent 旗標和設定檔共用相同語法。Pi、OpenCode 和 AGY 可用
 `{prompt}` 指定每輪提示詞的位置。它必須是獨立參數，只能出現一次，請勿在指令內另加引號。
-Runner 會在該位置前插入 session 參數，並保留提示詞中的換行和引號。
-`{prompt}` 不會切換執行模式；只有 `pi -p`、`pi --print`、`opencode run` 或明確指定非互動模式
+Runner 會加入各工具所需的對話參數，並保留提示詞中的換行和引號。
+`{prompt}` 不會切換執行模式；使用下列非互動指令或明確指定非互動模式
 時才會解讀提示詞位置。互動式指令仍原樣交給 shell，不解析 `{prompt}`。
 
-單寫 `opencode` 或 `pi` 會啟動互動介面。既有的 `opencode run`、`pi -p` 和 `pi --print`
+單寫 `agy`、`opencode` 或 `pi` 會啟動互動介面。既有的 `opencode run`、`pi -p` 和 `pi --print`
 省略 `{prompt}` 時，仍會將提示詞加在最後。兩種寫法都支援 `direnv exec DIR` 和
 `ollama launch AGENT ... --` 前綴。
 
@@ -1282,6 +1281,25 @@ tmux-ai pr-loop 333 --repo owner/repo \
   --draft-agent 'ollama launch pi --model qwen3-coder -- -p {prompt}' \
   --ready-agent 'direnv exec . ollama launch opencode --model qwen3-coder -- run --standalone {prompt}'
 ```
+
+**Antigravity CLI（AGY）**
+
+先用官方 `agy` 登入個人 Google 帳號並選擇方案，確認工作目錄和工具權限。
+[無頭模式](https://antigravity.google/docs/cli/headless/) 沿用 CLI 的登入狀態，
+tmux-ai 不需要取得 OAuth 憑證，也不會自動加入免確認旗標。
+
+```bash
+tmux-ai pr-loop 333 --draft-agent 'agy -p {prompt}' --ready-agent codex
+tmux-ai issue-loop 12 --agent 'agy --print {prompt}'
+```
+
+`-p`、`--print` 和 `--prompt` 後須緊接 `{prompt}`，若旗標放在指令最後可省略提示詞位置。
+每輪執行一次原版 CLI。Runner 自行加入 `--output-format json`，從成功結果取得
+`conversation_id`，同一 pane 下一輪以 `--conversation` 指定該 ID。請勿自行指定輸入輸出格式、
+續接旗標或互動提示詞。結果失敗、ID 缺失或改變時，該輪會報錯。不同 pane 各自建立對話。
+
+依 [Google 使用條款](https://antigravity.google/terms/)，請以官方 CLI 作為工具或子代理使用，
+遵守方案用量限制，勿將它改為原始模型代理服務或跨使用者共用個人額度。
 
 Draft 和 Ready 可用 `--draft-agent-mode`、`--ready-agent-mode` 指定模式。
 Issue 實作預設沿用 Draft，可用 `--issue-agent-mode` 覆寫。

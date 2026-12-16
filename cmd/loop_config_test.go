@@ -26,6 +26,8 @@ func TestLoopConfigDryRun(t *testing.T) {
     command: direnv exec /env pi -p {prompt}
   template-title:
     command: opencode run {prompt} --title 審查
+  agy-headless:
+    command: agy -p {prompt}
   bad:
     command: pi
     mode: invalid
@@ -51,6 +53,8 @@ loop:
 		{"invalid scope", true, []string{"--scope-agent", "bad"}, "--scope-agent-mode", true},
 		{"invalid reviewer", true, []string{"--reviewer-agent", "pi -p {prompt} {prompt}"}, "--reviewer-agent-mode", true},
 		{"empty reviewer", true, []string{"--reviewer-agent", ""}, "--reviewer-agent requires", true},
+		{"agy preset", true, []string{"--agent", "agy-headless"}, "draft -> agy -p {prompt}:", false},
+		{"agy reviewer", true, []string{"--reviewer-agent", "agy-headless"}, "Draft acceptance reviewer: agy -p {prompt}", false},
 		{"template preset", true, []string{"--draft-agent", "templated"}, "draft -> direnv exec /env pi -p {prompt}:", false},
 		{"template with Unicode argument in preset command", false, []string{"--agent", "template-title"}, "ready -> opencode run {prompt} --title 審查:", false},
 		{"template flag", false, []string{"--agent", "opencode run {prompt}"}, "ready -> opencode run {prompt}:", false},
