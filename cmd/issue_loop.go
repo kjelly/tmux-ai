@@ -437,6 +437,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	var lastDispatch prPhase
 	defer func() {
 		if runErr != nil {
+			agent.cancelTimedOutRuns(ctx, runErr)
 			options := l.options
 			options.Number = result.Number
 			l.advisor.recovery(ctx, options, number, lastDispatch, nil, agent, runErr)

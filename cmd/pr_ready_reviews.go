@@ -209,7 +209,7 @@ func (r *prReadyReviews) runAgent(ctx context.Context, program string) (result e
 		info, err := os.Lstat(receipt)
 		switch {
 		case err == nil && info.IsDir():
-			return nil
+			return agent.waitRunExit(ctx, pane)
 		case err == nil:
 			return fmt.Errorf("invalid publication receipt from pane %s", pane)
 		case !os.IsNotExist(err):

@@ -90,13 +90,13 @@ Use --isolated-checkout to launch them in a dedicated clone.
 Use --wait-draft-ci to let the runner poll CI after the managed draft agent hands off a verified revision.
 Use --ready-to-merge-label to use the built-in prompts and label a reviewed PR for manual merge.
 Repeat --review-command and --review-agent to add reviewers before the Ready prompt.
-External commands run first, then interactive reviewers. Each reviewer publishes its findings to the PR.
+External commands run first, then reviewer agents. Each reviewer publishes its findings to the PR.
 With prestarted panes, wait for both panes between PRs. Native commands also use /new.
 An error stops the batch. A PR that is already merged is skipped.
 With prestarted panes, prepare the PR branch in the target pane's local directory.
 Switching branches requires a clean worktree. The pane keeps its existing work if already on the PR branch.
 If the branch is in another local worktree, the command instructs the prestarted agent to work there.
-The runner pastes prompts and submits them with Enter. Native commands keep their skill prefix.
+For interactive agents, the runner pastes prompts and submits them with Enter. Native commands keep their skill prefix.
 Each observed phase is dispatched once; unchanged state never resends a command.
 If a bot, such as a CI-failure workflow, returns a ready PR to Draft, the ready agent
 finishes before the draft command is sent; more than --max-auto-drafts such
@@ -160,6 +160,11 @@ Example:
 			if issues && issueAgent != "" && strings.TrimSpace(issueAgent) == "" {
 				return fmt.Errorf("--issue-agent must be a nonempty shell command")
 			}
+			for _, program := range append([]string{issueAgent, runOptions.DraftAgent, runOptions.ReadyAgent}, runOptions.ReviewAgents...) {
+				if _, err := loopRunArgs(program); err != nil {
+					return err
+				}
+			}
 			if err := runOptions.validate(); err != nil {
 				return err
 			}
@@ -196,6 +201,7 @@ Use --observe to resume the existing PR for the first listed issue without resen
 Repeat --review-command and --review-agent to add reviewers before the Ready prompt.
 Use --dry-run to query GitHub and show the plan without launching agents.`
 	}
+	command.Long += "\nUse 'opencode run', 'pi -p' or 'pi --print' for non-interactive agent turns."
 	flags := command.Flags()
 	flags.BoolVar(&background, "background", false, "Submit this loop to the local tmux-ai server")
 	if issues {
@@ -208,7 +214,7 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 		flags.StringVar(&options.ReadyToMergeLabel, "ready-to-merge-label", "", "Use built-in prompts and apply this existing GitHub label after review for manual merge")
 	}
 	flags.StringArrayVar(&options.ReviewCommands, "review-command", nil, "Run a shell command that posts its review to the PR before the Ready prompt (repeatable)")
-	flags.StringArrayVar(&options.ReviewAgents, "review-agent", nil, "Launch an interactive coding agent that posts its review to the PR before the Ready prompt (repeatable)")
+	flags.StringArrayVar(&options.ReviewAgents, "review-agent", nil, "Launch a coding agent that posts its review to the PR before the Ready prompt (repeatable)")
 	flags.StringVar(&options.Repo, "repo", "", "GitHub repository: [HOST/]OWNER/REPO (default: gh's current repository)")
 	flags.StringVar(&options.DraftAgent, "draft-agent", "", "Shell command to launch for draft PRs, e.g. claude")
 	flags.StringVar(&options.ReadyAgent, "ready-agent", "", "Shell command to launch for ready PRs, e.g. codex")
@@ -308,6 +314,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	var draftPane, readyPane string
 	defer func() {
 		if managed != nil {
+			managed.cancelTimedOutRuns(ctx, runErr)
 			if err := managed.releasePRSessionHold(ctx); err != nil {
 				runErr = errors.Join(runErr, err)
 			}
@@ -489,7 +496,10 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			if err != nil {
 				return err
 			}
-			return run(ctx, pane)
+			if err := run(ctx, pane); err != nil {
+				return err
+			}
+			return reviewer.waitRunExit(ctx, pane)
 		}
 		reviewDraft := func(ctx context.Context, candidate draftReadyCandidate, findings string) (draftReadyReview, error) {
 			var result draftReadyReview
@@ -1229,7 +1239,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 		if keepCIHandoff && o.PhaseTimeout > 0 {
 			remaining := o.PhaseTimeout - now().Sub(phaseStarted)
 			if remaining <= 0 {
-				return fmt.Errorf("PR #%d stayed in %s for %s; no command resent", o.Number, dispatched, o.PhaseTimeout)
+				return fmt.Errorf("PR #%d stayed in %s for %s; no command resent: %w", o.Number, dispatched, o.PhaseTimeout, context.DeadlineExceeded)
 			}
 			queryCtx, cancelQuery = context.WithTimeout(ctx, remaining)
 		}
@@ -1392,7 +1402,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 		if !phaseStarted.IsZero() && o.PhaseTimeout > 0 {
 			remaining := o.PhaseTimeout - now().Sub(phaseStarted)
 			if remaining <= 0 {
-				return fmt.Errorf("PR #%d stayed in %s for %s; no command resent", o.Number, dispatched, o.PhaseTimeout)
+				return fmt.Errorf("PR #%d stayed in %s for %s; no command resent: %w", o.Number, dispatched, o.PhaseTimeout, context.DeadlineExceeded)
 			}
 			pollDelay = min(pollDelay, remaining)
 		}
@@ -1501,7 +1511,12 @@ func waitForPRPaneScreen(ctx context.Context, ex tmux.Executor, pane string, pol
 		if err != nil {
 			return err
 		}
-		if !state.InMode {
+		if state.runSocket != "" {
+			busy, err := state.runRequest(ctx, loopRunRequest{})
+			if !busy || err != nil {
+				return err
+			}
+		} else if !state.InMode {
 			screen, err := ex.CaptureScreenCleanContext(ctx, pane)
 			if err != nil {
 				return fmt.Errorf("read pane %s before starting the next PR: %w", pane, err)
@@ -1553,6 +1568,18 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 	}
 	state, err := nativePRPaneStateContext(ctx, ex, pane)
 	if err != nil {
+		return err
+	}
+	if state.runSocket != "" {
+		if beforeEnter != nil {
+			if state.PID != pid || foreground != pid {
+				return errPRSubmitForegroundChanged
+			}
+			if err := beforeEnter(); err != nil {
+				return err
+			}
+		}
+		_, err := state.runRequest(ctx, loopRunRequest{Prompt: text})
 		return err
 	}
 	if err := ex.SendTextContext(ctx, pane, text); err != nil {
@@ -1673,7 +1700,7 @@ func tmuxSubmitRejected(err error) bool {
 
 func nativePRPaneStateContext(ctx context.Context, ex tmux.Executor, pane string) (paneState, error) {
 	state, err := prForegroundAgentPane(ctx, ex, pane)
-	if err == nil && state.InMode {
+	if err == nil && state.InMode && state.runSocket == "" {
 		err = fmt.Errorf("pane %s must be outside copy-mode to receive a command; state=%+v", pane, state)
 	}
 	return state, err

@@ -198,3 +198,16 @@ func ResumeDir(rec *Record, fallback string) string {
 	}
 	return fallback
 }
+
+// RunSessionArgs pins follow-up turns even when no archive is requested.
+func RunSessionArgs(name string) ([]string, error) {
+	switch name {
+	case "pi":
+		id, err := newUUID()
+		return []string{"--session-id", id}, err
+	case "opencode":
+		id, err := newOpencodeSessionID()
+		return []string{"--session", id}, err
+	}
+	return nil, fmt.Errorf("unsupported run agent %q", name)
+}

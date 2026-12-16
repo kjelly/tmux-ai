@@ -1215,6 +1215,29 @@ tmux-ai pr-loop 333 334 335 --repo owner/repo \
 如需使用自己的 agent 指令，請同時指定 `--draft-command` 和 `--ready-command`。
 兩者都接受單行文字，runner 會將 `{pr}` 換成 PR 編號。
 
+**非互動派工**。在 `pr-loop` 或 `issue-loop` 的 `--issue-agent`（僅 Issue）、
+`--draft-agent`、`--ready-agent` 和 `--review-agent` 可指定 `opencode run`、
+`pi -p` 或 `pi --print`。每個角色可分別選擇，單寫 `opencode` 或 `pi` 仍啟動互動介面。
+
+```bash
+tmux-ai issue-loop 12 15 --repo owner/repo \
+  --draft-agent 'opencode run' --ready-agent 'pi -p'
+
+tmux-ai pr-loop 333 --repo owner/repo \
+  --draft-agent 'pi --print' --ready-agent codex --review-agent 'opencode run'
+```
+
+直接寫執行檔名稱或路徑，參數以空白分隔，例如 `'pi -p --provider openai --model gpt-6.2-sol'`。
+非互動模式不解析內層 shell 引號或變數。請先設定登入與工具權限，runner 不會自動開啟免確認模式。
+請讓 runner 指定 session 和工作目錄。同一 pane 的後續修正沿用該角色的 session，
+每次獨立審查會建立新 session。停用封存仍會指定 session ID。
+
+每次派工在 tmux pane 執行一次 CLI，可以 attach 查看輸出。Runner 透過本機 Unix socket
+將提示詞交給 pane 內的 tmux-ai，再以單一參數傳入 CLI，無須等待輸入框或送 Enter。
+內建任務仍須讀取任務檔並建立回執。程式以非零狀態退出時會回報錯誤，正常退出後仍須有
+可核實的 GitHub 狀態或交接報告。取消或逾時時，runner 會要求本次啟動的非互動程序群組停止。
+若 CLI 連到獨立的背景服務，請另外確認服務端的工作狀態。
+
 內建提示詞會指定完整的 GitHub PR URL，要求 draft agent 修正並驗證後提交 Ready 候選版本，
 ready agent 則依 repo 規則審查、合併或入列。Draft 候選須先由 Ready agent 獨立審查，
 啟動模式會在這支 PR 的 tmux session 另開視窗，啟動新的 reviewer agent 做這次審查，審查完關閉；
@@ -1355,7 +1378,7 @@ tmux-ai pr-loop 91 --repo kjelly/hufu \
 外部命令由 `sh -c` 在 runner 的工作目錄執行，從環境變數取得目標 PR：
 `TMUX_AI_PR_REPO`（`OWNER/REPO` 或 `HOST/OWNER/REPO`）、`TMUX_AI_PR_NUMBER`、
 `TMUX_AI_PR_URL` 和 `TMUX_AI_PR_HEAD`。命令應在成功發佈審查結果後才以狀態碼 0 結束。
-互動 reviewer 會在獨立 tmux pane 收到指定 PR URL 和 HEAD 的審查提示，將結果寫到 PR，
+補充 reviewer 會在獨立 tmux pane 收到指定 PR URL 和 HEAD 的審查提示，將結果寫到 PR，
 再回報發佈完成。若使用自訂 `--ready-command`，請讓該 skill 讀取 PR 上的留言和 review。
 
 補充審查每次進入 Ready 時執行一輪，整輪受 `--phase-timeout` 限制。命令失敗、agent
@@ -1424,7 +1447,7 @@ Runner 透過 tmux session 環境變數 `TMUX_AI_REPO_HASH` 辨識 repository。
 建立 PR 前，Issue agent 也使用目錄名稱，例如 `ai-issue-12-tmux-ai-1`。若重跑時原 session 還在，
 會另外建立 `ai-issue-12-2-tmux-ai-1`，保留原本的 pane。
 
-Draft、Ready 和互動 reviewer 各有自己的 window，PR 一開始就是 Ready 時也適用。
+Draft、Ready 和補充 reviewer 各有自己的 window，PR 一開始就是 Ready 時也適用。
 使用既有 pane 時，`--review-agent` 會在 Ready pane 所在的 session 開啟 window。
 
 Pi 可透過 `--draft-agent 'pi --provider openai --model gpt-6.2-sol'` 啟動。Runner 會在
@@ -1580,7 +1603,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--repo` | 目前 repo | 選填；`[HOST/]OWNER/REPO`，省略時由 `gh` 判斷 |
 | `--draft-agent` / `--ready-agent` | 空 | 草稿修正／Ready 審查的 shell 啟動指令，與 pane 參數擇一組 |
 | `--review-command` | 空 | 在 runner 的目錄執行並將審查結果發佈到 PR 的 shell 命令，可重複指定 |
-| `--review-agent` | 空 | 將審查結果發佈到 PR 的互動 coding agent 啟動指令，可重複指定 |
+| `--review-agent` | 空 | 將審查結果發佈到 PR 的 coding agent 啟動指令，可重複指定 |
 | `--wait-draft-ci` | `false` | draft agent 交接已驗證的候選版本後，由 runner 等待 CI |
 | `--isolated-checkout` | `false` | 為 PR agent 建立專用 clone |
 | `--archive-sessions` | `true` | 任務完成後先封存啟動的 agent 原生對話再關閉 pane；封存失敗時保留 pane，沒有轉接器的 agent 不封存、照舊關閉 |
@@ -1724,6 +1747,7 @@ tmux-ai issue-loop 12 15 19 --repo owner/repo \
 agent 會驗證變更、push 並建立以預設分支為目標的 Draft PR。PR 說明使用
 `Closes #<number>` 建立關聯，並記錄原始失敗、預期結果、已執行的驗收案例，以及這支 PR 不做的事與已知限制。
 實作提示詞也要求 agent 不為 Issue 沒要求的罕見輸入新增保存的狀態、旗標、選項或特例，改列為已知限制；獨立審查依 PR 說明寫明的限制，把範圍外的情況列為 follow-up 而不阻擋。省略 `--issue-agent` 時使用 `--draft-agent` 的啟動指令。
+也可使用 [pr-loop](#pr-loop--依-pr-狀態派工) 的非互動派工方式，例如 `--issue-agent 'pi -p'`。
 
 實作 agent 先在 Issue 的 session 啟動。GitHub 確認新 Draft PR 與 Issue 的關聯後，
 runner 將原本的 session 改為 PR 的共用名稱。若該 PR 已有 session，runner 會把實作 agent

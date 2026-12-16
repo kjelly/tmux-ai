@@ -283,22 +283,32 @@ func stopManagedAgent(ctx context.Context, ex tmux.Executor, pane string, server
 		}
 		return fmt.Errorf("cannot read the state of pane %s", pane)
 	}
-	screen, err := ex.CaptureScreenCleanContext(ctx, pane)
-	if err != nil {
-		return fmt.Errorf("read pane %s: %w", pane, err)
-	}
-	if state.InMode || !managedPRStartupReady(screen) {
-		return fmt.Errorf("the agent in pane %s is not at its input prompt, so it may still be writing its session", pane)
-	}
-	if _, err := ex.ExecContext(ctx, "send-keys", "-t", pane, "-l", exit); err != nil {
-		return fmt.Errorf("type %s in pane %s: %w", exit, pane, err)
-	}
-	// Slash-command menus need a moment to match the typed command.
-	if err := waitPRPoll(ctx, 500*time.Millisecond); err != nil {
-		return err
-	}
-	if _, err := ex.ExecContext(ctx, "send-keys", "-t", pane, "Enter"); err != nil {
-		return fmt.Errorf("submit %s in pane %s: %w", exit, pane, err)
+	if state.runSocket != "" {
+		busy, err := state.runRequest(ctx, loopRunRequest{Stop: true})
+		if err != nil {
+			return err
+		}
+		if busy {
+			return fmt.Errorf("run agent in pane %s is still working", pane)
+		}
+	} else {
+		screen, err := ex.CaptureScreenCleanContext(ctx, pane)
+		if err != nil {
+			return fmt.Errorf("read pane %s: %w", pane, err)
+		}
+		if state.InMode || !managedPRStartupReady(screen) {
+			return fmt.Errorf("the agent in pane %s is not at its input prompt, so it may still be writing its session", pane)
+		}
+		if _, err := ex.ExecContext(ctx, "send-keys", "-t", pane, "-l", exit); err != nil {
+			return fmt.Errorf("type %s in pane %s: %w", exit, pane, err)
+		}
+		// Slash-command menus need a moment to match the typed command.
+		if err := waitPRPoll(ctx, 500*time.Millisecond); err != nil {
+			return err
+		}
+		if _, err := ex.ExecContext(ctx, "send-keys", "-t", pane, "Enter"); err != nil {
+			return fmt.Errorf("submit %s in pane %s: %w", exit, pane, err)
+		}
 	}
 	wait, cancel := context.WithTimeout(ctx, agentSessionExitTimeout)
 	defer cancel()
