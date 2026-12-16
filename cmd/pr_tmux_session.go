@@ -20,6 +20,7 @@ const prSessionFormat = "#{session_id}\t#{session_name}\t#{" + loopSessionRepoEn
 type prSessionTarget struct {
 	name, id, hash string
 	prefix, slug   string
+	legacyName     string
 	shared         bool
 }
 
@@ -29,6 +30,9 @@ func prSessionIdentity(prURL string, number int) (prSessionTarget, error) {
 		return prSessionTarget{}, err
 	}
 	target := loopSessionTarget("pr", number, repo)
+	// Preserve the old identity calculation so sessions survive an upgrade.
+	legacyHash := sha256.Sum256([]byte(strings.ToLower(repo)))
+	target.legacyName = fmt.Sprintf("tmux-ai-pr-%d-repo-%x", number, legacyHash[:12])
 	target.shared = true
 	return target, nil
 }
@@ -76,7 +80,7 @@ func (a *managedPRAgents) findLoopSession(ctx context.Context, base prSessionTar
 			continue
 		}
 		used[name] = true
-		if base.shared && strings.HasPrefix(name, base.prefix) && hash == base.hash {
+		if base.shared && (name == base.legacyName || strings.HasPrefix(name, base.prefix) && hash == base.hash) {
 			base.id, base.name = id, name
 			return base, nil
 		}
@@ -100,8 +104,10 @@ func (a *managedPRAgents) publishPRSession(ctx context.Context, target prSession
 		}
 		parts[i] = strings.Join(args, " ")
 	}
-	condition := "#{S:#{?#{&&:#{m:" + target.prefix + "*,#{session_name}},#{==:" +
-		target.hash + ",#{" + loopSessionRepoEnv + "}}},1,}}"
+	legacy := "#{==:" + target.legacyName + ",#{session_name}}"
+	current := "#{&&:#{m:" + target.prefix + "*,#{session_name}},#{==:" +
+		target.hash + ",#{" + loopSessionRepoEnv + "}}}"
+	condition := "#{S:#{?#{||:" + legacy + "," + current + "},1,}}"
 	return a.executor.ExecContext(ctx, "start-server", ";", "if-shell", "-F", condition,
 		"display-message -p "+retryPRSessionDiscovery, strings.Join(parts, "; "))
 }

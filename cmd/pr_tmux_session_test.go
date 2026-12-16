@@ -247,6 +247,48 @@ func TestLiveConcurrentPRSessionFromDifferentDirectories(t *testing.T) {
 	}
 }
 
+func TestLiveReuseLegacyPRSession(t *testing.T) {
+	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
+		t.Skip("set TMUXAI_LIVE_TMUX=1 to test with real tmux")
+	}
+	ex := useIsolatedPRTestTmux(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	useManagedPRWorkingDirectory(t, dir)
+	target, err := prSessionIdentity("https://github.com/Owner/Repo/pull/17", 17)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Live-base name for owner/repo#17, without any new session metadata.
+	const legacy = "tmux-ai-pr-17-repo-65e817eec8cd71edae741f73"
+	out, err := ex.Exec("new-session", "-d", "-P", "-F", "#{session_id}", "-s", legacy, "exec cat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyID := strings.TrimSpace(out)
+	a := &managedPRAgents{executor: ex}
+	t.Run("server rechecks stale discovery", func(t *testing.T) {
+		out, err := a.publishPRSession(ctx, target, []string{"display-message", "-p", "would-create"})
+		if err != nil || strings.TrimSpace(out) != retryPRSessionDiscovery {
+			t.Fatalf("guard did not ask runner to rediscover legacy session: %q, %v", out, err)
+		}
+	})
+	t.Run("joins without renaming", func(t *testing.T) {
+		out, err := a.startSessionWindow(ctx, &target, "agent", dir, "", "exec cat")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id, _, err := tmuxSessionPaneIDs(out); err != nil || id != legacyID || target.name != legacy {
+			t.Fatalf("joined %q (%s), want %q (%s): %v", id, target.name, legacyID, legacy, err)
+		}
+		out, err = ex.Exec("list-sessions", "-F", "#{session_id} #{session_name} #{session_windows}")
+		if want := legacyID + " " + legacy + " 2"; err != nil || strings.TrimSpace(out) != want {
+			t.Fatalf("sessions = %q, want %q: %v", out, want, err)
+		}
+	})
+}
+
 func TestLivePRSessionRepoCollision(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to test with real tmux")

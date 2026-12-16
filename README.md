@@ -1420,7 +1420,7 @@ PR #163 的 session 為 `ai-pr-163-tmux-ai-1`。沒有可用的目錄名稱時�
 名稱保留字母、數字、連字號和底線，其他字元換成底線。
 Runner 透過 tmux session 環境變數 `TMUX_AI_REPO_HASH` 辨識 repository。若名稱已被占用，
 會在目錄名稱前加上序號，例如 `ai-pr-163-2-tmux-ai-1`。
-從其他目錄啟動同一支 PR 時，仍會沿用原有的 session。
+從其他目錄啟動同一支 PR 時，仍會沿用原有的 session。升級時也會以原名稱沿用舊版尚未關閉的共用 PR session。
 建立 PR 前，Issue agent 也使用目錄名稱，例如 `ai-issue-12-tmux-ai-1`。若重跑時原 session 還在，
 會另外建立 `ai-issue-12-2-tmux-ai-1`，保留原本的 pane。
 
