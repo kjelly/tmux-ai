@@ -11,6 +11,10 @@ import (
 
 func TestRunLaunchers(t *testing.T) {
 	for _, tc := range []struct{ mode, program, agent, want string }{
+		{"pi", "pi {prompt}", "pi", "pi -p {prompt}"},
+		{"opencode", "opencode {prompt}", "opencode", "opencode run {prompt}"},
+		{"auto", "direnv exec . pi -p {prompt} --model demo", "pi", "direnv exec . pi -p {prompt} --model demo"},
+		{"auto", "ollama launch opencode --model test -- run {prompt}", "opencode", "ollama launch opencode --model test -- run {prompt}"},
 		{"auto", "direnv exec . pi -p", "pi", "direnv exec . pi -p"},
 		{"auto", "/bin/direnv exec /env /bin/opencode run", "/bin/opencode", "/bin/direnv exec /env /bin/opencode run"},
 		{"auto", "ollama launch pi --model foo -- --print", "pi", "ollama launch pi --model foo -- --print"},
@@ -33,6 +37,34 @@ func TestRunLaunchers(t *testing.T) {
 	for _, program := range []string{"ollama launch pi -- --session old -p", "direnv exec . pi -p --no-session", "direnv exec . ollama launch opencode -- run -c", "direnv exec . pi -p ; echo bad"} {
 		if _, err := ParseRun(program, "auto"); err == nil {
 			t.Errorf("accepted %s", program)
+		}
+	}
+}
+
+func TestInteractivePromptText(t *testing.T) {
+	for _, tc := range []struct{ mode, program string }{
+		{"auto", `claude --append-system-prompt "${prompt}"`},
+		{"auto", `claude --append-system-prompt 'Leave the {prompt} placeholder unchanged'`},
+		{"auto", "pi {prompt}"},
+		{"auto", "opencode {prompt}"},
+		{"interactive", "pi -p {prompt}"},
+	} {
+		if run, err := ParseRun(tc.program, tc.mode); err != nil || run != nil {
+			t.Errorf("%s %q: ParseRun = %v, %v; want interactive command", tc.mode, tc.program, run, err)
+		}
+	}
+}
+
+func TestInvalidPromptTemplate(t *testing.T) {
+	for _, program := range []string{
+		"pi -p {prompt} {prompt}", "pi -p prefix{prompt}", "pi -p '{prompt}'",
+		"direnv exec {prompt} pi -p", "ollama launch pi --model {prompt} -- -p",
+		"opencode run {prompt} --session old", "pi -p {prompt} ; echo bad",
+		"pi -p {prompt} {other}",
+		`pi -p "${prompt}"`, `opencode run {prompt} --model "${prompt}"`,
+	} {
+		if _, err := ParseRun(program, "auto"); err == nil {
+			t.Errorf("accepted %q", program)
 		}
 	}
 }

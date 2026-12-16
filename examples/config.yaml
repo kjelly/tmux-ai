@@ -5,3 +5,17 @@ host: http://localhost:11434
 max_iterations: 50
 timeout: 300
 verbose: false
+
+# Optional defaults for pr-loop and issue-loop. Use a directory you trust.
+# agents:
+#   pi-openai:
+#     command: direnv exec /home/me/envrc/openai pi -p {prompt}
+#   opencode-local:
+#     command: opencode run {prompt}
+#   codex:
+#     command: codex
+# loop:
+#   issue_agent: pi-openai
+#   draft_agent: pi-openai
+#   ready_agent: codex
+#   # Alternatively, set agent: pi-openai for both roles.

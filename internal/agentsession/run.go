@@ -9,6 +9,8 @@ import (
 	"strings"
 )
 
+const PromptPlaceholder = "{prompt}"
+
 // RunCommand keeps the full invocation for each turn, but identifies the
 // inner agent for session binding. Only argv after Ollama's -- belongs to it.
 type RunCommand struct {
@@ -96,7 +98,12 @@ func ParseRun(program, mode string) (*RunCommand, error) {
 			run.Argv = append(run.Argv, options...)
 		}
 	}
-	if strings.ContainsAny(program, "'\"\\;|&<>()`$*?[]{}#~\n") {
+	// Only a non-interactive invocation has a prompt slot. Interactive
+	// commands keep their original text for the shell.
+	if slots := strings.Count(program, PromptPlaceholder); slots > 0 && (slots != 1 || !slices.Contains(options, PromptPlaceholder)) {
+		return nil, fmt.Errorf("use {prompt} exactly once as a separate agent argument")
+	}
+	if strings.ContainsAny(strings.Replace(program, PromptPlaceholder, "", 1), "'\"\\;|&<>()`$*?[]{}#~\n") {
 		return nil, fmt.Errorf("use plain arguments for %s non-interactive mode", name)
 	}
 	for _, arg := range options {

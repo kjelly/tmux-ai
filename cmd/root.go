@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -27,11 +28,13 @@ const defaultModel = "gemma4:31b"
 const noLLMAnnotation = "tmux-ai/no-llm"
 
 type userConfig struct {
-	Model         string `yaml:"model"`
-	Host          string `yaml:"host"`
-	MaxIterations *int   `yaml:"max_iterations"`
-	Timeout       *int   `yaml:"timeout"`
-	Verbose       *bool  `yaml:"verbose"`
+	Agents        map[string]agentPreset `yaml:"agents"`
+	Loop          loopDefaults           `yaml:"loop"`
+	Model         string                 `yaml:"model"`
+	Host          string                 `yaml:"host"`
+	MaxIterations *int                   `yaml:"max_iterations"`
+	Timeout       *int                   `yaml:"timeout"`
+	Verbose       *bool                  `yaml:"verbose"`
 }
 
 var rootCmd = &cobra.Command{
@@ -139,6 +142,7 @@ func loadAndApplyUserConfig(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
+	cmd.SetContext(context.WithValue(cmd.Context(), userConfigKey{}, config))
 	if found {
 		flags := rootCmd.PersistentFlags()
 		applyUserConfig(config, flags.Changed, os.Getenv)
