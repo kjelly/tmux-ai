@@ -1109,13 +1109,17 @@ esac
 			reviewer := &managedPRAgents{executor: tmux.NewExecutor(), options: options, out: io.Discard, checkout: dir, session: tc.session}
 			// The fake pane never reports a running agent, so startup fails
 			// after the launch; the launch itself is what this test checks.
-			_, _ = reviewer.launchAgent(context.Background(), 333, prSupplementalReview, "test-reviewer")
+			reviewer.options.ReviewAgentMode = "interactive"
+			_, _ = reviewer.launchReviewer(context.Background(), 333, reviewAgent{Program: "test-reviewer", Mode: "pi"})
 			log, err := os.ReadFile(filepath.Join(dir, "log"))
 			if err != nil {
 				t.Fatal(err)
 			}
 			if !strings.Contains(string(log), tc.want) || strings.Contains(string(log), tc.unwanted) {
 				t.Fatalf("launch commands = %s, want %q and no %q", log, tc.want, tc.unwanted)
+			}
+			if !strings.Contains(string(log), "loop-run-agent") || !strings.Contains(string(log), "test-reviewer") || !strings.Contains(string(log), "--session-id") {
+				t.Fatalf("reviewer did not use its own Pi mode: %s", log)
 			}
 			if reviewer.panes[prSupplementalReview] == "" {
 				t.Fatalf("reviewer pane not recorded: %v", reviewer.panes)

@@ -32,6 +32,41 @@ type prReadyReviews struct {
 	readyPane func(context.Context) (string, error)
 }
 
+func (a *managedPRAgents) launchReviewer(ctx context.Context, number int, agent reviewAgent) (string, error) {
+	a.options.ReviewAgentMode = agent.Mode
+	return a.launchAgent(ctx, number, prSupplementalReview, agent.Program)
+}
+
+func (a *managedPRAgents) useReadySession(ctx context.Context, pane string) error {
+	if a.checkout == "" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return err
+		}
+		a.checkout = cwd
+	}
+	session, err := a.executor.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{session_id}")
+	if err != nil {
+		return fmt.Errorf("read Ready pane %s session: %w", pane, err)
+	}
+	a.session = strings.TrimSpace(session)
+	if !strings.HasPrefix(a.session, "$") {
+		return fmt.Errorf("unexpected Ready pane %s session ID: %q", pane, session)
+	}
+	return nil
+}
+
+func showDraftReviewPlan(o prLoopOptions, out io.Writer) {
+	display := func(a reviewAgent) string {
+		if a.Program == "" {
+			return "Ready pane " + o.ReadyPane
+		}
+		o.ReviewAgentMode = a.Mode
+		return o.agentDisplay(prSupplementalReview, a.Program)
+	}
+	fmt.Fprintf(out, "Draft acceptance reviewer: %s\nScope reviewer (if needed): %s\n", display(o.Reviewer), display(o.Scope))
+}
+
 func showPRReviewPlan(o prLoopOptions, out io.Writer) {
 	for i, command := range o.ReviewCommands {
 		fmt.Fprintf(out, "Would run review command %d: %s\n", i+1, command)
@@ -170,13 +205,8 @@ func (r *prReadyReviews) runAgent(ctx context.Context, program string) (result e
 		if err != nil {
 			return err
 		}
-		session, err := r.executor.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{session_id}")
-		if err != nil {
-			return fmt.Errorf("read Ready pane %s session: %w", pane, err)
-		}
-		agent.session = strings.TrimSpace(session)
-		if !strings.HasPrefix(agent.session, "$") {
-			return fmt.Errorf("unexpected Ready pane %s session ID: %q", pane, session)
+		if err := agent.useReadySession(ctx, pane); err != nil {
+			return err
 		}
 	}
 	agent.options.GenericPrompts = true

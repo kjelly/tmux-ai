@@ -43,6 +43,14 @@ loop:
 		want  string
 		fail  bool
 	}{
+		{"inherit ready mode", true, nil, "Draft acceptance reviewer: opencode run\nScope reviewer (if needed): opencode run", false},
+		{"only reviewer", true, []string{"--reviewer-agent", "templated"}, "Draft acceptance reviewer: direnv exec /env pi -p {prompt}\nScope reviewer (if needed): opencode run", false},
+		{"only scope", true, []string{"--scope-agent", "codex"}, "Draft acceptance reviewer: opencode run\nScope reviewer (if needed): codex", false},
+		{"override modes", true, []string{"--reviewer-agent-mode", "interactive", "--scope-agent", "pi", "--scope-agent-mode", "pi"}, "Draft acceptance reviewer: opencode\nScope reviewer (if needed): pi -p", false},
+		{"pane override", true, []string{"--draft-pane", "1", "--ready-pane", "2", "--scope-agent", "oc"}, "Draft acceptance reviewer: Ready pane 2\nScope reviewer (if needed): opencode run", false},
+		{"invalid scope", true, []string{"--scope-agent", "bad"}, "--scope-agent-mode", true},
+		{"invalid reviewer", true, []string{"--reviewer-agent", "pi -p {prompt} {prompt}"}, "--reviewer-agent-mode", true},
+		{"empty reviewer", true, []string{"--reviewer-agent", ""}, "--reviewer-agent requires", true},
 		{"template preset", true, []string{"--draft-agent", "templated"}, "draft -> direnv exec /env pi -p {prompt}:", false},
 		{"template with Unicode argument in preset command", false, []string{"--agent", "template-title"}, "ready -> opencode run {prompt} --title 審查:", false},
 		{"template flag", false, []string{"--agent", "opencode run {prompt}"}, "ready -> opencode run {prompt}:", false},
@@ -102,18 +110,21 @@ esac
 loop:
   draft_agent: pi-openai
   ready_agent: codex
+  reviewer_agent: pi-openai
+  scope_agent: opencode run {prompt}
 `
 	for _, tc := range []struct {
-		name, config string
-		flags        []string
-		want         string
+		name, config          string
+		flags                 []string
+		want, reviewer, scope string
 	}{
-		{"issue template", defaults + "  issue_agent: pi -p {prompt}\n", nil, "pi -p {prompt}"},
-		{"inherit draft", defaults, nil, "direnv exec /env pi -p"},
-		{"issue config", defaults + "  issue_agent: opencode run\n", nil, "opencode run"},
-		{"shared overrides config", defaults + "  issue_agent: codex\n", []string{"--agent", "opencode run"}, "opencode run"},
-		{"explicit issue", defaults, []string{"--agent", "pi -p", "--issue-agent", "codex"}, "codex"},
-		{"no config", "", []string{"--agent", "pi -p"}, "pi -p"},
+		{"review overrides", defaults, []string{"--scope-agent", "codex", "--reviewer-agent", "opencode run"}, "direnv exec /env pi -p", "opencode run", "codex"},
+		{"issue template", defaults + "  issue_agent: pi -p {prompt}\n", nil, "pi -p {prompt}", "direnv exec /env pi -p", "opencode run {prompt}"},
+		{"inherit draft", defaults, nil, "direnv exec /env pi -p", "direnv exec /env pi -p", "opencode run {prompt}"},
+		{"issue config", defaults + "  issue_agent: opencode run\n", nil, "opencode run", "direnv exec /env pi -p", "opencode run {prompt}"},
+		{"shared overrides config", defaults + "  issue_agent: codex\n", []string{"--agent", "opencode run"}, "opencode run", "opencode run", "opencode run"},
+		{"explicit issue", defaults, []string{"--agent", "pi -p", "--issue-agent", "codex"}, "codex", "pi -p", "pi -p"},
+		{"no config", "", []string{"--agent", "pi -p"}, "pi -p", "pi -p", "pi -p"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.config == "" {
@@ -130,6 +141,33 @@ loop:
 			if err := root.Execute(); err != nil || !strings.Contains(out.String(), "Would implement issue #12 with "+tc.want+" in") {
 				t.Fatalf("issue: %v %s", err, &out)
 			}
+			if !strings.Contains(out.String(), "Draft acceptance reviewer: "+tc.reviewer+"\nScope reviewer (if needed): "+tc.scope+"\n") {
+				t.Fatalf("unexpected reviewers: %s", &out)
+			}
 		})
+	}
+}
+
+func TestSavedReviewAgents(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "job.json")
+	opts := prLoopOptions{
+		ReadyAgent: "opencode", ReadyAgentMode: "opencode",
+		Reviewer: reviewAgent{Program: "direnv exec . pi", Mode: "pi"},
+		Scope:    reviewAgent{Program: "codex", Mode: "interactive"},
+	}
+	if err := saveLoopJSON(path, loopJobSpec{Options: opts}); err != nil {
+		t.Fatal(err)
+	}
+	var saved loopJobSpec
+	if err := readLoopJSON(path, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Options.Reviewer != opts.Reviewer || saved.Options.Scope != opts.Scope {
+		t.Fatalf("saved roles: %+v %+v", saved.Options.Reviewer, saved.Options.Scope)
+	}
+	// Jobs created before these flags have zero-valued review roles.
+	var missing reviewAgent
+	if got := missing.withReady(opts); got.Program != opts.ReadyAgent || got.Mode != opts.ReadyAgentMode {
+		t.Fatalf("old job lost Ready defaults: %+v", got)
 	}
 }
