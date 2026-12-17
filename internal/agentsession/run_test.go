@@ -15,6 +15,10 @@ func TestRunLaunchers(t *testing.T) {
 		{"opencode", "opencode {prompt}", "opencode", "opencode run {prompt}"},
 		{"auto", "direnv exec . pi -p {prompt} --model demo", "pi", "direnv exec . pi -p {prompt} --model demo"},
 		{"auto", "ollama launch opencode --model test -- run {prompt}", "opencode", "ollama launch opencode --model test -- run {prompt}"},
+		{"auto", "omp", "", ""},
+		{"auto", "omp -p", "omp", "omp -p"},
+		{"auto", "direnv exec . /bin/omp --print {prompt}", "/bin/omp", "direnv exec . /bin/omp --print {prompt}"},
+		{"omp", "omp --model demo", "omp", "omp -p --model demo"},
 		{"auto", "agy", "", ""},
 		{"auto", "agy --mode plan", "", ""},
 		{"interactive", "agy -p", "", ""},
@@ -63,6 +67,8 @@ func TestInteractivePromptText(t *testing.T) {
 
 func TestInvalidPromptTemplate(t *testing.T) {
 	for _, program := range []string{
+		"omp -p --session-id=old", "omp -p --no-session", "omp --print --restore", "omp -p --cwd=/elsewhere",
+		"omp -p --from-claude", "omp -p {prompt} {prompt}",
 		"agy -p fixed", "agy -p=hello", "agy {prompt} -p", "agy -p {prompt} --print",
 		"agy --continue -p", "agy -r latest -p", "agy --conversation=other -p",
 		"agy --input-format stream-json -p", "agy --output-format text -p",

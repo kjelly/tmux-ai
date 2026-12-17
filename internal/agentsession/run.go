@@ -55,9 +55,9 @@ func ParseRun(program, mode string) (*RunCommand, error) {
 	switch mode {
 	case "interactive":
 		return nil, nil
-	case "", "auto", "pi", "opencode":
+	case "", "auto", "pi", "omp", "opencode":
 	default:
-		return nil, fmt.Errorf("unknown agent mode %q (choose auto, interactive, pi or opencode)", mode)
+		return nil, fmt.Errorf("unknown agent mode %q (choose auto, interactive, pi, omp or opencode)", mode)
 	}
 	args := strings.Fields(program)
 	parts := splitLaunch(args)
@@ -68,7 +68,7 @@ func ParseRun(program, mode string) (*RunCommand, error) {
 		return nil, nil
 	}
 	if mode != "" && mode != "auto" && name != mode {
-		if name == "agy" || name == "pi" || name == "opencode" || name == "claude" || name == "codex" || parts.ollama != nil {
+		if name == "agy" || name == "pi" || name == "omp" || name == "opencode" || name == "claude" || name == "codex" || parts.ollama != nil {
 			return nil, fmt.Errorf("agent mode %q does not match %q", mode, name)
 		}
 		// Session maintenance uses the native CLI, never an opaque wrapper.
@@ -81,9 +81,9 @@ func ParseRun(program, mode string) (*RunCommand, error) {
 			if err != nil || !print {
 				return nil, err
 			}
-		case "pi":
+		case "pi", "omp":
 			// Preserve explicit output modes and opaque wrappers' own protocols.
-			run.StreamPi = !slices.ContainsFunc(options, func(arg string) bool {
+			run.StreamPi = name == "pi" && !slices.ContainsFunc(options, func(arg string) bool {
 				return arg == "--mode" || strings.HasPrefix(arg, "--mode=")
 			})
 			if !slices.Contains(options, "-p") && !slices.Contains(options, "--print") {
@@ -121,6 +121,10 @@ func ParseRun(program, mode string) (*RunCommand, error) {
 		switch key {
 		case "--session", "--session-id", "--session-dir", "--no-session", "--continue", "-c", "--resume", "-r", "--fork", "--", "--worktree", "-w":
 			return nil, fmt.Errorf("%s: the loop manages the session and checkout; omit %s", name, key)
+		case "--cwd", "--restore", "--from-claude", "--from-codex", "--from-agy", "--goal":
+			if name == "omp" {
+				return nil, fmt.Errorf("omp: %s conflicts with loop-managed print mode, session or checkout", key)
+			}
 		case "-s":
 			if name == "opencode" {
 				return nil, fmt.Errorf("the loop manages OpenCode sessions; omit -s")

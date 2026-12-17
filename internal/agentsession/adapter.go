@@ -201,7 +201,7 @@ func ResumeDir(rec *Record, fallback string) string {
 // RunSessionArgs pins follow-up turns even when no archive is requested.
 func RunSessionArgs(name string) ([]string, error) {
 	switch name {
-	case "pi":
+	case "pi", "omp":
 		id, err := newUUID()
 		return []string{"--session-id", id}, err
 	case "opencode":

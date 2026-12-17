@@ -70,14 +70,14 @@ func TestLoopRunPane(t *testing.T) {
 	ex := useIsolatedPRTestTmux(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	for _, program := range []string{"opencode run", "pi --print", "pi -p", "opencode run --standalone", "pi --print {prompt} --model demo", "opencode run {prompt}", "agy -p {prompt}", "agy --print"} {
+	for _, program := range []string{"opencode run", "pi --print", "pi -p", "opencode run --standalone", "pi --print {prompt} --model demo", "opencode run {prompt}", "agy -p {prompt}", "agy --print", "omp --print {prompt} --model demo"} {
 		t.Run(program, func(t *testing.T) {
 			name, _, _ := strings.Cut(program, " ")
 			wrapped := program == "pi -p" || program == "opencode run --standalone"
 			script := `#!/bin/sh
 set -eu
-case "$1" in
-  -p|--print)
+case "${0##*/}" in
+  pi)
     [ "$2 $3" = "--mode json" ] || exit 19
     flag=$1
     shift 3
@@ -127,7 +127,7 @@ echo '{"status":"SUCCESS","conversation_id":"test-id","response":"done"}'
 			}
 			cwd := t.TempDir()
 			a := managedPRAgents{executor: ex, checkout: cwd, out: io.Discard, options: prLoopOptions{PollInterval: 20 * time.Millisecond, AgentStartTimeout: 3 * time.Second, PhaseTimeout: 3 * time.Second, TaskReceiptTimeout: 3 * time.Second}}
-			a.options.ArchiveSessions = program == "agy -p {prompt}"
+			a.options.ArchiveSessions = program == "agy -p {prompt}" || name == "omp"
 			launch := dir + "/" + program
 			if wrapped {
 				direnv, err := exec.LookPath("direnv")
@@ -169,8 +169,8 @@ exec "$(dirname "$0")/opencode" "$@"
 			defer killPRPane(ctx, ex, pane)
 			if a.options.ArchiveSessions {
 				record := a.launches[pane]
-				if record == nil || record.Unsupported != `no session adapter for "agy"` || !a.archiveAgentSession(ctx, pane) {
-					t.Fatal("AGY should skip archiving without retaining the pane")
+				if record == nil || record.Unsupported != `no session adapter for "`+name+`"` || !a.archiveAgentSession(ctx, pane) {
+					t.Fatalf("%s should skip archiving without retaining the pane", name)
 				}
 			}
 			a.activePane = pane
