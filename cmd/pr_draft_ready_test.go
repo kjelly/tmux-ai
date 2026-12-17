@@ -100,6 +100,7 @@ case "$1 $2" in
         rm "$TMUXAI_GATE_MUTATIONS.ready"
         draft=false
         head="${TMUXAI_GATE_HEAD_AFTER_READY:-$head}"
+        TMUXAI_GATE_BASE="${TMUXAI_GATE_BASE_AFTER_READY:-$TMUXAI_GATE_BASE}"
       fi
     fi
     timeline=null
@@ -2374,6 +2375,72 @@ esac
 			})
 		}
 	})
+	for _, timing := range []string{"during Ready transition", "before Ready dispatch"} {
+		t.Run("base change "+timing, func(t *testing.T) {
+			if timing == "during Ready transition" {
+				t.Setenv("TMUXAI_GATE_BASE_AFTER_READY", advanced)
+			}
+			gate := accepted(t)
+			t.Setenv("TMUXAI_GATE_BASE", advanced)
+			if _, err := gate.pollForDispatch(ctx, false, true); err == nil {
+				t.Fatal("observe silently accepted the stale approval")
+			}
+			if phase, err := gate.pollForDispatch(ctx, false, false); err != nil || phase != prReady {
+				t.Fatalf("repair dispatch blocked: %s, %v", phase, err)
+			}
+			verify := func(ctx context.Context) (draftReadyCandidate, error) { return gate.verified(ctx, prReady) }
+			prompt, err := preparePRReviewPrompt(ctx, prLoopOptions{}, io.Discard, nil, verify, loopReviewSnapshot{}, "", genericReadyPRPrompt)
+			var changed *draftRevisionChangedError
+			if prompt != "" || !errors.As(err, &changed) || changed.readyBase != advanced {
+				t.Fatalf("expected base-only mismatch, got %q, %v", prompt, err)
+			}
+			task := &genericPRTask{number: 104, phase: prReady, url: prURL, dir: t.TempDir()}
+			repair := task.baseRefreshPrompt(changed)
+			for _, want := range []string{head, base, advanced, prURL, "repair.json", "Do not merge"} {
+				if !strings.Contains(repair, want) {
+					t.Fatalf("missing %q in %s", want, repair)
+				}
+			}
+			if task.mergeAuthorization(prLoopOptions{}) != "" || gate.verifyManualMergeApproval(ctx, head, advanced) == nil {
+				t.Fatal("stale review authorized merge")
+			}
+			t.Setenv("TMUXAI_GATE_HEAD", advanced)
+			if _, err := gate.pollForDispatch(ctx, false, false); err == nil {
+				t.Fatal("changed HEAD allowed a base-only repair")
+			}
+			t.Setenv("TMUXAI_GATE_HEAD", head)
+			t.Setenv("TMUXAI_GATE_DRAFT", "true")
+			t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "refresh")
+			if phase, err := gate.pollForDispatch(ctx, true, false); err != nil || phase != prDraft {
+				t.Fatalf("Draft handoff: %s, %v", phase, err)
+			}
+			if approval, err := gate.readApproval(); err != nil || approval != nil {
+				t.Fatalf("old approval survived Draft handoff: %+v, %v", approval, err)
+			}
+			fresh := candidate
+			fresh.Base = advanced
+			draft := &genericPRTask{number: 104, phase: prDraft, dir: t.TempDir()}
+			data, err := json.Marshal(fresh)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(draft.dir, readyCandidateFile), data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			reviewed := false
+			ok, err := gate.accept(ctx, draft, func(_ context.Context, got draftReadyCandidate, _ string) (draftReadyReview, error) {
+				reviewed = got == fresh
+				return draftReadyReview{draftReadyCandidate: got, Approved: &reviewed, Reason: "reverified"}, nil
+			}, io.Discard)
+			if !reviewed || !ok || err != nil {
+				t.Fatalf("fresh review: reviewed=%v accepted=%v err=%v", reviewed, ok, err)
+			}
+			t.Setenv("TMUXAI_GATE_DRAFT", "false")
+			if got, err := verify(ctx); err != nil || got != fresh {
+				t.Fatalf("fresh dispatch: %+v, %v", got, err)
+			}
+		})
+	}
 	t.Run("Ready verification cannot confirm entry at an advanced base", func(t *testing.T) {
 		gate := accepted(t)
 		if result, err := gate.verified(ctx, prReady); err != nil || result != candidate {

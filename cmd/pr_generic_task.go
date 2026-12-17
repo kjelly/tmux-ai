@@ -34,6 +34,7 @@ type genericPRTask struct {
 	draftNudges      int
 	recordFinding    func(genericPRBlocker) error
 	readyAccepted    bool
+	baseRefreshOnly  bool
 	readyDraftEvent  string
 	resumeReceipt    string
 	resumeDraftEvent string
@@ -99,13 +100,25 @@ func (t *genericPRTask) cleanup(out io.Writer) {
 	}
 }
 
+func (t *genericPRTask) baseRefreshPrompt(change *draftRevisionChangedError) string {
+	t.baseRefreshOnly = true
+	return fmt.Sprintf("PR #%d (%s) needs fresh independent review because its live base moved from %s to %s. "+
+		"Do not merge, enqueue, enable auto-merge or report manual readiness. Verify on GitHub that the PR is still open and Ready at HEAD %s. "+
+		"If HEAD changed, report a blocker. Otherwise, while still Ready, use the repair.json handoff below to return it to Draft. "+
+		"Request revalidation against the current live base even if no code change is needed. Base movement alone requires neither a rebase nor a blocker.",
+		t.number, t.url, change.base, change.readyBase, change.head)
+}
+
 func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt string, options prLoopOptions, out io.Writer, beforeEnter func() error) error {
 	t.pane = pane
-	prompt += t.closeRecommendationInstructions() + t.blockerInstructions() + t.repairInstructions()
+	if !t.baseRefreshOnly {
+		prompt += t.closeRecommendationInstructions()
+	}
+	prompt += t.blockerInstructions() + t.repairInstructions()
 	if t.phase == prDraft {
 		prompt += t.readyCandidateInstructions()
 	}
-	if t.phase == prReady && options.ReadyToMergeLabel != "" {
+	if t.phase == prReady && !t.baseRefreshOnly && options.ReadyToMergeLabel != "" {
 		prompt += t.readyToMergeInstructions()
 	}
 	err := sendAgentTask(ctx, ex, pane, t.dir, "generic PR", prompt, t.mergeAuthorization(options), options, out, beforeEnter, t.phase == prDraft && beforeEnter != nil)
@@ -306,7 +319,7 @@ func agentTaskDocument(prompt, receipt string) string {
 // file was refused as unauthorized (PR #90). A label-only Ready task and a
 // Draft task get none.
 func (t *genericPRTask) mergeAuthorization(options prLoopOptions) string {
-	if t.phase != prReady || options.ReadyToMergeLabel != "" {
+	if t.phase != prReady || t.baseRefreshOnly || options.ReadyToMergeLabel != "" {
 		return ""
 	}
 	return fmt.Sprintf(" I authorize you to merge or enqueue PR #%d (%s) at the HEAD you review, with gh pr merge --match-head-commit as the task describes, once it qualifies.", t.number, t.url)

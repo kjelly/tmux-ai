@@ -690,7 +690,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					}
 					prompt, err := preparePrompt(ctx, prompt)
 					if err != nil {
-						return err
+						var changed *draftRevisionChangedError
+						if phase != prReady || !errors.As(err, &changed) || changed.readyBase == "" {
+							return err
+						}
+						prompt = next.baseRefreshPrompt(changed)
 					}
 					if err := next.send(ctx, ex, pane, prompt, runOptions, out, func() error {
 						if rejection != nil {
@@ -923,7 +927,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				}
 				return phase, err
 			}
-			return draftGate.poll(ctx, readyDispatched)
+			return draftGate.pollForDispatch(ctx, readyDispatched, runOptions.Observe && genericTask == nil)
 		})
 		if p := options.jobProgress; p != nil {
 			readPhase := query
