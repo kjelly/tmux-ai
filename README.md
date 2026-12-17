@@ -1312,6 +1312,21 @@ Runner 會加上 `--json`，在 pane 顯示 Codex 的回覆，並從 `thread.sta
 `turn.completed` 或程序失敗時，該輪會報錯。請勿自行指定 `resume`、`--last`、`--ephemeral`、
 `-C` 或 `--worktree`。請先設定所需的檔案寫入與網路權限，runner 不會自動放寬沙箱限制。
 
+**[Codex App Server 串流模式](https://developers.openai.com/codex/app-server/)**
+
+```bash
+tmux-ai pr-loop 333 --draft-agent 'codex app-server'
+tmux-ai issue-loop 12 --issue-agent 'codex app-server -c sandbox_mode=workspace-write'
+```
+
+可沿用 Codex CLI 的 ChatGPT 訂閱登入。先用 `codex login status` 確認登入方式。
+已用 Codex CLI 0.178.0 驗證。每輪由 runner 透過 stdio 傳送提示詞，無須指定 `{prompt}`。
+同一 pane 下一輪以 `thread/resume` 續接。只有對應的 `turn/completed` 回報成功且程序正常退出才算完成。
+
+Agent pane 隨 `item/agentMessage/delta` 顯示文字片段，也顯示指令、檔案變更和工具的執行狀態。
+不印出工具參數或原始輸出。可使用 `-c`、`--config`、`--enable`、`--disable`，
+請勿指定 `--listen`。Runner 沿用 Codex 權限設定，收到需要人工授權或輸入的請求時會報錯並停止該輪。
+
 **oh-my-pi（omp）**
 
 請使用支援 [`--print` 和 `--session-id`](https://github.com/can1357/oh-my-pi/blob/main/docs/cli-reference.md) 的版本（已驗證 19.7.0）。

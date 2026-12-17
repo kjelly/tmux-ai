@@ -29,7 +29,11 @@ func loopRunCommand(run *agentsession.RunCommand, extra []string) (string, error
 	helper := " loop-run-agent"
 	switch filepath.Base(run.Executable) {
 	case "codex":
-		helper += " --codex"
+		if run.AppServer {
+			helper += " --codex-app-server"
+		} else {
+			helper += " --codex"
+		}
 	case "agy":
 		helper += " --agy"
 	default:
@@ -59,7 +63,7 @@ func loopRunCommand(run *agentsession.RunCommand, extra []string) (string, error
 }
 
 func init() {
-	var agy, piStream, codex bool
+	var agy, piStream, codex, appServer bool
 	command := &cobra.Command{
 		Use:         "loop-run-agent",
 		Annotations: map[string]string{noLLMAnnotation: "true"},
@@ -82,9 +86,10 @@ func init() {
 			if out, err := exec.CommandContext(ctx, "tmux", "set-option", "-p", "-t", os.Getenv("TMUX_PANE"), loopRunOption, path).CombinedOutput(); err != nil {
 				return fmt.Errorf("register run pane: %w: %s", err, out)
 			}
-			return serveLoopRuns(ctx, listener, args[1:], agy, piStream, codex)
+			return serveLoopRuns(ctx, listener, args[1:], agy, piStream, codex, appServer)
 		},
 	}
+	command.Flags().BoolVar(&appServer, "codex-app-server", false, "Stream Codex App Server turns over stdio")
 	command.Flags().BoolVar(&codex, "codex", false, "Resume Codex using its thread ID")
 	command.Flags().BoolVar(&piStream, "pi-stream", false, "Render Pi JSON events")
 	command.Flags().BoolVar(&agy, "agy", false, "Resume AGY using the previous print result")
@@ -105,7 +110,7 @@ type loopRunStatus struct {
 
 // Keep the pane PID stable for Draft receipts and --observe. Only the helper
 // owns the socket and the child. No terminal output is interpreted as control.
-func serveLoopRuns(ctx context.Context, listener net.Listener, args []string, agy, piStream, codex bool) error {
+func serveLoopRuns(ctx context.Context, listener net.Listener, args []string, agy, piStream, codex, appServer bool) error {
 	promptIndex := slices.Index(args, agentsession.PromptPlaceholder)
 	if promptIndex < 0 {
 		promptIndex = len(args)
@@ -172,7 +177,10 @@ func serveLoopRuns(ctx context.Context, listener net.Listener, args []string, ag
 		case req.Prompt != "" && status.Failure == "":
 			argv := slices.Clone(args)
 			argv[promptIndex] = req.Prompt
-			if codex {
+			if appServer {
+				argv = slices.Delete(argv, promptIndex, promptIndex+1)
+				argv = append(argv, "--listen", "stdio://")
+			} else if codex {
 				// Keep exec options before resume, which accepts fewer flags.
 				argv = slices.Delete(argv, promptIndex, promptIndex+1)
 				if !slices.Contains(argv, "--json") {
@@ -190,15 +198,19 @@ func serveLoopRuns(ctx context.Context, listener net.Listener, args []string, ag
 				}
 				argv = slices.Insert(argv, promptIndex-1, flags...)
 			}
-			command := exec.CommandContext(ctx, argv[0], argv[1:]...)
+			turnCtx, cancelTurn := context.WithCancel(ctx)
+			command := exec.CommandContext(turnCtx, argv[0], argv[1:]...)
 			command.Stderr = os.Stderr
 			setPRReviewCommandCancellation(command)
 			done = make(chan error, 1)
 			status.Busy = true
 			reply = status
 			go func(result chan error) {
+				defer cancelTurn()
 				var err error
-				if codex {
+				if appServer {
+					conversation, err = runCodexApp(cancelTurn, command, conversation, req.Prompt, os.Stdout)
+				} else if codex {
 					command.Stdin = strings.NewReader(req.Prompt)
 					conversation, err = runCodexTurn(command, conversation, os.Stdout)
 				} else if agy {

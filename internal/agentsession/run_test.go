@@ -72,6 +72,7 @@ func TestInteractivePromptText(t *testing.T) {
 
 func TestInvalidPromptTemplate(t *testing.T) {
 	for _, program := range []string{
+		"codex app-server --listen ws://localhost:8080", "codex app-server --startup-oauth", "codex app-server daemon", "codex app-server -c {prompt}", "codex app-server --config", "codex app-server --stdio",
 		"codex exec resume --last", "codex exec --ephemeral", "codex exec -C/tmp", "codex exec --cd=dir", "codex exec --worktree", "codex exec fixed", "codex exec --model {prompt}", "codex exec {prompt} {prompt}",
 		"omp -p --session-id=old", "omp -p --no-session", "omp --print --restore", "omp -p --cwd=/elsewhere",
 		"omp -p --from-claude", "omp -p {prompt} {prompt}",
@@ -128,5 +129,16 @@ printf '{"info":{"id":"%s"}}' "$3"`)
 	pi := piAdapter{}.Resume(rec, Session{Archive: &Archive{Location: path}}, work)
 	if !slices.Equal(pi[0], []string{"direnv", "exec", "/fixed", "pi", "--session", path}) {
 		t.Fatalf("pi resume: %q", pi)
+	}
+}
+
+func TestCodexAppServerMode(t *testing.T) {
+	for _, program := range []string{"codex app-server", "direnv exec . /bin/codex app-server -c model=demo {prompt}", "codex app-server --config=sandbox_mode=workspace-write"} {
+		for _, mode := range []string{"auto", "codex"} {
+			run, err := ParseRun(program, mode)
+			if err != nil || run == nil || !run.AppServer || !slices.Equal(run.Argv, strings.Fields(program)) {
+				t.Fatalf("%q: %+v %v", program, run, err)
+			}
+		}
 	}
 }
