@@ -17,6 +17,7 @@ type RunCommand struct {
 	Argv       []string
 	Executable string
 	StreamPi   bool
+	AppServer  bool
 }
 
 type launchParts struct {
@@ -90,7 +91,10 @@ func ParseRun(program, mode string) (*RunCommand, error) {
 				flag = "-p"
 			}
 		case "codex":
-			if len(options) == 0 || (options[0] != "exec" && options[0] != "e") {
+			if len(options) > 0 && options[0] == "app-server" {
+				run.AppServer = true
+				options = options[1:]
+			} else if len(options) == 0 || (options[0] != "exec" && options[0] != "e") {
 				flag = "exec"
 			} else {
 				options = options[1:]
@@ -121,6 +125,9 @@ func ParseRun(program, mode string) (*RunCommand, error) {
 	}
 	if strings.ContainsAny(strings.Replace(program, PromptPlaceholder, "", 1), "'\"\\;|&<>()`$*?[]{}#~\n") {
 		return nil, fmt.Errorf("use plain arguments for %s non-interactive mode", name)
+	}
+	if run.AppServer {
+		return run, validateAppServer(options)
 	}
 	if name == "codex" {
 		return run, validateCodexExec(options, filepath.Base(parts.executable) == "codex")
@@ -220,6 +227,32 @@ func validateCodexExec(options []string, native bool) error {
 				return fmt.Errorf("codex: unexpected argument %q; the loop supplies the checkout and prompt", arg)
 			}
 		}
+	}
+	return nil
+}
+
+// Keep the transport private to the pane. Subcommands, other listeners and
+// startup authentication modes do not implement our stdio conversation.
+func validateAppServer(args []string) error {
+	for i := 0; i < len(args); i++ {
+		key, value, attached := strings.Cut(args[i], "=")
+		switch key {
+		case PromptPlaceholder:
+			if !attached {
+				continue
+			}
+		case "-c", "--config", "--enable", "--disable":
+			if !attached {
+				i++
+				if i < len(args) {
+					value = args[i]
+				}
+			}
+			if value != "" && value != PromptPlaceholder && !strings.HasPrefix(value, "-") {
+				continue
+			}
+		}
+		return fmt.Errorf("codex app-server: unsupported or incomplete option %q; the loop manages stdio and prompts", key)
 	}
 	return nil
 }

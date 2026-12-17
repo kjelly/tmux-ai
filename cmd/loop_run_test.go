@@ -70,7 +70,7 @@ func TestLoopRunPane(t *testing.T) {
 	ex := useIsolatedPRTestTmux(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	for _, program := range []string{"codex exec", "codex exec --json {prompt} -s workspace-write", "opencode run", "pi --print", "pi -p", "opencode run --standalone", "pi --print {prompt} --model demo", "opencode run {prompt}", "agy -p {prompt}", "agy --print", "omp --print {prompt} --model demo"} {
+	for _, program := range []string{"codex app-server", "codex exec", "codex exec --json {prompt} -s workspace-write", "opencode run", "pi --print", "pi -p", "opencode run --standalone", "pi --print {prompt} --model demo", "opencode run {prompt}", "agy -p {prompt}", "agy --print", "omp --print {prompt} --model demo"} {
 		t.Run(program, func(t *testing.T) {
 			name, _, _ := strings.Cut(program, " ")
 			wrapped := program == "pi -p" || program == "opencode run --standalone"
@@ -157,12 +157,15 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
 echo '{"type":"turn.completed"}'
 `
 			}
+			if program == "codex app-server" {
+				script = "#!/bin/sh\nexec " + shellQuote(self) + " -test.run=^TestCodexAppHelper$ -- \"$@\"\n"
+			}
 			if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0700); err != nil {
 				t.Fatal(err)
 			}
 			cwd := t.TempDir()
 			a := managedPRAgents{executor: ex, checkout: cwd, out: io.Discard, options: prLoopOptions{PollInterval: 20 * time.Millisecond, AgentStartTimeout: 3 * time.Second, PhaseTimeout: 3 * time.Second, TaskReceiptTimeout: 3 * time.Second}}
-			a.options.ArchiveSessions = program == "agy -p {prompt}" || name == "omp" || program == "codex exec"
+			a.options.ArchiveSessions = program == "agy -p {prompt}" || name == "omp" || program == "codex exec" || program == "codex app-server"
 			launch := dir + "/" + program
 			if wrapped {
 				direnv, err := exec.LookPath("direnv")
@@ -243,7 +246,11 @@ exec "$(dirname "$0")/opencode" "$@"
 			if err := watch.poll(ctx, prDraft, pane, time.Now()); err == nil {
 				t.Fatal("accepted exit without a handoff")
 			}
-			if name == "pi" {
+			if name == "pi" || program == "codex app-server" {
+				marker := "Pi streaming"
+				if name == "codex" {
+					marker = "Codex streaming"
+				}
 				if err := sendNativePRCommand(ctx, ex, pane, "wait", 0); err != nil {
 					t.Fatal(err)
 				}
@@ -253,11 +260,11 @@ exec "$(dirname "$0")/opencode" "$@"
 					if err != nil {
 						t.Fatal(err)
 					}
-					if strings.Count(screen, "Pi streaming") >= 3 && !strings.Contains(screen, "text_delta") {
+					if strings.Count(screen, marker) >= 3 && !strings.Contains(screen, "text_delta") {
 						break
 					}
 					if time.Now().After(deadline) {
-						t.Fatalf("missing live Pi output: %s", screen)
+						t.Fatalf("missing live agent output: %s", screen)
 					}
 					time.Sleep(20 * time.Millisecond)
 				}
