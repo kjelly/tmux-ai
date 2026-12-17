@@ -11,6 +11,11 @@ import (
 
 func TestRunLaunchers(t *testing.T) {
 	for _, tc := range []struct{ mode, program, agent, want string }{
+		{"auto", "codex", "", ""},
+		{"interactive", "codex exec", "", ""},
+		{"auto", "direnv exec . /bin/codex exec -c model_reasoning_effort=high {prompt}", "/bin/codex", "direnv exec . /bin/codex exec -c model_reasoning_effort=high {prompt}"},
+		{"codex", "codex --model demo", "codex", "codex exec --model demo"},
+		{"codex", "ollama launch codex -m demo", "codex", "ollama launch codex -m demo -- exec"},
 		{"pi", "pi {prompt}", "pi", "pi -p {prompt}"},
 		{"opencode", "opencode {prompt}", "opencode", "opencode run {prompt}"},
 		{"auto", "direnv exec . pi -p {prompt} --model demo", "pi", "direnv exec . pi -p {prompt} --model demo"},
@@ -67,6 +72,7 @@ func TestInteractivePromptText(t *testing.T) {
 
 func TestInvalidPromptTemplate(t *testing.T) {
 	for _, program := range []string{
+		"codex exec resume --last", "codex exec --ephemeral", "codex exec -C/tmp", "codex exec --cd=dir", "codex exec --worktree", "codex exec fixed", "codex exec --model {prompt}", "codex exec {prompt} {prompt}",
 		"omp -p --session-id=old", "omp -p --no-session", "omp --print --restore", "omp -p --cwd=/elsewhere",
 		"omp -p --from-claude", "omp -p {prompt} {prompt}",
 		"agy -p fixed", "agy -p=hello", "agy {prompt} -p", "agy -p {prompt} --print",

@@ -189,7 +189,7 @@ tmux-ai issue-loop 12 --agent 'pi -p {prompt}' --ready-agent codex
   各角色的 CLI 旗標優先。`--dry-run` 會顯示這兩個角色，範圍審查只在符合觸發條件時執行。
 - 以上值和 `--review-agent` 都能填 preset 名稱或啟動指令。完全符合 `agents` 中的名稱時
   才展開一次。補充審查仍須明確指定 `--review-agent`。指定既有 pane 時跳過 `loop` 的 agent 預設值。
-- 每個 preset 只需填 `command`。Pi、oh-my-pi、OpenCode 和 AGY 的非互動指令用 `{prompt}` 標出提示詞位置，
+- 每個 preset 只需填 `command`。Codex、Pi、oh-my-pi、OpenCode 和 AGY 的非互動指令用 `{prompt}` 標出提示詞位置，
   例如 `pi --provider openai -p {prompt}`。互動式指令如 `codex` 直接填啟動指令。
   所有引數都寫在 `command`，例如 `opencode run {prompt} --title 審查`；沒有獨立的 `args` 欄位。
   非互動引數遵循和 CLI 旗標相同的限制。
@@ -1280,13 +1280,13 @@ tmux-ai pr-loop 333 334 335 --repo owner/repo \
 
 **非互動派工**
 
-`issue-loop` 與 `pr-loop` 的 agent 旗標和設定檔共用相同語法。Pi、oh-my-pi、OpenCode 和 AGY 可用
+`issue-loop` 與 `pr-loop` 的 agent 旗標和設定檔共用相同語法。Codex、Pi、oh-my-pi、OpenCode 和 AGY 可用
 `{prompt}` 指定每輪提示詞的位置。它必須是獨立參數，只能出現一次，請勿在指令內另加引號。
 Runner 會加入各工具所需的對話參數，並保留提示詞中的換行和引號。
 `{prompt}` 不會切換執行模式；使用下列非互動指令或明確指定非互動模式
 時才會解讀提示詞位置。互動式指令仍原樣交給 shell，不解析 `{prompt}`。
 
-單寫 `agy`、`opencode` 或 `pi` 會啟動互動介面。既有的 `opencode run`、`pi -p` 和 `pi --print`
+單寫 `codex`、`agy`、`opencode` 或 `pi` 會啟動互動介面。既有的 `opencode run`、`pi -p` 和 `pi --print`
 省略 `{prompt}` 時，仍會將提示詞加在最後。兩種寫法都支援 `direnv exec DIR` 和
 `ollama launch AGENT ... --` 前綴。
 
@@ -1298,6 +1298,19 @@ tmux-ai pr-loop 333 --repo owner/repo \
   --draft-agent 'ollama launch pi --model qwen3-coder -- -p {prompt}' \
   --ready-agent 'direnv exec . ollama launch opencode --model qwen3-coder -- run --standalone {prompt}'
 ```
+
+**[Codex CLI 非互動模式](https://developers.openai.com/codex/noninteractive/)**
+
+```bash
+tmux-ai pr-loop 333 --agent 'codex exec -s workspace-write'
+tmux-ai issue-loop 12 --issue-agent 'codex exec {prompt}'
+```
+
+`auto` 會辨識 `codex exec` 和 `codex e`。每輪透過標準輸入傳入提示詞，`{prompt}` 可省略。
+Runner 會加上 `--json`，在 pane 顯示 Codex 的回覆，並從 `thread.started` 取得 thread ID。
+同一 pane 的下一輪會用 `codex exec resume <ID> -` 續接。缺少 ID、ID 改變、未收到
+`turn.completed` 或程序失敗時，該輪會報錯。請勿自行指定 `resume`、`--last`、`--ephemeral`、
+`-C` 或 `--worktree`。請先設定所需的檔案寫入與網路權限，runner 不會自動放寬沙箱限制。
 
 **oh-my-pi（omp）**
 
@@ -1342,6 +1355,7 @@ Issue 實作預設沿用 Draft，可用 `--issue-agent-mode` 覆寫。
 |---|---|
 | `auto`（預設） | 依啟動指令辨識，未辨識時使用互動模式 |
 | `interactive` | 使用原本的 tmux 輸入框派工，請提供會開啟互動介面的指令 |
+| `codex` | 直接指定 Codex 時自動補上缺少的 `exec`，以 JSON 事件追蹤對話 |
 | `pi` | 使用 Pi 的非互動與 session 參數，直接指定 Pi 時自動補上缺少的 `-p` |
 | `omp` | 使用 oh-my-pi 的非互動與 session 參數，直接指定 `omp` 時自動補上缺少的 `-p` |
 | `opencode` | 使用 OpenCode 的非互動與 session 參數，直接指定 OpenCode 時自動補上缺少的 `run` |
@@ -1354,9 +1368,9 @@ tmux-ai pr-loop 333 --repo owner/repo \
 ```
 
 `--dry-run` 可預覽該階段實際使用的指令。Ollama 的模型參數放在 `--` 前，agent 的參數放在後面。
-明確指定 `pi` 或 `opencode` 模式時，runner 也會為 `ollama launch` 補上缺少的 `--`。
+明確指定 `codex`、`pi` 或 `opencode` 模式時，runner 也會為 `ollama launch` 補上缺少的 `--`。
 自訂 wrapper 若無法自動辨識，可指定對應的模式。Wrapper 本身要啟動非互動 CLI，並轉交
-runner 附加的 session 參數和提示詞參數。
+runner 附加的 session 參數和提示詞參數。Codex wrapper 也要轉交標準輸入並保留 JSON 事件。
 
 `direnv exec .` 每輪從 agent 工作目錄載入環境，適用於既有 tmux server 和 `--background`。
 若使用 `--isolated-checkout`，專用 clone 可能沒有原本的 `.envrc`，可指定固定目錄，

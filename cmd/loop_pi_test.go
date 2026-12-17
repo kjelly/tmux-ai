@@ -32,7 +32,8 @@ func TestPiStreamSelection(t *testing.T) {
 
 func TestPiStream(t *testing.T) {
 	var out strings.Builder
-	w := &piStreamWriter{out: &out}
+	stream := &piStreamWriter{out: &out}
+	w := &jsonLineWriter{render: stream.render}
 	for _, b := range []byte(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"你好"}}` + "\r\n") {
 		w.Write([]byte{b})
 	}
