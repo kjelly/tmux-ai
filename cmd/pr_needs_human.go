@@ -104,6 +104,24 @@ type personStop interface {
 	personComment(label string) string
 }
 
+// handlePRStop returns nil only when a reported blocker has been handed
+// off to a person and another issue can run after normal pane cleanup.
+func handlePRStop(ctx context.Context, o prLoopOptions, err error, hasNextIssue bool, out io.Writer) error {
+	var stop personStop
+	if o.DryRun || o.NeedsHumanLabel == "" || !errors.As(err, &stop) {
+		return err
+	}
+	if flagErr := flagForPerson(ctx, o, o.Number, stop); flagErr != nil {
+		return errors.Join(err, flagErr)
+	}
+	fmt.Fprintf(out, "PR #%d: marked with %q; the runner skips the PR until the label is removed.\n", o.Number, o.NeedsHumanLabel)
+	if _, ok := stop.(*prAgentBlocker); ok && hasNextIssue && ctx.Err() == nil {
+		fmt.Fprintln(out, stop)
+		return nil
+	}
+	return err
+}
+
 // flagForPerson comments on the PR why the runner stopped and labels it, which
 // pauses the PR for later runs. A PR that already carries the label was
 // flagged before and gets no second comment. The comment goes first, so a

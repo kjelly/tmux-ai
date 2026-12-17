@@ -309,3 +309,43 @@ func TestSendAgentTaskPausesForPerson(t *testing.T) {
 		})
 	}
 }
+
+func TestHandlePRStop(t *testing.T) {
+	blocker := &prAgentBlocker{pr: 7, agent: "Ready", reason: "cannot merge"}
+	for _, tc := range []struct {
+		name                     string
+		stop                     error
+		noNext, disabled, dryRun bool
+		fail                     []string
+		advance                  bool
+	}{
+		{name: "Ready blocker handed off", stop: blocker, advance: true},
+		{name: "last issue or PR loop", stop: blocker, noNext: true},
+		{name: "label disabled", stop: blocker, disabled: true},
+		{name: "preview", stop: blocker, dryRun: true},
+		{name: "comment failed", stop: blocker, fail: []string{"pr comment"}},
+		{name: "label failed", stop: blocker, fail: []string{"pr edit"}},
+		{name: "review escalation", stop: &reviewEscalation{pr: 7, limit: true}},
+		{name: "manual pause", stop: &personPause{pr: 7}},
+		{name: "ordinary failure", stop: errors.New("checkout failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := fakeLabelGH(t, "", tc.fail...)
+			o := prLoopOptions{Number: 7, NeedsHumanLabel: "manual", DryRun: tc.dryRun}
+			if tc.disabled {
+				o.NeedsHumanLabel = ""
+			}
+			err := handlePRStop(context.Background(), o, tc.stop, !tc.noNext, io.Discard)
+			if tc.advance {
+				if err != nil || !slices.Contains(ghCalls(t, log), "pr edit") {
+					t.Fatalf("expected successful handoff, got %v, calls %v", err, ghCalls(t, log))
+				}
+			} else if !errors.Is(err, tc.stop) || len(tc.fail) > 0 && !strings.Contains(err.Error(), "failed") {
+				t.Fatalf("expected original stop and any handoff failure, got %v", err)
+			}
+			if (tc.dryRun || tc.disabled) && len(ghCalls(t, log)) != 0 {
+				t.Fatal("unexpected GitHub call")
+			}
+		})
+	}
+}
