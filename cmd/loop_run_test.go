@@ -76,6 +76,15 @@ func TestLoopRunPane(t *testing.T) {
 			wrapped := program == "pi -p" || program == "opencode run --standalone"
 			script := `#!/bin/sh
 set -eu
+case "$1" in
+  -p|--print)
+    [ "$2 $3" = "--mode json" ] || exit 19
+    flag=$1
+    shift 3
+    set -- "$flag" "$@"
+    echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Pi streaming"}}'
+    ;;
+esac
 if [ "$1" = -p ] || [ "$2" = --standalone ]; then
   [ "$LOOP_TEST_MARKER" = loaded ] || exit 14
 fi
@@ -197,6 +206,20 @@ exec "$(dirname "$0")/opencode" "$@"
 			if name == "pi" {
 				if err := sendNativePRCommand(ctx, ex, pane, "wait", 0); err != nil {
 					t.Fatal(err)
+				}
+				deadline := time.Now().Add(2 * time.Second)
+				for {
+					screen, err := ex.CaptureScreenClean(pane)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if strings.Count(screen, "Pi streaming") >= 3 && !strings.Contains(screen, "text_delta") {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("missing live Pi output: %s", screen)
+					}
+					time.Sleep(20 * time.Millisecond)
 				}
 				if err := sendNativePRCommand(ctx, ex, pane, "overlap", 0); err == nil {
 					t.Fatal("accepted concurrent turn")

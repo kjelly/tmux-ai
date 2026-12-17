@@ -1352,6 +1352,12 @@ runner 不會自動開啟免確認模式。請讓 runner 指定 session 和工�
 同一 pane 的後續修正沿用該角色的 session，每次獨立審查會建立新 session。
 停用封存仍會指定 session ID。
 
+非互動的 `pi -p` 或 `pi --print` 預設會自動加上 `--mode json`。在 agent 的 tmux pane
+可以即時看到 Pi 回覆的文字、工具名稱和執行狀態。工具執行期間若沒有新事件，畫面會暫停更新。
+串流顯示會略過思考內容、工具參數與結果原文。Pi 的 stderr 仍直接顯示。
+這也適用於 `direnv exec` 和 `ollama launch pi`。若指定了 Pi 的 `--mode`（例如 `--mode text`），
+或透過自訂 wrapper 啟動，則保留原本的輸出方式。已經啟動的 pane 不會切換模式。
+
 每次派工在 tmux pane 執行一次 CLI，可以 attach 查看輸出。Runner 透過本機 Unix socket
 將提示詞交給 pane 內的 tmux-ai，再以單一參數傳入 CLI，無須等待輸入框或送 Enter。
 內建任務仍須讀取任務檔並建立回執。程式以非零狀態退出時會回報錯誤，正常退出後仍須有
