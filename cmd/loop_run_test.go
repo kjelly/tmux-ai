@@ -15,12 +15,12 @@ import (
 )
 
 func TestLoopRunArgs(t *testing.T) {
-	for _, program := range []string{"pi", "opencode", "claude -p", "codex exec", "pi --provider openai", "opencode --model abc"} {
+	for _, program := range []string{"pi", "opencode", "claude -p", "codex", "pi --provider openai", "opencode --model abc"} {
 		if args, err := agentsession.ParseRun(program, "auto"); args != nil || err != nil {
 			t.Errorf("%s: %v, %v", program, args, err)
 		}
 	}
-	for _, program := range []string{"opencode run --model foo/bar", "pi --print", "/bin/pi --provider openai -p"} {
+	for _, program := range []string{"codex exec", "codex e -s workspace-write", "opencode run --model foo/bar", "pi --print", "/bin/pi --provider openai -p"} {
 		if args, err := agentsession.ParseRun(program, "auto"); args == nil || !slices.Equal(args.Argv, strings.Fields(program)) || err != nil {
 			t.Errorf("%s: %v, %v", program, args, err)
 		}
@@ -70,7 +70,7 @@ func TestLoopRunPane(t *testing.T) {
 	ex := useIsolatedPRTestTmux(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	for _, program := range []string{"opencode run", "pi --print", "pi -p", "opencode run --standalone", "pi --print {prompt} --model demo", "opencode run {prompt}", "agy -p {prompt}", "agy --print", "omp --print {prompt} --model demo"} {
+	for _, program := range []string{"codex exec", "codex exec --json {prompt} -s workspace-write", "opencode run", "pi --print", "pi -p", "opencode run --standalone", "pi --print {prompt} --model demo", "opencode run {prompt}", "agy -p {prompt}", "agy --print", "omp --print {prompt} --model demo"} {
 		t.Run(program, func(t *testing.T) {
 			name, _, _ := strings.Cut(program, " ")
 			wrapped := program == "pi -p" || program == "opencode run --standalone"
@@ -122,12 +122,47 @@ esac
 echo '{"status":"SUCCESS","conversation_id":"test-id","response":"done"}'
 `
 			}
+			if name == "codex" {
+				script = `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo codex-cli; exit 0; fi
+[ "$1" = exec ] || exit 10
+shift
+if [ "$1" = -c ]; then
+  case "$2" in notify=*) ;; *) exit 15;; esac
+  shift 2
+  touch notified
+fi
+if [ "$#" -gt 2 ] && [ "$2" = -s ]; then
+  [ "$1 $3" = "--json workspace-write" ] || exit 11
+  shift 3
+else
+  [ "$1" = --json ] || exit 12
+  shift
+fi
+if [ -f sessions ]; then
+  [ "$1 $2" = "resume test-id" ] || exit 13
+  shift 2
+fi
+[ "$#" = 1 ] && [ "$1" = - ] || exit 14
+cat > message
+echo test-id >> sessions
+echo '{"type":"thread.started","thread_id":"test-id"}'
+case "$(cat message)" in
+ verdict) echo ok > verdict; sleep 0.1; exit 17;;
+ Read*) path=$(cut -d '"' -f 2 < message | head -1)
+        mkdir "$(dirname "$path")/received";;
+esac
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+echo '{"type":"turn.completed"}'
+`
+			}
 			if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0700); err != nil {
 				t.Fatal(err)
 			}
 			cwd := t.TempDir()
 			a := managedPRAgents{executor: ex, checkout: cwd, out: io.Discard, options: prLoopOptions{PollInterval: 20 * time.Millisecond, AgentStartTimeout: 3 * time.Second, PhaseTimeout: 3 * time.Second, TaskReceiptTimeout: 3 * time.Second}}
-			a.options.ArchiveSessions = program == "agy -p {prompt}" || name == "omp"
+			a.options.ArchiveSessions = program == "agy -p {prompt}" || name == "omp" || program == "codex exec"
 			launch := dir + "/" + program
 			if wrapped {
 				direnv, err := exec.LookPath("direnv")
@@ -167,7 +202,7 @@ exec "$(dirname "$0")/opencode" "$@"
 				t.Fatalf("%v: %s", err, screen)
 			}
 			defer killPRPane(ctx, ex, pane)
-			if a.options.ArchiveSessions {
+			if a.options.ArchiveSessions && name != "codex" {
 				record := a.launches[pane]
 				if record == nil || record.Unsupported != `no session adapter for "`+name+`"` || !a.archiveAgentSession(ctx, pane) {
 					t.Fatalf("%s should skip archiving without retaining the pane", name)
@@ -183,6 +218,11 @@ exec "$(dirname "$0")/opencode" "$@"
 			}
 			if data, err := os.ReadFile(filepath.Join(cwd, "message")); err != nil || string(data) != prompt {
 				t.Fatalf("message %q: %v", data, err)
+			}
+			if name == "codex" && a.options.ArchiveSessions {
+				if _, err := os.Stat(filepath.Join(cwd, "notified")); err != nil {
+					t.Fatal("missing Codex archive notifier", err)
+				}
 			}
 			taskDir := t.TempDir()
 			guarded := false
@@ -271,5 +311,21 @@ func TestLoopJobKeepsAgentModes(t *testing.T) {
 		if got := saved.Options.agentMode(phase); got != want {
 			t.Errorf("phase %s: got mode %q, want %q", phase, got, want)
 		}
+	}
+}
+
+func TestCodexTurn(t *testing.T) {
+	const start = `{"type":"thread.started","thread_id":"expected"}` + "\n"
+	const done = `{"type":"turn.completed"}` + "\n"
+	for _, result := range []string{start, done, start + `{"type":"turn.failed","error":{"message":"failed"}}` + "\n" + done, strings.Replace(start, "expected", "other", 1) + done, start + strings.Replace(start, "expected", "other", 1) + done} {
+		if _, err := runCodexTurn(exec.Command("printf", "%s", result), "expected", io.Discard); err == nil {
+			t.Errorf("accepted %s", result)
+		}
+	}
+	var out strings.Builder
+	result := start + `{"type":"item.completed","item":{"type":"agent_message","text":"你好"}}` + "\n" + done
+	id, err := runCodexTurn(exec.Command("printf", "%s", result), "", &out)
+	if err != nil || id != "expected" || out.String() != "你好\n" {
+		t.Fatalf("thread %q output %q: %v", id, out.String(), err)
 	}
 }

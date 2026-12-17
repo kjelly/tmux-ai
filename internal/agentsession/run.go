@@ -55,9 +55,9 @@ func ParseRun(program, mode string) (*RunCommand, error) {
 	switch mode {
 	case "interactive":
 		return nil, nil
-	case "", "auto", "pi", "omp", "opencode":
+	case "", "auto", "codex", "pi", "omp", "opencode":
 	default:
-		return nil, fmt.Errorf("unknown agent mode %q (choose auto, interactive, pi, omp or opencode)", mode)
+		return nil, fmt.Errorf("unknown agent mode %q (choose auto, interactive, codex, pi, omp or opencode)", mode)
 	}
 	args := strings.Fields(program)
 	parts := splitLaunch(args)
@@ -89,6 +89,12 @@ func ParseRun(program, mode string) (*RunCommand, error) {
 			if !slices.Contains(options, "-p") && !slices.Contains(options, "--print") {
 				flag = "-p"
 			}
+		case "codex":
+			if len(options) == 0 || (options[0] != "exec" && options[0] != "e") {
+				flag = "exec"
+			} else {
+				options = options[1:]
+			}
 		case "opencode":
 			if len(options) == 0 || options[0] != "run" {
 				flag = "run"
@@ -115,6 +121,9 @@ func ParseRun(program, mode string) (*RunCommand, error) {
 	}
 	if strings.ContainsAny(strings.Replace(program, PromptPlaceholder, "", 1), "'\"\\;|&<>()`$*?[]{}#~\n") {
 		return nil, fmt.Errorf("use plain arguments for %s non-interactive mode", name)
+	}
+	if name == "codex" {
+		return run, validateCodexExec(options, filepath.Base(parts.executable) == "codex")
 	}
 	for _, arg := range options {
 		key, _, _ := strings.Cut(arg, "=")
@@ -187,4 +196,30 @@ func (rec *Record) nativeCommand(ctx context.Context, argv ...string) *exec.Cmd 
 		cmd.Dir = rec.WorkDir
 	}
 	return cmd
+}
+
+// A positional argument could select an existing thread (resume) or
+// replace the loop prompt. Only wrappers have their own argument grammar.
+func validateCodexExec(options []string, native bool) error {
+	for i := 0; i < len(options); i++ {
+		arg := options[i]
+		key, _, attached := strings.Cut(arg, "=")
+		switch key {
+		case "resume", "review", "--last", "--ephemeral", "--worktree", "--cd", "--", "-", "--session", "--session-id", "--resume":
+			return fmt.Errorf("codex: the loop manages the session, prompt and checkout; omit %s", key)
+		case "-c", "--config", "-m", "--model", "-s", "--sandbox", "-p", "--profile", "-i", "--image", "-o", "--output-last-message",
+			"--enable", "--disable", "--local-provider", "--add-dir", "--thread-source", "--cyber-access-program", "--output-schema", "--color", "--remote", "--remote-auth-token-env", "--env":
+			if !attached {
+				i++
+				if i == len(options) || options[i] == PromptPlaceholder || strings.HasPrefix(options[i], "-") {
+					return fmt.Errorf("codex: missing value for %s", key)
+				}
+			}
+		default:
+			if strings.HasPrefix(key, "-C") || (native && !strings.HasPrefix(arg, "-") && arg != PromptPlaceholder) {
+				return fmt.Errorf("codex: unexpected argument %q; the loop supplies the checkout and prompt", arg)
+			}
+		}
+	}
+	return nil
 }

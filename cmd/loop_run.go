@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -26,12 +27,17 @@ func loopRunCommand(run *agentsession.RunCommand, extra []string) (string, error
 		return "", err
 	}
 	helper := " loop-run-agent"
-	if filepath.Base(run.Executable) == "agy" {
+	switch filepath.Base(run.Executable) {
+	case "codex":
+		helper += " --codex"
+	case "agy":
 		helper += " --agy"
-	} else if len(extra) == 0 {
-		extra, err = agentsession.RunSessionArgs(filepath.Base(run.Executable))
-		if err != nil {
-			return "", err
+	default:
+		if len(extra) == 0 {
+			extra, err = agentsession.RunSessionArgs(filepath.Base(run.Executable))
+			if err != nil {
+				return "", err
+			}
 		}
 	}
 	if run.StreamPi {
@@ -53,7 +59,7 @@ func loopRunCommand(run *agentsession.RunCommand, extra []string) (string, error
 }
 
 func init() {
-	var agy, piStream bool
+	var agy, piStream, codex bool
 	command := &cobra.Command{
 		Use:         "loop-run-agent",
 		Annotations: map[string]string{noLLMAnnotation: "true"},
@@ -76,9 +82,10 @@ func init() {
 			if out, err := exec.CommandContext(ctx, "tmux", "set-option", "-p", "-t", os.Getenv("TMUX_PANE"), loopRunOption, path).CombinedOutput(); err != nil {
 				return fmt.Errorf("register run pane: %w: %s", err, out)
 			}
-			return serveLoopRuns(ctx, listener, args[1:], agy, piStream)
+			return serveLoopRuns(ctx, listener, args[1:], agy, piStream, codex)
 		},
 	}
+	command.Flags().BoolVar(&codex, "codex", false, "Resume Codex using its thread ID")
 	command.Flags().BoolVar(&piStream, "pi-stream", false, "Render Pi JSON events")
 	command.Flags().BoolVar(&agy, "agy", false, "Resume AGY using the previous print result")
 	rootCmd.AddCommand(command)
@@ -98,7 +105,7 @@ type loopRunStatus struct {
 
 // Keep the pane PID stable for Draft receipts and --observe. Only the helper
 // owns the socket and the child. No terminal output is interpreted as control.
-func serveLoopRuns(ctx context.Context, listener net.Listener, args []string, agy, piStream bool) error {
+func serveLoopRuns(ctx context.Context, listener net.Listener, args []string, agy, piStream, codex bool) error {
 	promptIndex := slices.Index(args, agentsession.PromptPlaceholder)
 	if promptIndex < 0 {
 		promptIndex = len(args)
@@ -165,7 +172,17 @@ func serveLoopRuns(ctx context.Context, listener net.Listener, args []string, ag
 		case req.Prompt != "" && status.Failure == "":
 			argv := slices.Clone(args)
 			argv[promptIndex] = req.Prompt
-			if agy {
+			if codex {
+				// Keep exec options before resume, which accepts fewer flags.
+				argv = slices.Delete(argv, promptIndex, promptIndex+1)
+				if !slices.Contains(argv, "--json") {
+					argv = append(argv, "--json")
+				}
+				if conversation != "" {
+					argv = append(argv, "resume", conversation)
+				}
+				argv = append(argv, "-")
+			} else if agy {
 				// AGY consumes the very next argument after -p as its prompt.
 				flags := []string{"--output-format", "json"}
 				if conversation != "" {
@@ -181,7 +198,10 @@ func serveLoopRuns(ctx context.Context, listener net.Listener, args []string, ag
 			reply = status
 			go func(result chan error) {
 				var err error
-				if agy {
+				if codex {
+					command.Stdin = strings.NewReader(req.Prompt)
+					conversation, err = runCodexTurn(command, conversation, os.Stdout)
+				} else if agy {
 					conversation, err = runAGYTurn(command, conversation)
 				} else if piStream {
 					err = runPiTurn(command, os.Stdout)
