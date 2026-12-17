@@ -1401,6 +1401,9 @@ head 回報的每個 check 都已通過或略過（同名 check 以最新一次�
 issue 或 PR 的工作併入。只剩 follow-up 時不擋 PR。Draft agent 則以最小的改動修正發現，優先修正或
 簡化既有程式與紀錄；罕見情況需要新機制，或連續的發現落在同一段程式時，停止逐案修補，改為縮小
 PR 範圍或在 PR 說明寫明限制，且不把其他 PR 或 issue 的工作併入本 PR。
+直接合併時，若獨立驗收後只有 live base 改變，Ready agent 會用 `repair.json` 交回 Draft，
+由 Draft agent 依最新 base 重新送審。派送前已發現變動時，runner 只派送交回 Draft 的任務，
+不授權合併。即使沒有程式碼變更也要重新驗收，無須只因 base 前進就 rebase 或標記 `needs-human`。
 派送 Ready agent 前與第一次看到入列時，runner 會再核對已驗收的 head 與 live base；
 確認入列後只鎖定 head 與審查發現，因此前面的佇列項目合併、base 前進時仍會繼續監看。
 每次入列都以 GitHub 的入列事件（原生佇列事件或 `merge-queue` 標籤事件）識別，

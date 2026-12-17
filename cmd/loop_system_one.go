@@ -358,7 +358,11 @@ func preparePRReviewPrompt(ctx context.Context, o prLoopOptions, out io.Writer,
 		}
 	}
 	if approved.Head != "" {
-		prompt += fmt.Sprintf(" This dispatch is authorized only for the accepted HEAD %s and live base %s. If either revision differs, report a blocker and do not merge or enqueue.", approved.Head, approved.Base)
+		prompt += fmt.Sprintf(" This dispatch is authorized only for the accepted HEAD %s and live base %s. "+
+			"Verify HEAD and the live base branch tip on GitHub (baseRef.target.oid, not cached baseRefOid) before acting and immediately before merge, enqueue or reporting manual readiness. "+
+			"If either differs, do not merge, enqueue or report manual readiness. If HEAD differs, report a blocker. "+
+			"If only the live base differs, use the repair.json handoff below to return the PR to Draft for fresh independent review, even if no code change is needed. "+
+			"Include both base SHAs and request revalidation without a mandatory rebase. Do not report a blocker for base drift alone.", approved.Head, approved.Base)
 	}
 	if guidance == "" {
 		return prompt, nil

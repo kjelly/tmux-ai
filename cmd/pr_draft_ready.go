@@ -294,6 +294,7 @@ type draftRevisionChangedError struct {
 	number     int
 	want       prPhase
 	head, base string
+	readyBase  string // Set only for a base-only change on an open Ready PR.
 }
 
 func (e *draftRevisionChangedError) Error() string {
@@ -302,7 +303,11 @@ func (e *draftRevisionChangedError) Error() string {
 
 func (g *draftReadyGate) verifyRevision(revision genericPRRevision, want prPhase, candidate draftReadyCandidate) error {
 	if revision.phase != want || revision.head != candidate.Head || revision.base != candidate.Base {
-		return &draftRevisionChangedError{number: g.number, want: want, head: candidate.Head, base: candidate.Base}
+		changed := &draftRevisionChangedError{number: g.number, want: want, head: candidate.Head, base: candidate.Base}
+		if want == prReady && revision.phase == prReady && revision.head == candidate.Head {
+			changed.readyBase = revision.base
+		}
+		return changed
 	}
 	return nil
 }
@@ -389,6 +394,17 @@ func (g *draftReadyGate) verifyManualMergeApproval(ctx context.Context, head, ba
 		return fmt.Errorf("PR #%d manual merge report no longer matches its accepted Draft candidate", g.number)
 	}
 	return nil
+}
+
+// pollForDispatch allows a Ready repair task to reach the final pre-send
+// verification. Observation alone cannot deliver a new task.
+func (g *draftReadyGate) pollForDispatch(ctx context.Context, dispatched, observe bool) (prPhase, error) {
+	phase, err := g.poll(ctx, dispatched)
+	var changed *draftRevisionChangedError
+	if !observe && phase == prReady && errors.As(err, &changed) && changed.readyBase != "" {
+		return prReady, nil
+	}
+	return phase, err
 }
 
 // poll checks the phase and revision from one GitHub observation.
@@ -906,8 +922,11 @@ func (g *draftReadyGate) confirmReadyTransition(ctx context.Context, revision ge
 	}
 	ready := revision.phase == prReady || revision.phase == prQueued
 	sameDraft := revision.draftEvent == approval.DraftEvent
+	// A direct Ready transition confirms the assignment, not a new base.
+	// Keep the original SHA pair so dispatch can only request revalidation
+	// if the base moved while GitHub processed the mutation.
 	if approval.ReadyRequestConfirmed && sameDraft && revision.head == approval.Head &&
-		(revision.phase == prMerged || ready && revision.base == approval.Base) {
+		(revision.phase == prMerged || revision.phase == prReady || revision.phase == prQueued && revision.base == approval.Base) {
 		if revision.phase == prQueued || revision.phase == prMerged {
 			if err := g.verifyAcceptedQueueRevision(revision, approval.draftReadyCandidate); err != nil {
 				return err

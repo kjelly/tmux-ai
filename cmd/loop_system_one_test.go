@@ -178,6 +178,9 @@ func TestReviewPromptUsesVerifiedDraftRevisionForAdvice(t *testing.T) {
 			}
 			prompt, err := preparePRReviewPrompt(context.Background(), options, &out, nil, verify, snapshot, "triage", "Ready")
 			if err != nil || !strings.Contains(prompt, "live base "+tc.base) ||
+				!strings.Contains(prompt, "If only the live base differs, use the repair.json handoff") ||
+				!strings.Contains(prompt, "If HEAD differs, report a blocker") ||
+				!strings.Contains(prompt, "do not merge, enqueue or report manual readiness") ||
 				strings.Contains(prompt, "triage") != tc.wantAdvice || (out.Len() > 0) != tc.wantAdvice {
 				t.Fatalf("prompt = %q, log = %q, err = %v", prompt, out.String(), err)
 			}
