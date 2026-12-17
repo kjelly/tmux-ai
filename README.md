@@ -156,6 +156,8 @@ agents:
     command: direnv exec /home/me/envrc/openai pi -p {prompt}
   opencode-local:
     command: opencode run {prompt}
+  omp-headless:
+    command: omp -p {prompt}
   agy-headless:
     command: agy -p {prompt}
   codex:
@@ -187,7 +189,7 @@ tmux-ai issue-loop 12 --agent 'pi -p {prompt}' --ready-agent codex
   各角色的 CLI 旗標優先。`--dry-run` 會顯示這兩個角色，範圍審查只在符合觸發條件時執行。
 - 以上值和 `--review-agent` 都能填 preset 名稱或啟動指令。完全符合 `agents` 中的名稱時
   才展開一次。補充審查仍須明確指定 `--review-agent`。指定既有 pane 時跳過 `loop` 的 agent 預設值。
-- 每個 preset 只需填 `command`。Pi、OpenCode 和 AGY 的非互動指令用 `{prompt}` 標出提示詞位置，
+- 每個 preset 只需填 `command`。Pi、oh-my-pi、OpenCode 和 AGY 的非互動指令用 `{prompt}` 標出提示詞位置，
   例如 `pi --provider openai -p {prompt}`。互動式指令如 `codex` 直接填啟動指令。
   所有引數都寫在 `command`，例如 `opencode run {prompt} --title 審查`；沒有獨立的 `args` 欄位。
   非互動引數遵循和 CLI 旗標相同的限制。
@@ -1278,7 +1280,7 @@ tmux-ai pr-loop 333 334 335 --repo owner/repo \
 
 **非互動派工**
 
-`issue-loop` 與 `pr-loop` 的 agent 旗標和設定檔共用相同語法。Pi、OpenCode 和 AGY 可用
+`issue-loop` 與 `pr-loop` 的 agent 旗標和設定檔共用相同語法。Pi、oh-my-pi、OpenCode 和 AGY 可用
 `{prompt}` 指定每輪提示詞的位置。它必須是獨立參數，只能出現一次，請勿在指令內另加引號。
 Runner 會加入各工具所需的對話參數，並保留提示詞中的換行和引號。
 `{prompt}` 不會切換執行模式；使用下列非互動指令或明確指定非互動模式
@@ -1296,6 +1298,20 @@ tmux-ai pr-loop 333 --repo owner/repo \
   --draft-agent 'ollama launch pi --model qwen3-coder -- -p {prompt}' \
   --ready-agent 'direnv exec . ollama launch opencode --model qwen3-coder -- run --standalone {prompt}'
 ```
+
+**oh-my-pi（omp）**
+
+請使用支援 [`--print` 和 `--session-id`](https://github.com/can1357/oh-my-pi/blob/main/docs/cli-reference.md) 的版本（已驗證 19.7.0）。
+先確認 tmux 能找到 `omp`，或使用執行檔的絕對路徑。
+
+```bash
+tmux-ai issue-loop 12 --agent 'omp -p {prompt}'
+tmux-ai pr-loop 333 --draft-agent 'omp --print' --ready-agent codex
+```
+
+`auto` 會辨識 `omp -p` 和 `omp --print`。省略 `{prompt}` 時，runner 會將提示詞放在最後。
+每輪結束後，pane 會顯示最後一則回覆。同一 pane 的後續任務會用相同的 `--session-id` 續接對話。
+tmux-ai 僅支援 omp 非互動派工，會略過封存，對話由 omp 自行保存。
 
 **Antigravity CLI（AGY）**
 
@@ -1327,6 +1343,7 @@ Issue 實作預設沿用 Draft，可用 `--issue-agent-mode` 覆寫。
 | `auto`（預設） | 依啟動指令辨識，未辨識時使用互動模式 |
 | `interactive` | 使用原本的 tmux 輸入框派工，請提供會開啟互動介面的指令 |
 | `pi` | 使用 Pi 的非互動與 session 參數，直接指定 Pi 時自動補上缺少的 `-p` |
+| `omp` | 使用 oh-my-pi 的非互動與 session 參數，直接指定 `omp` 時自動補上缺少的 `-p` |
 | `opencode` | 使用 OpenCode 的非互動與 session 參數，直接指定 OpenCode 時自動補上缺少的 `run` |
 
 ```bash
@@ -1607,7 +1624,7 @@ PR 或 Issue 實作任務成功完成後，runner 會在關閉 pane 前封存由
 3. 封存與查閱、恢復資訊都寫入啟動紀錄後才關閉 pane，並印出封存位置與
    `tmux-ai agent-sessions show/resume LAUNCH` 入口。
 
-Agent 沒有轉接器時（例如 AGY 或自訂指令），runner 印出一行說明後照舊關閉
+Agent 沒有轉接器時（例如 AGY、oh-my-pi 或自訂指令），runner 印出一行說明後照舊關閉
 pane，不封存；這類啟動紀錄也不會擋住專用 clone 的清理。
 封存失敗、逾時（兩分鐘）、agent 仍在工作，或找不到可驗證的 session ID 時，runner 會印出
 原因與 `tmux-ai agent-sessions archive LAUNCH` 重試指令，保留該 pane 和專用 clone。pane 沒有啟動紀錄（例如並非由本次 runner 啟動）時無法重試封存，

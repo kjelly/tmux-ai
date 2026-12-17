@@ -53,6 +53,7 @@ loop:
 		{"invalid scope", true, []string{"--scope-agent", "bad"}, "--scope-agent-mode", true},
 		{"invalid reviewer", true, []string{"--reviewer-agent", "pi -p {prompt} {prompt}"}, "--reviewer-agent-mode", true},
 		{"empty reviewer", true, []string{"--reviewer-agent", ""}, "--reviewer-agent requires", true},
+		{"omp reviewer", true, []string{"--reviewer-agent", "omp", "--reviewer-agent-mode", "omp"}, "Draft acceptance reviewer: omp -p", false},
 		{"agy preset", true, []string{"--agent", "agy-headless"}, "draft -> agy -p {prompt}:", false},
 		{"agy reviewer", true, []string{"--reviewer-agent", "agy-headless"}, "Draft acceptance reviewer: agy -p {prompt}", false},
 		{"template preset", true, []string{"--draft-agent", "templated"}, "draft -> direnv exec /env pi -p {prompt}:", false},
@@ -125,6 +126,7 @@ loop:
 		want, reviewer, scope string
 	}{
 		{"review overrides", defaults, []string{"--scope-agent", "codex", "--reviewer-agent", "opencode run"}, "direnv exec /env pi -p", "opencode run", "codex"},
+		{"omp issue", defaults, []string{"--issue-agent", "omp", "--issue-agent-mode", "omp"}, "omp -p", "direnv exec /env pi -p", "opencode run {prompt}"},
 		{"issue template", defaults + "  issue_agent: pi -p {prompt}\n", nil, "pi -p {prompt}", "direnv exec /env pi -p", "opencode run {prompt}"},
 		{"inherit draft", defaults, nil, "direnv exec /env pi -p", "direnv exec /env pi -p", "opencode run {prompt}"},
 		{"issue config", defaults + "  issue_agent: opencode run\n", nil, "opencode run", "direnv exec /env pi -p", "opencode run {prompt}"},
