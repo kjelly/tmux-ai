@@ -1338,7 +1338,8 @@ tmux-ai issue-loop 12 --agent 'agy --print {prompt}'
 ```
 
 `-p`、`--print` 和 `--prompt` 後須緊接 `{prompt}`，若旗標放在指令最後可省略提示詞位置。
-每輪執行一次原版 CLI。Runner 自行加入 `--output-format json`，從成功結果取得
+每輪執行一次原版 CLI。Runner 自行加入 `--output-format stream-json`，在 agent pane 即時顯示回覆片段和工具開始、完成或失敗的狀態。
+工具參數和輸出不會顯示。Runner 從最後成功的 `result` 事件取得
 `conversation_id`，同一 pane 下一輪以 `--conversation` 指定該 ID。請勿自行指定輸入輸出格式、
 續接旗標或互動提示詞。結果失敗、ID 缺失或改變時，該輪會報錯。不同 pane 各自建立對話。
 

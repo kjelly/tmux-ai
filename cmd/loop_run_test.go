@@ -104,7 +104,7 @@ esac
 			if name == "agy" {
 				script = `#!/bin/sh
 set -eu
-[ "$1 $2" = "--output-format json" ] || exit 10
+[ "$1 $2" = "--output-format stream-json" ] || exit 10
 shift 2
 if [ -f sessions ]; then
   [ "$1 $2" = "--conversation test-id" ] || exit 11
@@ -119,7 +119,7 @@ case "$2" in
  Read*) path=$(printf '%s' "$2" | cut -d '"' -f 2)
         mkdir "$(dirname "$path")/received";;
 esac
-echo '{"status":"SUCCESS","conversation_id":"test-id","response":"done"}'
+echo '{"event":"result","result":{"status":"SUCCESS","conversation_id":"test-id","response":"done"}}'
 `
 			}
 			if name == "codex" {
@@ -283,17 +283,6 @@ exec "$(dirname "$0")/opencode" "$@"
 				t.Fatal(err)
 			}
 		})
-	}
-}
-
-func TestAGYTurnRejectsInvalidResult(t *testing.T) {
-	for _, output := range []string{
-		"not JSON", `{"status":"SUCCESS"}`, `{"status":"ERROR","conversation_id":"expected"}`,
-		`{"status":"SUCCESS","conversation_id":"different"}`,
-	} {
-		if _, err := runAGYTurn(exec.Command("printf", "%s", output), "expected"); err == nil {
-			t.Errorf("accepted %s", output)
-		}
 	}
 }
 

@@ -184,7 +184,7 @@ func serveLoopRuns(ctx context.Context, listener net.Listener, args []string, ag
 				argv = append(argv, "-")
 			} else if agy {
 				// AGY consumes the very next argument after -p as its prompt.
-				flags := []string{"--output-format", "json"}
+				flags := []string{"--output-format", "stream-json"}
 				if conversation != "" {
 					flags = append(flags, "--conversation", conversation)
 				}
@@ -202,7 +202,7 @@ func serveLoopRuns(ctx context.Context, listener net.Listener, args []string, ag
 					command.Stdin = strings.NewReader(req.Prompt)
 					conversation, err = runCodexTurn(command, conversation, os.Stdout)
 				} else if agy {
-					conversation, err = runAGYTurn(command, conversation)
+					conversation, err = runAGYTurn(command, conversation, os.Stdout)
 				} else if piStream {
 					err = runPiTurn(command, os.Stdout)
 				} else {
@@ -223,35 +223,6 @@ func serveLoopRuns(ctx context.Context, listener net.Listener, args []string, ag
 			return nil
 		}
 	}
-}
-
-// AGY assigns its own conversation ID. Only trust the structured result of
-// this invocation, never the latest conversation in the working directory.
-func runAGYTurn(command *exec.Cmd, previous string) (string, error) {
-	out, err := command.Output()
-	var result struct {
-		ID       string `json:"conversation_id"`
-		Status   string `json:"status"`
-		Response string `json:"response"`
-		Error    string `json:"error"`
-	}
-	if decodeErr := json.Unmarshal(out, &result); decodeErr != nil {
-		if err != nil {
-			return "", err
-		}
-		return "", fmt.Errorf("invalid AGY print result: %w", decodeErr)
-	}
-	fmt.Print(result.Response)
-	if err != nil || result.Status != "SUCCESS" {
-		if err != nil {
-			return "", fmt.Errorf("AGY print: %w: %s", err, result.Error)
-		}
-		return "", fmt.Errorf("AGY print status %q: %s", result.Status, result.Error)
-	}
-	if result.ID == "" || (previous != "" && previous != result.ID) {
-		return "", fmt.Errorf("AGY print result has a missing or changed conversation ID")
-	}
-	return result.ID, nil
 }
 
 // A failed submission may already have reached the helper. Never fall back
