@@ -16,6 +16,7 @@ const PromptPlaceholder = "{prompt}"
 type RunCommand struct {
 	Argv       []string
 	Executable string
+	StreamPi   bool
 }
 
 type launchParts struct {
@@ -81,6 +82,10 @@ func ParseRun(program, mode string) (*RunCommand, error) {
 				return nil, err
 			}
 		case "pi":
+			// Preserve explicit output modes and opaque wrappers' own protocols.
+			run.StreamPi = !slices.ContainsFunc(options, func(arg string) bool {
+				return arg == "--mode" || strings.HasPrefix(arg, "--mode=")
+			})
 			if !slices.Contains(options, "-p") && !slices.Contains(options, "--print") {
 				flag = "-p"
 			}

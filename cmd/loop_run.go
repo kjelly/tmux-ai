@@ -34,6 +34,10 @@ func loopRunCommand(run *agentsession.RunCommand, extra []string) (string, error
 			return "", err
 		}
 	}
+	if run.StreamPi {
+		helper += " --pi-stream"
+		extra = append([]string{"--mode", "json"}, extra...)
+	}
 	command := "exec " + shellQuote(self) + helper + " -- " + shellQuote(os.TempDir())
 	// Put managed session flags before the prompt, including for legacy
 	// commands that implicitly take the prompt as their last argument.
@@ -49,7 +53,7 @@ func loopRunCommand(run *agentsession.RunCommand, extra []string) (string, error
 }
 
 func init() {
-	var agy bool
+	var agy, piStream bool
 	command := &cobra.Command{
 		Use:         "loop-run-agent",
 		Annotations: map[string]string{noLLMAnnotation: "true"},
@@ -72,9 +76,10 @@ func init() {
 			if out, err := exec.CommandContext(ctx, "tmux", "set-option", "-p", "-t", os.Getenv("TMUX_PANE"), loopRunOption, path).CombinedOutput(); err != nil {
 				return fmt.Errorf("register run pane: %w: %s", err, out)
 			}
-			return serveLoopRuns(ctx, listener, args[1:], agy)
+			return serveLoopRuns(ctx, listener, args[1:], agy, piStream)
 		},
 	}
+	command.Flags().BoolVar(&piStream, "pi-stream", false, "Render Pi JSON events")
 	command.Flags().BoolVar(&agy, "agy", false, "Resume AGY using the previous print result")
 	rootCmd.AddCommand(command)
 }
@@ -93,7 +98,7 @@ type loopRunStatus struct {
 
 // Keep the pane PID stable for Draft receipts and --observe. Only the helper
 // owns the socket and the child. No terminal output is interpreted as control.
-func serveLoopRuns(ctx context.Context, listener net.Listener, args []string, agy bool) error {
+func serveLoopRuns(ctx context.Context, listener net.Listener, args []string, agy, piStream bool) error {
 	promptIndex := slices.Index(args, agentsession.PromptPlaceholder)
 	if promptIndex < 0 {
 		promptIndex = len(args)
@@ -178,6 +183,8 @@ func serveLoopRuns(ctx context.Context, listener net.Listener, args []string, ag
 				var err error
 				if agy {
 					conversation, err = runAGYTurn(command, conversation)
+				} else if piStream {
+					err = runPiTurn(command, os.Stdout)
 				} else {
 					command.Stdout = os.Stdout
 					err = command.Run()
