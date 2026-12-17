@@ -209,6 +209,7 @@ Example:
 launch an agent to implement the issue and create a Draft PR. Run the same
 Draft, Ready and merge flow as pr-loop before starting the next issue.
 Defer tracking issues and continue the batch.
+After labeling a PR for a Draft or Ready agent blocker, continue with the next issue.
 The issue agent defaults to --draft-agent.
 Issue implementation, Draft and Ready use the current working directory by default.
 Issue implementation requires a clean checkout with origin pointing to the target repository.
@@ -986,13 +987,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			return managed != nil && managed.draftCI != nil && managed.draftCI.handoff != nil
 		}
 		err := runPRLoop(ctx, runOptions, query, send, reviewReady, checkPane, handBack, waitingForDraftCI, wait, time.Now, out)
-		var stop personStop
-		if errors.As(err, &stop) && !runOptions.DryRun && runOptions.NeedsHumanLabel != "" {
-			if flagErr := flagForPerson(ctx, runOptions, number, stop); flagErr != nil {
-				err = errors.Join(err, flagErr)
-			} else {
-				fmt.Fprintf(out, "PR #%d: commented and applied label %q; the runner skips the PR until the label is removed.\n", number, runOptions.NeedsHumanLabel)
-			}
+		var blocked bool
+		if err != nil {
+			hasNextIssue := issues != nil && index+1 < len(numbers)
+			err = handlePRStop(ctx, runOptions, err, hasNextIssue, out)
+			blocked = err == nil
 		}
 		watch.resetSystemOne()
 		if err != nil {
@@ -1033,6 +1032,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			if err := resetPRPanes(ctx, ex, []string{draft, ready}, runOptions, out); err != nil {
 				return fmt.Errorf("after PR #%d: %w", number, err)
 			}
+		}
+		if blocked {
+			genericTask.cleanup(out)
+			genericTask = nil
+			fmt.Fprintf(out, "Issue #%d -> PR #%d left to a person. Continuing with Issue #%d.\n", item, number, numbers[index+1])
 		}
 	}
 	if managed != nil {

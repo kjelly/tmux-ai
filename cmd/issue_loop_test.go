@@ -331,7 +331,7 @@ func TestLiveIssueLoop(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live issue loop tests")
 	}
-	for _, mode := range []string{"success", "success-existing-session", "success-current", "success-deferred", "unlink-during-draft", "merged-without-closing"} {
+	for _, mode := range []string{"success", "agent-blocker", "success-existing-session", "success-current", "success-deferred", "unlink-during-draft", "merged-without-closing"} {
 		t.Run(mode, func(t *testing.T) { testLiveIssueLoop(t, mode) })
 	}
 }
@@ -432,6 +432,12 @@ elif action == ["api", "graphql"]:
         issue["subIssues"] = dict(totalCount=1)
     elif n == 15:
         (root / "second-issue-queried").touch()
+        if mode == "agent-blocker":
+            assert (root / "labeled").exists()
+            assert not pathlib.Path((root / "draft-task").read_text()).exists()
+            issue.update(state="CLOSED", timelineItems=dict(nodes=[dict(closer=pr(41, 15, "MERGED"))]))
+            print(json.dumps(dict(data=dict(node=dict(issue=issue)))))
+            sys.exit(0)
         assert (root / "merge-confirmed").exists(), "queried next issue before first PR merged"
         # An issue left open after its merge only earns a warning.
         assert mode == "merged-without-closing" or (root / "first-closure-verified").exists(), "queried next issue before first Issue closure"
@@ -456,6 +462,12 @@ elif action == ["api", "graphql"]:
         (root / "draft-observed").touch()
     print(json.dumps(dict(data=dict(node=dict(issue=issue)))))
 elif action == ["api", "--hostname"]:
+    if mode == "agent-blocker":
+        assert args[3] == "graphql"
+        head = subprocess.check_output(["git", "-C", root / "source", "rev-parse", "tmux-ai/issue-12"], text=True).strip()
+        print(json.dumps(dict(data=dict(resource=dict(number=40, state="OPEN", isDraft=True, isInMergeQueue=False, labels=dict(nodes=[]), headRefOid=head,
+            baseRef=dict(target=dict(oid="b"*40)), draftTransitions=dict(nodes=[]), timelineItems=dict(nodes=[]))))))
+        sys.exit(0)
     assert mode == "success-deferred" and args[3] == "--paginate"
     if args[4] == "repos/owner/repo/issues/136/sub_issues?per_page=100":
         print(json.dumps([dict(state="open", html_url=f"{repo}/issues/140")]))
@@ -490,6 +502,12 @@ elif action == ["pr", "view"]:
                 next_state.replace(root / "pr-state")
             if state == "merged":
                 (root / "merge-confirmed").touch()
+elif action == ["pr", "comment"]:
+    assert args[2] == "40" and "cannot push" in args[4]
+    (root / "commented").touch()
+elif action == ["pr", "edit"]:
+    assert (root / "commented").exists() and args[2:5] == ["40", "--add-label", "needs-human"]
+    (root / "labeled").touch()
 elif action == ["pr", "checkout"]:
     assert args[2] == repo + "/pull/40"
     subprocess.run(["git", "switch", "tmux-ai/issue-12"], check=True)
@@ -556,6 +574,12 @@ if role == "issue":
     record_session(role)
     subprocess.run(["clear"], check=True)
     (root / "issue-agent-finished").touch(exist_ok=False)
+elif role == "draft" and mode == "agent-blocker":
+    task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0])).parent
+    (root / "draft-task").write_text(str(task))
+    (task / "received").mkdir()
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    (task / "blocker.json").write_text(json.dumps(dict(pr=40, head_sha=head, reason="cannot push")))
 elif role == "draft":
     assert prompt == "/draft 40", prompt
     record_session(role)
@@ -571,8 +595,10 @@ input("> ")
 `)
 	args := []string{"12", "15", "--repo", "owner/repo", "--issue-agent", shellQuote(agent) + " " + shellQuote(dir) + " issue",
 		"--draft-agent", shellQuote(agent) + " " + shellQuote(dir) + " draft",
-		"--ready-agent", shellQuote(agent) + " " + shellQuote(dir) + " ready", "--draft-command", "/draft {pr}",
-		"--ready-command", "/ready {pr}", "--stable-polls", "1", "--poll-interval", "70ms", "--submit-delay", "40ms", "--phase-timeout", "10s"}
+		"--ready-agent", shellQuote(agent) + " " + shellQuote(dir) + " ready", "--stable-polls", "1", "--poll-interval", "70ms", "--submit-delay", "40ms", "--phase-timeout", "10s"}
+	if mode != "agent-blocker" {
+		args = append(args, "--draft-command", "/draft {pr}", "--ready-command", "/ready {pr}")
+	}
 	if mode != "success-current" {
 		args = append(args, "--isolated-checkout")
 	}
@@ -599,6 +625,13 @@ input("> ")
 			t.Fatalf("expected tracking issue deferral: %v\n%s", err, &out)
 		}
 		err = nil
+	}
+	if mode == "agent-blocker" {
+		if err != nil || !strings.Contains(out.String(), "Issue #12 -> PR #40 left to a person") ||
+			!strings.Contains(out.String(), "Issue #15 was resolved by merged PR #41") {
+			t.Fatalf("expected a labeled blocker followed by Issue #15: %v\n%s", err, &out)
+		}
+		return
 	}
 	if !strings.HasPrefix(mode, "success") && mode != "merged-without-closing" {
 		want := "could not verify OPEN PR #40 for issue #12"

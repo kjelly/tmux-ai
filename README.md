@@ -1483,7 +1483,8 @@ runner 因上限或 System One 停下時，會在 PR 留一則留言，寫明停
 issue-loop 會繼續處理下一個 issue。runner 執行中由你加上這個 label 時，runner 會在下一次把 PR 交給另一個 agent（派送 Draft／Ready 任務、啟動獨立審查、範圍審查或 `--review-agent`）前停下並以錯誤結束，不再留言；已在工作的 agent 會做完手上的任務。查詢 label 失敗時照常繼續。你決定好之後移除 label 再重跑即可繼續；若是上限讓 runner 停下，還需要提高
 `--max-review-rounds`。PR 已經帶有這個 label 時不會再留言。`--needs-human-label ""` 停用留言、label 與暫停。
 Draft 或 Ready agent 回報 blocker（`blocker.json`）時也一樣：runner 在 PR 留言貼出 blocker 內容與 HEAD，加上同一個
-label 並停下。請決定如何繼續，並把範圍決定或接受的限制寫進 PR 說明，讓獨立審查可以依據；之後移除 label，
+label。若 `issue-loop` 還有下一筆，貼標成功後會等目前的 agent 結束任務，再繼續下一個 Issue。
+`pr-loop` 或已到最後一筆的 `issue-loop` 仍會停下並回報錯誤。請決定如何繼續，並把範圍決定或接受的限制寫進 PR 說明，讓獨立審查可以依據；之後移除 label，
 不加 `--observe` 重跑，讓 runner 派送新任務。`--observe` 接回的 Draft 任務會沿用原本的 `blocker.json`，在同一個 HEAD
 立刻再次停下；Ready PR 則會跳過初始派送，沒有 agent 工作。
 
@@ -1918,7 +1919,7 @@ runner 將原本的 session 改為 PR 的共用名稱。若該 PR 已有 session
 [`pr-loop`](#pr-loop--依-pr-狀態派工) 的流程，包含 Draft、Ready 與 merge train。
 派送各階段指令前會重新核對關聯。候選 PR 來自 Issue 的關閉連結，或同一 repository 中
 `tmux-ai/issue-N` 分支的 PR；不要求 PR 寫 `Closes #N`，一支 PR 也可以同時關閉清單中的多個 Issue。
-上一支 PR 合併，或收到已核實的關閉建議後，才處理下一個 Issue。關閉建議保留 Issue
+PR 合併或收到已核實的關閉建議後，runner 會處理下一個 Issue。關閉建議保留 Issue
 與 PR 的狀態。PR 合併後最多等 10 秒，讓 GitHub 更新 Issue 和關閉事件；Issue 仍未關閉、
 由其他 PR 關閉或無法核實時，runner 只印出警告並繼續下一個 Issue，請事後手動確認。若關閉事件
 記錄的是 commit，runner 會核對該 commit 是否關聯到同一 repository 中唯一一支已合併、
@@ -1932,6 +1933,10 @@ runner 將原本的 session 改為 PR 的共用名稱。若該 PR 已有 session
 有追蹤單延後時，整批跑完才以非零狀態結束並列出延後的編號，`--dry-run` 也會顯示相同判斷。
 背景執行會保留延後的編號供摘要，結束後會放行下一個背景工作。要重新檢查先前延後的項目，
 請以這些編號另跑一批。
+
+Draft 或 Ready agent 回報 blocker 時，runner 會在關聯 PR 留言並加上 `needs-human`
+（可用 `--needs-human-label` 自訂）。若還有下一筆，標記成功並完成 pane 清理後就繼續，不會關閉該 Issue 或 PR。
+停用標籤、留言或貼標失敗、清理失敗，以及審查不收斂時，仍會停止批次。
 
 有多支候選 PR、處理前 Issue 已關閉但無法核實對應的合併 PR，或流程失敗時，整批會停止。
 從當前 Issue 和後續編號重跑。同一份 Draft 任務仍由原 agent 處理時，在相同的 tmux server
