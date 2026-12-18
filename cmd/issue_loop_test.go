@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -882,5 +883,177 @@ fi
 	}
 	if got := out.String(); strings.Count(got, "Issue #12 pane %1 needs human input") != 1 || strings.Count(got, "\a") != 1 {
 		t.Fatalf("want exactly one alert:\n%q", got)
+	}
+}
+
+// A restart recomputes the Issue branch state from git. Each case is the
+// workspace an interruption leaves behind: before/after commit, after push.
+func TestIssueLoopResumeStateAfterInterruption(t *testing.T) {
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		return checkoutGit(t, dir, append([]string{"-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"}, args...)...)
+	}
+	for _, tc := range []struct {
+		name                  string
+		commit, push          bool
+		wantAhead, wantUnpush int
+		wantNote              []string
+	}{
+		{name: "before commit", wantNote: nil},
+		{name: "after commit before push", commit: true, wantAhead: 1, wantUnpush: 1,
+			wantNote: []string{"1 commit(s) ahead", "Nothing is pushed yet", "push without force and open the Draft PR"}},
+		{name: "after push before PR", commit: true, push: true, wantAhead: 1,
+			wantNote: []string{"origin has the same commit", "next step is to open the Draft PR"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			origin := filepath.Join(root, "origin.git")
+			checkoutGit(t, root, "init", "--bare", "-q", "-b", "main", origin)
+			dir := initPRCheckoutRepository(t, filepath.Join(root, "repo"))
+			git(dir, "remote", "add", "origin", origin)
+			git(dir, "push", "-q", "origin", "main")
+			git(dir, "fetch", "-q", "origin")
+			branch := issueLoopBranch(12)
+			loop := issueLoop{repo: issueLoopRepository{Default: struct{ Name string }{"main"}}}
+			agent := &managedPRAgents{checkout: dir}
+			if err := loop.prepareBranch(context.Background(), agent, 12); err != nil {
+				t.Fatal(err)
+			}
+			base := git(dir, "rev-parse", "HEAD")
+			if tc.commit {
+				git(dir, "commit", "--allow-empty", "-qm", "issue work")
+			}
+			if tc.push {
+				git(dir, "push", "-q", "origin", branch)
+				git(dir, "fetch", "-q", "origin")
+			}
+			head := git(dir, "rev-parse", "HEAD")
+			// Restart twice: the state is derived, so both runs agree and nothing is rewritten.
+			for run := 0; run < 2; run++ {
+				if err := loop.prepareBranch(context.Background(), agent, 12); err != nil {
+					t.Fatal(err)
+				}
+				got, err := loop.resumeState(context.Background(), agent, 12)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.Head != head || got.Base != base || got.Ahead != tc.wantAhead || got.Unpushed != tc.wantUnpush {
+					t.Fatalf("resume = %+v, want head %s base %s ahead %d unpushed %d", got, head, base, tc.wantAhead, tc.wantUnpush)
+				}
+				note := got.describe()
+				if tc.wantNote == nil && note != "" {
+					t.Fatalf("fresh branch note = %q", note)
+				}
+				for _, want := range tc.wantNote {
+					if !strings.Contains(note, want) {
+						t.Errorf("note %q lacks %q", note, want)
+					}
+				}
+			}
+			if tc.commit && git(dir, "rev-parse", "HEAD") != head {
+				t.Errorf("restart moved HEAD")
+			}
+		})
+	}
+}
+
+func TestIssueLoopResumeStateRejectsWrongBranch(t *testing.T) {
+	dir := initPRCheckoutRepository(t, filepath.Join(t.TempDir(), "repo"))
+	checkoutGit(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+	loop := issueLoop{repo: issueLoopRepository{Default: struct{ Name string }{"main"}}}
+	_, err := loop.resumeState(context.Background(), &managedPRAgents{checkout: dir}, 12)
+	if err == nil || !strings.Contains(err.Error(), "wrong branch") {
+		t.Fatalf("wrong branch error = %v", err)
+	}
+}
+
+func TestIssueLoopDirtyCheckoutReportsUnsavedChanges(t *testing.T) {
+	dir := initPRCheckoutRepository(t, filepath.Join(t.TempDir(), "repo"))
+	useManagedPRWorkingDirectory(t, dir)
+	checkoutGit(t, dir, "remote", "add", "origin", "git@github.com:owner/repo.git")
+	if err := os.WriteFile(filepath.Join(dir, "unsaved.txt"), []byte("work"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loop := issueLoop{repo: issueLoopRepository{host: "github.com", path: "owner/repo"}}
+	err := loop.prepareCheckout(context.Background(), &managedPRAgents{}, 12)
+	if err == nil || !strings.Contains(err.Error(), "not saved to a commit") || !strings.Contains(err.Error(), "unsaved.txt") {
+		t.Fatalf("dirty checkout error = %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "unsaved.txt")); err != nil || string(data) != "work" {
+		t.Fatalf("unsaved file was changed: %q, %v", data, err)
+	}
+}
+
+// A full isolated retry creates a new clone. Work an interrupted run left in an
+// earlier retained clone must be reported with its location, not missed.
+func TestIssueLoopIsolatedRetryReportsRetainedClone(t *testing.T) {
+	ex := useIsolatedPRTestTmux(t)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is required")
+	}
+	root := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(root, "cache"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(root, "git-config"))
+	source := initPRCheckoutRepository(t, filepath.Join(root, "source"))
+	origin := filepath.Join(root, "origin.git")
+	checkoutGit(t, root, "clone", "-q", "--bare", source, origin)
+	bin := filepath.Join(root, "bin")
+	if err := os.MkdirAll(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// gh clones the local origin; git shows the GitHub URL a real clone has.
+	for name, script := range map[string]string{
+		"gh":  "#!/bin/sh\nexec " + shellQuote(realGit) + " clone -q " + shellQuote(origin) + " \"$4\"\n",
+		"git": "#!/bin/sh\nif [ \"$1 $2\" = 'remote get-url' ]; then echo https://github.com/owner/repo.git; else exec " + shellQuote(realGit) + " \"$@\"; fi\n",
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	loop := issueLoop{repo: issueLoopRepository{host: "github.com", path: "owner/repo", URL: "https://github.com/owner/repo", Default: struct{ Name string }{"main"}}}
+	prepare := func() (*managedPRAgents, error) {
+		agent := &managedPRAgents{executor: ex, out: io.Discard, options: prLoopOptions{IsolatedCheckout: true}}
+		return agent, loop.prepareCheckout(context.Background(), agent, 12)
+	}
+	first, err := prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkoutGit(t, first.checkout, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "issue work")
+	head := checkoutGit(t, first.checkout, "rev-parse", "HEAD")
+	// The run is interrupted before push; a retry must not dispatch as fresh work.
+	retry, err := prepare()
+	if err == nil || !strings.Contains(err.Error(), first.checkout) || !strings.Contains(err.Error(), "1 commit(s) that origin does not have") {
+		t.Fatalf("retry error = %v, want the retained clone %s and its commit", err, first.checkout)
+	}
+	if _, statErr := os.Stat(retry.checkout); !os.IsNotExist(statErr) {
+		t.Errorf("fresh clone %s was not removed: %v", retry.checkout, statErr)
+	}
+	if got := checkoutGit(t, first.checkout, "rev-parse", "HEAD"); got != head {
+		t.Errorf("retained HEAD moved to %s, want %s", got, head)
+	}
+	// Uncommitted changes in the retained clone are reported as well.
+	checkoutGit(t, first.checkout, "push", "-q", "origin", issueLoopBranch(12))
+	unsaved := filepath.Join(first.checkout, "unsaved.txt")
+	if err := os.WriteFile(unsaved, []byte("work"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepare(); err == nil || !strings.Contains(err.Error(), "uncommitted changes") || !strings.Contains(err.Error(), first.checkout) {
+		t.Fatalf("dirty retained clone error = %v", err)
+	}
+	// With everything on origin the retry proceeds and sees the pushed commit.
+	if err := os.Remove(unsaved); err != nil {
+		t.Fatal(err)
+	}
+	next, err := prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := checkoutGit(t, next.checkout, "rev-parse", "HEAD"); got != head {
+		t.Errorf("retry HEAD = %s, want pushed %s", got, head)
 	}
 }

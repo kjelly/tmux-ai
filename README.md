@@ -1967,6 +1967,9 @@ tmux-ai issue-loop 12 15 19 --repo owner/repo \
 `tmux-ai/issue-<number>` 分支，再啟動實作 agent。實作階段要求工作樹乾淨，且
 `origin` 的 fetch 和 push URL 都指向目標 repository。若已有 Issue 分支，會保留本地提交、
 接續遠端分支，或在本地只落後時快轉。若兩邊已分歧，runner 會停止並保留既有分支。
+中斷後重跑時，runner 從 Git 與 GitHub 現況重新核對，不依賴上一個 agent 的回報：確認目前分支就是 `tmux-ai/issue-<number>`，並把 HEAD、預設分支 SHA、領先與尚未推送的提交數，以及下一步（推送、建立 Draft PR）顯示出來並附在實作提示詞。已有關聯 PR 時直接接續，不重複建立；重新派工的 agent 沒有先前 session 的記憶，只能依這份已核實的狀態接手。
+工作樹有未提交的變更時，runner 在錯誤訊息列出變更的路徑並保持原樣，明確回報這些尚未存成提交的內容。
+使用 `--isolated-checkout` 重跑時會建立新的 clone；若先前保留的 `issue-loop-*` clone 內有 origin 沒有的該 Issue 分支提交或未提交變更，runner 會停止並列出該 clone 的位置，不會當成全新工作派工。
 agent 會驗證變更、push 並建立以預設分支為目標的 Draft PR。PR 說明使用
 `Closes #<number>` 建立關聯，並記錄原始失敗、預期結果、已執行的驗收案例，以及這支 PR 不做的事與已知限制。
 實作提示詞也要求 agent 不為 Issue 沒要求的罕見輸入新增保存的狀態、旗標、選項或特例，改列為已知限制；獨立審查依 PR 說明寫明的限制，把範圍外的情況列為 follow-up 而不阻擋。省略 `--issue-agent` 時使用 `--draft-agent` 的啟動指令。
