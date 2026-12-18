@@ -1014,6 +1014,11 @@ func TestPRPaneWatchAlertsForHumanInput(t *testing.T) {
 		{name: "a Claude approval is keyed by the command above its question",
 			screens: []string{claudeApproval("go test ./..."), claudeApproval("go test ./..."), claudeApproval("go vet ./..."), claudeApproval("go vet ./...")},
 			want:    []int{1, 1, 2, 2}},
+		{name: "a lone selected number without a label alerts once", screens: []string{"❯ 1.", "❯ 1."}, want: []int{1, 1}},
+		{name: "model needs_input on a bare Press enter row", verdict: "needs_input",
+			screens: []string{"› Press enter to continue", "› Press enter to continue", "› Press enter to continue", "› Press enter to continue"}, want: []int{0, 0, 1, 1}},
+		{name: "model needs_input on a bare Esc to cancel row", verdict: "needs_input",
+			screens: []string{"Esc to cancel", "Esc to cancel", "Esc to cancel", "Esc to cancel"}, want: []int{0, 0, 1, 1}},
 		{name: "moving the selection is the same prompt",
 			screens: []string{goTest, "Run go test ./...?\n  1. Yes\n❯ 2. No"}, want: []int{1, 1}},
 		{name: "model needs_input on an ordinary idle screen", verdict: "needs_input",
@@ -1090,4 +1095,28 @@ func TestPRPaneWatchReportsWhenThePromptIsGone(t *testing.T) {
 	if err := quiet.poll(context.Background(), prDraft, "%1", time.Now()); err != nil || out.Len() != 0 {
 		t.Fatalf("err=%v out=%q", err, out.String())
 	}
+}
+
+// Whatever rows a pane shows, finding the request must not panic, and a
+// request it finds must have a nonempty identity (an empty one reads as gone).
+func TestActiveInputRequestHandlesAnyRows(t *testing.T) {
+	rows := []string{"", "❯ 1.", "› Press enter to continue", "Esc to cancel", "❯ 1. Yes", "  2. No", "Do you want to proceed?",
+		"❯ Ask anything", "• Working (1s • esc to interrupt)", "⠋ thinking 3s", "Select login method", "$ go test ./...", "│ │"}
+	var walk func(prefix []string, depth int)
+	walk = func(prefix []string, depth int) {
+		screen := strings.Join(prefix, "\n")
+		for _, flags := range [][2]bool{{false, false}, {true, false}, {false, true}, {true, true}} {
+			key, row := activeInputRequest(screen, flags[0], flags[1])
+			if (key == "") != (row == "") {
+				t.Fatalf("key %q and row %q disagree for %q (explicit=%v model=%v)", key, row, screen, flags[0], flags[1])
+			}
+		}
+		if depth == 0 {
+			return
+		}
+		for _, row := range rows {
+			walk(append(append([]string(nil), prefix...), row), depth-1)
+		}
+	}
+	walk(nil, 4)
 }

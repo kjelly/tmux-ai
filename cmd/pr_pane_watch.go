@@ -478,13 +478,14 @@ scan:
 			composer = true
 		}
 	}
+	recognized := anchor >= 0 // a row that itself asks, whatever it looks like
 	switch {
 	case anchor >= 0 && composer && !palette:
 		return "", "" // answered: output and the idle composer came after it
 	case anchor < 0 && (options >= 2 || explicit && options >= 1):
 		anchor = optionTop - 1
 	case anchor < 0 && explicit:
-		anchor = len(lines) - 1 // an OpenCode or Pi prompt with no control row
+		anchor, recognized = len(lines)-1, true // an OpenCode or Pi prompt with no control row
 	case anchor < 0:
 		return "", ""
 	}
@@ -502,7 +503,11 @@ scan:
 	}
 	var context []string
 	for i := anchor; i >= 0 && len(context) < 5; i-- {
-		if line := clean(i); line != "" {
+		line := clean(i)
+		if i == anchor && recognized {
+			line = strings.Trim(strings.TrimSpace(lines[i]), "│ \t") // the request is never filtered out
+		}
+		if line != "" {
 			context = append([]string{line}, context...)
 		}
 	}
@@ -518,8 +523,11 @@ scan:
 			below = append(below, line)
 		}
 	}
-	if len(context) == 0 {
-		return "numbered options", strings.TrimSpace(lines[optionTop]) // a menu with nothing above it
+	if len(context) == 0 { // a menu with nothing above it
+		if row = strings.TrimSpace(lines[max(optionTop, 0)]); row == "" {
+			return "", "" // a blank screen asks nothing
+		}
+		return "numbered options", row
 	}
 	return strings.Join(context, "\n"), row
 }
