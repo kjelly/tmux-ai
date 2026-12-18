@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/llmore/tmux-ai/internal/tmux"
 )
 
 // The state directory must be private, which a test's own temp dir is not.
@@ -145,6 +147,23 @@ func TestAdmissionScopeAndLimits(t *testing.T) {
 		old, err := newLoopAdmission(state, admissionRepo("fresh"), 0, "")
 		if err != nil || old.limit != defaultMaxParallel {
 			t.Fatalf("limit = %d, %v; want %d", old.limit, err, defaultMaxParallel)
+		}
+	})
+	t.Run("a lease keeps its runner's request so a later runner is not held to a released limit", func(t *testing.T) {
+		state := admissionState(t)
+		a, b, c, d := testAdmission(t, state, "r", 2), testAdmission(t, state, "r", 3), testAdmission(t, state, "r", 3), testAdmission(t, state, "r", 3)
+		mustAdmit(t, a, "pr#1")
+		mustAdmit(t, b, "pr#2")
+		defer b.release()
+		a.release()
+		mustAdmit(t, c, "pr#3")
+		defer c.release()
+		mustAdmit(t, d, "pr#4")
+		defer d.release()
+		for _, lease := range mustScan(t, d).leases {
+			if lease.Limit != 3 {
+				t.Fatalf("lease %v stores limit %d, want its runner's request of 3", lease.Claims, lease.Limit)
+			}
 		}
 	})
 	t.Run("the same item or PR cannot be claimed twice", func(t *testing.T) {
@@ -551,4 +570,99 @@ func TestPRLoopCommandAdmission(t *testing.T) {
 			t.Fatalf("leases = %d, want only the two holders", got)
 		}
 	})
+}
+
+// A pane started before the loop is work no flock can see: its lease must say
+// so before the prompt is sent, or a killed runner's slot is reclaimed while
+// the agent still writes.
+func TestPRLoopRecordsPrestartedPaneBeforeSending(t *testing.T) {
+	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
+		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
+	}
+	dir := fakePRGH(t)
+	repoDir := initPRCheckoutRepository(t, filepath.Join(dir, "repo"))
+	t.Setenv("TMUXAI_TEST_CHECKOUT_LOG", filepath.Join(dir, "checkout.log"))
+	t.Setenv("TMUXAI_TEST_PR_JSON", `{"number":333,"state":"OPEN","isDraft":true}`)
+	t.Setenv("XDG_STATE_HOME", admissionState(t))
+	state, err := loopStateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(dir, "commands.log")
+	script := filepath.Join(dir, "agent.py")
+	const agent = `import sys
+log = sys.argv[1]
+text = input("> ")
+with open(log, "a") as out:
+    out.write(text + "\n")
+input()
+`
+	if err := os.WriteFile(script, []byte(agent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ex := tmux.NewExecutor()
+	session := fmt.Sprintf("tmuxai-admission-%d", os.Getpid())
+	agentCommand := "python3 " + shellQuote(script) + " " + shellQuote(logPath)
+	if _, err := ex.Exec("new-session", "-d", "-s", session, "-n", "draft", "-c", repoDir, agentCommand); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = ex.Exec("kill-session", "-t", session) })
+	if _, err := ex.Exec("new-window", "-d", "-t", session, "-n", "ready", "-c", repoDir, "sleep 60"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	for {
+		if st := readPaneState(ex, session+":draft"); st.Known && strings.HasPrefix(st.Command, "python") {
+			break
+		}
+		if err := waitPRPoll(ctx, 20*time.Millisecond); err != nil {
+			t.Fatalf("agent did not start: %v", err)
+		}
+	}
+	draftPane, err := ex.ResolveTarget(session + ":draft")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMUX_PANE", draftPane)
+	index := func(window string) string {
+		out, err := ex.Exec("display-message", "-p", "-t", session+":"+window, "#{window_index}")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(out)
+	}
+	command := newPRLoopCommand()
+	command.SetContext(ctx)
+	command.SetArgs([]string{"333", "--repo", "owner/repo", "--draft-pane", index("draft"), "--ready-pane", index("ready"),
+		"--draft-command", "/custom-ready {pr}", "--ready-command", "$custom-review {pr}", "--poll-interval", "25ms", "--submit-delay", "50ms"})
+	var out bytes.Buffer
+	command.SetOut(&out)
+	command.SetErr(&out)
+	done := make(chan error, 1)
+	go func() { done <- command.Execute() }()
+	for {
+		if data, _ := os.ReadFile(logPath); len(data) > 0 {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("loop ended before the prompt was sent: %v\n%s", err, out.String())
+		case <-time.After(20 * time.Millisecond):
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("prompt was never sent:\n%s", out.String())
+		}
+	}
+	a, err := newLoopAdmission(state, admissionRepo("repo-id"), 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.probe = func(context.Context, admissionPane) (bool, error) { return true, nil }
+	scan := mustScan(t, a)
+	if len(scan.leases) != 1 || !scan.leases[0].Dispatched || len(scan.leases[0].Panes) != 1 || scan.leases[0].Panes[0].ID != draftPane {
+		t.Fatalf("lease after the prompt was sent = %+v, want Dispatched with pane %s", scan.leases, draftPane)
+	}
+	cancel()
+	<-done
 }

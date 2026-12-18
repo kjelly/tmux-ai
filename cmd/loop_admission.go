@@ -259,7 +259,7 @@ func (a *loopAdmission) acquire(ctx context.Context, claims []string, onWait fun
 			if len(scan.leases) < limit {
 				admitted = true
 				reason = "admitted, " + a.reason(len(scan.leases)+1, limit, scan)
-				return a.create(claims, limit)
+				return a.create(claims)
 			}
 			if waitLock == nil {
 				if waitLock, err = lockLoopFile(a.path("wait-"+waitToken+".lock"), syscall.LOCK_EX); err != nil {
@@ -297,13 +297,13 @@ func newAdmissionToken() string {
 }
 
 // create must run under the gate.
-func (a *loopAdmission) create(claims []string, limit int) error {
+func (a *loopAdmission) create(claims []string) error {
 	token := newAdmissionToken()
 	lock, err := lockLoopFile(a.path("lease-"+token+".lock"), syscall.LOCK_EX)
 	if err != nil {
 		return fmt.Errorf("admission control is unavailable: %w", err)
 	}
-	record := admissionRecord{Token: token, JobID: a.jobID, PID: os.Getpid(), Limit: min(limit, a.limit),
+	record := admissionRecord{Token: token, JobID: a.jobID, PID: os.Getpid(), Limit: a.limit,
 		Claims: slices.Clone(claims), Started: time.Now()}
 	if err := saveLoopJSON(a.path("lease-"+token+".json"), record); err != nil {
 		os.Remove(a.path("lease-" + token + ".lock"))
@@ -354,6 +354,9 @@ func (a *loopAdmission) recordPane(ctx context.Context, ex tmux.Executor, pane s
 	identity, err := readLoopPaneIdentity(ctx, ex, pane)
 	if err != nil {
 		return err
+	}
+	if slices.ContainsFunc(a.record.Panes, func(p admissionPane) bool { return p.ID == pane && p.Identity == identity }) {
+		return nil
 	}
 	a.record.Panes = append(a.record.Panes, admissionPane{ID: pane, Identity: identity})
 	return a.save()

@@ -57,6 +57,7 @@ case "$1:$5" in
   'display-message:#{pane_id}')
     if [ "$4" = project:1 ]; then printf '%%11\n'; else printf '%%12\n'; fi ;;
   'display-message:#{pane_current_path}') pwd ;;
+  display-message:*socket_path*) printf '/tmp/fake.sock\t1\t2\n' ;;
   display-message:*) printf '0|0||codex' ;;
   load-buffer:*) cat "$4" >> "$REVIEW_TEST_LOG" ;;
   paste-buffer:*|delete-buffer:*) ;;

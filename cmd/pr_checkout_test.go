@@ -333,6 +333,7 @@ case "$5" in
   '#{pane_id}')
     if [ "$4" = 'project:1' ]; then printf '%%11\n'; else printf '%%12\n'; fi ;;
   '#{pane_current_path}') printf '%s\n' "$TMUXAI_TEST_DRAFT_DIR" ;;
+  *socket_path*) printf '/tmp/fake.sock\t1\t2\n' ;;
   *) printf '%s' '0|0||claude' ;;
 esac
 `

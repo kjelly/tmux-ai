@@ -797,6 +797,15 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			if err != nil {
 				return err
 			}
+			// A pre-started pane is work no flock can see either: record it
+			// before sending so a killed runner's slot is not reclaimed while
+			// the agent may still be writing.
+			if err := runOptions.admission.markDispatch(); err != nil {
+				return err
+			}
+			if err := runOptions.admission.recordPane(ctx, ex, pane); err != nil {
+				return err
+			}
 			if rejection != nil {
 				if err := waitForPRPanePrompt(ctx, ex, pane, runOptions, out); err != nil {
 					return err
