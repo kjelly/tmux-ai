@@ -337,8 +337,8 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		}
 	}()
 	// The slot is held for one item at a time. An item that finishes returns
-	// it; one that is cancelled or fails keeps it while a pane the user
-	// started may still be working. This runs after the cleanup below.
+	// it; one that is cancelled or fails keeps it while an agent it
+	// dispatched may still be working. This runs after the cleanup below.
 	defer func() {
 		if runErr != nil {
 			options.admission.abandon()
@@ -444,6 +444,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		claim, label := fmt.Sprintf("pr#%d", item), fmt.Sprintf("PR #%d", item)
 		if issues != nil {
 			claim, label = fmt.Sprintf("issue#%d", item), fmt.Sprintf("Issue #%d", item)
+		}
+		if options.admission != nil {
+			options.admission.resume = options.Observe && index == 0
 		}
 		if err := options.admission.admitItem(ctx, out, options, []string{claim}); err != nil {
 			return fmt.Errorf("%s [%d/%d]: %w", label, index+1, len(numbers), err)

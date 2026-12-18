@@ -696,3 +696,66 @@ input("> ")
 		}
 	}
 }
+
+// A cancelled or failed item whose agent was dispatched keeps its slot, and a
+// plain retry does not start a second agent for the same PR, until the agent
+// is shown to be stopped. --observe takes the earlier agent back instead.
+func TestAdmissionAbandonedItemKeepsDispatchedSlot(t *testing.T) {
+	fastAdmissionPoll(t)
+	pane := admissionPane{ID: "%7", Identity: "/tmp/sock\t1\t2"}
+	working := true
+	probe := func(context.Context, admissionPane) (bool, error) { return working, nil }
+	abandoned := func(t *testing.T, state string, dispatched bool) {
+		t.Helper()
+		a := testAdmission(t, state, "r", 2)
+		mustAdmit(t, a, "pr#333")
+		if dispatched {
+			if err := a.markDispatch(); err != nil {
+				t.Fatal(err)
+			}
+			a.record.Panes = []admissionPane{pane}
+			if err := a.save(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		a.abandon()
+	}
+	retry := func(t *testing.T, state string, resume bool) error {
+		t.Helper()
+		b := testAdmission(t, state, "r", 2)
+		b.probe, b.resume = probe, resume
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		_, err := b.acquire(ctx, []string{"pr#333"}, nil)
+		if err == nil {
+			b.release()
+		}
+		return err
+	}
+	t.Run("a retry is refused while the agent works and admitted once it is idle", func(t *testing.T) {
+		state := admissionState(t)
+		abandoned(t, state, true)
+		if err := retry(t, state, false); !errors.Is(err, errAdmissionDuplicate) {
+			t.Fatalf("retry while the agent works = %v, want %v", err, errAdmissionDuplicate)
+		}
+		working = false
+		if err := retry(t, state, false); err != nil {
+			t.Fatalf("retry after the agent stopped = %v", err)
+		}
+		working = true
+	})
+	t.Run("--observe takes the earlier agent's slot back", func(t *testing.T) {
+		state := admissionState(t)
+		abandoned(t, state, true)
+		if err := retry(t, state, true); err != nil {
+			t.Fatalf("observe retry = %v", err)
+		}
+	})
+	t.Run("an item that never dispatched returns its slot", func(t *testing.T) {
+		state := admissionState(t)
+		abandoned(t, state, false)
+		if err := retry(t, state, false); err != nil {
+			t.Fatalf("retry = %v", err)
+		}
+	})
+}

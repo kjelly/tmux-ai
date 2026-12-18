@@ -57,6 +57,11 @@ type loopAdmission struct {
 	dir, repo string
 	limit     int
 	jobID     string
+	// resume is set for an item run with --observe, which takes the earlier
+	// runner's agent back: it replaces that runner's lease for the same item
+	// instead of waiting behind it. takeOver holds the item's claims.
+	resume   bool
+	takeOver []string
 	// probe reports whether an agent pane recorded by an earlier runner may
 	// still be working. An error means that could not be determined.
 	probe func(context.Context, admissionPane) (bool, error)
@@ -64,8 +69,6 @@ type loopAdmission struct {
 	token  string
 	lock   *os.File
 	record admissionRecord
-	// external is set once the runner sent work to a pane it did not start.
-	external bool
 }
 
 var errAdmissionDuplicate = errors.New("is already being handled by another tmux-ai runner")
@@ -192,6 +195,9 @@ func (a *loopAdmission) scan(ctx context.Context) (admissionScan, error) {
 		case err == nil:
 			// Its runner is gone.
 			reclaim := record.JobID != "" && record.JobID == a.jobID
+			if !reclaim && slices.ContainsFunc(record.Claims, func(c string) bool { return slices.Contains(a.takeOver, c) }) {
+				reclaim = true
+			}
 			if !reclaim && !record.Dispatched {
 				reclaim = true
 			}
@@ -256,6 +262,10 @@ func (a *loopAdmission) reason(inUse, limit int, s admissionScan) string {
 // claims name the item, and later its PR, so a second runner cannot work on
 // the same one. onWait receives the reason each time it changes.
 func (a *loopAdmission) acquire(ctx context.Context, claims []string, onWait func(string)) (string, error) {
+	a.takeOver = nil
+	if a.resume {
+		a.takeOver = claims
+	}
 	var waitLock *os.File
 	waitToken := newAdmissionToken()
 	defer func() {
@@ -384,7 +394,7 @@ func (a *loopAdmission) recordPane(ctx context.Context, ex tmux.Executor, pane s
 }
 
 // dispatchExternal records, before the runner sends work to a pane the user
-// started, that the slot is backed by an agent the runner does not own.
+// started, that the slot is backed by an agent no flock can see.
 func (a *loopAdmission) dispatchExternal(ctx context.Context, ex tmux.Executor, pane string) error {
 	if a == nil || a.token == "" {
 		return nil
@@ -392,7 +402,6 @@ func (a *loopAdmission) dispatchExternal(ctx context.Context, ex tmux.Executor, 
 	if err := a.markDispatch(); err != nil {
 		return err
 	}
-	a.external = true
 	return a.recordPane(ctx, ex, pane)
 }
 
@@ -404,25 +413,23 @@ func (a *loopAdmission) release() {
 	os.Remove(a.path("lease-" + a.token + ".json"))
 	os.Remove(a.path("lease-" + a.token + ".lock"))
 	a.lock.Close()
-	a.token, a.lock, a.record, a.external = "", nil, admissionRecord{}, false
+	a.token, a.lock, a.record = "", nil, admissionRecord{}
 }
 
 // abandon is how an item that did not finish gives up its slot: cancelled or
-// failed. A pane the runner did not start belongs to the user and outlives the
-// runner, and a retry has no handle on its agent, so its slot stays on record
-// and is judged like one a killed runner left, by scan. Agents the runner
-// launched are found again by a retry through their session, so they do not
-// keep it.
+// failed. Once an agent was dispatched it outlives the runner and a retry
+// starts another one rather than finding it, so the slot stays on record and
+// is judged like one a killed runner left, by scan.
 func (a *loopAdmission) abandon() {
 	if a == nil || a.token == "" {
 		return
 	}
-	if !a.external {
+	if !a.record.Dispatched {
 		a.release()
 		return
 	}
 	a.lock.Close()
-	a.token, a.lock, a.record, a.external = "", nil, admissionRecord{}, false
+	a.token, a.lock, a.record = "", nil, admissionRecord{}
 }
 
 // releaseJobLeases drops the leases an exited job left behind. The user has
