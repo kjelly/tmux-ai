@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -44,11 +45,12 @@ func TestLoopRunHelper(t *testing.T) {
 	os.Exit(0)
 }
 
-func TestLoopRunPane(t *testing.T) {
+func setupLoopRunTest(t *testing.T) (dir, self string) {
+	t.Helper()
 	if testing.Short() {
 		t.Skip("requires tmux")
 	}
-	dir := t.TempDir()
+	dir = t.TempDir()
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -67,6 +69,83 @@ func TestLoopRunPane(t *testing.T) {
 	for _, key := range []string{"DIRENV_DIR", "DIRENV_DIFF", "DIRENV_WATCHES", "LOOP_TEST_MARKER"} {
 		t.Setenv(key, "")
 	}
+	return dir, self
+}
+
+func TestRelaunchPRWindow(t *testing.T) {
+	dir, _ := setupLoopRunTest(t)
+	ex := useIsolatedPRTestTmux(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	agy := filepath.Join(dir, "agy")
+	const script = `#!/bin/sh
+while [ ! -f finish ]; do sleep 0.05; done
+echo '{"event":"result","result":{"status":"SUCCESS","conversation_id":"test-id","response":"done"}}'
+`
+	if err := os.WriteFile(agy, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	launch := func() (*managedPRAgents, string) {
+		t.Helper()
+		a := managedPRAgents{executor: ex, checkout: dir, out: io.Discard,
+			prURL:   "https://github.com/owner/repo/pull/17",
+			options: prLoopOptions{PollInterval: 20 * time.Millisecond, AgentStartTimeout: 3 * time.Second}}
+		pane, err := a.launchAgent(ctx, 17, prDraft, agy+" --print")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &a, pane
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		out, err := ex.ExecContext(ctx, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(out)
+	}
+	first, old := launch()
+	current := func() string { return run("display-message", "-p", "-t", first.session+":", "#{pane_id}") }
+	launch()
+	if got := current(); got != old {
+		t.Fatalf("stole focus from live runner: %s", got)
+	}
+	// The runner exited, but its print helper is still listening in the old pane.
+	proc := exec.Command("true")
+	if err := proc.Run(); err != nil {
+		t.Fatal(err)
+	}
+	run("set-option", "-p", "-t", old, loopRunnerPaneOption, strconv.Itoa(proc.Process.Pid))
+	if err := sendNativePRCommand(ctx, ex, old, "work", 0); err != nil {
+		t.Fatal(err)
+	}
+	launch()
+	if got := current(); got != old {
+		t.Fatalf("stole focus from busy agent: %s", got)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "finish"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.waitRunExit(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	run("copy-mode", "-t", old)
+	launch()
+	if got := current(); got != old {
+		t.Fatalf("left copy mode: %s", got)
+	}
+	run("send-keys", "-t", old, "-X", "cancel")
+	_, next := launch()
+	if got := current(); got != next {
+		t.Fatalf("selected %s, want replacement %s", got, next)
+	}
+	if got := run("display-message", "-p", "-t", old, "#{pane_id}"); got != old {
+		t.Fatalf("lost previous pane %s", old)
+	}
+}
+
+func TestLoopRunPane(t *testing.T) {
+	dir, self := setupLoopRunTest(t)
 	ex := useIsolatedPRTestTmux(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
