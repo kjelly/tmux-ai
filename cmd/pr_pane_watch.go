@@ -488,16 +488,40 @@ scan:
 	case anchor < 0:
 		return "", ""
 	}
+	// The request is the row, up to four rows above it (the command of a
+	// Claude Code approval) and the rows between it and its options (the
+	// command of a Codex approval). Progress rows and the composer are not part
+	// of it, and neither is anything after the options.
+	clean := func(i int) string {
+		line := strings.Trim(strings.TrimSpace(lines[i]), "│ \t")
+		if prOptionRow.MatchString(line) || prWorkingLine.MatchString(line) || prPromptLine.MatchString(line) ||
+			agySpinner.MatchString(line) || agyWorkingFooter.MatchString(line) {
+			return ""
+		}
+		return line
+	}
 	var context []string
-	for i := anchor; i >= 0 && len(context) < 8; i-- {
-		if line := strings.Trim(strings.TrimSpace(lines[i]), "│ \t"); line != "" && !prOptionRow.MatchString(line) {
+	for i := anchor; i >= 0 && len(context) < 5; i-- {
+		if line := clean(i); line != "" {
 			context = append([]string{line}, context...)
+		}
+	}
+	var below []string
+	if len(context) > 0 {
+		row = context[len(context)-1]
+	}
+	for i := anchor + 1; i < len(lines) && len(below) < 6; i++ {
+		if line := strings.Trim(strings.TrimSpace(lines[i]), "│ \t"); prOptionRow.MatchString(line) {
+			context = append(context, below...)
+			break
+		} else if line = clean(i); line != "" {
+			below = append(below, line)
 		}
 	}
 	if len(context) == 0 {
 		return "numbered options", strings.TrimSpace(lines[optionTop]) // a menu with nothing above it
 	}
-	return strings.Join(context, "\n"), context[len(context)-1]
+	return strings.Join(context, "\n"), row
 }
 
 // updateHumanInput reports once when the pane starts needing a person, again

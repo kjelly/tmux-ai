@@ -978,6 +978,12 @@ func TestPRPaneWatchAlertsForHumanInput(t *testing.T) {
 	const composer = "Done\n› Ask anything"
 	const goTest = "Run go test ./...?\n❯ 1. Yes\n  2. No"
 	const goVet = "Run go vet ./...?\n❯ 1. Yes\n  2. No"
+	claudeApproval := func(command string) string {
+		return "Bash command\n  " + command + "\nDo you want to proceed?\n❯ 1. Yes\n  2. No"
+	}
+	codexApproval := func(timer, command string) string {
+		return "• Working (" + timer + " • esc to interrupt)\n› Ask Codex to do anything\nWould you like to run the following command?\n$ " + command + "\n› 1. Yes, proceed\n  2. No, cancel"
+	}
 	for _, tc := range []struct {
 		name    string
 		verdict string
@@ -1002,6 +1008,12 @@ func TestPRPaneWatchAlertsForHumanInput(t *testing.T) {
 		{name: "the same question after an answer is a fresh request",
 			screens: []string{"Run go test?\nDo you want to proceed?", "Run go test?\nDo you want to proceed?\ny\nok\n❯ Ask anything", "Run go test?\nDo you want to proceed?\ny\nok\nRun go vet?\nDo you want to proceed?"},
 			want:    []int{1, 1, 2}, gone: 1},
+		{name: "a Codex approval is keyed by its command, not by a changing timer",
+			screens: []string{codexApproval("2m 1s", "go test ./..."), codexApproval("2m 2s", "go test ./..."), codexApproval("2m 3s", "go vet ./..."), codexApproval("2m 4s", "go vet ./...")},
+			want:    []int{1, 1, 2, 2}},
+		{name: "a Claude approval is keyed by the command above its question",
+			screens: []string{claudeApproval("go test ./..."), claudeApproval("go test ./..."), claudeApproval("go vet ./..."), claudeApproval("go vet ./...")},
+			want:    []int{1, 1, 2, 2}},
 		{name: "moving the selection is the same prompt",
 			screens: []string{goTest, "Run go test ./...?\n  1. Yes\n❯ 2. No"}, want: []int{1, 1}},
 		{name: "model needs_input on an ordinary idle screen", verdict: "needs_input",
