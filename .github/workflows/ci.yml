@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Go and tmux
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+
+      - name: Check formatting
+        run: |
+          files=$(gofmt -l .)
+          if [[ -n "$files" ]]; then
+            echo "$files"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+      - name: Build CLI
+        run: go build -o /dev/null .
+
+      - name: Install tmux and Python
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tmux python3
+          tmux -V
+          python3 --version
+
+      - name: Run Go tests
+        run: go test -count=1 ./...
+
+      - name: Test prompt delivery in tmux
+        env:
+          TMUXAI_LIVE_TMUX: '1'
+          TMUX_TMPDIR: ${{ runner.temp }}
+        run: go test -count=1 -v ./cmd/ -run '^TestLiveDelivery'

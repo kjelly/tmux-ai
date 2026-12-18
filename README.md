@@ -2826,6 +2826,11 @@ compaction:
 
 ## 開發與測試
 
+GitHub Actions 的 [CI](.github/workflows/ci.yml) 會在 PR（含 Draft）及推送到
+`main` 時執行。它在 Ubuntu 26.04 上使用 Go 1.26，依序檢查 `gofmt`、
+執行 `go vet ./...`、編譯 CLI、跑單元測試及下方的 `TestLiveDelivery`。
+需要真實 agent 的封存測試只在本機手動執行。
+
 ```bash
 # 單元測試（不需要 tmux server）
 go test ./...
