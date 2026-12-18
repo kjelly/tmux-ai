@@ -46,6 +46,7 @@ func TestPRLoopSupplementalReviewCommands(t *testing.T) {
 			}
 			write("gh", `#!/bin/sh
 case "$*" in
+  *'repo view'*) printf '%s' '{"id":"repo-id","url":"https://github.com/owner/repo","defaultBranchRef":{"name":"main"}}'; exit 0 ;;
   *number,state,isDraft,labels*) exec cat "$REVIEW_TEST_STATE" ;;
   *number,url,headRefName) printf '%s' '{"number":333,"url":"https://github.com/owner/repo/pull/333","headRefName":"pr-333"}' ;;
   *) exit 2 ;;
@@ -56,6 +57,7 @@ case "$1:$5" in
   'display-message:#{pane_id}')
     if [ "$4" = project:1 ]; then printf '%%11\n'; else printf '%%12\n'; fi ;;
   'display-message:#{pane_current_path}') pwd ;;
+  display-message:*socket_path*) printf '/tmp/fake.sock\t1\t2\n' ;;
   display-message:*) printf '0|0||codex' ;;
   load-buffer:*) cat "$4" >> "$REVIEW_TEST_LOG" ;;
   paste-buffer:*|delete-buffer:*) ;;
@@ -122,6 +124,7 @@ func TestPRReadyReviewsPauseBeforeReviewAgent(t *testing.T) {
 	for name, script := range map[string]string{
 		"gh": `#!/bin/sh
 case "$*" in
+  *'repo view'*) printf '%s' '{"id":"repo-id","url":"https://github.com/owner/repo","defaultBranchRef":{"name":"main"}}'; exit 0 ;;
   *number,state,isDraft,labels*) printf '%s' '{"number":333,"state":"OPEN","isDraft":false,"labels":[],"headRefOid":"` + supplementalTestHead + `","url":"https://github.com/owner/repo/pull/333"}' ;;
   *"--json labels"*) printf 'gh labels\n' >> "` + log + `"; printf '%s' '{"labels":[{"name":"needs-human"}]}' ;;
   *) exit 2 ;;

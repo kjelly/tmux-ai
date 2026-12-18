@@ -433,6 +433,16 @@ func TestForegroundLoopWithoutWritableStateDir(t *testing.T) {
 			if err != nil || lock != nil {
 				t.Fatalf("lockForegroundLoop = %v, %v; want no lock and no error", lock, err)
 			}
+			// There is no server to exclude, but admission control cannot count
+			// capacity there, so a loop that would dispatch an agent refuses
+			// instead of running unchecked.
+			dir, err := loopStateDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := newLoopAdmission(dir, admissionRepo("r"), 0, ""); err == nil {
+				t.Fatal("admission control accepted an unusable state directory")
+			}
 		})
 	}
 }
@@ -446,6 +456,7 @@ func TestLoopJobRejectsReplacedTmuxServer(t *testing.T) {
 	bin := t.TempDir()
 	const gh = `#!/bin/sh
 case "$*" in
+  *'repo view'*) printf '%s' '{"id":"repo-id","url":"https://github.com/owner/repo","defaultBranchRef":{"name":"main"}}'; exit 0 ;;
   *'--json number,state,isDraft,labels'*) printf '{"number":42,"state":"OPEN","isDraft":false,"labels":[]}';;
   *) exit 42;;
 esac

@@ -578,6 +578,11 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	} else {
 		target.name = fmt.Sprintf("tmux-ai-%s-%d-%d", strings.ToLower(kind), number, os.Getpid())
 	}
+	// Record the intent first: from here a crash can leave an agent behind
+	// that this runner's lock no longer vouches for.
+	if err := a.options.admission.markDispatch(); err != nil {
+		return "", err
+	}
 	var response string
 	if a.session == "" {
 		response, err = a.startSessionWindow(ctx, &target, launchWindow, a.checkout, "", command)
@@ -610,6 +615,9 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 		a.panes = make(map[prPhase]string, 2)
 	}
 	a.panes[phase] = pane
+	if err := a.options.admission.recordPane(ctx, a.executor, pane); err != nil {
+		return "", err
+	}
 	fmt.Fprintf(a.out, "%s #%d %s agent %s started in pane %s.\n", kind, number, phase, program, pane)
 	if target.hash != "" {
 		if err := a.markLoopRunner(ctx, pane); err != nil {

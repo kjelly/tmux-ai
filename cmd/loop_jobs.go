@@ -291,6 +291,7 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 		return errors.New("invalid saved loop position")
 	}
 	options.jobProgress = &progress
+	options.jobID = id
 	options.jobStartIndex = progress.Index
 	options.saveJobProgress = func() error { return saveLoopJSON(path, progress) }
 	options.legacyPaneDiagnostics = job.Spec.LegacyDiagnostics

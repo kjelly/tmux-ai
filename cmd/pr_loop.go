@@ -70,6 +70,13 @@ type prLoopOptions struct {
 	// pinnedPanes maps each pane a server job was submitted with to its
 	// identity; the runner refuses a tmux command for a pane that changed.
 	pinnedPanes map[string]string
+	// MaxParallel caps write-capable items per repository across runners; 0
+	// (also what an older job record holds) means defaultMaxParallel.
+	MaxParallel int `json:",omitempty"`
+	// admission is this runner's slot in the repository, and jobID the server
+	// job it works for, if any.
+	admission *loopAdmission
+	jobID     string
 }
 
 func init() { rootCmd.AddCommand(newPRLoopCommand(), newIssueLoopCommand()) }
@@ -145,6 +152,12 @@ Example:
 				} else if runOptions.SystemOneModel != "" {
 					runOptions.DiagnoseIdleAfter = time.Minute
 				}
+			}
+			if v := cfg.Loop.MaxParallel; v != nil {
+				if *v <= 0 {
+					return fmt.Errorf("loop.max_parallel must be a positive integer")
+				}
+				runOptions.MaxParallel = *v
 			}
 			customDraft := cmd.Flags().Changed("draft-command")
 			customReady := cmd.Flags().Changed("ready-command")
@@ -284,11 +297,26 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 
 func executeLoop(ctx context.Context, out io.Writer, options prLoopOptions, numbers []int, issues bool, issueAgent string) error {
 	var issueBatch *issueLoop
-	if issues {
-		repo, err := queryIssueLoopRepository(ctx, options.Repo)
+	var repo issueLoopRepository
+	if issues || !options.DryRun {
+		var err error
+		if repo, err = queryIssueLoopRepository(ctx, options.Repo); err != nil {
+			return err
+		}
+	}
+	if !options.DryRun {
+		// Every runner that can dispatch an agent, foreground or background,
+		// takes a slot for the repository GitHub says it is, whichever
+		// clone or alias named it.
+		dir, err := loopStateDir()
 		if err != nil {
 			return err
 		}
+		if options.admission, err = newLoopAdmission(dir, repo, options.MaxParallel, options.jobID); err != nil {
+			return err
+		}
+	}
+	if issues {
 		options.Repo = repo.selector()
 		if issueAgent == "" {
 			issueAgent = options.DraftAgent
@@ -306,6 +334,16 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	defer func() {
 		if runErr == nil && len(deferred) > 0 {
 			runErr = deferred
+		}
+	}()
+	// The slot is held for one item at a time. An item that finishes returns
+	// it; one that is cancelled or fails keeps it while an agent it
+	// dispatched may still be working. This runs after the cleanup below.
+	defer func() {
+		if runErr != nil {
+			options.admission.abandon()
+		} else {
+			options.admission.release()
 		}
 	}()
 	runOptions := options
@@ -402,6 +440,17 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		return pane, recordLoopPane(ctx, ex, runOptions, pane)
 	}
 	for index, item := range numbers {
+		options.admission.release()
+		claim, label := fmt.Sprintf("pr#%d", item), fmt.Sprintf("PR #%d", item)
+		if issues != nil {
+			claim, label = fmt.Sprintf("issue#%d", item), fmt.Sprintf("Issue #%d", item)
+		}
+		if options.admission != nil {
+			options.admission.resume = options.Observe && index == 0
+		}
+		if err := options.admission.admitItem(ctx, out, options, []string{claim}); err != nil {
+			return fmt.Errorf("%s [%d/%d]: %w", label, index+1, len(numbers), err)
+		}
 		if p := options.jobProgress; p != nil {
 			// A resumed item keeps its saved phase and Ready agent until
 			// GitHub answers, so a failed query does not lose them (#89).
@@ -452,6 +501,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				continue
 			}
 			number = resolved
+			if err := options.admission.bindClaim(ctx, fmt.Sprintf("pr#%d", number)); err != nil {
+				return fmt.Errorf("Issue #%d [%d/%d]: PR #%d: %w", item, index+1, len(numbers), number, err)
+			}
 		}
 		if pausedForPerson(ctx, options, number, out) {
 			if managed != nil && managed.sessionAnchor != "" {
@@ -753,6 +805,12 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			pane, err := paneForPhase(ctx, phase)
 			if err != nil {
+				return err
+			}
+			// A pre-started pane is work no flock can see either: record it
+			// before sending so a killed runner's slot is not reclaimed while
+			// the agent may still be writing.
+			if err := runOptions.admission.dispatchExternal(ctx, ex, pane); err != nil {
 				return err
 			}
 			if rejection != nil {

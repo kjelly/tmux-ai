@@ -49,6 +49,7 @@ func checkoutFixture(t *testing.T) (string, string, *tmux.FakeExecutor) {
 	t.Setenv("TMUXAI_TEST_CHECKOUT_JSON", `{"number":333,"url":"https://github.com/owner/repo/pull/333","headRefName":"pr-333"}`)
 	const gh = `#!/bin/sh
 case "$*" in
+  *'repo view'*) printf '%s' '{"id":"repo-id","url":"https://github.com/owner/repo","defaultBranchRef":{"name":"main"}}'; exit 0 ;;
   'pr view 333 --repo owner/repo --json number,state,isDraft,labels')
     printf '{"number":333,"state":"OPEN","isDraft":%s}' "${TMUXAI_TEST_IS_DRAFT:-true}" ;;
   'pr view 333 --repo owner/repo --json number,url,headRefName'|'pr view 333 --json number,url,headRefName')
@@ -332,6 +333,7 @@ case "$5" in
   '#{pane_id}')
     if [ "$4" = 'project:1' ]; then printf '%%11\n'; else printf '%%12\n'; fi ;;
   '#{pane_current_path}') printf '%s\n' "$TMUXAI_TEST_DRAFT_DIR" ;;
+  *socket_path*) printf '/tmp/fake.sock\t1\t2\n' ;;
   *) printf '%s' '0|0||claude' ;;
 esac
 `
