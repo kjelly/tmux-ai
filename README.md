@@ -228,7 +228,7 @@ loop:
 - 同一個項目或 PR 不會被兩個 runner 同時處理；第二個 runner 會直接報錯，而不是重複派工。
 - `--dry-run` 不佔名額，也不建立任何 admission 狀態。`--observe` 仍可能派工，所以照常佔名額。
 - 狀態放在 `$XDG_STATE_HOME/tmux-ai/server/admission/`。無法建立或讀取該目錄、記錄損毀時，會派工的 loop 會拒絕執行，而不是不受限地執行。
-- runner 結束、被取消或崩潰，名額會跟著釋放（以 flock 判斷）。但 runner 已死不代表它啟動的 tmux agent 已停止：若它已派工，名額會保留，直到所記錄的 agent pane 已關閉、已結束、回到 shell，或畫面顯示已回到輸入提示（與 loop 判斷 pane 可接下一個任務相同的檢查）才回收。項目被取消或失敗時也一樣：只要已派工（包含 runner 自己啟動的 managed agent 與預先啟動的 `--draft-pane` / `--ready-pane`），名額就保留到 agent 回到提示或已停止，因為不加 `--observe` 的重試會另外啟動新的 agent。以 `--observe` 重跑則接回前一個 runner 的 agent，並取代它對同一項目的 lease。
+- runner 結束、被取消或崩潰，名額會跟著釋放（以 flock 判斷）。但 runner 已死不代表它啟動的 tmux agent 已停止：若它已派工，名額會保留，直到所記錄的 agent pane 已關閉、已結束、回到 shell，或畫面顯示已回到輸入提示（與 loop 判斷 pane 可接下一個任務相同的檢查）才回收。項目被取消或失敗時也一樣：只要已派工（包含 runner 自己啟動的 managed agent 與預先啟動的 `--draft-pane` / `--ready-pane`），名額就保留到 agent 回到提示或已停止，因為不加 `--observe` 的重試會另外啟動新的 agent。以 `--observe` 重跑則接回前一個 runner 的 agent：新 lease 取代舊的，並承接它的派工記錄、pane 與 claims，所以接手的 runner 再被取消時，名額仍保留到那些 agent 閒置；以 `jobs resume` 重跑同理。
 - 背景佇列仍依序執行並排除前景 loop，所以實際並行數可能低於上限。
 
 ---

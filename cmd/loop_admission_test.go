@@ -751,6 +751,28 @@ func TestAdmissionAbandonedItemKeepsDispatchedSlot(t *testing.T) {
 			t.Fatalf("observe retry = %v", err)
 		}
 	})
+	t.Run("an observer keeps what the earlier runner dispatched until the agent is idle", func(t *testing.T) {
+		state := admissionState(t)
+		abandoned(t, state, true)
+		observer := testAdmission(t, state, "r", 2)
+		observer.probe, observer.resume = probe, true
+		mustAdmit(t, observer, "pr#333")
+		if !observer.record.Dispatched || len(observer.record.Panes) != 1 || observer.record.Panes[0] != pane {
+			t.Fatalf("observer lease lost the dispatch: %+v", observer.record)
+		}
+		if got := len(mustScan(t, observer).leases); got != 1 {
+			t.Fatalf("takeover left %d leases, want 1", got)
+		}
+		observer.abandon() // the observer is cancelled too
+		if err := retry(t, state, false); !errors.Is(err, errAdmissionDuplicate) {
+			t.Fatalf("plain retry after the observer was cancelled = %v, want %v", err, errAdmissionDuplicate)
+		}
+		working = false
+		defer func() { working = true }()
+		if err := retry(t, state, false); err != nil {
+			t.Fatalf("retry after the agent stopped = %v", err)
+		}
+	})
 	t.Run("an item that never dispatched returns its slot", func(t *testing.T) {
 		state := admissionState(t)
 		abandoned(t, state, false)

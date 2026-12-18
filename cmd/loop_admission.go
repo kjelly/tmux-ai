@@ -152,6 +152,23 @@ type admissionScan struct {
 	leases  []admissionRecord
 	orphans []string
 	waiters int
+	// inherited are an exited runner's leases that this runner replaces: a
+	// resumed job's own, or the same item's under --observe. They hold no slot
+	// of their own. Their locks stay held, and the files in place, until the
+	// caller either takes them over or lets them go.
+	inherited []inheritedLease
+}
+
+type inheritedLease struct {
+	record admissionRecord
+	path   string
+	lock   *os.File
+}
+
+func (s admissionScan) unlock() {
+	for _, lease := range s.inherited {
+		lease.lock.Close()
+	}
 }
 
 // scan reads every lease and waiter. It must run under the gate. An
@@ -194,13 +211,12 @@ func (a *loopAdmission) scan(ctx context.Context) (admissionScan, error) {
 		switch {
 		case err == nil:
 			// Its runner is gone.
-			reclaim := record.JobID != "" && record.JobID == a.jobID
-			if !reclaim && slices.ContainsFunc(record.Claims, func(c string) bool { return slices.Contains(a.takeOver, c) }) {
-				reclaim = true
+			if (record.JobID != "" && record.JobID == a.jobID) ||
+				slices.ContainsFunc(record.Claims, func(c string) bool { return slices.Contains(a.takeOver, c) }) {
+				result.inherited = append(result.inherited, inheritedLease{record, a.path(name), lock})
+				continue
 			}
-			if !reclaim && !record.Dispatched {
-				reclaim = true
-			}
+			reclaim := !record.Dispatched
 			if !reclaim && len(record.Panes) > 0 {
 				reclaim = true
 				for _, pane := range record.Panes {
@@ -283,14 +299,16 @@ func (a *loopAdmission) acquire(ctx context.Context, claims []string, onWait fun
 			if err != nil {
 				return err
 			}
+			defer scan.unlock()
 			if claim := scan.conflict(claims, ""); claim != "" {
 				return fmt.Errorf("%s %w", claim, errAdmissionDuplicate)
 			}
 			limit := scan.limit(a.limit)
-			if len(scan.leases) < limit {
+			// A replaced lease already counted: taking it over adds no slot.
+			if len(scan.leases) < limit || len(scan.inherited) > 0 {
 				admitted = true
 				reason = "admitted, " + a.reason(len(scan.leases)+1, limit, scan)
-				return a.create(claims)
+				return a.create(claims, scan.inherited)
 			}
 			if waitLock == nil {
 				if waitLock, err = lockLoopFile(a.path("wait-"+waitToken+".lock"), syscall.LOCK_EX); err != nil {
@@ -328,7 +346,7 @@ func newAdmissionToken() string {
 }
 
 // create must run under the gate.
-func (a *loopAdmission) create(claims []string) error {
+func (a *loopAdmission) create(claims []string, inherited []inheritedLease) error {
 	token := newAdmissionToken()
 	lock, err := lockLoopFile(a.path("lease-"+token+".lock"), syscall.LOCK_EX)
 	if err != nil {
@@ -336,10 +354,29 @@ func (a *loopAdmission) create(claims []string) error {
 	}
 	record := admissionRecord{Token: token, JobID: a.jobID, PID: os.Getpid(), Limit: a.limit,
 		Claims: slices.Clone(claims), Started: time.Now()}
+	// What the replaced runner dispatched is still out there: its agents and
+	// claims move to this lease, so the slot stays held until they are idle.
+	for _, old := range inherited {
+		record.Dispatched = record.Dispatched || old.record.Dispatched
+		for _, claim := range old.record.Claims {
+			if !slices.Contains(record.Claims, claim) {
+				record.Claims = append(record.Claims, claim)
+			}
+		}
+		for _, pane := range old.record.Panes {
+			if !slices.Contains(record.Panes, pane) {
+				record.Panes = append(record.Panes, pane)
+			}
+		}
+	}
 	if err := saveLoopJSON(a.path("lease-"+token+".json"), record); err != nil {
 		os.Remove(a.path("lease-" + token + ".lock"))
 		lock.Close()
 		return fmt.Errorf("admission control is unavailable: %w", err)
+	}
+	for _, old := range inherited {
+		os.Remove(old.path)
+		os.Remove(strings.TrimSuffix(old.path, ".json") + ".lock")
 	}
 	a.token, a.lock, a.record = token, lock, record
 	return nil
@@ -360,6 +397,7 @@ func (a *loopAdmission) bindClaim(ctx context.Context, claim string) error {
 		if err != nil {
 			return err
 		}
+		defer scan.unlock()
 		if scan.conflict([]string{claim}, a.token) != "" {
 			return fmt.Errorf("%s %w", claim, errAdmissionDuplicate)
 		}
