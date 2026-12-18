@@ -111,6 +111,12 @@ esac
 				"[2/2] Issue #15", "existing PR https://github.com/owner/repo/pull/40",
 				"built-in draft prompt", "Would check out the PR in the current working directory"},
 		},
+		{name: "plan new issues only", args: []string{"12", "15", "--sa-plan", "always", "--scope-agent", "pi", "--scope-agent-mode", "pi"},
+			want: []string{"Would plan issue #12 with pi -p (always)", "Would implement issue #12"}, unexpected: "Would plan issue #15"},
+		{name: "explicit planner", args: []string{"12", "--sa-plan", "always", "--sa-agent", "codex", "--sa-agent-mode", "codex"},
+			want: []string{"Would plan issue #12 with codex exec"}},
+		{name: "invalid planning mode", args: []string{"12", "--sa-plan", "sometimes"}, wantError: "--sa-plan must be"},
+		{name: "invalid planner mode", args: []string{"12", "--sa-agent-mode", "broken"}, wantError: "--sa-agent-mode"},
 		{
 			name: "role modes and inherited issue agent",
 			args: []string{"12", "15", "19", "--draft-agent", "direnv exec . pi", "--draft-agent-mode", "pi", "--ready-agent", "ollama launch opencode --model demo", "--ready-agent-mode", "opencode", "--review-agent", "pi", "--review-agent-mode", "pi"},
@@ -331,7 +337,7 @@ func TestLiveIssueLoop(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live issue loop tests")
 	}
-	for _, mode := range []string{"success", "agent-blocker", "success-existing-session", "success-current", "success-deferred", "unlink-during-draft", "merged-without-closing"} {
+	for _, mode := range []string{"success", "success-plan", "success-invalid-plan", "linked-during-plan", "agent-blocker", "success-existing-session", "success-current", "success-deferred", "unlink-during-draft", "merged-without-closing"} {
 		t.Run(mode, func(t *testing.T) { testLiveIssueLoop(t, mode) })
 	}
 }
@@ -427,6 +433,10 @@ elif action == ["api", "graphql"]:
     n = int(next(arg.split("=")[1] for arg in args if arg.startswith("issue=")))
     assert n in (12, 15, 136)
     issue = dict(number=n, url=f"{repo}/issues/{n}", state="OPEN")
+    if mode == "linked-during-plan" and (root / "sa-report").exists():
+        issue["closedByPullRequestsReferences"] = dict(totalCount=1, nodes=[pr(40, 12)])
+    if mode in ("success-plan", "success-invalid-plan", "linked-during-plan"):
+        issue["title"] = "Repair state machine"
     if n == 136:
         assert mode == "success-deferred" and (root / "first-closure-verified").exists()
         issue["subIssues"] = dict(totalCount=1)
@@ -474,6 +484,9 @@ elif action == ["api", "--hostname"]:
     else:
         assert args[4] == "repos/owner/repo/issues/136/dependencies/blocked_by?per_page=100"
         print("[]")
+elif action == ["pr", "view"] and mode == "linked-during-plan":
+    assert args[2] == "40"
+    print(json.dumps(dict(labels=[dict(name="needs-human")])))
 elif action == ["pr", "view"] and args[2] == repo + "/pull/40":
     head = subprocess.check_output(["git", "-C", root / "source", "rev-parse", "refs/heads/tmux-ai/issue-12"], text=True).strip()
     if args[-1] == "headRefOid":
@@ -526,7 +539,7 @@ else:
     assert (root / "cache").resolve() in pathlib.Path.cwd().parents, pathlib.Path.cwd()
 prompt = input("> ")
 branch = subprocess.check_output(["git", "branch", "--show-current"], text=True).strip()
-if role == "issue" or mode == "success-current":
+if role in ("sa", "issue") or mode == "success-current":
     assert branch == "tmux-ai/issue-12", branch
 else:
     assert branch.startswith("tmux-ai/pr-40-"), branch
@@ -538,11 +551,27 @@ def record_session(label):
     session = subprocess.check_output(["tmux", "display-message", "-p", "-t",
                                        os.environ["TMUX_PANE"], "#{session_id}"], text=True)
     (root / (label + "-session")).write_text(session)
-if role == "issue":
+if role == "sa":
+    task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0])).read_text()
+    assert "read-only software architect" in task and "issues/12" in task, task
+    receipt = pathlib.Path(json.loads(task.split("create the empty directory ", 1)[1].split(" to confirm receipt", 1)[0]))
+    receipt.mkdir()
+    report = pathlib.Path(json.loads(task.split("write only the report to ", 1)[1].split(" as JSON", 1)[0]))
+    (root / "sa-report").write_text(str(report))
+    tmp = report.with_suffix(".tmp")
+    tmp.write_text(json.dumps(dict(issue=15 if mode == "success-invalid-plan" else 12, behavior="resume", owner="dispatcher",
+        invariants="once", plan="record before sending", validation="simulate crash", non_goals="new UI")))
+    tmp.replace(report)
+elif role == "issue":
     record_session("issue-before")
     task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0])).read_text()
     assert "https://github.com/owner/repo/issues/12" in task and "Closes #12" in task
     assert "what the PR does not do and its known limitations" in task, task
+    if mode in ("success-plan", "success-invalid-plan"):
+        assert not pathlib.Path((root / "sa-report").read_text()).parent.exists()
+        assert "tmux-ai-review-" not in subprocess.check_output(["tmux", "list-sessions", "-F", "#{session_name}"], text=True)
+        assert ("Optional SA plan" in task) == (mode == "success-plan"), task
+        assert ("record before sending" in task) == (mode == "success-plan"), task
     receipt = pathlib.Path(json.loads(task.split("create the empty directory ", 1)[1].split(" to confirm receipt", 1)[0]))
     receipt.mkdir()
     pathlib.Path("tracked.txt").write_text("issue 12 fix\n")
@@ -596,6 +625,12 @@ input("> ")
 	args := []string{"12", "15", "--repo", "owner/repo", "--issue-agent", shellQuote(agent) + " " + shellQuote(dir) + " issue",
 		"--draft-agent", shellQuote(agent) + " " + shellQuote(dir) + " draft",
 		"--ready-agent", shellQuote(agent) + " " + shellQuote(dir) + " ready", "--stable-polls", "1", "--poll-interval", "70ms", "--submit-delay", "40ms", "--phase-timeout", "10s"}
+	if mode == "linked-during-plan" {
+		args = append(args[:1], args[2:]...)
+	}
+	if mode == "success-plan" || mode == "success-invalid-plan" || mode == "linked-during-plan" {
+		args = append(args, "--sa-agent", shellQuote(agent)+" "+shellQuote(dir)+" sa")
+	}
 	if mode != "agent-blocker" {
 		args = append(args, "--draft-command", "/draft {pr}", "--ready-command", "/ready {pr}")
 	}
@@ -618,6 +653,12 @@ input("> ")
 	var out bytes.Buffer
 	command.SetOut(&out)
 	err = command.Execute()
+	if mode == "linked-during-plan" {
+		if err != nil || !strings.Contains(out.String(), "PR #40 carries label") || strings.Contains(out.String(), "issue agent ") {
+			t.Fatalf("expected to resume the new PR without implementing: %v\n%s", err, &out)
+		}
+		return
+	}
 	if mode == "success-deferred" {
 		var batch deferredIssueBatch
 		if !errors.As(err, &batch) || len(batch) != 1 || batch[0] != 136 ||
