@@ -3208,6 +3208,9 @@ exit 1
 		}
 	})
 	t.Run("a scope review decides the scope at the third rejection in the same code", func(t *testing.T) {
+		redesign := scopeVerdict{Decision: scopeRedesign, Reason: "Issue 42 requires correct attribution", Redesign: &redesignPlan{
+			RootCause: "receipt inferred from current dispatch", Owner: "dispatch recorder", Repair: "save the original dispatch ID",
+		}}
 		for _, tc := range []struct {
 			name       string
 			verdict    scopeVerdict
@@ -3220,6 +3223,9 @@ exit 1
 			{name: "narrow stops for a person", verdict: scopeVerdict{Decision: scopeNarrow, Reason: "Remove the dispatch cache; read attempts each time; track caching in a follow-up"}, escalate: true},
 			{name: "keep carries the reason to the repair", verdict: scopeVerdict{Decision: scopeKeep, Reason: "Issue 42 requires resuming paused dispatches"},
 				wantHint: "Issue 42 requires resuming paused dispatches", unwantHint: "Scope check:"},
+			{name: "redesign guides repair", verdict: redesign, wantHint: "recommends redesign", unwantHint: "Scope check:"},
+			{name: "redesign discarded after base change", verdict: redesign, baseMoves: true},
+			{name: "insufficient evidence falls back to Draft", verdict: scopeVerdict{Decision: scopeInsufficient, Reason: "missing trace"}, wantHint: "Scope check:"},
 			{name: "a failed review leaves the decision to the Draft agent", err: errors.New("reviewer returned without a verdict"), wantHint: "Scope check:"},
 			{name: "a person's pause stops before the round is recorded", err: &personPause{pr: 1, label: "needs-human"}},
 			{name: "a verdict for a base that moved during the review is discarded", verdict: scopeVerdict{Decision: scopeNarrow, Reason: "Remove the dispatch cache"}, baseMoves: true},
@@ -3273,7 +3279,7 @@ exit 1
 					rounds, rerr := gate.reviewRounds()
 					findings, _, ferr := gate.findings()
 					if !errors.As(err, &changed) || rerr != nil || ferr != nil || len(rounds) != 3 ||
-						rounds[2].Outcome != reviewRevisionChanged || rounds[2].Escalated || rounds[2].ScopeReview != "" || strings.Contains(findings, "drops the planning dispatch") {
+						rounds[2].Outcome != reviewRevisionChanged || rounds[2].Escalated || rounds[2].ScopeReview != "" || rounds[2].Redesign != nil || strings.Contains(findings, "drops the planning dispatch") {
 						t.Fatalf("err = %v, rounds = %+v, findings = %q", err, rounds, findings)
 					}
 					return
@@ -3299,10 +3305,24 @@ exit 1
 				if !errors.As(err, &rejection) {
 					t.Fatalf("err = %v", err)
 				}
-				if got := rounds[2].ScopeReview; got != tc.verdict.Reason {
+				wantReason := tc.verdict.Reason
+				if tc.verdict.Decision == scopeInsufficient {
+					wantReason = ""
+				}
+				if got := rounds[2].ScopeReview; got != wantReason {
 					t.Fatalf("scope review recorded = %q", got)
 				}
 				hint, herr := gate.repairHint()
+				if plan := tc.verdict.Redesign; plan != nil {
+					if rounds[2].Redesign == nil || *rounds[2].Redesign != *plan {
+						t.Fatalf("recorded redesign = %+v", rounds[2].Redesign)
+					}
+					for _, part := range []string{wantReason, plan.RootCause, plan.Owner, plan.Repair} {
+						if !strings.Contains(hint, part) {
+							t.Errorf("repair hint lacks %q: %s", part, hint)
+						}
+					}
+				}
 				if herr != nil || !strings.Contains(hint, tc.wantHint) || tc.unwantHint != "" && strings.Contains(hint, tc.unwantHint) {
 					t.Fatalf("repair hint = %q, %v", hint, herr)
 				}

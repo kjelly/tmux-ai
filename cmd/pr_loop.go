@@ -240,7 +240,7 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	flags.StringVar(&options.ReviewAgentMode, "review-agent-mode", "auto", agentModeHelp+" (all supplemental review agents)")
 	flags.StringVar(&options.DraftAgent, "draft-agent", "", "Command or preset for draft PRs")
 	flags.StringVar(&options.Reviewer.Program, "reviewer-agent", "", "Independent Draft acceptance command or preset (defaults to Ready)")
-	flags.StringVar(&options.Scope.Program, "scope-agent", "", "Scope review command or preset (defaults to Ready)")
+	flags.StringVar(&options.Scope.Program, "scope-agent", "", "Architecture and scope review command or preset (defaults to Ready)")
 	flags.StringVar(&options.Reviewer.Mode, "reviewer-agent-mode", "auto", agentModeHelp+" (independent Draft review)")
 	flags.StringVar(&options.Scope.Mode, "scope-agent-mode", "auto", agentModeHelp+" (scope review)")
 	flags.StringVar(&options.ReadyAgent, "ready-agent", "", "Command or preset for ready PRs")

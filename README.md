@@ -1429,7 +1429,7 @@ head 回報的每個 check 都已通過或略過（同名 check 以最新一次�
 外洩秘密、crash 或使 live base 上可用的行為退步時才阻擋，其餘接受 PR 說明寫明的限制或列為 follow-up，
 不要求新增保存的狀態、欄位、旗標或特例；不要求相容同一 PR 未合併版本寫下的狀態，也不要求把其他
 issue 或 PR 的工作併入。只剩 follow-up 時不擋 PR。Draft agent 則以最小的改動修正發現，優先修正或
-簡化既有程式與紀錄；罕見情況需要新機制，或連續的發現落在同一段程式時，停止逐案修補，改為縮小
+簡化既有程式與紀錄；罕見情況需要新機制，或連續的發現落在同一段程式時，停止逐案修補，依架構分析修正設計、縮小
 PR 範圍或在 PR 說明寫明限制，且不把其他 PR 或 issue 的工作併入本 PR。
 直接合併時，若獨立驗收後只有 live base 改變，Ready agent 會用 `repair.json` 交回 Draft，
 由 Draft agent 依最新 base 重新送審。派送前已發現變動時，runner 只派送交回 Draft 的任務，
@@ -1473,15 +1473,21 @@ reviewer 會在候選 HEAD 與 live base 跑同一個重現案例，把它分類
 不會再指示 Draft agent 修正。System One 的停止只作用於當次執行，你決定繼續時重跑即可。
 連續兩輪阻擋的發現提到相同檔案時，runner 在下一個 Draft 任務提醒 agent 先檢查做法本身或範圍是否需要調整，
 再逐案修正。連續三輪阻擋都落在相同檔案（每輪與前一輪至少有一個相同檔案；中止或版本已變的輪次不計數也不中斷）時，
-runner 在記錄第三輪前先做範圍審查。範圍審查 agent 只讀不寫，讀 PR 說明、關聯 issue、diff 與這三輪發現，判斷發現是否來自 PR 新增、但關聯 issue 並不需要的機制，
-寫出 `{"decision":"narrow" 或 "keep","reason":"…"}`。寫程式的 Draft agent 傾向繼續修補自己的機制，所以由另一個 agent 判斷。
+runner 在記錄第三輪前，讓範圍審查 agent 以軟體架構師（SA）的角色分析根因。
+`pr-loop` 和 `issue-loop` 都沿用 `--scope-agent` 或 `loop.scope_agent`，預設使用 Ready 的指令和模式。
+SA 只讀取 PR 說明、關聯 issue、相對於 live base 的 diff 和這三輪發現，追查哪個元件最先違反預期行為。
+它只寫審查報告，不修改程式或 GitHub 狀態。
 
-- `narrow`：理由要寫明要移除的機制、取代它的簡單規則和後續 issue。runner 照下方 System One 停止的流程在 PR 留言貼出提案、
-  加上 label 並停下，由你決定；請把決定寫進 PR 說明，移除 label 後重跑。
-- `keep`：理由要寫明關聯 issue 的哪個需求需要這段程式。理由記在該輪的 `scope_review`，下一個 Draft 任務會附上它，請 agent 以最小改動修正，
-  並把理由補進 PR 說明。
-- 範圍審查失敗（沒有回報、格式錯誤）時，改由 Draft agent 自己做同樣的判斷：不修補時寫一份以 `Scope proposal:` 開頭的
-  `blocker.json`，runner 照下方 blocker 流程停下；否則照常修正並在 PR 說明補一句這段程式為何必要。
+- `keep` 表示設計合理，缺陷可以局部修正。SA 在 `reason` 指出哪個需求需要這段程式。runner 將理由記在該輪的
+  `scope_review`，下一個 Draft 任務會附上它，請 agent 以最小改動修正，並把理由補進 PR 說明。
+- `redesign` 表示需求成立，但現有設計導致反覆出錯。SA 在 `reason` 說明需求和證據，另附
+  `redesign` 物件，包含根因 `root_cause`、負責的元件 `owner` 和修正方向與回歸案例 `repair`。
+  runner 將理由和建議分別記在該輪的 `scope_review` 和 `redesign`，交給 Draft agent 核實後在原需求內修正、測試並重新送審。
+- `narrow` 表示 PR 新增了需求以外的機制。SA 提出要移除的機制、取代它的簡單規則和後續 issue。
+  runner 在 PR 留言貼出提案、加上 label 並停下。請把決定寫進 PR 說明，移除 label 後重跑。
+- `insufficient_evidence` 表示證據不足，SA 會在理由中說明缺少的證據。這時或審查失敗（沒有回報、格式錯誤）時，
+  由 Draft agent 自行判斷是否縮小範圍。若要縮小，寫一份以 `Scope proposal:` 開頭的 `blocker.json`，
+  runner 照下方 blocker 流程停下。否則照常修正並在 PR 說明補一句這段程式為何必要。
 
 PR 說明已記錄你的範圍決定時，兩種 agent 都依該決定進行。每段連續輪次只在第三輪審查一次，之後恢復一般提醒，
 `--max-review-rounds` 仍是最後的上限。
@@ -1784,7 +1790,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--agent` | 設定檔 | 共用的 agent 指令或 preset，可由個別角色旗標覆寫 |
 | `--draft-agent` / `--ready-agent` | 設定檔 | 草稿修正／Ready 審查的啟動指令或 preset，與 pane 參數擇一組 |
 | `--reviewer-agent` | Ready | 內建 Draft 候選版本的獨立審查指令或 preset |
-| `--scope-agent` | Ready | 連續阻擋時的範圍審查指令或 preset |
+| `--scope-agent` | Ready | 連續阻擋時負責根因與範圍審查的 SA 指令或 preset |
 | `--review-command` | 空 | 在 runner 的目錄執行並將審查結果發佈到 PR 的 shell 命令，可重複指定 |
 | `--review-agent` | 空 | 將審查結果發佈到 PR 的 coding agent 啟動指令，可重複指定 |
 | `--wait-draft-ci` | `false` | draft agent 交接已驗證的候選版本後，由 runner 等待 CI |
