@@ -159,14 +159,6 @@ func claudeHasBackgroundTasks(lines []string) bool {
 // text is less likely to be mistaken for a current prompt. Compare output
 // separately from recognizable control rows like the busy timer.
 func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
-	activity, output, _ := inspectPRPaneScreenPrompt(screen)
-	return activity, output
-}
-
-// inspectPRPaneScreenPrompt also returns the bottom-most control row that made
-// the pane need input, when one was recognized, so a runner can name it.
-func inspectPRPaneScreenPrompt(screen string) (prPaneActivity, string, string) {
-	var promptRow string
 	lines := strings.Split(strings.TrimRight(screen, " \t\r\n"), "\n")
 	firstControlRow := max(0, len(lines)-16)
 	firstPromptRow := max(0, len(lines)-6)
@@ -181,17 +173,13 @@ func inspectPRPaneScreenPrompt(screen string) (prPaneActivity, string, string) {
 		switch trimmed := strings.TrimSpace(line); {
 		case trimmed == "":
 		case openCodePalette.MatchString(trimmed):
-			needsInput, promptRow = true, trimmed
+			needsInput = true
 		case row >= composerStart && row < composerEnd:
 		case row >= piStart && row < piEnd:
 		case row >= firstControlRow && prInputLine.MatchString(trimmed):
-			needsInput, promptRow = true, trimmed
-		case row >= firstPromptRow && prNumberedSelection.MatchString(trimmed):
-			// The selected option never replaces the question above it.
 			needsInput = true
-			if promptRow == "" {
-				promptRow = trimmed
-			}
+		case row >= firstPromptRow && prNumberedSelection.MatchString(trimmed):
+			needsInput = true
 		case row == len(lines)-1 && agyWorking:
 		case agyWorking && (agySpinner.MatchString(trimmed) || strings.HasPrefix(trimmed, "● Agent(")):
 			output = append(output, agyProgressAge.ReplaceAllString(agySpinner.ReplaceAllString(trimmed, ""), ""))
@@ -212,7 +200,7 @@ func inspectPRPaneScreenPrompt(screen string) (prPaneActivity, string, string) {
 	case prompt:
 		activity = prPanePrompt
 	}
-	return activity, strings.TrimSpace(strings.Join(output, "\n")), promptRow
+	return activity, strings.TrimSpace(strings.Join(output, "\n"))
 }
 
 type prPaneIdle struct {
@@ -343,7 +331,7 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		w.report(phase, paneID, prPaneUnavailable)
 		return nil
 	}
-	activity, output, promptRow := inspectPRPaneScreenPrompt(screen)
+	activity, output := inspectPRPaneScreen(screen)
 	changed := w.haveCapture && output != "" && output != w.lastOutput
 	if !w.haveCapture || output != w.lastOutput || activity != w.lastActivity || w.systemOne != nil && w.systemOneFrame == "" {
 		w.lastProgress, w.diagnosed = now, false
@@ -365,7 +353,7 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		w.pollSystemOne(ctx, state, screen, now, activity)
 	}
 	if w.alertInput {
-		w.updateHumanInput(phase, paneID, screen, output, activity, promptRow)
+		w.updateHumanInput(phase, paneID, screen, activity)
 	}
 	if w.diagnose != nil && !w.diagnosed && strings.TrimSpace(screen) != "" &&
 		now.Sub(w.lastProgress) >= w.diagnoseAfter && ctx.Err() == nil {
@@ -458,76 +446,71 @@ var (
 	prOptionRow      = regexp.MustCompile(`^[›❯>]?` + prHorizontalSpace + `*[0-9]+[.)]` + prHorizontalSpace + `+\S`)
 )
 
-// visibleInputRequest returns the bottom-most row near the end of the screen
-// that asks a person to respond: a control-like request row, or one of at
-// least two numbered options. It is "" for an ordinary idle screen.
-func visibleInputRequest(screen string) string {
-	var request, option string
-	options, rows := 0, 0
+// activeInputRequest finds the one request on screen that is waiting for a
+// person and returns its identity and the row to show. The identity is the
+// rows up to the request (the requested action and the question) and never the
+// rows below it, so an answer and later output cannot change it. With no
+// question row it falls back to the numbered options. It is "" when nothing
+// asks: a question followed by an idle composer was already answered. explicit
+// is a prompt the pane recognized; model also accepts the looser rows System
+// One's needs_input can be checked against.
+func activeInputRequest(screen string, explicit, model bool) (key, row string) {
 	lines := strings.Split(strings.TrimRight(screen, " \t\r\n"), "\n")
-	for i := len(lines) - 1; i >= 0 && rows < 10; i-- {
-		row := strings.Trim(strings.TrimSpace(lines[i]), "│ \t")
-		if row == "" {
+	anchor, optionTop, options, rows, composer, palette := -1, -1, 0, 0, false, false
+scan:
+	for i := len(lines) - 1; i >= 0 && rows < 16; i-- {
+		line := strings.Trim(strings.TrimSpace(lines[i]), "│ \t")
+		if line == "" {
 			continue
 		}
 		rows++
 		switch {
-		case request == "" && prVisibleRequest.MatchString(row):
-			request = row
-		case prOptionRow.MatchString(row):
-			if options++; option == "" {
-				option = row
-			}
+		case prOptionRow.MatchString(line):
+			options++
+			optionTop = i
+		case openCodePalette.MatchString(line):
+			anchor, palette = i, true
+			break scan
+		case prInputLine.MatchString(line) || model && prVisibleRequest.MatchString(line):
+			anchor = i
+			break scan
+		case prPromptLine.MatchString(line):
+			composer = true
 		}
 	}
-	if request == "" && options >= 2 {
-		return option
+	switch {
+	case anchor >= 0 && composer && !palette:
+		return "", "" // answered: output and the idle composer came after it
+	case anchor < 0 && (options >= 2 || explicit && options >= 1):
+		anchor = optionTop - 1
+	case anchor < 0 && explicit:
+		anchor = len(lines) - 1 // an OpenCode or Pi prompt with no control row
+	case anchor < 0:
+		return "", ""
 	}
-	return request
-}
-
-// promptIdentity names a prompt by its request row plus the lines just above
-// it, so two approvals that share an option row ("Yes") but ask for different
-// actions are different prompts. Option rows are left out, so moving the
-// selection does not change it.
-func promptIdentity(output, request string) string {
-	var parts []string
-	for _, line := range lastLines(output, 8) {
-		if line = strings.TrimSpace(line); line != "" && !prOptionRow.MatchString(line) {
-			parts = append(parts, line)
+	var context []string
+	for i := anchor; i >= 0 && len(context) < 8; i-- {
+		if line := strings.Trim(strings.TrimSpace(lines[i]), "│ \t"); line != "" && !prOptionRow.MatchString(line) {
+			context = append([]string{line}, context...)
 		}
 	}
-	if !prOptionRow.MatchString(request) {
-		parts = append(parts, request)
+	if len(context) == 0 {
+		return "numbered options", strings.TrimSpace(lines[optionTop]) // a menu with nothing above it
 	}
-	if len(parts) == 0 {
-		return "numbered options" // a menu with nothing above it is still a prompt
-	}
-	return strings.Join(parts, "\n")
+	return strings.Join(context, "\n"), context[len(context)-1]
 }
 
 // updateHumanInput reports once when the pane starts needing a person, again
-// when a different prompt replaces it, and when the prompt is gone. A System
+// when a different request replaces it, and when the request is gone. A System
 // One needs_input counts only for the unchanged screen it judged and only when
 // that screen visibly asks for a response.
-func (w *prPaneWatch) updateHumanInput(phase prPhase, paneID, screen, output string, activity prPaneActivity, promptRow string) {
-	current := boundedPRPaneScreen(screen)
-	if w.modelInput != "" && (w.modelInput != current || activity == prPaneWorking) {
+func (w *prPaneWatch) updateHumanInput(phase prPhase, paneID, screen string, activity prPaneActivity) {
+	if current := boundedPRPaneScreen(screen); w.modelInput != "" && (w.modelInput != current || activity == prPaneWorking) {
 		w.modelInput = ""
 	}
-	request := promptRow
-	switch {
-	case activity == prPaneNeedsInput && request == "":
-		// Recognized without a control row (an OpenCode or Pi prompt).
-		if lines := lastLines(strings.TrimSpace(screen), 1); len(lines) > 0 {
-			request = strings.TrimSpace(lines[0])
-		}
-	case request == "" && w.modelInput != "":
-		request = visibleInputRequest(screen)
-	}
-	var key string
-	if request != "" {
-		key = promptIdentity(output, request)
+	var key, request string
+	if explicit := activity == prPaneNeedsInput; explicit || w.modelInput != "" {
+		key, request = activeInputRequest(screen, explicit, w.modelInput != "")
 	}
 	if key == "" {
 		if w.inputKey != "" {

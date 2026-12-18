@@ -983,6 +983,7 @@ func TestPRPaneWatchAlertsForHumanInput(t *testing.T) {
 		verdict string
 		screens []string // one poll per second; the verdict applies to screens[0]
 		want    []int    // cumulative bell count after each poll
+		gone    int      // expected "prompt is gone" reports
 	}{
 		{name: "recognized prompt once, then cleared and a new one",
 			screens: []string{approval, approval, composer, "│ Do you want to proceed? │", "│ Do you want to proceed? │"},
@@ -995,6 +996,12 @@ func TestPRPaneWatchAlertsForHumanInput(t *testing.T) {
 			screens: []string{"Do you want to proceed?\n❯ 1. Yes\n  2. No", "Do you want to proceed?\n❯ 1. Yes\n  2. No"}, want: []int{1, 1}},
 		{name: "options alone keep one stable prompt while the selection moves",
 			screens: []string{"❯ 1. Yes\n  2. No", "  1. Yes\n❯ 2. No"}, want: []int{1, 1}},
+		{name: "an answered question is gone once output and the idle composer follow",
+			screens: []string{"Do you want to proceed?", "Do you want to proceed?\ny\nTests passed\n❯ Ask anything", "Do you want to proceed?\ny\nTests passed\n❯ Ask anything", "Tests passed\n│ Do you want to proceed? │"},
+			want:    []int{1, 1, 1, 2}, gone: 1},
+		{name: "the same question after an answer is a fresh request",
+			screens: []string{"Run go test?\nDo you want to proceed?", "Run go test?\nDo you want to proceed?\ny\nok\n❯ Ask anything", "Run go test?\nDo you want to proceed?\ny\nok\nRun go vet?\nDo you want to proceed?"},
+			want:    []int{1, 1, 2}, gone: 1},
 		{name: "moving the selection is the same prompt",
 			screens: []string{goTest, "Run go test ./...?\n  1. Yes\n❯ 2. No"}, want: []int{1, 1}},
 		{name: "model needs_input on an ordinary idle screen", verdict: "needs_input",
@@ -1042,6 +1049,9 @@ func TestPRPaneWatchAlertsForHumanInput(t *testing.T) {
 			}
 			if tc.want[len(tc.want)-1] > 0 && !strings.Contains(out.String(), "Issue #162 pane %1 needs human input") {
 				t.Fatalf("alert does not name the issue and pane:\n%s", out.String())
+			}
+			if got := strings.Count(out.String(), "the prompt is gone"); tc.gone > 0 && got != tc.gone {
+				t.Fatalf("%d \"prompt is gone\" report(s), want %d:\n%s", got, tc.gone, out.String())
 			}
 		})
 	}
