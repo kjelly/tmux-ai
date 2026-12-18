@@ -183,6 +183,46 @@ func (a *managedPRAgents) markLoopRunner(ctx context.Context, pane string) error
 	return err
 }
 
+// Keep new-window detached unless the selected window belongs to a finished
+// runner. A print helper can outlive its runner, even while a child is busy.
+func (a *managedPRAgents) focusReplacement(ctx context.Context, pane string) {
+	const identity = "#{pane_id} #{pane_pid} #{" + loopRunnerPaneOption + "} #{window_panes} #{pane_in_mode}"
+	target := a.session + ":"
+	out, err := a.executor.ExecContext(ctx, "display-message", "-p", "-t", target, identity+"\t"+paneStateFormat)
+	if err != nil {
+		return
+	}
+	prev, raw, ok := strings.Cut(out, "\t")
+	fields := strings.Fields(prev)
+	if !ok || len(fields) != 5 || fields[0] == pane || fields[3] != "1" || fields[4] != "0" {
+		return
+	}
+	pid, err := strconv.Atoi(fields[2])
+	if err != nil || pid <= 0 || !errors.Is(probeLoopRunner(pid), os.ErrProcessDone) {
+		return
+	}
+	state := parsePaneState(raw)
+	if !state.Known {
+		return
+	}
+	if !state.Dead {
+		if state.runSocket == "" {
+			return
+		}
+		if busy, err := state.runRequest(ctx, loopRunRequest{}); err != nil || busy {
+			return
+		}
+	}
+	window, err := a.executor.ExecContext(ctx, "display-message", "-p", "-t", pane, "#{window_id}")
+	if err != nil {
+		return
+	}
+	// Recheck selection and ownership in tmux after the socket query. Focus
+	// is optional and a concurrent window change must not fail the launch.
+	_, _ = a.executor.ExecContext(ctx, "if-shell", "-F", "-t", target,
+		"#{==:"+identity+","+prev+"}", "select-window -t "+shellQuote(target+strings.TrimSpace(window)))
+}
+
 // holdPRSession keeps a session open across a handoff where the outgoing
 // agent can close before the first PR agent starts. An Issue session can take
 // the canonical name if another runner has not already claimed it.

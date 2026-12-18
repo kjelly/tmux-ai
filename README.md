@@ -1624,6 +1624,9 @@ Runner 透過 tmux session 環境變數 `TMUX_AI_REPO_HASH` 辨識 repository。
 會另外建立 `ai-issue-12-2-tmux-ai-1`，保留原本的 pane。
 
 Draft、Ready 和補充 reviewer 各有自己的 window，PR 一開始就是 Ready 時也適用。
+重新派工時，若目前選中的 window 只有一個受管 pane，舊 runner 已退出，且 pane 已結束或非互動式
+agent 已閒置，tmux-ai 會選中新 window，並保留舊 window 的輸出。使用者在 copy mode
+翻閱紀錄、agent 仍在工作或無法確認狀態時，會保留目前的選擇。
 使用既有 pane 時，獨立審查與範圍審查預設使用 Ready pane。明確指定 `--reviewer-agent`、
 `--scope-agent` 或 `--review-agent` 時，該角色會在 Ready pane 所在的 session 另開 window。
 

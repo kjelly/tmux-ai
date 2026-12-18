@@ -636,6 +636,9 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	if err := a.releasePRSessionHold(ctx); err != nil {
 		return "", err
 	}
+	if shared {
+		a.focusReplacement(ctx, pane)
+	}
 	return pane, nil
 }
 
