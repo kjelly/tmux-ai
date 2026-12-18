@@ -34,7 +34,7 @@ const proportionateReviewNotice = "Review in proportion to what the PR and its l
 // the same code.
 const minimalRepairNotice = "Fix a finding with the smallest change that resolves it. Prefer correcting or simplifying existing code and records over adding persisted state, fields, flags, options or special cases. " +
 	"If a finding concerns a rare case that would need a new mechanism, or consecutive findings land on the same code, stop patching case by case: " +
-	"narrow the PR to what its linked issue asks, or state the limitation in the PR description and report why the PR keeps it. " +
+	"correct the underlying design when supported by the architecture review, narrow the PR to what its linked issue asks, or state the limitation in the PR description and report why the PR keeps it. " +
 	"Do not merge another PR's or issue's work into this PR. "
 
 const genericDraftPRPrompt = "Handle Draft PR #{pr} at {pr-url} using the prepared checkout. " +

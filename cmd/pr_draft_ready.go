@@ -94,9 +94,8 @@ type draftReadyGate struct {
 	// convergence, when set, asks System One whether the blocking rounds are
 	// converging.
 	convergence func(ctx context.Context, streak []reviewRound, total int) loopAdvice
-	// scopeReview, when set, asks a read-only agent whether the PR should
-	// narrow its scope once scopeCheckRounds blocking reviews hit the same
-	// code.
+	// scopeReview, when set, asks a read-only architect for guidance
+	// once scopeCheckRounds blocking reviews hit the same code.
 	scopeReview func(ctx context.Context, streak []reviewRound) (scopeVerdict, error)
 }
 
@@ -796,9 +795,9 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 					return false, err
 				}
 			}
-			var keep string
+			var guidance scopeVerdict
 			if escalation == nil {
-				keep, escalation, err = g.reviewScope(ctx, blocked, out)
+				guidance, escalation, err = g.reviewScope(ctx, blocked, out)
 				if err != nil {
 					return false, err
 				}
@@ -808,7 +807,8 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 			if err := recheck("System One or scope review"); err != nil {
 				return false, err
 			}
-			round.ScopeReview = keep
+			round.ScopeReview = guidance.Reason
+			round.Redesign = guidance.Redesign
 			if err := g.recordFinding(genericPRBlocker{PR: g.number, Head: candidate.Head, Reason: result.Reason}); err != nil {
 				return false, err
 			}
