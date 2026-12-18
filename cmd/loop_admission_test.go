@@ -595,7 +595,10 @@ log = sys.argv[1]
 text = input("> ")
 with open(log, "a") as out:
     out.write(text + "\n")
+print("\033[2J\033[H(working \u00b7 esc to interrupt)", flush=True)
 input()
+print("\033[2J\033[H", end="", flush=True)
+input("> ")
 `
 	if err := os.WriteFile(script, []byte(agent), 0o600); err != nil {
 		t.Fatal(err)
@@ -663,6 +666,33 @@ input()
 	if len(scan.leases) != 1 || !scan.leases[0].Dispatched || len(scan.leases[0].Panes) != 1 || scan.leases[0].Panes[0].ID != draftPane {
 		t.Fatalf("lease after the prompt was sent = %+v, want Dispatched with pane %s", scan.leases, draftPane)
 	}
+	// Cancelling the runner does not stop the agent, so the slot and the PR
+	// stay claimed until the agent is back at its prompt.
 	cancel()
 	<-done
+	fresh, err := newLoopAdmission(state, admissionRepo("repo-id"), 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry := func() error {
+		retryCtx, stop := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer stop()
+		_, err := fresh.acquire(retryCtx, []string{"pr#333"}, nil)
+		return err
+	}
+	if err := retry(); !errors.Is(err, errAdmissionDuplicate) {
+		t.Fatalf("retry while the agent works = %v, want %v", err, errAdmissionDuplicate)
+	}
+	if _, err := ex.Exec("send-keys", "-t", draftPane, "done", "Enter"); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		if err := retry(); err == nil {
+			fresh.release()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the slot was not returned after the agent went idle")
+		}
+	}
 }

@@ -64,6 +64,8 @@ type loopAdmission struct {
 	token  string
 	lock   *os.File
 	record admissionRecord
+	// external is set once the runner sent work to a pane it did not start.
+	external bool
 }
 
 var errAdmissionDuplicate = errors.New("is already being handled by another tmux-ai runner")
@@ -83,12 +85,18 @@ func newLoopAdmission(stateDir string, repo issueLoopRepository, limit int, jobI
 	return &loopAdmission{dir: dir, repo: repo.path, limit: limit, jobID: jobID, probe: probeAdmissionPane}, nil
 }
 
+// probeAdmissionPane reports whether the agent in a recorded pane may still be
+// working. It is shown to be stopped when the pane is gone, was reused, has
+// exited, or is a shell or an agent sitting at its input prompt: the same
+// screen test the loop uses to decide a pane is ready for the next task.
 func probeAdmissionPane(ctx context.Context, pane admissionPane) (bool, error) {
 	socket, _, ok := strings.Cut(pane.Identity, "\t")
 	if !ok {
 		return true, errors.New("pane has no recorded identity")
 	}
-	out, err := tmux.NewExecutor().ExecContext(ctx, "-S", socket, "display-message", "-p", "-t", pane.ID, loopPaneIdentity+"\t#{pane_dead}")
+	ex := tmux.NewExecutor()
+	out, err := ex.ExecContext(ctx, "-S", socket, "display-message", "-p", "-t", pane.ID,
+		loopPaneIdentity+"\t#{pane_dead}\t#{pane_in_mode}\t#{pane_current_command}")
 	if err != nil {
 		if isTmuxServerAbsent(err) || strings.Contains(err.Error(), "can't find pane") {
 			return false, nil
@@ -96,11 +104,24 @@ func probeAdmissionPane(ctx context.Context, pane admissionPane) (bool, error) {
 		return true, err
 	}
 	fields := strings.Split(strings.TrimRight(out, "\n"), "\t")
-	if len(fields) != 4 {
+	if len(fields) != 6 {
 		return true, fmt.Errorf("could not identify pane %s", pane.ID)
 	}
-	identity, dead := strings.Join(fields[:3], "\t"), fields[3]
-	return identity == pane.Identity && dead != "1", nil
+	if strings.Join(fields[:3], "\t") != pane.Identity || fields[3] == "1" {
+		return false, nil
+	}
+	if fields[4] == "1" {
+		return true, nil // a mode hides the screen
+	}
+	if isShellCommand(fields[5]) {
+		return false, nil
+	}
+	screen, err := ex.ExecContext(ctx, "-S", socket, "capture-pane", "-p", "-t", pane.ID)
+	if err != nil {
+		return true, err
+	}
+	activity, _ := inspectPRPaneScreen(screen)
+	return activity != prPanePrompt, nil
 }
 
 func (a *loopAdmission) path(name string) string { return filepath.Join(a.dir, name) }
@@ -362,6 +383,19 @@ func (a *loopAdmission) recordPane(ctx context.Context, ex tmux.Executor, pane s
 	return a.save()
 }
 
+// dispatchExternal records, before the runner sends work to a pane the user
+// started, that the slot is backed by an agent the runner does not own.
+func (a *loopAdmission) dispatchExternal(ctx context.Context, ex tmux.Executor, pane string) error {
+	if a == nil || a.token == "" {
+		return nil
+	}
+	if err := a.markDispatch(); err != nil {
+		return err
+	}
+	a.external = true
+	return a.recordPane(ctx, ex, pane)
+}
+
 // release returns the held slot. It is safe to call without one.
 func (a *loopAdmission) release() {
 	if a == nil || a.token == "" {
@@ -370,7 +404,25 @@ func (a *loopAdmission) release() {
 	os.Remove(a.path("lease-" + a.token + ".json"))
 	os.Remove(a.path("lease-" + a.token + ".lock"))
 	a.lock.Close()
-	a.token, a.lock, a.record = "", nil, admissionRecord{}
+	a.token, a.lock, a.record, a.external = "", nil, admissionRecord{}, false
+}
+
+// abandon is how an item that did not finish gives up its slot: cancelled or
+// failed. A pane the runner did not start belongs to the user and outlives the
+// runner, and a retry has no handle on its agent, so its slot stays on record
+// and is judged like one a killed runner left, by scan. Agents the runner
+// launched are found again by a retry through their session, so they do not
+// keep it.
+func (a *loopAdmission) abandon() {
+	if a == nil || a.token == "" {
+		return
+	}
+	if !a.external {
+		a.release()
+		return
+	}
+	a.lock.Close()
+	a.token, a.lock, a.record, a.external = "", nil, admissionRecord{}, false
 }
 
 // releaseJobLeases drops the leases an exited job left behind. The user has

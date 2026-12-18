@@ -336,9 +336,16 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			runErr = deferred
 		}
 	}()
-	// The slot is held for one item at a time and returned when it ends, on
-	// every path out of the loop. It is released after the cleanup below.
-	defer options.admission.release()
+	// The slot is held for one item at a time. An item that finishes returns
+	// it; one that is cancelled or fails keeps it while a pane the user
+	// started may still be working. This runs after the cleanup below.
+	defer func() {
+		if runErr != nil {
+			options.admission.abandon()
+		} else {
+			options.admission.release()
+		}
+	}()
 	runOptions := options
 	runOptions.Reviewer = options.Reviewer.withReady(options)
 	runOptions.Scope = options.Scope.withReady(options)
@@ -800,10 +807,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			// A pre-started pane is work no flock can see either: record it
 			// before sending so a killed runner's slot is not reclaimed while
 			// the agent may still be writing.
-			if err := runOptions.admission.markDispatch(); err != nil {
-				return err
-			}
-			if err := runOptions.admission.recordPane(ctx, ex, pane); err != nil {
+			if err := runOptions.admission.dispatchExternal(ctx, ex, pane); err != nil {
 				return err
 			}
 			if rejection != nil {
