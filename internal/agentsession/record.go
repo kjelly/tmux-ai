@@ -81,6 +81,13 @@ type Record struct {
 	// from archived rollouts.
 	SessionsComplete bool `json:"sessions_complete,omitempty"`
 
+	// JobID, Item and Phase tie the launch to the loop server job item it
+	// worked for, so the task projection can list its attempts. They stay
+	// empty for a launch that no server job started.
+	JobID string `json:"job_id,omitempty"`
+	Item  int    `json:"item,omitempty"`
+	Phase string `json:"phase,omitempty"`
+
 	dir string
 }
 

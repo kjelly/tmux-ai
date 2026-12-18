@@ -183,18 +183,8 @@ func (s *loopServer) load() error {
 			return fmt.Errorf("job record ID does not match filename: %s", id)
 		}
 		if job.State == jobRunning || job.State == jobStopping {
-			next := *job
-			// Hold the queue only for work that may have been dispatched. A
-			// preview dispatches nothing, and a runner that saved no item was
-			// still waiting for its turn, for example behind a foreground loop.
 			p, err := s.progress(job)
-			next.State, next.Detail = jobInterrupted, "Server exited before the runner reported its result. Inspect the log and pane before resuming."
-			next.Hold = !job.Spec.Options.DryRun && (err != nil || p.Item != 0)
-			if err == nil && p.Phase == loopPhaseBatchDeferred {
-				next.State, next.Detail = jobFailed, deferredIssueBatch(p.DeferredIssues).Error()
-				next.Hold = false
-			}
-			if err := s.persist(job, next); err != nil {
+			if err := s.persist(job, recoverRunningJob(*job, p, err)); err != nil {
 				return err
 			}
 		}
@@ -202,6 +192,22 @@ func (s *loopServer) load() error {
 	}
 	slices.SortStableFunc(s.jobs, func(a, b *loopJob) int { return a.Created.Compare(b.Created) })
 	return nil
+}
+
+// recoverRunningJob returns the record of a job that was running when its
+// server exited. Hold the queue only for work that may have been dispatched. A
+// preview dispatches nothing, and a runner that saved no item was still waiting
+// for its turn, for example behind a foreground loop. progressErr is the error
+// from reading the job's saved progress.
+func recoverRunningJob(job loopJob, p loopProgress, progressErr error) loopJob {
+	next := job
+	next.State, next.Detail = jobInterrupted, "Server exited before the runner reported its result. Inspect the log and pane before resuming."
+	next.Hold = !job.Spec.Options.DryRun && (progressErr != nil || p.Item != 0)
+	if progressErr == nil && p.Phase == loopPhaseBatchDeferred {
+		next.State, next.Detail = jobFailed, deferredIssueBatch(p.DeferredIssues).Error()
+		next.Hold = false
+	}
+	return next
 }
 
 func (s *loopServer) notify() {
