@@ -472,6 +472,13 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	if !recheck() {
 		return pr, err
 	}
+	resume, err := l.resumeState(ctx, agent, number)
+	if err != nil {
+		return issueLoopPR{}, err
+	}
+	if note := resume.describe(); note != "" {
+		fmt.Fprintf(l.out, "Issue #%d: %s\n", number, note)
+	}
 	var guidance, plan string
 	if l.advisor != nil {
 		guidance = l.advisor.issue(ctx, l.repo.selector(), status)
@@ -510,6 +517,10 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	blocker := filepath.Join(dir, "blocked.txt")
 	prompt := fmt.Sprintf(`Implement GitHub issue %s in this checkout. Read the issue and repository instructions. Make and validate only the changes needed for issue #%d. Do not add persisted state, flags, options or special cases for rare inputs that the issue does not ask for; list such cases as known limitations instead. Use the current branch %q, which may contain work from an interrupted run. Commit and push to origin without force, then open one Draft PR in %s targeting %q with "Closes #%d" in its body. In the PR body, also record the original failure, the expected result, the acceptance cases you ran, and a short list of what the PR does not do and its known limitations, so a later reviewer can tell which evidence belongs to which revision and leave out-of-scope cases to a follow-up instead of blocking the PR. If that PR already exists, reuse it. Leave it in Draft for the runner. Do not close the issue, mark the PR ready, merge it, or start other issues. Report the PR URL when you finish. If you cannot complete the task, atomically write the concrete reason as plain text under 4096 bytes to %q and return to the input prompt.`,
 		issueURL, number, issueLoopBranch(number), l.repo.selector(), l.repo.Default.Name, number, blocker)
+	if note := resume.describe(); note != "" {
+		prompt += "\n\nVerified workspace state, read from git by the runner rather than from the earlier agent's report: " + note +
+			" Redispatch starts a new agent with no memory of the earlier session, so review this work, finish only what remains, and do not repeat a commit, push or PR that already exists."
+	}
 	if guidance != "" {
 		prompt += "\n\nOptional issue triage. Verify this against the full issue and repository: " + guidance
 	}
@@ -561,7 +572,7 @@ func (l *issueLoop) prepareCheckout(ctx context.Context, agent *managedPRAgents,
 		return err
 	}
 	if len(status) != 0 {
-		return fmt.Errorf("issue checkout %q has uncommitted changes; commit or stash them before retrying, or use --isolated-checkout", dir)
+		return fmt.Errorf("issue checkout %q has uncommitted changes that were not saved to a commit and were left untouched (%s); commit or stash them before retrying, or use --isolated-checkout", dir, summarizeStatusLines(string(status)))
 	}
 	// Refresh the default branch and Issue branch namespace without using the
 	// caller's configured fetch refspecs or pruning unrelated origin refs.
@@ -573,6 +584,87 @@ func (l *issueLoop) prepareCheckout(ctx context.Context, agent *managedPRAgents,
 	}
 	fmt.Fprintf(l.out, "Managed Issue checkout: %s\n", dir)
 	return l.prepareBranch(ctx, agent, number)
+}
+
+// issueResume is the Issue branch state the runner verified from git before it
+// dispatches an agent. It is recomputed on every start, so a restart after an
+// interruption relies on Git objects, never on what an earlier agent reported.
+type issueResume struct {
+	Branch, Base, Head, Remote string
+	Ahead, Unpushed            int
+}
+
+func (l *issueLoop) resumeState(ctx context.Context, agent *managedPRAgents, number int) (issueResume, error) {
+	branch := issueLoopBranch(number)
+	run := func(args ...string) (string, error) {
+		data, err := agent.runCheckoutCommand(ctx, "git", args...)
+		return strings.TrimSpace(string(data)), err
+	}
+	current, err := run("branch", "--show-current")
+	if err != nil {
+		return issueResume{}, err
+	}
+	if current != branch {
+		return issueResume{}, fmt.Errorf("issue checkout is on %q, expected %q; refusing to dispatch an agent into the wrong branch", current, branch)
+	}
+	resume := issueResume{Branch: branch}
+	if resume.Head, err = run("rev-parse", "--verify", "HEAD"); err != nil {
+		return issueResume{}, err
+	}
+	if resume.Base, err = run("rev-parse", "--verify", "refs/remotes/origin/"+l.repo.Default.Name); err != nil {
+		return issueResume{}, err
+	}
+	if resume.Remote, err = run("for-each-ref", "--format=%(objectname)", "refs/remotes/origin/"+branch); err != nil {
+		return issueResume{}, err
+	}
+	count := func(rev string) (int, error) {
+		out, err := run("rev-list", "--count", rev)
+		if err != nil {
+			return 0, err
+		}
+		return strconv.Atoi(out)
+	}
+	if resume.Ahead, err = count(resume.Base + "..HEAD"); err != nil {
+		return issueResume{}, err
+	}
+	resume.Unpushed = resume.Ahead
+	if resume.Remote != "" {
+		if resume.Unpushed, err = count(resume.Remote + "..HEAD"); err != nil {
+			return issueResume{}, err
+		}
+	}
+	return resume, nil
+}
+
+// describe returns "" for a fresh branch with nothing to resume.
+func (r issueResume) describe() string {
+	if r.Ahead == 0 && r.Remote == "" {
+		return ""
+	}
+	state := fmt.Sprintf("branch %s is at %s, %d commit(s) ahead of origin's default branch (%s).", r.Branch, r.Head, r.Ahead, r.Base)
+	switch {
+	case r.Remote == "":
+		return state + " Nothing is pushed yet: next step is to push without force and open the Draft PR."
+	case r.Unpushed > 0:
+		return state + fmt.Sprintf(" origin has %s; %d commit(s) are not pushed: next step is to push without force and open the Draft PR.", r.Remote, r.Unpushed)
+	default:
+		return state + " origin has the same commit; no open PR was found: next step is to open the Draft PR."
+	}
+}
+
+// summarizeStatusLines names the first few changed paths of a porcelain status.
+func summarizeStatusLines(status string) string {
+	lines := strings.Split(strings.TrimRight(status, "\n"), "\n")
+	const limit = 5
+	shown := lines
+	if len(shown) > limit {
+		shown = shown[:limit]
+	}
+	summary := strings.Join(shown, "; ")
+	if len(lines) > limit {
+		summary += fmt.Sprintf("; and %d more", len(lines)-limit)
+	}
+	return summary
 }
 
 func (r issueLoopRepository) matchesRemote(remote string) bool {
