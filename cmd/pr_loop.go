@@ -36,7 +36,8 @@ type prLoopOptions struct {
 	Number                           int
 	Repo, DraftPane, ReadyPane       string
 	DraftAgent, ReadyAgent           string
-	Reviewer, Scope                  reviewAgent
+	Reviewer, Scope, SA              reviewAgent
+	SAPlan                           string
 	DraftAgentMode, ReadyAgentMode   string
 	IssueAgentMode, ReviewAgentMode  string
 	ReviewAgents, ReviewCommands     []string
@@ -223,6 +224,9 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	flags.StringVar(&sharedAgent, "agent", "", "Shared Draft and Ready command or named preset (role flags take precedence)")
 	flags.BoolVar(&background, "background", false, "Submit this loop to the local tmux-ai server")
 	if issues {
+		flags.StringVar(&options.SAPlan, "sa-plan", "auto", "Plan new issues before implementation: auto, always or off")
+		flags.StringVar(&options.SA.Program, "sa-agent", "", "Issue planning command or preset (defaults to scope agent)")
+		flags.StringVar(&options.SA.Mode, "sa-agent-mode", "auto", agentModeHelp+" (issue planning)")
 		flags.StringVar(&options.IssueAgentMode, "issue-agent-mode", "auto", agentModeHelp+" (inherits Draft mode when --issue-agent is omitted)")
 		flags.StringVar(&configuredIssueAgent, "issue-agent", "", "Command or preset for issue implementation (defaults to Draft)")
 		flags.BoolVar(&options.Observe, "observe", false, "Observe the first listed issue's existing PR and resume its saved Draft task without resending the initial command")
@@ -1135,9 +1139,10 @@ func (o prLoopOptions) validateAgentModes(issueAgent string, issues bool) error 
 		{"scope", o.Scope.Mode, []string{o.Scope.Program}},
 		{"review", o.ReviewAgentMode, o.ReviewAgents},
 		{"issue", o.IssueAgentMode, []string{issueAgent}},
+		{"sa", o.SA.Mode, []string{o.SA.Program}},
 	}
 	for _, r := range roles {
-		if r.role == "issue" && !issues {
+		if (r.role == "issue" || r.role == "sa") && !issues {
 			continue
 		}
 		if r.mode != "" && r.mode != "auto" && (len(r.programs) == 0 || r.programs[0] == "") {

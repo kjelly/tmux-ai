@@ -167,6 +167,8 @@ func TestSavedReviewAgents(t *testing.T) {
 		ReadyAgent: "opencode", ReadyAgentMode: "opencode",
 		Reviewer: reviewAgent{Program: "direnv exec . pi", Mode: "pi"},
 		Scope:    reviewAgent{Program: "codex", Mode: "interactive"},
+		SA:       reviewAgent{Program: "pi", Mode: "pi"},
+		SAPlan:   "always",
 	}
 	if err := saveLoopJSON(path, loopJobSpec{Options: opts}); err != nil {
 		t.Fatal(err)
@@ -175,8 +177,8 @@ func TestSavedReviewAgents(t *testing.T) {
 	if err := readLoopJSON(path, &saved); err != nil {
 		t.Fatal(err)
 	}
-	if saved.Options.Reviewer != opts.Reviewer || saved.Options.Scope != opts.Scope {
-		t.Fatalf("saved roles: %+v %+v", saved.Options.Reviewer, saved.Options.Scope)
+	if saved.Options.SA != opts.SA || saved.Options.SAPlan != opts.SAPlan || saved.Options.Reviewer != opts.Reviewer || saved.Options.Scope != opts.Scope {
+		t.Fatalf("saved roles: %+v %+v %+v %s", saved.Options.Reviewer, saved.Options.Scope, saved.Options.SA, saved.Options.SAPlan)
 	}
 	// Jobs created before these flags have zero-valued review roles.
 	var missing reviewAgent

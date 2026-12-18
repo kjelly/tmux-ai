@@ -169,6 +169,8 @@ loop:
   ready_agent: codex
   reviewer_agent: opencode-local
   scope_agent: codex
+  sa_plan: auto
+  sa_agent: codex
 ```
 
 ```bash
@@ -1937,6 +1939,34 @@ agent 會驗證變更、push 並建立以預設分支為目標的 Draft PR。PR 
 `Closes #<number>` 建立關聯，並記錄原始失敗、預期結果、已執行的驗收案例，以及這支 PR 不做的事與已知限制。
 實作提示詞也要求 agent 不為 Issue 沒要求的罕見輸入新增保存的狀態、旗標、選項或特例，改列為已知限制；獨立審查依 PR 說明寫明的限制，把範圍外的情況列為 follow-up 而不阻擋。省略 `--issue-agent` 時使用 `--draft-agent` 的啟動指令。
 也可使用 [pr-loop](#pr-loop--依-pr-狀態派工) 的非互動派工方式，例如 `--issue-agent 'pi -p'`。
+
+#### 實作前的 SA 規劃
+
+`issue-loop` 在準備好 Issue 分支後，可先讓軟體架構師（SA）讀取需求和程式碼。已關聯 PR、已解決或延後的 Issue 都略過規劃。
+使用 `--sa-plan` 或設定檔的 `loop.sa_plan` 選擇模式。
+
+| 模式 | 何時規劃 |
+|------|----------|
+| `auto`（預設） | Issue 有 `sa-plan`、`high-risk`、`complex`、`architecture` 任一標籤，或標題符合風險關鍵字 |
+| `always` | 每個需要啟動實作 agent 的 Issue |
+| `off` | 略過規劃，保留 PR 階段原有的範圍審查 |
+
+`auto` 使用中英文關鍵字，例如「狀態機」、「競態」、「跨模組」、`data loss` 和 `public API`。
+這項判斷只看標題和標籤，可能漏掉只在內文提到的風險。用 `--dry-run` 可預覽觸發原因與指令。
+指定 `--sa-agent` 或 `loop.sa_agent` 可選擇規劃用的指令或 preset，省略時沿用範圍審查 agent。
+`--sa-agent-mode` 可覆寫執行模式。
+
+```bash
+tmux-ai issue-loop 12 15 --agent codex --dry-run
+tmux-ai issue-loop 12 --agent pi --sa-plan always --sa-agent codex
+tmux-ai issue-loop 15 --agent codex --sa-plan off
+```
+
+runner 在獨立的 tmux session 要求 SA 只讀分析，將預期行為、責任歸屬、必須維持的契約、最小實作步驟、驗收案例及範圍限制交給實作 agent 核實。
+規劃逾時（沿用 `--phase-timeout`）、失敗或報告無效時，runner 顯示警告並繼續。規劃結束後會再查一次 GitHub，若已有關聯 PR 就直接接續。
+規劃建議只用於當次實作，不需要 SA 核准。
+
+#### Issue 與 PR 的交接
 
 實作 agent 先在 Issue 的 session 啟動。GitHub 確認新 Draft PR 與 Issue 的關聯後，
 runner 將原本的 session 改為 PR 的共用名稱。若該 PR 已有 session，runner 會把實作 agent

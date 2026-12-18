@@ -21,6 +21,8 @@ type loopDefaults struct {
 	Issue             string         `yaml:"issue_agent"`
 	Reviewer          string         `yaml:"reviewer_agent"`
 	Scope             string         `yaml:"scope_agent"`
+	SA                string         `yaml:"sa_agent"`
+	SAPlan            string         `yaml:"sa_plan"`
 }
 
 type userConfigKey struct{}
@@ -94,16 +96,24 @@ func (o *prLoopOptions) resolveAgents(cfg userConfig, shared, issue string, issu
 	}{
 		{"reviewer", defaults.Reviewer, &o.Reviewer},
 		{"scope", defaults.Scope, &o.Scope},
+		{"sa", defaults.SA, &o.SA},
 	} {
+		if r.role == "sa" && !issues {
+			continue
+		}
 		a := r.agent
 		if !changed(r.role+"-agent") && !changed("agent") {
 			a.Program = r.configured
 		}
 		if a.Program == "" && !changed(r.role+"-agent") {
-			if !changed(r.role + "-agent-mode") {
-				a.Mode = ""
+			fallback := reviewAgent{Program: o.ReadyAgent, Mode: o.ReadyAgentMode}
+			if r.role == "sa" {
+				fallback = o.Scope
 			}
-			*a = a.withReady(*o)
+			a.Program = fallback.Program
+			if !changed(r.role + "-agent-mode") {
+				a.Mode = fallback.Mode
+			}
 			continue
 		}
 		if strings.TrimSpace(a.Program) == "" || strings.ContainsRune(a.Program, 0) {
@@ -116,6 +126,14 @@ func (o *prLoopOptions) resolveAgents(cfg userConfig, shared, issue string, issu
 		a.Program = command
 	}
 	if issues {
+		if !changed("sa-plan") && defaults.SAPlan != "" {
+			o.SAPlan = defaults.SAPlan
+		}
+		switch o.SAPlan {
+		case "off", "auto", "always":
+		default:
+			return "", fmt.Errorf("--sa-plan must be off, auto or always")
+		}
 		if !changed("issue-agent") && !changed("agent") {
 			issue = defaults.Issue
 		}
