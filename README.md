@@ -33,6 +33,7 @@ tmux-ai 是一人使用的工具：`pr-loop` 與 `issue-loop` 預設作者、審
   - [template](#template--儲存常用指令範本)
   - [follow](#follow--即時串流-pane-輸出)
   - [背景任務](#背景任務--server--monitor)
+  - [tasks](#tasks--loop-任務狀態投影)
   - [pr-loop](#pr-loop--依-pr-狀態派工)
   - [issue-loop](#issue-loop--逐一實作-issue-並處理-pr)
   - [pingpong](#pingpong--兩個-agent-交替執行)
@@ -1281,6 +1282,39 @@ server 不會自己關掉 pane（關掉最後一個 pane 會連帶結束 session
 Draft 階段的 agent 可能有尚未推送的工作，仍需人確認。
 
 [指令、恢復方式與狀態目錄](docs/superpowers/specs/2026-12-11-tmux-ai-server-design.md)
+
+---
+
+### `tasks` — loop 任務狀態投影
+
+```bash
+tmux-ai tasks list [--state blocked,needs_input] [--json]
+tmux-ai tasks show JOB/ITEM
+```
+
+背景任務處理的每個 Issue 或 PR 是一個任務，編號為 `JOB/ITEM`（例如 `0123456789abcdef/138`）。`tasks` 不另存狀態：每次執行都從 loop 已經存下的紀錄重建，所以 server 或 runner 重啟後仍可使用，也不需要 server 在跑。這是唯讀查詢，不會派工、建立 PR 或改動任何紀錄。
+
+| 來源 | 用途 |
+| --- | --- |
+| `server` 目錄的任務紀錄與進度 | 任務狀態的依據（權威）：佇列、執行中、停止、失敗、完成 |
+| `agent-sessions` 啟動紀錄 | 該任務的每次 agent 嘗試：launch ID、階段、工作目錄、原生 session ID |
+| Draft 審查紀錄（`review-rounds.json`、`approved.json`） | 最近一輪審查的 HEAD、live base、結論與下一步 |
+| 任務紀錄的 pane 與身分 | 僅供觀察：核對後才顯示為目前的 worker |
+
+狀態為 `queued`、`running`、`needs_input`、`blocked`、`done`、`cancelled`，每列附原因、下一步與 PR 連結：
+
+- `queued`：任務等待 server 派工，或等待並行名額（admission）。
+- `running`：runner 正在處理。
+- `needs_input`：只有這個狀態來自觀察。任務紀錄的 pane 仍是原本的 pane（socket、啟動時間與 process 都相符），且畫面上有需要人回應的權限確認、選單或登入提示，辨識沿用 `issue-loop` 等待 Draft 時的人工輸入判斷。`--json` 的 `basis` 會標示為 `pane screen (observed)`；其餘狀態的 `basis` 都是 `job record`。
+- `blocked`：任務失敗、被中斷、留給人處理（`needs-human` label），或是延後的 tracking issue。下一步欄給出 `jobs logs`、`jobs resume` 或 `jobs release` 指令。
+- `done`：任務紀錄顯示該項目已完成。pane 上看起來完成的文字不會讓任務變成 `done`。
+- `cancelled`：任務被 `jobs stop` 停止。
+
+任務紀錄的 pane 會標示為 `live`、`exited`、`gone`、`stale` 或 `unknown`。tmux server 重啟後，同一個 pane ID 可能屬於別的 process，這種 `stale` 的 pane 與已關閉的 pane 一樣不會被當成目前的 worker，也不會讀取它的畫面。
+
+`tasks` 只讀取本機的紀錄，不查詢 GitHub。重啟後不會重複派工或建立 PR，是因為它根本不派工；runner 的重複處理防護仍由既有的 admission claim 與 `jobs resume` 的確認流程負責。
+
+已知限制：只涵蓋由 server 提交的背景任務（前景 loop 不寫任務紀錄）；任務進度只保存目前項目，所以多個 PR 的任務中，較早被 `needs-human` 標籤跳過的 PR 無法辨識，會顯示為 `done`（只有最後處理的項目會顯示為 `blocked`）；issue-loop 的批次中，已完成的前幾個 Issue 不會顯示 PR 連結，因為任務進度只保存目前項目的 PR；在這項功能之前啟動的 agent 嘗試沒有任務標記，不會列在 `attempts`；尚未提供 Coordinator 的停止與重新派工動作（仍用 `jobs stop`、`jobs resume`）。
 
 ---
 

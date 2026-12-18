@@ -512,6 +512,17 @@ func prLaunchWindowName() (string, error) {
 	return fmt.Sprintf("tmux-ai-launch-%x", launchID), nil
 }
 
+// tagLaunchRecord ties a launch to the server job item it works for, so the
+// task projection can list it as an attempt. number is the Issue or PR the
+// agent was started for; the job item is the Issue when an issue-loop job
+// moves on to its PR. The record is saved when the pane is bound.
+func tagLaunchRecord(record *agentsession.Record, options prLoopOptions, number int, phase prPhase) {
+	record.JobID, record.Phase, record.Item = options.jobID, string(phase), number
+	if p := options.jobProgress; p != nil && p.Item != 0 {
+		record.Item = p.Item
+	}
+}
+
 func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prPhase, program string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -541,6 +552,7 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 		if err != nil {
 			return "", fmt.Errorf("prepare %s agent session record: %w", phase, err)
 		}
+		tagLaunchRecord(record, a.options, number, phase)
 	}
 	var command string
 	if runArgs != nil {
