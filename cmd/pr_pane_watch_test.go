@@ -976,6 +976,8 @@ func TestPRPaneWatchAlertsForHumanInput(t *testing.T) {
 	const approval = "Running tests\n│ Would you like to run the following command? │"
 	const login = "Welcome\nSelect login method\n  Claude account\n  Console account"
 	const composer = "Done\n› Ask anything"
+	const goTest = "Run go test ./...?\n❯ 1. Yes\n  2. No"
+	const goVet = "Run go vet ./...?\n❯ 1. Yes\n  2. No"
 	for _, tc := range []struct {
 		name    string
 		verdict string
@@ -987,6 +989,12 @@ func TestPRPaneWatchAlertsForHumanInput(t *testing.T) {
 			want:    []int{1, 1, 1, 2, 2}},
 		{name: "a different prompt replaces the first without a gap",
 			screens: []string{approval, "│ Do you want to proceed? │"}, want: []int{1, 2}},
+		{name: "consecutive approvals that share the Yes option each alert",
+			screens: []string{goTest, goTest, goVet, goVet}, want: []int{1, 1, 2, 2}},
+		{name: "moving the selection is the same prompt",
+			screens: []string{goTest, "Run go test ./...?\n  1. Yes\n❯ 2. No"}, want: []int{1, 1}},
+		{name: "model needs_input on an ordinary idle screen", verdict: "needs_input",
+			screens: []string{composer, composer, composer, composer}, want: []int{0, 0, 0, 0}},
 		{name: "model needs_input for the unchanged screen", verdict: "needs_input",
 			screens: []string{login, login, login, login}, want: []int{0, 0, 1, 1}},
 		{name: "model waiting, even at 10%", verdict: "waiting", screens: []string{login, login, login, login}, want: []int{0, 0, 0, 0}},

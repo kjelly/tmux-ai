@@ -361,7 +361,7 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		w.pollSystemOne(ctx, state, screen, now, activity)
 	}
 	if w.alertInput {
-		w.updateHumanInput(phase, paneID, screen, activity, promptRow)
+		w.updateHumanInput(phase, paneID, screen, output, activity, promptRow)
 	}
 	if w.diagnose != nil && !w.diagnosed && strings.TrimSpace(screen) != "" &&
 		now.Sub(w.lastProgress) >= w.diagnoseAfter && ctx.Err() == nil {
@@ -445,19 +445,82 @@ func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen
 	}()
 }
 
+var (
+	// prVisibleRequest matches rows that ask a person to answer, for checking
+	// System One's needs_input against the screen. It is looser than
+	// prInputLine but anchored to short control-like rows, so agent prose does
+	// not count.
+	prVisibleRequest = regexp.MustCompile(`(?i)(?:\((?:y/n|yes/no)\)|\[(?:y/n|yes/no)\]|\b(?:press|hit) (?:enter|return|any key)\b|\besc(?:ape)? to (?:cancel|exit|go back|dismiss)\b|\benter to (?:select|confirm|continue|submit)\b|^(?:select|choose|pick) |^(?:please )?(?:log ?in|sign ?in|authenticate|authorize)\b|\b(?:log ?in|sign ?in) (?:method|required|to continue)\b)`)
+	prOptionRow      = regexp.MustCompile(`^[›❯>]?` + prHorizontalSpace + `*[0-9]+[.)]` + prHorizontalSpace + `+\S`)
+)
+
+// visibleInputRequest returns the bottom-most row near the end of the screen
+// that asks a person to respond: a control-like request row, or one of at
+// least two numbered options. It is "" for an ordinary idle screen.
+func visibleInputRequest(screen string) string {
+	var request, option string
+	options, rows := 0, 0
+	lines := strings.Split(strings.TrimRight(screen, " \t\r\n"), "\n")
+	for i := len(lines) - 1; i >= 0 && rows < 10; i-- {
+		row := strings.Trim(strings.TrimSpace(lines[i]), "│ \t")
+		if row == "" {
+			continue
+		}
+		rows++
+		switch {
+		case request == "" && prVisibleRequest.MatchString(row):
+			request = row
+		case prOptionRow.MatchString(row):
+			if options++; option == "" {
+				option = row
+			}
+		}
+	}
+	if request == "" && options >= 2 {
+		return option
+	}
+	return request
+}
+
+// promptIdentity names a prompt by its request row plus the lines just above
+// it, so two approvals that share an option row ("Yes") but ask for different
+// actions are different prompts. Option rows are left out, so moving the
+// selection does not change it.
+func promptIdentity(output, request string) string {
+	var parts []string
+	for _, line := range lastLines(output, 8) {
+		if line = strings.TrimSpace(line); line != "" && !prOptionRow.MatchString(line) {
+			parts = append(parts, line)
+		}
+	}
+	if !prOptionRow.MatchString(request) {
+		parts = append(parts, request)
+	}
+	return strings.Join(parts, "\n")
+}
+
 // updateHumanInput reports once when the pane starts needing a person, again
-// when a different prompt replaces it, and when the prompt is gone.
-func (w *prPaneWatch) updateHumanInput(phase prPhase, paneID, screen string, activity prPaneActivity, promptRow string) {
+// when a different prompt replaces it, and when the prompt is gone. A System
+// One needs_input counts only for the unchanged screen it judged and only when
+// that screen visibly asks for a response.
+func (w *prPaneWatch) updateHumanInput(phase prPhase, paneID, screen, output string, activity prPaneActivity, promptRow string) {
 	current := boundedPRPaneScreen(screen)
 	if w.modelInput != "" && (w.modelInput != current || activity == prPaneWorking) {
 		w.modelInput = ""
 	}
-	var key, excerpt string
+	request := promptRow
 	switch {
-	case activity == prPaneNeedsInput:
-		key, excerpt = "prompt:"+promptRow, promptRow
-	case w.modelInput != "":
-		key = "screen:" + w.modelInput
+	case activity == prPaneNeedsInput && request == "":
+		// Recognized without a control row (an OpenCode or Pi prompt).
+		if lines := lastLines(strings.TrimSpace(screen), 1); len(lines) > 0 {
+			request = strings.TrimSpace(lines[0])
+		}
+	case request == "" && w.modelInput != "":
+		request = visibleInputRequest(screen)
+	}
+	var key string
+	if request != "" {
+		key = promptIdentity(output, request)
 	}
 	if key == "" {
 		if w.inputKey != "" {
@@ -470,25 +533,16 @@ func (w *prPaneWatch) updateHumanInput(phase prPhase, paneID, screen string, act
 		return
 	}
 	w.inputKey = key
-	if excerpt == "" {
-		lines := lastLines(strings.TrimSpace(screen), 1)
-		if len(lines) > 0 {
-			excerpt = strings.TrimSpace(lines[0])
-		}
-	}
-	excerpt = strings.Map(func(r rune) rune {
+	excerpt := strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return -1
 		}
 		return r
-	}, excerpt)
+	}, request)
 	if runes := []rune(excerpt); len(runes) > 120 {
 		excerpt = string(runes[:120]) + "…"
 	}
-	if excerpt != "" {
-		excerpt = fmt.Sprintf(" (%q)", excerpt)
-	}
-	fmt.Fprintf(w.out, "\a%s pane %s needs human input%s; respond in the pane, the runner keeps waiting for the Draft PR.\n", w.label(phase), paneID, excerpt)
+	fmt.Fprintf(w.out, "\a%s pane %s needs human input (%q); respond in the pane, the runner keeps waiting for the Draft PR.\n", w.label(phase), paneID, excerpt)
 }
 
 // staleNote marks a diagnosis whose screen changed while it ran (#79). The

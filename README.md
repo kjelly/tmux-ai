@@ -1864,7 +1864,9 @@ tmux-ai pr-loop 333 --draft-agent claude --ready-agent codex \
 `issue-loop` 等待 Draft PR 時，若 agent pane 停在需要人工回應的提示（權限確認、選單、登入），
 runner 會輸出一次 `Issue #N pane %P needs human input ("提示文字"); respond in the pane…` 並響鈴，
 即使沒有加 `--watch-pane`。runner 先沿用上述的明確提示辨識；辨識不到時，若 System One 對同一張
-畫面回報 `needs_input`，且該畫面在查詢期間沒有改變、也沒有執行中的指示，才採用。信心值只是診斷資訊。
+畫面回報 `needs_input`，且該畫面在查詢期間沒有改變、沒有執行中的指示，並且最後幾行確實有要求回應的提示
+（例如 `(y/n)`、`Press enter`、`Select …` 或兩個以上的編號選項），才採用；一般輸入框畫面不會因此提醒。
+同一個提示以它要求的動作（提示上方的內容）區分，所以連續兩個都選 `Yes` 的不同核准各提醒一次。信心值只是診斷資訊。
 `waiting`、`unknown`、一般輸入框和已過期的結果都照常等待。同一個提示持續顯示只提醒一次，提示消失後
 印出 `the prompt is gone; waiting for the Draft PR`，出現另一個提示時再次提醒。等待期間仍照常輪詢 GitHub，
 Draft PR 出現就完成交接；階段逾時、取消和模型不可用的行為不變。`pr-loop` 不受影響。
