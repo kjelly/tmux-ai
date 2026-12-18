@@ -663,7 +663,7 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, ex tmux.Exec
 		defer cancel()
 	}
 	fmt.Fprintf(l.out, "Waiting for a Draft PR for issue #%d.\n", number)
-	watch := prPaneWatch{executor: ex, number: number, out: l.out, quiet: !l.options.WatchPane,
+	watch := prPaneWatch{executor: ex, number: number, out: l.out, quiet: !l.options.WatchPane, alertInput: true,
 		diagnoseAfter: l.options.DiagnoseIdleAfter, systemOne: l.systemOne}
 	defer watch.resetSystemOne()
 	timeouts := 0

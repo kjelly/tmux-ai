@@ -3,8 +3,10 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -968,4 +970,197 @@ func TestPRPaneWatchMarksSystemOneResultForChangedScreen(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An issue-loop watch reports a person-needed pane once per prompt, even when
+// quiet, and System One's needs_input counts only for the screen it judged.
+func TestPRPaneWatchAlertsForHumanInput(t *testing.T) {
+	const approval = "Running tests\n│ Would you like to run the following command? │"
+	const login = "Welcome\nSelect login method\n  Claude account\n  Console account"
+	const composer = "Done\n› Ask anything"
+	const goTest = "Run go test ./...?\n❯ 1. Yes\n  2. No"
+	const goVet = "Run go vet ./...?\n❯ 1. Yes\n  2. No"
+	claudeApproval := func(command string) string {
+		return "Bash command\n  " + command + "\nDo you want to proceed?\n❯ 1. Yes\n  2. No"
+	}
+	codexApproval := func(timer, command string) string {
+		return "• Working (" + timer + " • esc to interrupt)\n› Ask Codex to do anything\nWould you like to run the following command?\n$ " + command + "\n› 1. Yes, proceed\n  2. No, cancel"
+	}
+	type scenario struct {
+		name    string
+		verbose bool
+		verdict string
+		screens []string // one poll per second; the verdict applies to screens[0]
+		want    []int    // cumulative bell count after each poll
+		gone    int      // expected "prompt is gone" reports
+	}
+	cases := []scenario{
+		{name: "recognized prompt once, then cleared and a new one",
+			screens: []string{approval, approval, composer, "│ Do you want to proceed? │", "│ Do you want to proceed? │"},
+			want:    []int{1, 1, 1, 2, 2}, gone: 1},
+		{name: "a different prompt replaces the first without a gap",
+			screens: []string{approval, "│ Do you want to proceed? │"}, want: []int{1, 2}},
+		{name: "consecutive approvals that share the Yes option each alert",
+			screens: []string{goTest, goTest, goVet, goVet}, want: []int{1, 1, 2, 2}},
+		{name: "a recognized question with numbered options alerts once",
+			screens: []string{"Do you want to proceed?\n❯ 1. Yes\n  2. No", "Do you want to proceed?\n❯ 1. Yes\n  2. No"}, want: []int{1, 1}},
+		{name: "options alone keep one stable prompt while the selection moves",
+			screens: []string{"❯ 1. Yes\n  2. No", "  1. Yes\n❯ 2. No"}, want: []int{1, 1}},
+		{name: "an answered question is gone once output and the idle composer follow",
+			screens: []string{"Do you want to proceed?", "Do you want to proceed?\ny\nTests passed\n❯ Ask anything", "Do you want to proceed?\ny\nTests passed\n❯ Ask anything", "Tests passed\n│ Do you want to proceed? │"},
+			want:    []int{1, 1, 1, 2}, gone: 1},
+		{name: "the same question after an answer is a fresh request",
+			screens: []string{"Run go test?\nDo you want to proceed?", "Run go test?\nDo you want to proceed?\ny\nok\n❯ Ask anything", "Run go test?\nDo you want to proceed?\ny\nok\nRun go vet?\nDo you want to proceed?"},
+			want:    []int{1, 1, 2}, gone: 1},
+		{name: "a Codex approval is keyed by its command, not by a changing timer",
+			screens: []string{codexApproval("2m 1s", "go test ./..."), codexApproval("2m 2s", "go test ./..."), codexApproval("2m 3s", "go vet ./..."), codexApproval("2m 4s", "go vet ./...")},
+			want:    []int{1, 1, 2, 2}},
+		{name: "a Claude approval is keyed by the command above its question",
+			screens: []string{claudeApproval("go test ./..."), claudeApproval("go test ./..."), claudeApproval("go vet ./..."), claudeApproval("go vet ./...")},
+			want:    []int{1, 1, 2, 2}},
+		{name: "a lone selected number without a label alerts once", screens: []string{"❯ 1.", "❯ 1."}, want: []int{1, 1}},
+		{name: "model needs_input on a bare Press enter row", verdict: "needs_input",
+			screens: []string{"› Press enter to continue", "› Press enter to continue", "› Press enter to continue", "› Press enter to continue"}, want: []int{0, 0, 1, 1}},
+		{name: "model needs_input on a bare Esc to cancel row", verdict: "needs_input",
+			screens: []string{"Esc to cancel", "Esc to cancel", "Esc to cancel", "Esc to cancel"}, want: []int{0, 0, 1, 1}},
+		{name: "moving the selection is the same prompt",
+			screens: []string{goTest, "Run go test ./...?\n  1. Yes\n❯ 2. No"}, want: []int{1, 1}},
+		{name: "model needs_input on an ordinary idle screen", verdict: "needs_input",
+			screens: []string{composer, composer, composer, composer}, want: []int{0, 0, 0, 0}},
+		{name: "model needs_input for the unchanged screen", verdict: "needs_input",
+			screens: []string{login, login, login, login}, want: []int{0, 0, 1, 1}},
+		{name: "model waiting, even at 10%", verdict: "waiting", screens: []string{login, login, login, login}, want: []int{0, 0, 0, 0}},
+		{name: "model unknown", verdict: "unknown", screens: []string{login, login, login, login}, want: []int{0, 0, 0, 0}},
+		{name: "model needs_input but the screen changed since", verdict: "needs_input",
+			screens: []string{login, login, login + "\nnew line", login + "\nnew line"}, want: []int{0, 0, 0, 0}},
+		{name: "model needs_input while a running indicator shows", verdict: "needs_input",
+			screens: []string{login, login, login + "\n• Working (3s • esc to interrupt)", login + "\n• Working (3s • esc to interrupt)"}, want: []int{0, 0, 0, 0}},
+		{name: "prompt cleared after a model alert re-arms it", verdict: "needs_input",
+			screens: []string{login, login, login, composer, login}, want: []int{0, 0, 1, 1, 1}, gone: 1},
+		{name: "watch-pane does not ring again on returning to the editor", verbose: true,
+			screens: []string{goTest, goTest, composer, composer}, want: []int{1, 1, 1, 1}, gone: 1},
+		{name: "a new menu beneath an answered one",
+			screens: []string{goTest, goTest + "\ny\n" + goVet, goTest + "\ny\n" + goVet}, want: []int{1, 2, 2}},
+		{name: "a command remains the same while its menu draws",
+			screens: []string{"Would you like to run this command?\n$ go test", "Would you like to run this command?\n$ go test\n❯ 1. Yes", "Would you like to run this command?\n$ go vet"}, want: []int{1, 1, 2}},
+		{name: "a persistent composer does not answer an approval",
+			screens: []string{"Do you want to proceed?", "Do you want to proceed?\n› Ask anything", "Do you want to proceed?\ny\n› Ask anything"}, want: []int{1, 1, 1}, gone: 1},
+		{name: "a replacement options-only menu has its own identity",
+			screens: []string{"❯ 1. Yes\n  2. No", "❯ 1. Retry\n  2. Exit"}, want: []int{1, 2}},
+		{name: "answered menu stays in transcript",
+			screens: []string{goTest, goTest + "\ny\nTests passed\n› Ask anything"}, want: []int{1, 1}, gone: 1},
+		{name: "model cannot revive an answered login", verdict: "needs_input",
+			screens: []string{login + "\nSigned in successfully\n>", login + "\nSigned in successfully\n>", login + "\nSigned in successfully\n>"}, want: []int{0, 0, 0}},
+	}
+	// Even an overconfident model must not turn help text, idle editors,
+	// working indicators or stale output into an interactive request.
+	data, err := os.ReadFile("../examples/systemone-pane-status-cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixtures struct {
+		Cases []struct {
+			ID, Expected string
+			State        prPaneEvidence
+		}
+	}
+	if err := json.Unmarshal(data, &fixtures); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range fixtures.Cases {
+		observations := f.State.Observations
+		screen := observations[len(observations)-1].Pane
+		want := []int{0, 0, 0, 0}
+		if f.Expected == "needs_input" {
+			want = []int{1, 1, 1, 1}
+			if f.ID == "agy-interactive-login" || f.ID == "pi-user-choice" {
+				want = []int{0, 0, 1, 1}
+			}
+		}
+		cases = append(cases, scenario{name: f.ID, verdict: "needs_input", screens: []string{screen, screen, screen, screen}, want: want})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := tmux.NewFakeExecutor()
+			ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||claude"
+			var out strings.Builder
+			watch := prPaneWatch{executor: ex, number: 162, out: &out, quiet: !tc.verbose, alertInput: true, diagnoseAfter: time.Second}
+			if verdict := tc.verdict; verdict != "" {
+				watch.systemOne = func(ctx context.Context, _ prPaneEvidence) (prPaneDiagnosis, error) {
+					return prPaneDiagnosis{State: verdict, Summary: "model confidence 10%"}, nil
+				}
+			}
+			t.Cleanup(watch.resetSystemOne)
+			base := time.Unix(100, 0)
+			for i, screen := range tc.screens {
+				ex.Captures["%1"] = screen
+				if err := watch.poll(context.Background(), issueImplementation, "%1", base.Add(time.Duration(i)*time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				if watch.systemOneResult != nil && i == 1 {
+					// Let the model answer before the next poll.
+					deadline := time.Now().Add(time.Second)
+					for len(watch.systemOneResult) == 0 && time.Now().Before(deadline) {
+						time.Sleep(time.Millisecond)
+					}
+				}
+				if got := strings.Count(out.String(), "\a"); got != tc.want[i] {
+					t.Fatalf("poll %d: %d alert(s), want %d:\n%s", i, got, tc.want[i], out.String())
+				}
+			}
+			if tc.want[len(tc.want)-1] > 0 && !strings.Contains(out.String(), "Issue #162 pane %1 needs human input") {
+				t.Fatalf("alert does not name the issue and pane:\n%s", out.String())
+			}
+			if got := strings.Count(out.String(), "the prompt is gone"); got != tc.gone {
+				t.Fatalf("%d \"prompt is gone\" report(s), want %d:\n%s", got, tc.gone, out.String())
+			}
+		})
+	}
+}
+
+func TestPRPaneWatchReportsWhenThePromptIsGone(t *testing.T) {
+	ex := tmux.NewFakeExecutor()
+	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||claude"
+	var out strings.Builder
+	watch := prPaneWatch{executor: ex, number: 162, out: &out, quiet: true, alertInput: true}
+	for _, screen := range []string{"│ Do you want to proceed? │", "› Ask anything", "› Ask anything"} {
+		ex.Captures["%1"] = screen
+		if err := watch.poll(context.Background(), issueImplementation, "%1", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := out.String(); strings.Count(got, "needs human input") != 1 || strings.Count(got, "the prompt is gone; waiting for the Draft PR") != 1 {
+		t.Fatalf("unexpected output:\n%s", got)
+	}
+	// Other watches stay quiet.
+	out.Reset()
+	quiet := prPaneWatch{executor: ex, number: 162, out: &out, quiet: true}
+	ex.Captures["%1"] = "│ Do you want to proceed? │"
+	if err := quiet.poll(context.Background(), prDraft, "%1", time.Now()); err != nil || out.Len() != 0 {
+		t.Fatalf("err=%v out=%q", err, out.String())
+	}
+}
+
+// Whatever rows a pane shows, finding the request must not panic, and a
+// request it finds must have a nonempty identity (an empty one reads as gone).
+func TestActiveInputRequestHandlesAnyRows(t *testing.T) {
+	rows := []string{"", "❯ 1.", "› Press enter to continue", "Esc to cancel", "❯ 1. Yes", "  2. No", "Do you want to proceed?",
+		"❯ Ask anything", "• Working (1s • esc to interrupt)", "⠋ thinking 3s", "Select login method", "$ go test ./...", "│ │"}
+	var walk func(prefix []string, depth int)
+	walk = func(prefix []string, depth int) {
+		screen := strings.Join(prefix, "\n")
+		for _, flags := range [][2]bool{{false, false}, {true, false}, {false, true}, {true, true}} {
+			key, row := activeInputRequest(screen, flags[0], flags[1])
+			if (key == "") != (row == "") {
+				t.Fatalf("key %q and row %q disagree for %q (explicit=%v model=%v)", key, row, screen, flags[0], flags[1])
+			}
+		}
+		if depth == 0 {
+			return
+		}
+		for _, row := range rows {
+			walk(append(append([]string(nil), prefix...), row), depth-1)
+		}
+	}
+	walk(nil, 4)
 }
