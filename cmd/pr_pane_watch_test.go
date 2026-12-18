@@ -3,8 +3,10 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -984,16 +986,18 @@ func TestPRPaneWatchAlertsForHumanInput(t *testing.T) {
 	codexApproval := func(timer, command string) string {
 		return "• Working (" + timer + " • esc to interrupt)\n› Ask Codex to do anything\nWould you like to run the following command?\n$ " + command + "\n› 1. Yes, proceed\n  2. No, cancel"
 	}
-	for _, tc := range []struct {
+	type scenario struct {
 		name    string
+		verbose bool
 		verdict string
 		screens []string // one poll per second; the verdict applies to screens[0]
 		want    []int    // cumulative bell count after each poll
 		gone    int      // expected "prompt is gone" reports
-	}{
+	}
+	cases := []scenario{
 		{name: "recognized prompt once, then cleared and a new one",
 			screens: []string{approval, approval, composer, "│ Do you want to proceed? │", "│ Do you want to proceed? │"},
-			want:    []int{1, 1, 1, 2, 2}},
+			want:    []int{1, 1, 1, 2, 2}, gone: 1},
 		{name: "a different prompt replaces the first without a gap",
 			screens: []string{approval, "│ Do you want to proceed? │"}, want: []int{1, 2}},
 		{name: "consecutive approvals that share the Yes option each alert",
@@ -1032,17 +1036,57 @@ func TestPRPaneWatchAlertsForHumanInput(t *testing.T) {
 		{name: "model needs_input while a running indicator shows", verdict: "needs_input",
 			screens: []string{login, login, login + "\n• Working (3s • esc to interrupt)", login + "\n• Working (3s • esc to interrupt)"}, want: []int{0, 0, 0, 0}},
 		{name: "prompt cleared after a model alert re-arms it", verdict: "needs_input",
-			screens: []string{login, login, login, composer, login}, want: []int{0, 0, 1, 1, 1}},
-	} {
+			screens: []string{login, login, login, composer, login}, want: []int{0, 0, 1, 1, 1}, gone: 1},
+		{name: "watch-pane does not ring again on returning to the editor", verbose: true,
+			screens: []string{goTest, goTest, composer, composer}, want: []int{1, 1, 1, 1}, gone: 1},
+		{name: "a new menu beneath an answered one",
+			screens: []string{goTest, goTest + "\ny\n" + goVet, goTest + "\ny\n" + goVet}, want: []int{1, 2, 2}},
+		{name: "a command remains the same while its menu draws",
+			screens: []string{"Would you like to run this command?\n$ go test", "Would you like to run this command?\n$ go test\n❯ 1. Yes", "Would you like to run this command?\n$ go vet"}, want: []int{1, 1, 2}},
+		{name: "a persistent composer does not answer an approval",
+			screens: []string{"Do you want to proceed?", "Do you want to proceed?\n› Ask anything", "Do you want to proceed?\ny\n› Ask anything"}, want: []int{1, 1, 1}, gone: 1},
+		{name: "a replacement options-only menu has its own identity",
+			screens: []string{"❯ 1. Yes\n  2. No", "❯ 1. Retry\n  2. Exit"}, want: []int{1, 2}},
+		{name: "answered menu stays in transcript",
+			screens: []string{goTest, goTest + "\ny\nTests passed\n› Ask anything"}, want: []int{1, 1}, gone: 1},
+		{name: "model cannot revive an answered login", verdict: "needs_input",
+			screens: []string{login + "\nSigned in successfully\n>", login + "\nSigned in successfully\n>", login + "\nSigned in successfully\n>"}, want: []int{0, 0, 0}},
+	}
+	// Even an overconfident model must not turn help text, idle editors,
+	// working indicators or stale output into an interactive request.
+	data, err := os.ReadFile("../examples/systemone-pane-status-cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixtures struct {
+		Cases []struct {
+			ID, Expected string
+			State        prPaneEvidence
+		}
+	}
+	if err := json.Unmarshal(data, &fixtures); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range fixtures.Cases {
+		observations := f.State.Observations
+		screen := observations[len(observations)-1].Pane
+		want := []int{0, 0, 0, 0}
+		if f.Expected == "needs_input" {
+			want = []int{1, 1, 1, 1}
+			if f.ID == "agy-interactive-login" || f.ID == "pi-user-choice" {
+				want = []int{0, 0, 1, 1}
+			}
+		}
+		cases = append(cases, scenario{name: f.ID, verdict: "needs_input", screens: []string{screen, screen, screen, screen}, want: want})
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ex := tmux.NewFakeExecutor()
 			ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||claude"
 			var out strings.Builder
-			asked := make(chan struct{}, 8)
-			watch := prPaneWatch{executor: ex, number: 162, out: &out, quiet: true, alertInput: true, diagnoseAfter: time.Second}
+			watch := prPaneWatch{executor: ex, number: 162, out: &out, quiet: !tc.verbose, alertInput: true, diagnoseAfter: time.Second}
 			if verdict := tc.verdict; verdict != "" {
 				watch.systemOne = func(ctx context.Context, _ prPaneEvidence) (prPaneDiagnosis, error) {
-					asked <- struct{}{}
 					return prPaneDiagnosis{State: verdict, Summary: "model confidence 10%"}, nil
 				}
 			}
@@ -1067,7 +1111,7 @@ func TestPRPaneWatchAlertsForHumanInput(t *testing.T) {
 			if tc.want[len(tc.want)-1] > 0 && !strings.Contains(out.String(), "Issue #162 pane %1 needs human input") {
 				t.Fatalf("alert does not name the issue and pane:\n%s", out.String())
 			}
-			if got := strings.Count(out.String(), "the prompt is gone"); tc.gone > 0 && got != tc.gone {
+			if got := strings.Count(out.String(), "the prompt is gone"); got != tc.gone {
 				t.Fatalf("%d \"prompt is gone\" report(s), want %d:\n%s", got, tc.gone, out.String())
 			}
 		})

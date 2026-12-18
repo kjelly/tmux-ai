@@ -437,101 +437,6 @@ func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen
 	}()
 }
 
-var (
-	// prVisibleRequest matches rows that ask a person to answer, for checking
-	// System One's needs_input against the screen. It is looser than
-	// prInputLine but anchored to short control-like rows, so agent prose does
-	// not count.
-	prVisibleRequest = regexp.MustCompile(`(?i)(?:\((?:y/n|yes/no)\)|\[(?:y/n|yes/no)\]|\b(?:press|hit) (?:enter|return|any key)\b|\besc(?:ape)? to (?:cancel|exit|go back|dismiss)\b|\benter to (?:select|confirm|continue|submit)\b|^(?:select|choose|pick) |^(?:please )?(?:log ?in|sign ?in|authenticate|authorize)\b|\b(?:log ?in|sign ?in) (?:method|required|to continue)\b)`)
-	prOptionRow      = regexp.MustCompile(`^[›❯>]?` + prHorizontalSpace + `*[0-9]+[.)]` + prHorizontalSpace + `+\S`)
-)
-
-// activeInputRequest finds the one request on screen that is waiting for a
-// person and returns its identity and the row to show. The identity is the
-// rows up to the request (the requested action and the question) and never the
-// rows below it, so an answer and later output cannot change it. With no
-// question row it falls back to the numbered options. It is "" when nothing
-// asks: a question followed by an idle composer was already answered. explicit
-// is a prompt the pane recognized; model also accepts the looser rows System
-// One's needs_input can be checked against.
-func activeInputRequest(screen string, explicit, model bool) (key, row string) {
-	lines := strings.Split(strings.TrimRight(screen, " \t\r\n"), "\n")
-	anchor, optionTop, options, rows, composer, palette := -1, -1, 0, 0, false, false
-scan:
-	for i := len(lines) - 1; i >= 0 && rows < 16; i-- {
-		line := strings.Trim(strings.TrimSpace(lines[i]), "│ \t")
-		if line == "" {
-			continue
-		}
-		rows++
-		switch {
-		case prOptionRow.MatchString(line):
-			options++
-			optionTop = i
-		case openCodePalette.MatchString(line):
-			anchor, palette = i, true
-			break scan
-		case prInputLine.MatchString(line) || model && prVisibleRequest.MatchString(line):
-			anchor = i
-			break scan
-		case prPromptLine.MatchString(line):
-			composer = true
-		}
-	}
-	recognized := anchor >= 0 // a row that itself asks, whatever it looks like
-	switch {
-	case anchor >= 0 && composer && !palette:
-		return "", "" // answered: output and the idle composer came after it
-	case anchor < 0 && (options >= 2 || explicit && options >= 1):
-		anchor = optionTop - 1
-	case anchor < 0 && explicit:
-		anchor, recognized = len(lines)-1, true // an OpenCode or Pi prompt with no control row
-	case anchor < 0:
-		return "", ""
-	}
-	// The request is the row, up to four rows above it (the command of a
-	// Claude Code approval) and the rows between it and its options (the
-	// command of a Codex approval). Progress rows and the composer are not part
-	// of it, and neither is anything after the options.
-	clean := func(i int) string {
-		line := strings.Trim(strings.TrimSpace(lines[i]), "│ \t")
-		if prOptionRow.MatchString(line) || prWorkingLine.MatchString(line) || prPromptLine.MatchString(line) ||
-			agySpinner.MatchString(line) || agyWorkingFooter.MatchString(line) {
-			return ""
-		}
-		return line
-	}
-	var context []string
-	for i := anchor; i >= 0 && len(context) < 5; i-- {
-		line := clean(i)
-		if i == anchor && recognized {
-			line = strings.Trim(strings.TrimSpace(lines[i]), "│ \t") // the request is never filtered out
-		}
-		if line != "" {
-			context = append([]string{line}, context...)
-		}
-	}
-	var below []string
-	if len(context) > 0 {
-		row = context[len(context)-1]
-	}
-	for i := anchor + 1; i < len(lines) && len(below) < 6; i++ {
-		if line := strings.Trim(strings.TrimSpace(lines[i]), "│ \t"); prOptionRow.MatchString(line) {
-			context = append(context, below...)
-			break
-		} else if line = clean(i); line != "" {
-			below = append(below, line)
-		}
-	}
-	if len(context) == 0 { // a menu with nothing above it
-		if row = strings.TrimSpace(lines[max(optionTop, 0)]); row == "" {
-			return "", "" // a blank screen asks nothing
-		}
-		return "numbered options", row
-	}
-	return strings.Join(context, "\n"), row
-}
-
 // updateHumanInput reports once when the pane starts needing a person, again
 // when a different request replaces it, and when the request is gone. A System
 // One needs_input counts only for the unchanged screen it judged and only when
@@ -612,6 +517,10 @@ func (w *prPaneWatch) report(phase prPhase, paneID string, activity prPaneActivi
 	case prPanePrompt:
 		message = "input prompt visible; waiting for signs of activity"
 	case prPaneReturnedToPrompt:
+		// During issue implementation the request transition owns the bell.
+		if w.alertInput {
+			return
+		}
 		message, alert = "agent returned to an input prompt while the PR is still in this phase; check the pane", true
 	case prPaneExited:
 		message, alert = "pane process exited; check the pane", true
