@@ -212,6 +212,25 @@ loop:
 - CLI 逐項覆寫設定檔。`--system-one-model ""` 可單次停用 System One。若另設了正的閒置時間，仍會由一般 Ollama 模型診斷，兩者都要停用時再加 `--diagnose-idle-after 0`。
 - `--dry-run` 會在選用 System One 時顯示模型與閒置時間，不會呼叫模型。背景任務沿用提交時的設定。
 
+### Loop 的並行上限（admission）
+
+同一個 GitHub repository 同時最多只有兩個會派工的 `pr-loop` / `issue-loop` 項目，不論它們是前景或背景、來自不同終端機或不同 clone。在 `loop` 區塊可調整上限：
+
+```yaml
+loop:
+  max_parallel: 1
+```
+
+- `max_parallel` 必須是正整數；省略或舊的背景任務記錄使用 `2`。`0`、負數或非數字會讓指令拒絕執行。
+- 上限以 GitHub 回報的 host 與 repository ID 計算，`--repo` 的別名、改名或多個 clone 共用同一組名額；不同 repository 互不影響。啟動時各 runner 的上限不同，採用當下進行中的項目與本次要求中最低的值。
+- 每個 runner 一次只佔一個名額，從開始處理項目（Issue 會在解析或啟動 agent 之前）到該項目結束。等待人工輸入、等待 CI 或等待 Ready 都仍計入。Issue 對應到 PR 時沿用同一個名額，不會再佔一個。
+- 名額滿時，runner 會在輸出顯示原因與等待數，例如 `waiting, owner/repo: 2 of 2 write slots in use; 1 waiting`；背景任務的階段欄（`jobs list`）也顯示同一行。名額釋放後依輪詢先到者進入，不保證先來先服務。
+- 同一個項目或 PR 不會被兩個 runner 同時處理；第二個 runner 會直接報錯，而不是重複派工。
+- `--dry-run` 不佔名額，也不建立任何 admission 狀態。`--observe` 仍可能派工，所以照常佔名額。
+- 狀態放在 `$XDG_STATE_HOME/tmux-ai/server/admission/`。無法建立或讀取該目錄、記錄損毀時，會派工的 loop 會拒絕執行，而不是不受限地執行。
+- runner 結束、被取消或崩潰，名額會跟著釋放（以 flock 判斷）。但 runner 已死不代表它啟動的 tmux agent 已停止：若它已派工，名額會保留，直到所記錄的 agent pane 已關閉或已結束才回收；無法確認時維持占用並阻擋同一項目重試。訊息會列出遺留的 lease 檔，確認 agent 已停止後可手動刪除。背景任務可用 `jobs release ID --confirmed` 捨棄其遺留的 lease；以 `jobs resume` 重跑時，新 runner 會取代同一任務的舊 lease。
+- 背景佇列仍依序執行並排除前景 loop，所以實際並行數可能低於上限。
+
 ---
 
 ## 指令參考

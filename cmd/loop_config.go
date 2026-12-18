@@ -23,6 +23,7 @@ type loopDefaults struct {
 	Scope             string         `yaml:"scope_agent"`
 	SA                string         `yaml:"sa_agent"`
 	SAPlan            string         `yaml:"sa_plan"`
+	MaxParallel       *int           `yaml:"max_parallel"`
 }
 
 type userConfigKey struct{}

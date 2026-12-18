@@ -462,6 +462,9 @@ case "$*" in
       *) exit 2 ;;
     esac ;;
 esac
+case "$*" in
+  *'repo view'*) printf '%s' '{"id":"repo-id","url":"https://github.com/owner/repo","defaultBranchRef":{"name":"main"}}'; exit 0 ;;
+esac
 if [ "$*" != "$TMUXAI_TEST_GH_ARGS" ]; then
   echo 'unexpected gh arguments' >&2
   exit 2
@@ -511,6 +514,9 @@ func TestPRLoopBatchCommand(t *testing.T) {
 			logPath := filepath.Join(dir, "queries.log")
 			t.Setenv("TMUXAI_TEST_PR_QUERY_LOG", logPath)
 			const gh = `#!/bin/sh
+case "$*" in
+  *'repo view'*) printf '%s' '{"id":"repo-id","url":"https://github.com/owner/repo","defaultBranchRef":{"name":"main"}}'; exit 0 ;;
+esac
 printf '%s\n' "$3" >> "$TMUXAI_TEST_PR_QUERY_LOG"
 case "$*" in
   *' --json number,url,headRefName')

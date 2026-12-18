@@ -301,6 +301,10 @@ func (s *loopServer) change(job *loopJob, req loopRequest) error {
 		if !req.Confirm {
 			return errors.New("inspect the job log and stop any remaining agent, then use --confirmed")
 		}
+		// The agents were inspected, so the job no longer holds repository capacity.
+		if err := releaseJobLeases(s.dir, job.ID); err != nil {
+			return err
+		}
 		next.Hold = false
 		next.Detail = "Queue released by the user. Resume with --confirmed --retry after checking the retained work."
 	}

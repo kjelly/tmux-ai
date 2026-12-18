@@ -230,3 +230,37 @@ func TestLoopSystemOneConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestLoopMaxParallelConfig(t *testing.T) {
+	dir := fakePRGH(t)
+	saved := configPath
+	t.Cleanup(func() { configPath = saved })
+	configPath = filepath.Join(dir, "config.yaml")
+	for _, tc := range []struct {
+		name, yaml, want string
+		fail             bool
+	}{
+		{"absent", "loop:\n  agent: codex\n", "", false},
+		{"one", "loop:\n  max_parallel: 1\n", "", false},
+		{"zero", "loop:\n  max_parallel: 0\n", "loop.max_parallel must be a positive integer", true},
+		{"negative", "loop:\n  max_parallel: -2\n", "loop.max_parallel must be a positive integer", true},
+		{"not a number", "loop:\n  max_parallel: many\n", "parse config", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(configPath, []byte(tc.yaml), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("TMUXAI_TEST_PR_JSON", `{"number":333,"state":"OPEN","isDraft":true}`)
+			root := &cobra.Command{Use: "tmux-ai", PersistentPreRunE: loadAndApplyUserConfig}
+			root.AddCommand(newPRLoopCommand())
+			root.SetArgs([]string{"pr-loop", "333", "--repo", "owner/repo", "--stable-polls", "1", "--dry-run", "--agent", "codex"})
+			var out bytes.Buffer
+			root.SetOut(&out)
+			root.SetErr(&out)
+			err := root.Execute()
+			if (err != nil) != tc.fail || err != nil && !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want %q (fail=%v), got %v: %s", tc.want, tc.fail, err, &out)
+			}
+		})
+	}
+}
