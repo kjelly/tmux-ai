@@ -187,7 +187,11 @@ func inspectPRPaneScreenPrompt(screen string) (prPaneActivity, string, string) {
 		case row >= firstControlRow && prInputLine.MatchString(trimmed):
 			needsInput, promptRow = true, trimmed
 		case row >= firstPromptRow && prNumberedSelection.MatchString(trimmed):
-			needsInput, promptRow = true, trimmed
+			// The selected option never replaces the question above it.
+			needsInput = true
+			if promptRow == "" {
+				promptRow = trimmed
+			}
 		case row == len(lines)-1 && agyWorking:
 		case agyWorking && (agySpinner.MatchString(trimmed) || strings.HasPrefix(trimmed, "● Agent(")):
 			output = append(output, agyProgressAge.ReplaceAllString(agySpinner.ReplaceAllString(trimmed, ""), ""))
@@ -495,6 +499,9 @@ func promptIdentity(output, request string) string {
 	}
 	if !prOptionRow.MatchString(request) {
 		parts = append(parts, request)
+	}
+	if len(parts) == 0 {
+		return "numbered options" // a menu with nothing above it is still a prompt
 	}
 	return strings.Join(parts, "\n")
 }
