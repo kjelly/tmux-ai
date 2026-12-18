@@ -2851,6 +2851,18 @@ live tmux delivery 測試是 opt-in：它會建立真實 tmux session 與一個�
 `examples/pingpong-demo-agent.py`，以真實的 pingpong 流程驗證兩個 agent 之間的
 prompt 交付與 receipt 交接。
 
+### 開發用的 agent skills
+
+這些專案技能可直接使用，無須全域安裝。Codex 從 `.agents/skills/` 讀取，
+Claude Code 透過 `.claude/skills/` 的 symlink 共用同一份內容。
+
+| 想完成的工作 | 技能與使用範例 |
+|---|---|
+| 規劃 issue | [tmux-ai-issue-design](.agents/skills/tmux-ai-issue-design/SKILL.md)　把取消後接管的需求拆成可獨立驗收的工作。 |
+| 審查狀態轉移 | [tmux-ai-state-review](.agents/skills/tmux-ai-state-review/SKILL.md)　檢查 agent 啟動期間新增 `needs-human` 是否仍會送出任務。 |
+| 建立回歸測試 | [tmux-ai-regression-testing](.agents/skills/tmux-ai-regression-testing/SKILL.md)　重現已回答的問題仍觸發提醒，補上正反案例。 |
+| 回顧重複故障 | [tmux-ai-retro](.agents/skills/tmux-ai-retro/SKILL.md)　從兩輪審查紀錄找出最早能攔下故障的地方。 |
+
 ### 修復 pr-loop / issue-loop 的 agent skill
 
 repo 附有 `tmux-ai-loop-repair` skill：指定 tmux window 或 pane，要求 agent 修好其中的
