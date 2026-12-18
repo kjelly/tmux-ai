@@ -861,3 +861,26 @@ func TestIssueLoopWaitForDraftPRStopsOnPhaseDeadline(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// While a pane waits for a person, the wait loop alerts once and still hands
+// off as soon as GitHub shows the Draft PR.
+func TestIssueLoopWaitForDraftPRAlertsForHumanInputAndStillHandsOff(t *testing.T) {
+	t.Setenv("DRAFT_WAIT_HANG", "0")
+	gh := `#!/bin/sh
+n=$(cat "$DRAFT_WAIT_COUNT" 2>/dev/null || echo 0)
+echo $((n + 1)) > "$DRAFT_WAIT_COUNT"
+if [ "$n" -lt 3 ]; then
+  printf '%s' '{"data":{"node":{"issue":{"number":12,"url":"https://github.com/owner/repo/issues/12","state":"OPEN","closedByPullRequestsReferences":{"totalCount":0,"nodes":[]}}}}}'
+  exit 0
+fi
+` + strings.TrimPrefix(draftWaitGH, "#!/bin/sh\nn=$(cat \"$DRAFT_WAIT_COUNT\" 2>/dev/null || echo 0)\necho $((n + 1)) > \"$DRAFT_WAIT_COUNT\"\nif [ \"$n\" -lt \"$DRAFT_WAIT_HANG\" ]; then exec sleep 5; fi\n")
+	loop, ex, out := newDraftWaitFixture(t, gh)
+	ex.Captures["%1"] = "Running tests\n│ Would you like to run the following command? │"
+	pr, err := loop.waitForDraftPR(context.Background(), 12, ex, "%1", filepath.Join(t.TempDir(), "blocker"))
+	if err != nil || pr.Number != 40 {
+		t.Fatalf("pr = %+v, err = %v\n%s", pr, err, out)
+	}
+	if got := out.String(); strings.Count(got, "Issue #12 pane %1 needs human input") != 1 || strings.Count(got, "\a") != 1 {
+		t.Fatalf("want exactly one alert:\n%q", got)
+	}
+}

@@ -969,3 +969,91 @@ func TestPRPaneWatchMarksSystemOneResultForChangedScreen(t *testing.T) {
 		})
 	}
 }
+
+// An issue-loop watch reports a person-needed pane once per prompt, even when
+// quiet, and System One's needs_input counts only for the screen it judged.
+func TestPRPaneWatchAlertsForHumanInput(t *testing.T) {
+	const approval = "Running tests\n│ Would you like to run the following command? │"
+	const login = "Welcome\nSelect login method\n  Claude account\n  Console account"
+	const composer = "Done\n› Ask anything"
+	for _, tc := range []struct {
+		name    string
+		verdict string
+		screens []string // one poll per second; the verdict applies to screens[0]
+		want    []int    // cumulative bell count after each poll
+	}{
+		{name: "recognized prompt once, then cleared and a new one",
+			screens: []string{approval, approval, composer, "│ Do you want to proceed? │", "│ Do you want to proceed? │"},
+			want:    []int{1, 1, 1, 2, 2}},
+		{name: "a different prompt replaces the first without a gap",
+			screens: []string{approval, "│ Do you want to proceed? │"}, want: []int{1, 2}},
+		{name: "model needs_input for the unchanged screen", verdict: "needs_input",
+			screens: []string{login, login, login, login}, want: []int{0, 0, 1, 1}},
+		{name: "model waiting, even at 10%", verdict: "waiting", screens: []string{login, login, login, login}, want: []int{0, 0, 0, 0}},
+		{name: "model unknown", verdict: "unknown", screens: []string{login, login, login, login}, want: []int{0, 0, 0, 0}},
+		{name: "model needs_input but the screen changed since", verdict: "needs_input",
+			screens: []string{login, login, login + "\nnew line", login + "\nnew line"}, want: []int{0, 0, 0, 0}},
+		{name: "model needs_input while a running indicator shows", verdict: "needs_input",
+			screens: []string{login, login, login + "\n• Working (3s • esc to interrupt)", login + "\n• Working (3s • esc to interrupt)"}, want: []int{0, 0, 0, 0}},
+		{name: "prompt cleared after a model alert re-arms it", verdict: "needs_input",
+			screens: []string{login, login, login, composer, login}, want: []int{0, 0, 1, 1, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := tmux.NewFakeExecutor()
+			ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||claude"
+			var out strings.Builder
+			asked := make(chan struct{}, 8)
+			watch := prPaneWatch{executor: ex, number: 162, out: &out, quiet: true, alertInput: true, diagnoseAfter: time.Second}
+			if verdict := tc.verdict; verdict != "" {
+				watch.systemOne = func(ctx context.Context, _ prPaneEvidence) (prPaneDiagnosis, error) {
+					asked <- struct{}{}
+					return prPaneDiagnosis{State: verdict, Summary: "model confidence 10%"}, nil
+				}
+			}
+			t.Cleanup(watch.resetSystemOne)
+			base := time.Unix(100, 0)
+			for i, screen := range tc.screens {
+				ex.Captures["%1"] = screen
+				if err := watch.poll(context.Background(), issueImplementation, "%1", base.Add(time.Duration(i)*time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				if watch.systemOneResult != nil && i == 1 {
+					// Let the model answer before the next poll.
+					deadline := time.Now().Add(time.Second)
+					for len(watch.systemOneResult) == 0 && time.Now().Before(deadline) {
+						time.Sleep(time.Millisecond)
+					}
+				}
+				if got := strings.Count(out.String(), "\a"); got != tc.want[i] {
+					t.Fatalf("poll %d: %d alert(s), want %d:\n%s", i, got, tc.want[i], out.String())
+				}
+			}
+			if tc.want[len(tc.want)-1] > 0 && !strings.Contains(out.String(), "Issue #162 pane %1 needs human input") {
+				t.Fatalf("alert does not name the issue and pane:\n%s", out.String())
+			}
+		})
+	}
+}
+
+func TestPRPaneWatchReportsWhenThePromptIsGone(t *testing.T) {
+	ex := tmux.NewFakeExecutor()
+	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||claude"
+	var out strings.Builder
+	watch := prPaneWatch{executor: ex, number: 162, out: &out, quiet: true, alertInput: true}
+	for _, screen := range []string{"│ Do you want to proceed? │", "› Ask anything", "› Ask anything"} {
+		ex.Captures["%1"] = screen
+		if err := watch.poll(context.Background(), issueImplementation, "%1", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := out.String(); strings.Count(got, "needs human input") != 1 || strings.Count(got, "the prompt is gone; waiting for the Draft PR") != 1 {
+		t.Fatalf("unexpected output:\n%s", got)
+	}
+	// Other watches stay quiet.
+	out.Reset()
+	quiet := prPaneWatch{executor: ex, number: 162, out: &out, quiet: true}
+	ex.Captures["%1"] = "│ Do you want to proceed? │"
+	if err := quiet.poll(context.Background(), prDraft, "%1", time.Now()); err != nil || out.Len() != 0 {
+		t.Fatalf("err=%v out=%q", err, out.String())
+	}
+}

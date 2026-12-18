@@ -1860,6 +1860,14 @@ tmux-ai pr-loop 333 --draft-agent claude --ready-agent codex \
 並附上模型信心值。查詢在背景執行，最多等 30 秒。畫面有新進展、切換 pane 或階段後，
 舊查詢會捨棄。查詢期間畫面若只有輸入框文字、計時器或側欄這類不算進展的內容改變，結果仍會印出，
 但會標註「the screen changed during the diagnosis; it describes the screen from Ns ago」，表示它描述的是 N 秒前的畫面。
+
+`issue-loop` 等待 Draft PR 時，若 agent pane 停在需要人工回應的提示（權限確認、選單、登入），
+runner 會輸出一次 `Issue #N pane %P needs human input ("提示文字"); respond in the pane…` 並響鈴，
+即使沒有加 `--watch-pane`。runner 先沿用上述的明確提示辨識；辨識不到時，若 System One 對同一張
+畫面回報 `needs_input`，且該畫面在查詢期間沒有改變、也沒有執行中的指示，才採用。信心值只是診斷資訊。
+`waiting`、`unknown`、一般輸入框和已過期的結果都照常等待。同一個提示持續顯示只提醒一次，提示消失後
+印出 `the prompt is gone; waiting for the Draft PR`，出現另一個提示時再次提醒。等待期間仍照常輪詢 GitHub，
+Draft PR 出現就完成交接；階段逾時、取消和模型不可用的行為不變。`pr-loop` 不受影響。
 只憑畫面文字無法分辨輸入與計時器重繪，所以不丟棄結果，避免 spinner 持續跳動的 pane 永遠拿不到診斷。
 分類只用於提示，runner 仍依程序、交接檔與 GitHub 來決定流程。
 可以用 [合成測試資料](examples/systemone-pane-status-cases.json) 評估其他 decision 模型。

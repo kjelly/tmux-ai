@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
@@ -158,6 +159,14 @@ func claudeHasBackgroundTasks(lines []string) bool {
 // text is less likely to be mistaken for a current prompt. Compare output
 // separately from recognizable control rows like the busy timer.
 func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
+	activity, output, _ := inspectPRPaneScreenPrompt(screen)
+	return activity, output
+}
+
+// inspectPRPaneScreenPrompt also returns the bottom-most control row that made
+// the pane need input, when one was recognized, so a runner can name it.
+func inspectPRPaneScreenPrompt(screen string) (prPaneActivity, string, string) {
+	var promptRow string
 	lines := strings.Split(strings.TrimRight(screen, " \t\r\n"), "\n")
 	firstControlRow := max(0, len(lines)-16)
 	firstPromptRow := max(0, len(lines)-6)
@@ -172,13 +181,13 @@ func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
 		switch trimmed := strings.TrimSpace(line); {
 		case trimmed == "":
 		case openCodePalette.MatchString(trimmed):
-			needsInput = true
+			needsInput, promptRow = true, trimmed
 		case row >= composerStart && row < composerEnd:
 		case row >= piStart && row < piEnd:
 		case row >= firstControlRow && prInputLine.MatchString(trimmed):
-			needsInput = true
+			needsInput, promptRow = true, trimmed
 		case row >= firstPromptRow && prNumberedSelection.MatchString(trimmed):
-			needsInput = true
+			needsInput, promptRow = true, trimmed
 		case row == len(lines)-1 && agyWorking:
 		case agyWorking && (agySpinner.MatchString(trimmed) || strings.HasPrefix(trimmed, "● Agent(")):
 			output = append(output, agyProgressAge.ReplaceAllString(agySpinner.ReplaceAllString(trimmed, ""), ""))
@@ -199,7 +208,7 @@ func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
 	case prompt:
 		activity = prPanePrompt
 	}
-	return activity, strings.TrimSpace(strings.Join(output, "\n"))
+	return activity, strings.TrimSpace(strings.Join(output, "\n")), promptRow
 }
 
 type prPaneIdle struct {
@@ -224,6 +233,10 @@ type prPaneWatch struct {
 	number   int
 	out      io.Writer
 	quiet    bool
+	// alertInput reports a pane that needs a person (a recognized prompt, or
+	// one System One found and the current screen still shows) even when
+	// quiet, and once per distinct prompt.
+	alertInput bool
 
 	diagnoseAfter    time.Duration
 	diagnose         func(context.Context, string) (prPaneDiagnosis, error)
@@ -248,6 +261,12 @@ type prPaneWatch struct {
 	// systemOneAskedAt when it was captured.
 	systemOneAsked   string
 	systemOneAskedAt time.Time
+
+	// inputKey identifies the prompt already reported to the user. modelInput
+	// is the screen on which System One's needs_input result was verified; it
+	// holds only while the screen stays exactly the same.
+	inputKey   string
+	modelInput string
 }
 
 func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, now time.Time) error {
@@ -258,6 +277,7 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		w.haveCapture, w.sawActivity, w.diagnosed = false, false, false
 		w.unavailable = 0
 		w.lastProgress = now
+		w.inputKey, w.modelInput = "", ""
 	}
 	state := readPaneStateContext(ctx, w.executor, paneID)
 	if err := ctx.Err(); err != nil {
@@ -307,7 +327,7 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		w.report(phase, paneID, prPaneInMode)
 		return nil
 	}
-	if w.quiet && w.diagnose == nil && w.systemOne == nil {
+	if w.quiet && !w.alertInput && w.diagnose == nil && w.systemOne == nil {
 		return nil
 	}
 	screen, err := w.executor.CaptureScreenCleanContext(ctx, paneID)
@@ -319,7 +339,7 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		w.report(phase, paneID, prPaneUnavailable)
 		return nil
 	}
-	activity, output := inspectPRPaneScreen(screen)
+	activity, output, promptRow := inspectPRPaneScreenPrompt(screen)
 	changed := w.haveCapture && output != "" && output != w.lastOutput
 	if !w.haveCapture || output != w.lastOutput || activity != w.lastActivity || w.systemOne != nil && w.systemOneFrame == "" {
 		w.lastProgress, w.diagnosed = now, false
@@ -338,7 +358,10 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 	}
 	w.report(phase, paneID, activity)
 	if w.systemOne != nil && activity != prPaneNeedsInput {
-		w.pollSystemOne(ctx, state, screen, now)
+		w.pollSystemOne(ctx, state, screen, now, activity)
+	}
+	if w.alertInput {
+		w.updateHumanInput(phase, paneID, screen, activity, promptRow)
 	}
 	if w.diagnose != nil && !w.diagnosed && strings.TrimSpace(screen) != "" &&
 		now.Sub(w.lastProgress) >= w.diagnoseAfter && ctx.Err() == nil {
@@ -365,11 +388,17 @@ func (w *prPaneWatch) resetSystemOne() {
 	w.systemOneCancel, w.systemOneResult, w.systemOneFrame, w.systemOneAsked = nil, nil, "", ""
 }
 
-func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen string, now time.Time) {
+func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen string, now time.Time, activity prPaneActivity) {
 	select {
 	case result := <-w.systemOneResult:
 		w.systemOneCancel()
 		w.systemOneCancel, w.systemOneResult = nil, nil
+		// Act on the result only for the exact screen it judged, and not
+		// while the pane shows a running indicator.
+		if w.alertInput && result.err == nil && result.diagnosis.State == "needs_input" &&
+			activity != prPaneWorking && boundedPRPaneScreen(screen) == w.systemOneAsked {
+			w.modelInput = w.systemOneAsked
+		}
 		if result.err != nil {
 			fmt.Fprintf(w.out, "%s pane %s: Ollama System One diagnostic unavailable: %v\n", w.label(w.phase), w.pane, result.err)
 		} else {
@@ -416,6 +445,52 @@ func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen
 	}()
 }
 
+// updateHumanInput reports once when the pane starts needing a person, again
+// when a different prompt replaces it, and when the prompt is gone.
+func (w *prPaneWatch) updateHumanInput(phase prPhase, paneID, screen string, activity prPaneActivity, promptRow string) {
+	current := boundedPRPaneScreen(screen)
+	if w.modelInput != "" && (w.modelInput != current || activity == prPaneWorking) {
+		w.modelInput = ""
+	}
+	var key, excerpt string
+	switch {
+	case activity == prPaneNeedsInput:
+		key, excerpt = "prompt:"+promptRow, promptRow
+	case w.modelInput != "":
+		key = "screen:" + w.modelInput
+	}
+	if key == "" {
+		if w.inputKey != "" {
+			w.inputKey = ""
+			fmt.Fprintf(w.out, "%s pane %s: the prompt is gone; waiting for the Draft PR.\n", w.label(phase), paneID)
+		}
+		return
+	}
+	if key == w.inputKey {
+		return
+	}
+	w.inputKey = key
+	if excerpt == "" {
+		lines := lastLines(strings.TrimSpace(screen), 1)
+		if len(lines) > 0 {
+			excerpt = strings.TrimSpace(lines[0])
+		}
+	}
+	excerpt = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, excerpt)
+	if runes := []rune(excerpt); len(runes) > 120 {
+		excerpt = string(runes[:120]) + "…"
+	}
+	if excerpt != "" {
+		excerpt = fmt.Sprintf(" (%q)", excerpt)
+	}
+	fmt.Fprintf(w.out, "\a%s pane %s needs human input%s; respond in the pane, the runner keeps waiting for the Draft PR.\n", w.label(phase), paneID, excerpt)
+}
+
 // staleNote marks a diagnosis whose screen changed while it ran (#79). The
 // result is still printed: screen text alone cannot tell typed input from a
 // timer or spinner redraw (PR #78 tried seven rules, each with a
@@ -454,6 +529,9 @@ func (w *prPaneWatch) report(phase prPhase, paneID string, activity prPaneActivi
 	case prPaneWorking:
 		message = "agent shows a running indicator"
 	case prPaneNeedsInput:
+		if w.alertInput {
+			return // updateHumanInput reports it, once per prompt
+		}
 		message, alert = "agent appears to be waiting for approval or input; check the pane", true
 	case prPanePrompt:
 		message = "input prompt visible; waiting for signs of activity"
