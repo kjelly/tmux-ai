@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -980,5 +981,79 @@ func TestIssueLoopDirtyCheckoutReportsUnsavedChanges(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, "unsaved.txt")); err != nil || string(data) != "work" {
 		t.Fatalf("unsaved file was changed: %q, %v", data, err)
+	}
+}
+
+// A full isolated retry creates a new clone. Work an interrupted run left in an
+// earlier retained clone must be reported with its location, not missed.
+func TestIssueLoopIsolatedRetryReportsRetainedClone(t *testing.T) {
+	ex := useIsolatedPRTestTmux(t)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is required")
+	}
+	root := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(root, "cache"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(root, "git-config"))
+	source := initPRCheckoutRepository(t, filepath.Join(root, "source"))
+	origin := filepath.Join(root, "origin.git")
+	checkoutGit(t, root, "clone", "-q", "--bare", source, origin)
+	bin := filepath.Join(root, "bin")
+	if err := os.MkdirAll(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// gh clones the local origin; git shows the GitHub URL a real clone has.
+	for name, script := range map[string]string{
+		"gh":  "#!/bin/sh\nexec " + shellQuote(realGit) + " clone -q " + shellQuote(origin) + " \"$4\"\n",
+		"git": "#!/bin/sh\nif [ \"$1 $2\" = 'remote get-url' ]; then echo https://github.com/owner/repo.git; else exec " + shellQuote(realGit) + " \"$@\"; fi\n",
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	loop := issueLoop{repo: issueLoopRepository{host: "github.com", path: "owner/repo", URL: "https://github.com/owner/repo", Default: struct{ Name string }{"main"}}}
+	prepare := func() (*managedPRAgents, error) {
+		agent := &managedPRAgents{executor: ex, out: io.Discard, options: prLoopOptions{IsolatedCheckout: true}}
+		return agent, loop.prepareCheckout(context.Background(), agent, 12)
+	}
+	first, err := prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkoutGit(t, first.checkout, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "issue work")
+	head := checkoutGit(t, first.checkout, "rev-parse", "HEAD")
+	// The run is interrupted before push; a retry must not dispatch as fresh work.
+	retry, err := prepare()
+	if err == nil || !strings.Contains(err.Error(), first.checkout) || !strings.Contains(err.Error(), "1 commit(s) that origin does not have") {
+		t.Fatalf("retry error = %v, want the retained clone %s and its commit", err, first.checkout)
+	}
+	if _, statErr := os.Stat(retry.checkout); !os.IsNotExist(statErr) {
+		t.Errorf("fresh clone %s was not removed: %v", retry.checkout, statErr)
+	}
+	if got := checkoutGit(t, first.checkout, "rev-parse", "HEAD"); got != head {
+		t.Errorf("retained HEAD moved to %s, want %s", got, head)
+	}
+	// Uncommitted changes in the retained clone are reported as well.
+	checkoutGit(t, first.checkout, "push", "-q", "origin", issueLoopBranch(12))
+	unsaved := filepath.Join(first.checkout, "unsaved.txt")
+	if err := os.WriteFile(unsaved, []byte("work"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepare(); err == nil || !strings.Contains(err.Error(), "uncommitted changes") || !strings.Contains(err.Error(), first.checkout) {
+		t.Fatalf("dirty retained clone error = %v", err)
+	}
+	// With everything on origin the retry proceeds and sees the pushed commit.
+	if err := os.Remove(unsaved); err != nil {
+		t.Fatal(err)
+	}
+	next, err := prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := checkoutGit(t, next.checkout, "rev-parse", "HEAD"); got != head {
+		t.Errorf("retry HEAD = %s, want pushed %s", got, head)
 	}
 }

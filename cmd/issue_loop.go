@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -551,7 +552,14 @@ func (l *issueLoop) prepareCheckout(ctx context.Context, agent *managedPRAgents,
 		if err := agent.cloneRepository(ctx, l.repo.URL, "Issue"); err != nil {
 			return err
 		}
-		return l.prepareBranch(ctx, agent, number)
+		if err := l.prepareBranch(ctx, agent, number); err != nil {
+			return err
+		}
+		if err := l.retainedIssueWork(ctx, agent, number); err != nil {
+			agent.cleanupCheckout(ctx)
+			return err
+		}
+		return nil
 	}
 	dir, err := os.Getwd()
 	if err != nil {
@@ -584,6 +592,63 @@ func (l *issueLoop) prepareCheckout(ctx context.Context, agent *managedPRAgents,
 	}
 	fmt.Fprintf(l.out, "Managed Issue checkout: %s\n", dir)
 	return l.prepareBranch(ctx, agent, number)
+}
+
+// retainedIssueWork stops a fresh isolated clone from silently dispatching as
+// new work when an earlier isolated run left commits or uncommitted changes of
+// this Issue branch in a retained clone. Each clone has its own directory, so
+// resumeState cannot see that work; the runner names where it is instead.
+func (l *issueLoop) retainedIssueWork(ctx context.Context, agent *managedPRAgents, number int) error {
+	root, err := managedCheckoutRoot()
+	if err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	branch := issueLoopBranch(number)
+	for _, entry := range entries {
+		path := filepath.Join(root, entry.Name())
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "issue-loop-") || !managedCheckoutName.MatchString(entry.Name()) ||
+			samePathOf(path, agent.checkout) || !hasCheckoutMarker(path) {
+			continue
+		}
+		run := func(args ...string) (string, error) {
+			data, err := runOwnedCheckoutCommand(ctx, path, "git", args...)
+			return strings.TrimSpace(string(data)), err
+		}
+		if remote, err := run("remote", "get-url", "origin"); err != nil || !l.repo.matchesRemote(remote) {
+			continue
+		}
+		if tip, err := run("for-each-ref", "--format=%(objectname)", "refs/heads/"+branch); err != nil || tip == "" {
+			continue
+		}
+		var found []string
+		// Count only what the fresh clone, which carries origin's branch, lacks.
+		if _, err := agent.runCheckoutCommand(ctx, "git", "fetch", "--no-tags", path, "+refs/heads/"+branch); err != nil {
+			return fmt.Errorf("check retained issue checkout %q: %w", path, err)
+		}
+		count, err := agent.runCheckoutCommand(ctx, "git", "rev-list", "--count", "HEAD..FETCH_HEAD")
+		if err != nil {
+			return err
+		}
+		if n := strings.TrimSpace(string(count)); n != "0" {
+			found = append(found, n+" commit(s) that origin does not have")
+		}
+		if current, err := run("branch", "--show-current"); err == nil && current == branch {
+			if status, err := run("status", "--porcelain=v1", "--untracked-files=normal"); err != nil || status != "" {
+				found = append(found, "uncommitted changes")
+			}
+		}
+		if len(found) > 0 {
+			return fmt.Errorf("retained isolated checkout %q holds %s on %s; commit and push them from that directory (git push origin %s) or remove it with tmux-ai agent-sessions checkouts, then retry", path, strings.Join(found, " and "), branch, branch)
+		}
+	}
+	return nil
 }
 
 // issueResume is the Issue branch state the runner verified from git before it
