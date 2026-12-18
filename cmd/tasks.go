@@ -351,6 +351,13 @@ func projectJobTasks(ctx context.Context, ex tmux.Executor, job loopJob, progres
 		kind = "issue"
 	}
 	current := min(max(progress.Index, 0), len(job.Spec.Numbers)-1)
+	// All items share the same resume action, including those waiting behind
+	// the current item. Check the Ready pane at most once per job.
+	var resume string
+	switch job.State {
+	case jobStopped, jobInterrupted, jobFailed:
+		resume = jobResumeHint(ctx, ex, &job, progress)
+	}
 	var tasks []taskView
 	for i, number := range job.Spec.Numbers {
 		t := taskView{
@@ -362,11 +369,11 @@ func projectJobTasks(ctx context.Context, ex tmux.Executor, job loopJob, progres
 		}
 		switch {
 		case i == current:
-			projectCurrentTask(&t, job, progress)
+			projectCurrentTask(&t, job, progress, resume)
 		case i < current:
 			t.State, t.Reason = taskDone, fmt.Sprintf("finished before item #%d", job.Spec.Numbers[current])
 		default:
-			projectLaterTask(&t, job, job.Spec.Numbers[current])
+			projectLaterTask(&t, job, job.Spec.Numbers[current], resume)
 		}
 		if slices.Contains(progress.DeferredIssues, number) {
 			t.State, t.Reason = taskBlocked, "tracking issue deferred: review its acceptance criteria before closing it"
@@ -394,7 +401,7 @@ func projectJobTasks(ctx context.Context, ex tmux.Executor, job loopJob, progres
 }
 
 // projectCurrentTask sets the state of the item the job is on.
-func projectCurrentTask(t *taskView, job loopJob, progress loopProgress) {
+func projectCurrentTask(t *taskView, job loopJob, progress loopProgress, resume string) {
 	started := progress.Item == t.Number
 	phase := progress.Phase
 	// The runner saves an item's admission wait before it saves the item, so
@@ -430,10 +437,10 @@ func projectCurrentTask(t *taskView, job loopJob, progress loopProgress) {
 		}
 	case jobStopped:
 		t.State, t.Reason = taskCancelled, orDefault(job.Detail, "the job was stopped")
-		t.Next = jobResumeHint(job)
+		t.Next = resume
 	case jobInterrupted:
 		t.State, t.Reason = taskBlocked, orDefault(job.Detail, "the job was interrupted")
-		t.Next = jobResumeHint(job)
+		t.Next = resume
 	case jobFailed:
 		if phase == loopPhaseBatchDeferred {
 			// The batch reached its last item; the deferred tracking issues are
@@ -442,7 +449,7 @@ func projectCurrentTask(t *taskView, job loopJob, progress loopProgress) {
 			break
 		}
 		t.State, t.Reason = taskBlocked, orDefault(job.Detail, "the job failed")
-		t.Next = "tmux-ai jobs logs " + job.ID + ", then " + jobResumeHint(job)
+		t.Next = "tmux-ai jobs logs " + job.ID + ", then " + resume
 	default:
 		t.State, t.Reason = taskBlocked, "unknown job state "+job.State
 	}
@@ -454,7 +461,7 @@ func projectPausedTask(t *taskView, phase string) {
 }
 
 // projectLaterTask sets the state of an item the job has not reached.
-func projectLaterTask(t *taskView, job loopJob, current int) {
+func projectLaterTask(t *taskView, job loopJob, current int, resume string) {
 	switch job.State {
 	case jobDone:
 		t.State = taskDone
@@ -462,17 +469,25 @@ func projectLaterTask(t *taskView, job loopJob, current int) {
 		t.State, t.Reason = taskCancelled, "the job stopped before this item"
 	case jobInterrupted, jobFailed:
 		t.State, t.Reason = taskBlocked, fmt.Sprintf("the job stopped at item #%d", current)
-		t.Next = jobResumeHint(job)
+		t.Next = resume
 	default:
 		t.State, t.Reason = taskQueued, fmt.Sprintf("waiting behind item #%d", current)
 	}
 }
 
-func jobResumeHint(job loopJob) string {
-	if job.Hold {
-		return "inspect the retained work, then tmux-ai jobs release " + job.ID + " --confirmed or tmux-ai jobs resume " + job.ID + " --confirmed --retry"
+func jobResumeHint(ctx context.Context, ex tmux.Executor, job *loopJob, progress loopProgress) string {
+	ctx, cancel := context.WithTimeout(ctx, taskPaneTimeout)
+	defer cancel()
+	resume := "tmux-ai jobs resume " + job.ID
+	if checkReadyResume(ctx, ex, job, progress) != nil {
+		resume += " --confirmed --retry"
+	} else if !job.Hold {
+		return resume
 	}
-	return "tmux-ai jobs resume " + job.ID
+	if job.Hold {
+		return "inspect the retained work, then tmux-ai jobs release " + job.ID + " --confirmed or " + resume
+	}
+	return "inspect the job log and any retained work, then " + resume
 }
 
 // observeTaskPane checks the pane the job saved against tmux. A running item

@@ -37,6 +37,7 @@ func TestLoopJobResumesReadyPhase(t *testing.T) {
 			panes: "%7\t" + socket + "\t1700000000\t9999\n"},
 		{name: "the Ready agent pane closed", readyAgent: "codex", progress: loopProgress{Phase: "ready", ReadyPane: "%7", ReadyIdentity: identity}, panes: "%1\t" + socket + "\t1700000000\t11\n"},
 		{name: "its tmux server exited", readyAgent: "codex", progress: loopProgress{Phase: "ready", ReadyPane: "%7", ReadyIdentity: filepath.Join(t.TempDir(), "gone") + "\t1\t2"}},
+		{name: "the Ready pane has no identity", readyAgent: "codex", progress: loopProgress{Phase: "ready", ReadyPane: "%7"}, wantErr: true},
 		{name: "no Ready agent is recorded", readyAgent: "codex", progress: loopProgress{Phase: "ready"}, wantErr: true},
 		{name: "progress saved before Ready agents were recorded", readyAgent: "codex", progress: loopProgress{Phase: "ready", Pane: "%7", Identity: identity},
 			panes: "%7\t" + identity + "\n", wantErr: true},
@@ -78,6 +79,22 @@ func TestLoopJobResumesReadyPhase(t *testing.T) {
 			if err := s.finish(r.ID, false, context.Canceled); err != nil {
 				t.Fatal(err)
 			}
+			// Holding the queue controls release, independently of whether
+			// the server requires confirmation to retry.
+			for _, hold := range []bool{true, false} {
+				job := *s.jobs[0]
+				job.Hold = hold
+				task := projectJobTasks(context.Background(), ex, job, tc.progress, nil)[0]
+				want := "tmux-ai jobs resume " + r.ID
+				if tc.wantErr {
+					want += " --confirmed --retry"
+				}
+				if !strings.HasSuffix(task.Next, want) ||
+					strings.Contains(task.Next, "jobs release "+r.ID+" --confirmed") != hold {
+					t.Errorf("hold=%v: next = %q, want resume action %q", hold, task.Next, want)
+				}
+			}
+			calls = nil // Count only the server calls below.
 			_, err = s.request(loopRequest{Action: "resume", ID: r.ID})
 			if slices.ContainsFunc(calls, func(args []string) bool { return !slices.Contains(args, "list-panes") }) {
 				t.Fatalf("tmux calls = %q, want only list-panes", calls)

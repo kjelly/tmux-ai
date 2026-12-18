@@ -585,3 +585,46 @@ func loadTaskReportFrom(t *testing.T, dir, state string) (taskReport, error) {
 	report.Tasks = slices.DeleteFunc(report.Tasks, func(task taskView) bool { return task.State != state })
 	return report, err
 }
+
+func TestTasksResumeAfterStopBeforeDispatch(t *testing.T) {
+	dir := taskTestState(t)
+	ex := tmux.NewFakeExecutor()
+	s := &loopServer{dir: dir, wake: make(chan struct{}, 1), executor: ex}
+	r, err := s.request(loopRequest{Action: "submit", Spec: &loopJobSpec{
+		Kind: "pr-loop", Dir: dir, Numbers: []int{42}, Options: testPRLoopOptions(),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.request(loopRequest{Action: "stop", ID: r.ID}); err != nil {
+		t.Fatal(err)
+	}
+	report, err := buildTasks(context.Background(), ex, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := taskByNumber(t, report, 42)
+	if _, err := s.request(loopRequest{Action: "resume", ID: r.ID}); err == nil || !strings.Contains(err.Error(), loopResumeConfirmation) {
+		t.Fatalf("unconfirmed resume = %v", err)
+	}
+	if task.State != taskCancelled || !strings.Contains(task.Next, "inspect") ||
+		!strings.Contains(task.Next, "tmux-ai jobs resume "+r.ID+" --confirmed --retry") ||
+		strings.Contains(task.Next, "jobs release") {
+		t.Fatalf("stopped before dispatch: %+v", task)
+	}
+	if _, err := s.request(loopRequest{Action: "resume", ID: r.ID, Confirm: true, Retry: true}); err != nil || s.jobs[0].State != jobQueued {
+		t.Fatalf("confirmed retry = %v, state = %s", err, s.jobs[0].State)
+	}
+}
+
+func TestTasksBatchResumeHint(t *testing.T) {
+	for _, state := range []string{jobInterrupted, jobFailed} {
+		job := loopJob{ID: "batch", State: state, Spec: loopJobSpec{Numbers: []int{1, 2, 3}}}
+		tasks := projectJobTasks(context.Background(), tmux.NewFakeExecutor(), job, loopProgress{Item: 2, Index: 1, Phase: "draft"}, nil)
+		for _, task := range tasks[1:] {
+			if !strings.Contains(task.Next, "jobs resume batch --confirmed --retry") || strings.Contains(task.Next, "jobs release") {
+				t.Errorf("%s task #%d: %q", state, task.Number, task.Next)
+			}
+		}
+	}
+}

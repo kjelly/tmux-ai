@@ -27,15 +27,21 @@ func (s *loopServer) resumeReady(job *loopJob) error {
 	if err != nil {
 		return err
 	}
-	if job.Spec.Options.ReadyAgent == "" || p.Phase != string(prReady) || p.ReadyPane == "" {
-		return errors.New(loopResumeConfirmation)
-	}
 	executor := s.executor
 	if executor == nil {
 		executor = tmux.NewExecutor()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	return checkReadyResume(ctx, executor, job, p)
+}
+
+// checkReadyResume is shared by the read-only task projection and the server.
+// The server always checks again when the user actually requests a resume.
+func checkReadyResume(ctx context.Context, executor tmux.Executor, job *loopJob, p loopProgress) error {
+	if job.Spec.Options.ReadyAgent == "" || p.Phase != string(prReady) || p.ReadyPane == "" {
+		return errors.New(loopResumeConfirmation)
+	}
 	if err := checkLoopReadyAgentGone(ctx, executor, p); err != nil {
 		return fmt.Errorf("%w; %s", err, loopResumeConfirmation)
 	}
@@ -46,7 +52,11 @@ func (s *loopServer) resumeReady(job *loopJob) error {
 // launched may still run that agent. The agent is gone when its tmux server
 // exited, its pane closed, or the pane ID now names another process.
 func checkLoopReadyAgentGone(ctx context.Context, ex tmux.Executor, p loopProgress) error {
-	socket, _, _ := strings.Cut(p.ReadyIdentity, "\t")
+	socket, rest, _ := strings.Cut(p.ReadyIdentity, "\t")
+	started, pid, _ := strings.Cut(rest, "\t")
+	if socket == "" || started == "" || pid == "" {
+		return errors.New("incomplete Ready pane identity")
+	}
 	if _, err := os.Stat(socket); errors.Is(err, os.ErrNotExist) {
 		return nil // its tmux server exited
 	}
