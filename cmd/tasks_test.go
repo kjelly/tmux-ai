@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -268,7 +269,7 @@ func TestTasksPaneTextNeverDecidesCompletion(t *testing.T) {
 func TestTasksAdmissionWaitIsQueued(t *testing.T) {
 	dir := taskTestState(t)
 	holdTaskServer(t, dir)
-	saveTaskJob(t, dir, "00000000000000f1", jobRunning, "issue-loop", []int{3}, &loopProgress{Item: 3, Phase: "admission waiting, owner/repo: 2 of 2 write slots in use; 1 waiting"})
+	saveTaskJob(t, dir, "00000000000000f1", jobRunning, "issue-loop", []int{3}, &loopProgress{Phase: "admission waiting, owner/repo: 2 of 2 write slots in use; 1 waiting"})
 	report, err := buildTasks(context.Background(), tmux.NewFakeExecutor(), dir)
 	if err != nil {
 		t.Fatal(err)
@@ -457,4 +458,130 @@ func TestTagLaunchRecordUsesTheJobItem(t *testing.T) {
 	if rec.Item != 7 {
 		t.Errorf("a launch without job progress is tagged with its own number: %+v", rec)
 	}
+}
+
+// runTaskRunner runs the real batch runner for numbers against a gh that
+// reports needs-human on every PR, with progress saved where the loop server
+// saves it. It returns the saved progress.
+func runTaskRunner(t *testing.T, dir, id string, numbers []int, admission *loopAdmission) loopProgress {
+	t.Helper()
+	fakeLabelGH(t, `{"name":"needs-human"}`)
+	path := loopJobPath(dir, id, ".progress.json")
+	var progress loopProgress
+	options := prLoopOptions{
+		Repo: "github.com/owner/repo", NeedsHumanLabel: "needs-human", jobID: id, admission: admission,
+		jobProgress: &progress, saveJobProgress: func() error { return saveLoopJSON(path, progress) },
+	}
+	var out bytes.Buffer
+	if err := runPRBatch(context.Background(), options, numbers, nil, &out); err != nil {
+		t.Fatalf("runner: %v\n%s", err, &out)
+	}
+	return progress
+}
+
+// The runner skips a PR left to a person and still finishes, so its job is
+// done. The task stays blocked, which is what `--state blocked` must find.
+func TestTasksFinishedJobKeepsItemLeftToAPersonBlocked(t *testing.T) {
+	dir := taskTestState(t)
+	progress := runTaskRunner(t, dir, "0000000000000b01", []int{7}, nil)
+	saveTaskJob(t, dir, "0000000000000b01", jobDone, "pr-loop", []int{7}, nil)
+	report, err := buildTasks(context.Background(), tmux.NewFakeExecutor(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := taskByNumber(t, report, 7)
+	if task.State != taskBlocked || task.Reason != progress.Phase || !strings.Contains(task.Next, "label") || task.JobState != jobDone {
+		t.Errorf("task = %+v, saved phase %q", task, progress.Phase)
+	}
+	if blocked, err := loadTaskReportFrom(t, dir, taskBlocked); err != nil || len(blocked.Tasks) != 1 {
+		t.Errorf("--state blocked = %+v, %v", blocked.Tasks, err)
+	}
+}
+
+// A job that waits for its first write slot has saved a phase and no item; one
+// that waits for a later item still names the item that finished before it.
+// The waiting item is queued in both, and an item before it is done.
+func TestTasksAdmissionWaitNamesTheWaitingItem(t *testing.T) {
+	wait := "admission waiting, owner/repo: 1 of 1 write slots in use; 1 waiting"
+	for _, tc := range []struct {
+		name     string
+		progress loopProgress
+		want     map[int]string
+	}{
+		{"first item", loopProgress{Phase: wait}, map[int]string{4: taskQueued, 5: taskQueued}},
+		{"later item", loopProgress{Index: 1, Item: 4, Phase: wait}, map[int]string{4: taskDone, 5: taskQueued}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := taskTestState(t)
+			holdTaskServer(t, dir)
+			saveTaskJob(t, dir, "0000000000000c01", jobRunning, "pr-loop", []int{4, 5}, &tc.progress)
+			report, err := buildTasks(context.Background(), tmux.NewFakeExecutor(), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for number, want := range tc.want {
+				if got := taskByNumber(t, report, number); got.State != want {
+					t.Errorf("#%d = %+v, want %s", number, got, want)
+				}
+			}
+			if got := taskByNumber(t, report, 4).Reason; tc.name == "first item" && !strings.Contains(got, "1 of 1 write slots") {
+				t.Errorf("reason = %q", got)
+			}
+		})
+	}
+}
+
+// The runner saves the waiting item's position before it waits, while Item
+// still names the item before it.
+func TestPRBatchSavesTheWaitingItemPositionBeforeAdmission(t *testing.T) {
+	fastAdmissionPoll(t)
+	state := admissionState(t)
+	holder, runner := testAdmission(t, state, "r", 1), testAdmission(t, state, "r", 1)
+	mustAdmit(t, holder, "pr#1")
+	defer holder.release()
+	ctx, cancel := context.WithCancel(context.Background())
+	var saved loopProgress
+	progress := loopProgress{Index: 0, Item: 4, Phase: "ready"}
+	options := prLoopOptions{
+		jobStartIndex: 1, admission: runner, jobProgress: &progress,
+		saveJobProgress: func() error {
+			if strings.HasPrefix(progress.Phase, "admission ") {
+				saved = progress
+				cancel()
+			}
+			return nil
+		},
+	}
+	var out bytes.Buffer
+	if err := runPRBatch(ctx, options, []int{5}, nil, &out); !errors.Is(err, context.Canceled) {
+		t.Fatalf("runner = %v", err)
+	}
+	if saved.Index != 1 || saved.Item != 4 {
+		t.Errorf("progress saved while waiting = %+v, want Index 1 with Item still 4", saved)
+	}
+}
+
+// A batch that ends with deferred tracking issues is failed as a whole, but
+// the issues that finished before or at its end are done.
+func TestTasksDeferredBatchBlocksOnlyDeferredIssues(t *testing.T) {
+	dir := taskTestState(t)
+	holdTaskServer(t, dir)
+	saveTaskJob(t, dir, "0000000000000d01", jobFailed, "issue-loop", []int{3, 4}, &loopProgress{Index: 1, Item: 4, Phase: loopPhaseBatchDeferred, DeferredIssues: []int{3}})
+	report, err := buildTasks(context.Background(), tmux.NewFakeExecutor(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := taskByNumber(t, report, 3).State; got != taskBlocked {
+		t.Errorf("deferred issue = %s, want blocked", got)
+	}
+	if got := taskByNumber(t, report, 4); got.State != taskDone || got.JobState != jobFailed {
+		t.Errorf("final issue = %+v, want done in a failed job", got)
+	}
+}
+
+func loadTaskReportFrom(t *testing.T, dir, state string) (taskReport, error) {
+	t.Helper()
+	report, err := buildTasks(context.Background(), tmux.NewFakeExecutor(), dir)
+	report.Tasks = slices.DeleteFunc(report.Tasks, func(task taskView) bool { return task.State != state })
+	return report, err
 }

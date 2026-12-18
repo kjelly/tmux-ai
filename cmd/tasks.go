@@ -361,13 +361,10 @@ func projectJobTasks(ctx context.Context, ex tmux.Executor, job loopJob, progres
 			t.PR = number
 		}
 		switch {
-		case job.State == jobDone || i < current:
-			t.State = taskDone
-			if job.State != jobDone {
-				t.Reason = fmt.Sprintf("finished before item #%d", job.Spec.Numbers[current])
-			}
 		case i == current:
 			projectCurrentTask(&t, job, progress)
+		case i < current:
+			t.State, t.Reason = taskDone, fmt.Sprintf("finished before item #%d", job.Spec.Numbers[current])
 		default:
 			projectLaterTask(&t, job, job.Spec.Numbers[current])
 		}
@@ -399,23 +396,32 @@ func projectJobTasks(ctx context.Context, ex tmux.Executor, job loopJob, progres
 // projectCurrentTask sets the state of the item the job is on.
 func projectCurrentTask(t *taskView, job loopJob, progress loopProgress) {
 	started := progress.Item == t.Number
+	phase := progress.Phase
+	// The runner saves an item's admission wait before it saves the item, so
+	// the wait belongs to the item the position names.
+	waiting := strings.HasPrefix(phase, "admission ")
+	paused := started && strings.HasPrefix(phase, "left to a person")
 	switch job.State {
 	case jobQueued:
 		t.State, t.Reason = taskQueued, "the job is waiting for the loop server to dispatch it"
 		t.Next = "tmux-ai server start, if the server is not running"
+	case jobDone:
+		// The runner skips an item left to a person and still finishes.
+		t.State = taskDone
+		if paused {
+			projectPausedTask(t, phase)
+		}
 	case jobRunning, jobStopping:
 		t.State = taskRunning
-		phase := progress.Phase
 		switch {
+		case waiting:
+			t.State, t.Reason = taskQueued, "waiting for a write slot: "+strings.TrimPrefix(phase, "admission ")
 		case !started:
 			t.Reason = "the runner has not reported this item yet"
-		case strings.HasPrefix(phase, "admission "):
-			t.State, t.Reason = taskQueued, "waiting for a write slot: "+strings.TrimPrefix(phase, "admission ")
 		case phase == "no PR work needed" || phase == "preview complete":
 			t.State, t.Reason = taskDone, phase
-		case strings.HasPrefix(phase, "left to a person"):
-			t.State, t.Reason = taskBlocked, phase
-			t.Next = "remove the label on the PR to let the loop continue it"
+		case paused:
+			projectPausedTask(t, phase)
 		default:
 			t.Reason = phase
 		}
@@ -429,6 +435,12 @@ func projectCurrentTask(t *taskView, job loopJob, progress loopProgress) {
 		t.State, t.Reason = taskBlocked, orDefault(job.Detail, "the job was interrupted")
 		t.Next = jobResumeHint(job)
 	case jobFailed:
+		if phase == loopPhaseBatchDeferred {
+			// The batch reached its last item; the deferred tracking issues are
+			// the blocked ones.
+			t.State, t.Reason = taskDone, "the batch finished; its deferred tracking issues are blocked"
+			break
+		}
 		t.State, t.Reason = taskBlocked, orDefault(job.Detail, "the job failed")
 		t.Next = "tmux-ai jobs logs " + job.ID + ", then " + jobResumeHint(job)
 	default:
@@ -436,9 +448,16 @@ func projectCurrentTask(t *taskView, job loopJob, progress loopProgress) {
 	}
 }
 
+func projectPausedTask(t *taskView, phase string) {
+	t.State, t.Reason = taskBlocked, phase
+	t.Next = "remove the label on the PR to let the loop continue it"
+}
+
 // projectLaterTask sets the state of an item the job has not reached.
 func projectLaterTask(t *taskView, job loopJob, current int) {
 	switch job.State {
+	case jobDone:
+		t.State = taskDone
 	case jobStopped:
 		t.State, t.Reason = taskCancelled, "the job stopped before this item"
 	case jobInterrupted, jobFailed:

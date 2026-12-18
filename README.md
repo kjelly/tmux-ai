@@ -1314,7 +1314,7 @@ tmux-ai tasks show JOB/ITEM
 
 `tasks` 只讀取本機的紀錄，不查詢 GitHub。重啟後不會重複派工或建立 PR，是因為它根本不派工；runner 的重複處理防護仍由既有的 admission claim 與 `jobs resume` 的確認流程負責。
 
-已知限制：只涵蓋由 server 提交的背景任務（前景 loop 不寫任務紀錄）；issue-loop 的批次中，已完成的前幾個 Issue 不會顯示 PR 連結，因為任務進度只保存目前項目的 PR；在這項功能之前啟動的 agent 嘗試沒有任務標記，不會列在 `attempts`；尚未提供 Coordinator 的停止與重新派工動作（仍用 `jobs stop`、`jobs resume`）。
+已知限制：只涵蓋由 server 提交的背景任務（前景 loop 不寫任務紀錄）；任務進度只保存目前項目，所以多個 PR 的任務中，較早被 `needs-human` 標籤跳過的 PR 無法辨識，會顯示為 `done`（只有最後處理的項目會顯示為 `blocked`）；issue-loop 的批次中，已完成的前幾個 Issue 不會顯示 PR 連結，因為任務進度只保存目前項目的 PR；在這項功能之前啟動的 agent 嘗試沒有任務標記，不會列在 `attempts`；尚未提供 Coordinator 的停止與重新派工動作（仍用 `jobs stop`、`jobs resume`）。
 
 ---
 

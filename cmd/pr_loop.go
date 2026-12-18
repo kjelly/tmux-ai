@@ -448,6 +448,12 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		if options.admission != nil {
 			options.admission.resume = options.Observe && index == 0
 		}
+		if p := options.jobProgress; p != nil {
+			// Name the item before it waits for a slot. Item stays unset until
+			// the slot is taken, so a restart still sees a runner that has
+			// dispatched nothing, but the saved position says which item waits.
+			p.Index = options.jobStartIndex + index
+		}
 		if err := options.admission.admitItem(ctx, out, options, []string{claim}); err != nil {
 			return fmt.Errorf("%s [%d/%d]: %w", label, index+1, len(numbers), err)
 		}
@@ -458,7 +464,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				p.Item, p.PR, p.Phase = item, 0, "checking GitHub"
 				p.ReadyPane, p.ReadyIdentity = "", ""
 			}
-			p.Index = options.jobStartIndex + index
 			if err := options.saveJobProgress(); err != nil {
 				return err
 			}
