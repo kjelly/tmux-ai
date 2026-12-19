@@ -50,7 +50,7 @@ tmux-ai 是一人使用的工具：`pr-loop` 與 `issue-loop` 預設作者、審
 
 ## 需求
 
-- Go 1.21+
+- Go 1.27.5+
 - tmux 3.6a+（Ubuntu 26.04 LTS 與更新版本提供的 tmux）
 - [Ollama](https://ollama.com) 在本機執行，並下載至少一個支援 function calling 的模型
 
@@ -1357,9 +1357,20 @@ tmux-ai stats --since 48h --json
 只有進入獨立審查才留下輪次，未送審的失敗、花費、合併後回歸不在統計內。
 模型組合的結果可用來追查修正過程，單靠退回次數無法認定缺陷的作者。
 
+### 互動選取編號
+
+在終端機省略編號時，`issue-loop` 和 `pr-loop` 會用 `gh issue list` 或 `gh pr list` 列出最多 100 筆開啟中的項目，顯示編號與標題。可用 `--repo` 指定來源。
+
+```bash
+tmux-ai issue-loop --agent codex --dry-run
+tmux-ai pr-loop --repo owner/repo --agent codex --background
+```
+
+內建 [fzf](https://github.com/junegunn/fzf)，不需要另外安裝。可輸入關鍵字搜尋，按 Enter 選取目前項目，或用 Tab 依序勾選多筆後按 Enter。按 Esc 取消。依選取順序處理，`--background` 也會先完成選取才提交。其他項目可直接指定編號。
+
 ### 從檔案或 stdin 讀取編號
 
-`pr-loop` 和 `issue-loop` 都可以直接列出編號、用 `--file PATH` 讀取一份檔案，或用單獨的 `-` 讀取 stdin。每次只選一種來源。省略來源會立即報錯。
+`pr-loop` 和 `issue-loop` 都可以直接列出編號、用 `--file PATH` 讀取一份檔案，或用單獨的 `-` 讀取 stdin。每次只選一種來源。在非互動環境必須明確指定來源。
 
 ```bash
 tmux-ai issue-loop --file issues.txt --background
@@ -1380,7 +1391,7 @@ gh pr list --json number --jq '.[].number' | tmux-ai pr-loop - --dry-run
 
 ### `pr-loop` — 依 PR 狀態派工
 
-批次輸入也可以[從檔案或 stdin 讀取編號](#從檔案或-stdin-讀取編號)。
+可以[互動選取編號](#互動選取編號)，也可以[從檔案或 stdin 讀取編號](#從檔案或-stdin-讀取編號)。
 
 可透過[設定檔](#loop-的-agent-預設值)、共用的 `--agent` 或各階段的旗標指定 agent，runner 會依 PR 狀態送出內建提示詞。
 
@@ -2055,7 +2066,7 @@ Draft 任務會以同樣方式回報並移除，即使已出現回執也不採�
 
 ### `issue-loop` — 逐一實作 Issue 並處理 PR
 
-批次輸入也可以[從檔案或 stdin 讀取編號](#從檔案或-stdin-讀取編號)。
+可以[互動選取編號](#互動選取編號)，也可以[從檔案或 stdin 讀取編號](#從檔案或-stdin-讀取編號)。
 
 ```bash
 tmux-ai issue-loop 12 15 19 --repo owner/repo \
@@ -2890,7 +2901,7 @@ compaction:
 ## 開發與測試
 
 GitHub Actions 的 [CI](.github/workflows/ci.yml) 會在 PR（含 Draft）及推送到
-`main` 時執行。它在 Ubuntu 26.04 上使用 Go 1.26，依序檢查 `gofmt`、
+`main` 時執行。它在 Ubuntu 26.04 上使用 `go.mod` 指定的 Go 版本，依序檢查 `gofmt`、
 執行 `go vet ./...`、編譯 CLI、跑單元測試及下方的 `TestLiveDelivery`。
 需要真實 agent 的封存測試只在本機手動執行。
 
