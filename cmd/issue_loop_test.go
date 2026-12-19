@@ -839,6 +839,36 @@ printf '%s' '{"data":{"node":{"issue":{"number":12,"url":"https://github.com/own
   "closingIssuesReferences":{"totalCount":1,"nodes":[{"number":12,"repository":{"id":"repo"}}]}}]}}}}}'
 `
 
+func TestIssueLoopWaitForDraftPRRecoversAfterNetworkLoss(t *testing.T) {
+	t.Setenv("DRAFT_WAIT_HANG", "1")
+	gh := strings.Replace(draftWaitGH, "printf", `if [ "$n" = 4 ]; then
+  echo '{"data":{"node":{"issue":{"number":12,"url":"https://github.com/owner/repo/issues/12","state":"OPEN"}}}}'
+  exit 0
+fi
+if [ "$n" -lt 6 ]; then
+  echo 'Post "https://api.github.com/graphql": dial tcp 192.0.2.1:443: connect: no route to host' >&2
+  exit 1
+fi
+printf`, 1)
+	loop, ex, out := newDraftWaitFixture(t, gh)
+	loop.options.PhaseTimeout = 3 * time.Second
+	pr, err := loop.waitForDraftPR(t.Context(), 12, ex, "%1", filepath.Join(t.TempDir(), "blocker"))
+	if err != nil || pr.Number != 40 {
+		t.Fatalf("pr = %+v, err = %v\n%s", pr, err, out)
+	}
+	for _, delay := range []string{"1ms", "2ms", "4ms", "8ms"} {
+		if !strings.Contains(out.String(), "retrying in "+delay) {
+			t.Fatalf("missing delay %s:\n%s", delay, out)
+		}
+	}
+	if strings.Count(out.String(), "retrying in 1ms.") != 2 {
+		t.Fatalf("successful query did not reset the delay:\n%s", out)
+	}
+	if len(ex.SendKeysCalls)+len(ex.SendLinesCalls)+len(ex.NewWindowCalls) != 0 {
+		t.Fatal("retry must not dispatch another task")
+	}
+}
+
 func TestIssueLoopWaitForDraftPRRetriesQueryTimeout(t *testing.T) {
 	t.Setenv("DRAFT_WAIT_HANG", "1")
 	loop, ex, out := newDraftWaitFixture(t, draftWaitGH)
@@ -846,17 +876,48 @@ func TestIssueLoopWaitForDraftPRRetriesQueryTimeout(t *testing.T) {
 	if err != nil || pr.Number != 40 {
 		t.Fatalf("pr = %+v, err = %v\n%s", pr, err, out)
 	}
-	if !strings.Contains(out.String(), "query GitHub issue #12 timed out after 200ms: context deadline exceeded (1/3); retrying") {
+	if !strings.Contains(out.String(), "query GitHub issue #12 timed out after 200ms: context deadline exceeded; retrying") {
 		t.Fatalf("retry was not reported:\n%s", out)
 	}
 }
 
-func TestIssueLoopWaitForDraftPRStopsAfterRepeatedQueryTimeouts(t *testing.T) {
-	t.Setenv("DRAFT_WAIT_HANG", "99")
-	loop, ex, _ := newDraftWaitFixture(t, draftWaitGH)
-	_, err := loop.waitForDraftPR(context.Background(), 12, ex, "%1", filepath.Join(t.TempDir(), "blocker"))
-	if err == nil || !strings.Contains(err.Error(), "timed out 3 consecutive times") || !strings.Contains(err.Error(), "query GitHub issue #12 timed out after 200ms") {
-		t.Fatalf("err = %v", err)
+func TestIssueLoopWaitForDraftPRRecoversAfterRepeatedQueryTimeouts(t *testing.T) {
+	t.Setenv("DRAFT_WAIT_HANG", "3")
+	loop, ex, out := newDraftWaitFixture(t, draftWaitGH)
+	loop.options.PhaseTimeout = 3 * time.Second
+	pr, err := loop.waitForDraftPR(t.Context(), 12, ex, "%1", filepath.Join(t.TempDir(), "blocker"))
+	if err != nil || pr.Number != 40 || strings.Count(out.String(), "retrying") != 3 {
+		t.Fatalf("pr = %+v, err = %v\n%s", pr, err, out)
+	}
+}
+
+func TestIssueLoopWaitForDraftPRRejectsPermanentErrors(t *testing.T) {
+	for _, msg := range []string{"gh: Bad credentials (HTTP 401)", "gh: Resource not accessible by integration (HTTP 403)", "gh: Not Found (HTTP 404)", "unknown failure"} {
+		t.Run(msg, func(t *testing.T) {
+			t.Setenv("GH_TEST_ERROR", msg)
+			loop, ex, out := newDraftWaitFixture(t, `#!/bin/sh
+echo "$GH_TEST_ERROR" >&2
+exit 1
+`)
+			loop.options.PhaseTimeout = time.Second
+			_, err := loop.waitForDraftPR(t.Context(), 12, ex, "%1", filepath.Join(t.TempDir(), "blocker"))
+			if err == nil || !strings.Contains(err.Error(), msg) || strings.Contains(out.String(), "retrying") {
+				t.Fatalf("err = %v\n%s", err, out)
+			}
+		})
+	}
+}
+
+func TestIssueLoopWaitForDraftPRDeadlineDuringBackoff(t *testing.T) {
+	loop, ex, out := newDraftWaitFixture(t, `#!/bin/sh
+echo 'dial tcp: lookup api.github.com: i/o timeout' >&2
+exit 1
+`)
+	loop.options.PollInterval = time.Minute
+	loop.options.PhaseTimeout = 200 * time.Millisecond
+	_, err := loop.waitForDraftPR(t.Context(), 12, ex, "%1", filepath.Join(t.TempDir(), "blocker"))
+	if !errors.Is(err, context.DeadlineExceeded) || strings.Count(out.String(), "retrying") != 1 {
+		t.Fatalf("err = %v\n%s", err, out)
 	}
 }
 

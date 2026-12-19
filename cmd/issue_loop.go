@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -161,12 +162,7 @@ type issueLoop struct {
 	queryTimeout time.Duration
 }
 
-const (
-	issueLoopQueryTimeout = 30 * time.Second
-	// issueLoopMaxQueryTimeouts is how many consecutive per-query timeouts
-	// waitForDraftPR tolerates before it gives up.
-	issueLoopMaxQueryTimeouts = 3
-)
+const issueLoopQueryTimeout = 30 * time.Second
 
 func issueLoopBranch(number int) string { return fmt.Sprintf("tmux-ai/issue-%d", number) }
 
@@ -217,6 +213,32 @@ func (e *issueQueryTimeout) Error() string {
 }
 
 func (e *issueQueryTimeout) Unwrap() error { return e.err }
+
+// gh runs out of process. Match transport diagnostics on stderr only, never
+// the command arguments, GraphQL response, or an arbitrary API error.
+func draftQueryRetryReason(err error) string {
+	var timeout *issueQueryTimeout
+	if errors.As(err, &timeout) {
+		return timeout.Error()
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return ""
+	}
+	msg := strings.TrimSpace(string(exit.Stderr))
+	lower := strings.ToLower(msg)
+	for _, suffix := range []string{
+		": no route to host", ": network is unreachable", ": connection refused",
+		": connection timed out", ": connection reset by peer", ": broken pipe", ": i/o timeout",
+		": temporary failure in name resolution", ": no such host", ": server misbehaving",
+		": tls handshake timeout", ": context deadline exceeded", ": eof", ": unexpected eof",
+	} {
+		if strings.HasSuffix(lower, suffix) {
+			return msg
+		}
+	}
+	return ""
+}
 
 func (l *issueLoop) selectPR(status issueLoopStatus) (issueLoopPR, error) {
 	issue := status.Issue
@@ -831,28 +853,27 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, ex tmux.Exec
 	watch := prPaneWatch{executor: ex, number: number, out: l.out, quiet: !l.options.WatchPane, alertInput: true,
 		diagnoseAfter: l.options.DiagnoseIdleAfter, systemOne: l.systemOne}
 	defer watch.resetSystemOne()
-	timeouts := 0
+	delay := l.options.PollInterval
 	for {
 		status, err := l.query(ctx, number)
 		if err != nil {
-			var timedOut *issueQueryTimeout
-			if !errors.As(err, &timedOut) {
-				if ctx.Err() != nil {
-					return issueLoopPR{}, fmt.Errorf("waiting for a Draft PR for issue #%d stopped by the phase deadline or cancellation: %w", number, ctx.Err())
-				}
+			if ctx.Err() != nil {
+				return issueLoopPR{}, fmt.Errorf("waiting for a Draft PR for issue #%d stopped by the phase deadline or cancellation: %w", number, ctx.Err())
+			}
+			reason := draftQueryRetryReason(err)
+			if reason == "" {
 				return issueLoopPR{}, err
 			}
-			timeouts++
-			if timeouts >= issueLoopMaxQueryTimeouts {
-				return issueLoopPR{}, fmt.Errorf("waiting for a Draft PR: GitHub issue query timed out %d consecutive times: %w", timeouts, err)
-			}
-			fmt.Fprintf(l.out, "Issue #%d: %v (%d/%d); retrying.\n", number, err, timeouts, issueLoopMaxQueryTimeouts)
-			if err := waitPRPoll(ctx, l.options.PollInterval); err != nil {
+			fmt.Fprintf(l.out, "Issue #%d: %s; retrying in %s.\n", number, reason, delay)
+			if err := waitPRPoll(ctx, delay); err != nil {
 				return issueLoopPR{}, fmt.Errorf("waiting for a Draft PR: %w", err)
+			}
+			if delay < time.Minute {
+				delay = min(2*delay, time.Minute)
 			}
 			continue
 		}
-		timeouts = 0
+		delay = l.options.PollInterval
 		pr, err := l.selectPR(status)
 		if err != nil {
 			return issueLoopPR{}, err

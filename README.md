@@ -2075,6 +2075,8 @@ agent 會驗證變更、push 並建立以預設分支為目標的 Draft PR。PR 
 實作提示詞也要求 agent 不為 Issue 沒要求的罕見輸入新增保存的狀態、旗標、選項或特例，改列為已知限制；獨立審查依 PR 說明寫明的限制，把範圍外的情況列為 follow-up 而不阻擋。省略 `--issue-agent` 時使用 `--draft-agent` 的啟動指令。
 也可使用 [pr-loop](#pr-loop--依-pr-狀態派工) 的非互動派工方式，例如 `--issue-agent 'pi -p'`。
 
+等待實作 agent 建立 Draft PR 時，若 GitHub 查詢逾時或遇到暫時性網路錯誤，runner 會保留原有 agent 和名額，只重試查詢。等待時間從 `--poll-interval`（預設 10 秒）開始，每次加倍到 1 分鐘。若設定的間隔已超過 1 分鐘，就沿用該間隔。查詢成功後恢復原間隔。重試不限次數，可用 Ctrl-C 或 `--phase-timeout` 結束等待。認證失敗、權限不足或無法辨識的錯誤會立即回報並停止。
+
 #### 實作前的 SA 規劃
 
 `issue-loop` 在準備好 Issue 分支後，可先讓軟體架構師（SA）讀取需求和程式碼。已關聯 PR、已解決或延後的 Issue 都略過規劃。
