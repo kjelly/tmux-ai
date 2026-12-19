@@ -161,12 +161,7 @@ type issueLoop struct {
 	queryTimeout time.Duration
 }
 
-const (
-	issueLoopQueryTimeout = 30 * time.Second
-	// issueLoopMaxQueryTimeouts is how many consecutive per-query timeouts
-	// waitForDraftPR tolerates before it gives up.
-	issueLoopMaxQueryTimeouts = 3
-)
+const issueLoopQueryTimeout = 30 * time.Second
 
 func issueLoopBranch(number int) string { return fmt.Sprintf("tmux-ai/issue-%d", number) }
 
@@ -831,28 +826,25 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, ex tmux.Exec
 	watch := prPaneWatch{executor: ex, number: number, out: l.out, quiet: !l.options.WatchPane, alertInput: true,
 		diagnoseAfter: l.options.DiagnoseIdleAfter, systemOne: l.systemOne}
 	defer watch.resetSystemOne()
-	timeouts := 0
+	var delay time.Duration
 	for {
 		status, err := l.query(ctx, number)
 		if err != nil {
-			var timedOut *issueQueryTimeout
-			if !errors.As(err, &timedOut) {
-				if ctx.Err() != nil {
-					return issueLoopPR{}, fmt.Errorf("waiting for a Draft PR for issue #%d stopped by the phase deadline or cancellation: %w", number, ctx.Err())
-				}
+			if ctx.Err() != nil {
+				return issueLoopPR{}, fmt.Errorf("waiting for a Draft PR for issue #%d stopped by the phase deadline or cancellation: %w", number, ctx.Err())
+			}
+			kind, reason := classifyGitHubQuery(err)
+			if kind != githubNetworkFailure {
 				return issueLoopPR{}, err
 			}
-			timeouts++
-			if timeouts >= issueLoopMaxQueryTimeouts {
-				return issueLoopPR{}, fmt.Errorf("waiting for a Draft PR: GitHub issue query timed out %d consecutive times: %w", timeouts, err)
-			}
-			fmt.Fprintf(l.out, "Issue #%d: %v (%d/%d); retrying.\n", number, err, timeouts, issueLoopMaxQueryTimeouts)
-			if err := waitPRPoll(ctx, l.options.PollInterval); err != nil {
+			delay = nextGitHubRetry(delay, l.options.PollInterval)
+			fmt.Fprintf(l.out, "Issue #%d: %s; retrying in %s.\n", number, reason, delay)
+			if err := waitPRPoll(ctx, delay); err != nil {
 				return issueLoopPR{}, fmt.Errorf("waiting for a Draft PR: %w", err)
 			}
 			continue
 		}
-		timeouts = 0
+		delay = 0
 		pr, err := l.selectPR(status)
 		if err != nil {
 			return issueLoopPR{}, err

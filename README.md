@@ -2040,8 +2040,15 @@ runner 預設每階段最多等待 24 小時。手動關閉等待上限的用法
 tmux-ai pr-loop 333 --draft-pane 1 --ready-pane 2 --phase-timeout 0
 ```
 
-GitHub 查詢每次最多等待 30 秒；連續失敗三次便停止，失敗期間不使用舊狀態送出
-指令。傳送失敗可能已部分貼上，runner 會停止，不會自動重送 Enter。Ctrl-C 或
+#### GitHub 查詢失敗時的重試
+
+`pr-loop` 輪詢 PR 狀態、等待 Draft CI，以及 `issue-loop` 等待實作 agent 建立 Draft PR 時，共用以下規則。
+
+- 查詢逾時或遇到可辨識的暫時性網路錯誤時，runner 保留原有 agent 和名額，只重試唯讀查詢。恢復後先核對最新狀態，不會用舊資料派工。
+- 等待時間從 `--poll-interval`（預設 10 秒）開始，每次加倍到 1 分鐘。若設定的間隔已超過 1 分鐘，就沿用該間隔。輪詢成功後恢復原間隔。重試不限次數，仍受取消與已開始的階段期限限制。
+- 認證失敗、權限不足或找不到資源（HTTP 401、403、404）立即回報。其他錯誤沿用各階段原有處理，例如一般 PR 狀態查詢連續三次取不到可用的版本資料就停止。
+
+傳送失敗可能已部分貼上，runner 會停止，不會自動重送 Enter。Ctrl-C 或
 SIGTERM 可停止 runner；已送入 agent 的工作仍會繼續。
 
 批次中斷後可從當前 PR 和後續編號重新執行。
@@ -2085,6 +2092,8 @@ agent 會驗證變更、push 並建立以預設分支為目標的 Draft PR。PR 
 `Closes #<number>` 建立關聯，並記錄原始失敗、預期結果、已執行的驗收案例，以及這支 PR 不做的事與已知限制。
 實作提示詞也要求 agent 不為 Issue 沒要求的罕見輸入新增保存的狀態、旗標、選項或特例，改列為已知限制；獨立審查依 PR 說明寫明的限制，把範圍外的情況列為 follow-up 而不阻擋。省略 `--issue-agent` 時使用 `--draft-agent` 的啟動指令。
 也可使用 [pr-loop](#pr-loop--依-pr-狀態派工) 的非互動派工方式，例如 `--issue-agent 'pi -p'`。
+
+等待實作 agent 建立 Draft PR 期間若斷線，runner 會保留原有 agent 並自動重試，詳見 [GitHub 查詢失敗時的重試](#github-查詢失敗時的重試)。
 
 #### 實作前的 SA 規劃
 

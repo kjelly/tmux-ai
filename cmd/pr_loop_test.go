@@ -1102,3 +1102,62 @@ while True:
 		t.Fatalf("each draft and ready phase must check out the PR branch first: %q, err=%v", checkouts, err)
 	}
 }
+
+func TestPRLoopNetworkBackoff(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(`#!/bin/sh
+echo "$GH_TEST_FAILURE" >&2
+exit 1
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	failure := func(msg string) error {
+		t.Setenv("GH_TEST_FAILURE", msg)
+		_, err := queryPRPhase(context.Background(), "owner/repo", 333)
+		return err
+	}
+	lost := failure(`Post "https://api.github.com/graphql": dial tcp 192.0.2.1:443: connect: no route to host`)
+	o := testPRLoopOptions()
+	o.PollInterval = 10 * time.Second
+	o.StablePolls = 1
+	observations := []prObservation{
+		{phase: prDraft}, {err: lost}, {err: &prQueryError{context.DeadlineExceeded}},
+		{err: lost}, {err: lost}, {err: lost}, {phase: prDraft}, {err: lost}, {phase: prMerged},
+	}
+	var delays []time.Duration
+	var sent []prPhase
+	err := runPRLoop(context.Background(), o, func(context.Context, string, int) (prPhase, error) {
+		if len(observations) == 0 {
+			t.Fatal("unexpected query")
+		}
+		next := observations[0]
+		observations = observations[1:]
+		return next.phase, next.err
+	}, func(_ context.Context, phase prPhase, _ string) error {
+		sent = append(sent, phase)
+		return nil
+	}, nil, nil, nil, nil, func(_ context.Context, d time.Duration) error {
+		delays = append(delays, d)
+		return nil
+	}, time.Now, io.Discard)
+	want := []time.Duration{10 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second, time.Minute, time.Minute, 10 * time.Second, 10 * time.Second}
+	if err != nil || !reflect.DeepEqual(sent, []prPhase{prDraft}) || !reflect.DeepEqual(delays, want) {
+		t.Fatalf("sent=%v delays=%v err=%v", sent, delays, err)
+	}
+	for _, msg := range []string{"gh: Bad credentials (HTTP 401)", "gh: Resource not accessible by integration (HTTP 403)", "gh: Not Found (HTTP 404)"} {
+		sent, _, err := exercisePRLoop(t, o, []prObservation{{err: failure(msg)}, {phase: prMerged}}, nil)
+		if len(sent) != 0 || err == nil || !strings.Contains(err.Error(), msg) {
+			t.Fatalf("%s: sent=%v err=%v", msg, sent, err)
+		}
+	}
+	o.PhaseTimeout = 25 * time.Second
+	_, _, err = exercisePRLoop(t, o, []prObservation{{err: lost}, {err: lost}, {phase: prMerged}}, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("initial query deadline: %v", err)
+	}
+	_, _, err = exercisePRLoop(t, o, []prObservation{{phase: prDraft}, {err: lost}, {err: lost}, {phase: prMerged}}, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("phase deadline: %v", err)
+	}
+}

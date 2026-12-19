@@ -409,3 +409,50 @@ func TestPollDraftCIVerifiesBetweenStagingAndLinking(t *testing.T) {
 		t.Fatalf("verified result was not published: %v", err)
 	}
 }
+
+func TestPRLoopDraftCINetworkBackoff(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(`#!/bin/sh
+echo "$GH_TEST_CI_ERROR" >&2
+exit 1
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	request := strings.Repeat("1", 32)
+	data := fmt.Appendf(nil, `{"request":%q,"head_sha":%q,"base_sha":%q,"checks":["build"]}`, request, strings.Repeat("a", 40), strings.Repeat("b", 40))
+	if err := os.WriteFile(filepath.Join(dir, "handoff.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	agents := &managedPRAgents{draftCI: &prDraftCI{dir: dir, prURL: "https://github.com/owner/repo/pull/333"}, out: io.Discard}
+	o := testPRLoopOptions()
+	o.StablePolls = 1
+	t.Setenv("GH_TEST_CI_ERROR", "dial tcp: lookup api.github.com: i/o timeout")
+	var delays []time.Duration
+	sent := 0
+	err := runPRLoop(context.Background(), o, func(context.Context, string, int) (prPhase, error) {
+		if len(delays) == 4 {
+			return prMerged, nil
+		}
+		return prDraft, nil
+	}, func(context.Context, prPhase, string) error {
+		sent++
+		return nil
+	}, nil, func(ctx context.Context, _ prPhase) (string, error) {
+		_, err := agents.pollDraftCI(ctx, 333, nil, nil)
+		return "", err
+	}, nil, func() bool { return agents.draftCI.handoff != nil }, func(_ context.Context, delay time.Duration) error {
+		delays = append(delays, delay)
+		return nil
+	}, time.Now, io.Discard)
+	if err != nil || sent != 1 || !reflect.DeepEqual(delays, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}) {
+		t.Fatalf("err=%v sent=%d delays=%v", err, sent, delays)
+	}
+	if h := agents.draftCI.handoff; h == nil || h.Request != request {
+		t.Fatalf("lost CI handoff: %+v", h)
+	}
+	t.Setenv("GH_TEST_CI_ERROR", "gh: Resource not accessible by integration (HTTP 403)")
+	if _, err := agents.pollDraftCI(context.Background(), 333, nil, nil); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected immediate permission error, got %v", err)
+	}
+}

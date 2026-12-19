@@ -28,6 +28,11 @@ type prDraftCI struct {
 	verifyPublish func(context.Context, *prDraftCIHandoff) error
 }
 
+// The outer loop must recheck the PR phase before polling CI again.
+type draftCIRetry struct{ reason string }
+
+func (e *draftCIRetry) Error() string { return e.reason }
+
 type prDraftCIFollowup struct {
 	prompt string
 	result *prDraftCIHandoff
@@ -128,6 +133,9 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 		if ci.prURL == "" {
 			target, err := queryPRCheckoutTarget(ctx, a.options.Repo, number)
 			if err != nil {
+				if kind, reason := classifyGitHubQuery(err); kind == githubNetworkFailure && ctx.Err() == nil {
+					return true, &draftCIRetry{reason}
+				}
 				return false, err
 			}
 			ci.prURL = target.URL
@@ -146,6 +154,13 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 		}
 		if errors.Is(err, errDraftAssignmentChanged) {
 			return true, err
+		}
+		switch kind, reason := classifyGitHubQuery(err); kind {
+		case githubPermanentFailure:
+			return true, err
+		case githubNetworkFailure:
+			ci.queryErrors = 0
+			return true, &draftCIRetry{reason}
 		}
 		ci.queryErrors++
 		if ci.queryErrors >= 3 {
