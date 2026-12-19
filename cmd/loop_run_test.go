@@ -156,7 +156,7 @@ func TestLoopRunPane(t *testing.T) {
 			script := `#!/bin/sh
 set -eu
 case "${0##*/}" in
-  pi)
+  pi|omp)
     [ "$2 $3" = "--mode json" ] || exit 19
     flag=$1
     shift 3
@@ -376,6 +376,170 @@ exec "$(dirname "$0")/opencode" "$@"
 			}
 		})
 	}
+}
+
+func TestLoopRunOMPStreamProgress(t *testing.T) {
+	t.Run("ollama launch omp", func(t *testing.T) {
+		dir, _ := setupLoopRunTest(t)
+		ex := useIsolatedPRTestTmux(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		ollamaShim := `#!/bin/sh
+set -eu
+[ "$1 $2 $3 $4 $5" = "launch omp --model glm-5.4:cloud --" ] || exit 18
+shift 5
+exec "$(dirname "$0")/omp" "$@"
+`
+		if err := os.WriteFile(filepath.Join(dir, "ollama"), []byte(ollamaShim), 0700); err != nil {
+			t.Fatal(err)
+		}
+		ompScript := `#!/bin/sh
+set -eu
+[ "$1 $2 $3 $4" = "-p --mode json --session-id" ] || exit 19
+[ "$#" = 6 ] || exit 20
+printf '%s\n' "$5" >> sessions
+if [ ! -f turn1_done ]; then
+  touch turn1_done
+  printf '%s\n' '{"type":"session","version":3,"id":"SECRET_SESSION_ID","cwd":"/secret/cwd"}'
+  printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"SECRET_THINKING"}}'
+  printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"OMP live progress"}}'
+  printf '%s\n' '{"type":"tool_execution_start","toolCallId":"c1","toolName":"bash","args":{"command":"SECRET_ARG"},"intent":"SECRET_INTENT"}'
+  printf '%s\n' 'OMP_STDERR_KEEP' >&2
+  while [ ! -f continue ]; do sleep 0.05; done
+  printf '%s\n' '{"type":"tool_execution_update","toolCallId":"c1","toolName":"bash","partialResult":"SECRET_PARTIAL"}'
+  printf '%s\n' '{"type":"tool_stream_update","toolCallId":"c1","toolName":"bash","update":"SECRET_STREAM"}'
+  printf '%s\n' '{"type":"tool_execution_end","toolCallId":"c1","toolName":"bash","isError":true,"result":{"content":[{"type":"text","text":"SECRET_FAIL_RESULT"}]}}'
+  printf '%s\n' '{"type":"tool_execution_start","toolCallId":"c2","toolName":"read","args":{"path":"SECRET_READ_ARG"}}'
+  printf '%s\n' '{"type":"tool_execution_end","toolCallId":"c2","toolName":"read","isError":false,"result":{"content":[{"type":"text","text":"SECRET_OK_RESULT"}]}}'
+  printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"after tool"}}'
+  printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}'
+  exit 0
+fi
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorStatus":401,"errorMessage":"OMP_MODEL_FAILURE"}}'
+exit 0
+`
+		if err := os.WriteFile(filepath.Join(dir, "omp"), []byte(ompScript), 0700); err != nil {
+			t.Fatal(err)
+		}
+		cwd := t.TempDir()
+		a := managedPRAgents{
+			executor: ex,
+			checkout: cwd,
+			out:      io.Discard,
+			options:  prLoopOptions{PollInterval: 20 * time.Millisecond, AgentStartTimeout: 3 * time.Second, PhaseTimeout: 5 * time.Second},
+		}
+		launch := filepath.Join(dir, "ollama") + " launch omp --model glm-5.4:cloud -- -p {prompt}"
+		pane, err := a.launchAgent(ctx, 157, prDraft, launch)
+		if err != nil {
+			screen, _ := ex.CaptureScreenClean(a.panes[prDraft])
+			t.Fatalf("%v: %s", err, screen)
+		}
+		defer killPRPane(ctx, ex, pane)
+		a.activePane = pane
+
+		if err := sendNativePRCommand(ctx, ex, pane, "first prompt", 0); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			screen, err := ex.CaptureScreenClean(pane)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(screen, "OMP live progress") &&
+				strings.Contains(screen, "[bash] started") &&
+				strings.Contains(screen, "OMP_STDERR_KEEP") {
+				for _, secret := range []string{"SECRET_THINKING", "SECRET_ARG", "SECRET_INTENT", "SECRET_SESSION_ID", "text_delta", "tool_execution_start"} {
+					if strings.Contains(screen, secret) {
+						t.Fatalf("leaked %q in live pane: %s", secret, screen)
+					}
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("missing live OMP progress before completion: %s", screen)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if err := os.WriteFile(filepath.Join(cwd, "continue"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.waitForActiveAgent(ctx); err != nil {
+			t.Fatalf("turn 1 failed: %v", err)
+		}
+		screen, err := ex.CaptureScreenClean(pane)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"[bash] failed", "[read] started", "[read] done", "after tool"} {
+			if !strings.Contains(screen, want) {
+				t.Fatalf("missing %q after turn 1: %s", want, screen)
+			}
+		}
+		for _, secret := range []string{"SECRET_PARTIAL", "SECRET_STREAM", "SECRET_FAIL_RESULT", "SECRET_READ_ARG", "SECRET_OK_RESULT"} {
+			if strings.Contains(screen, secret) {
+				t.Fatalf("leaked %q after turn 1: %s", secret, screen)
+			}
+		}
+
+		if err := sendNativePRCommand(ctx, ex, pane, "second prompt", 0); err != nil {
+			t.Fatal(err)
+		}
+		err = a.waitForActiveAgent(ctx)
+		if err == nil || !strings.Contains(err.Error(), "OMP_MODEL_FAILURE") {
+			t.Fatalf("turn 2: got err %v, want OMP_MODEL_FAILURE", err)
+		}
+		data, err := os.ReadFile(filepath.Join(cwd, "sessions"))
+		if ids := strings.Fields(string(data)); err != nil || len(ids) != 2 || ids[0] != ids[1] {
+			t.Fatalf("sessions: %q %v", data, err)
+		}
+	})
+
+	t.Run("explicit mode text", func(t *testing.T) {
+		dir, _ := setupLoopRunTest(t)
+		ex := useIsolatedPRTestTmux(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		ompScript := `#!/bin/sh
+set -eu
+[ "$1 $2 $3 $4" = "-p --mode text --session-id" ] || exit 21
+[ "$#" = 6 ] || exit 22
+printf '%s\n' "RAW_TEXT_OUTPUT"
+`
+		if err := os.WriteFile(filepath.Join(dir, "omp"), []byte(ompScript), 0700); err != nil {
+			t.Fatal(err)
+		}
+		cwd := t.TempDir()
+		a := managedPRAgents{
+			executor: ex,
+			checkout: cwd,
+			out:      io.Discard,
+			options:  prLoopOptions{PollInterval: 20 * time.Millisecond, AgentStartTimeout: 3 * time.Second, PhaseTimeout: 5 * time.Second},
+		}
+		pane, err := a.launchAgent(ctx, 158, prDraft, filepath.Join(dir, "omp")+" -p --mode text {prompt}")
+		if err != nil {
+			screen, _ := ex.CaptureScreenClean(a.panes[prDraft])
+			t.Fatalf("%v: %s", err, screen)
+		}
+		defer killPRPane(ctx, ex, pane)
+		a.activePane = pane
+
+		if err := sendNativePRCommand(ctx, ex, pane, "plain prompt", 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.waitForActiveAgent(ctx); err != nil {
+			t.Fatalf("explicit mode text failed: %v", err)
+		}
+		screen, err := ex.CaptureScreenClean(pane)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(screen, "RAW_TEXT_OUTPUT") {
+			t.Fatalf("missing raw text output: %s", screen)
+		}
+	})
 }
 
 func TestLoopJobKeepsAgentModes(t *testing.T) {

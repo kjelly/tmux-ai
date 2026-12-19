@@ -1425,7 +1425,7 @@ tmux-ai pr-loop 333 --draft-agent 'omp --print' --ready-agent codex
 ```
 
 `auto` 會辨識 `omp -p` 和 `omp --print`。省略 `{prompt}` 時，runner 會將提示詞放在最後。
-每輪結束後，pane 會顯示最後一則回覆。同一 pane 的後續任務會用相同的 `--session-id` 續接對話。
+未指定 `--mode` 時，runner 會自動加上 `--mode json`，與 Pi 共用即時進度顯示。同一 pane 的後續任務會用相同的 `--session-id` 續接對話。
 tmux-ai 僅支援 omp 非互動派工，會略過封存，對話由 omp 自行保存。
 
 **Antigravity CLI（AGY）**
@@ -1486,10 +1486,10 @@ runner 不會自動開啟免確認模式。請讓 runner 指定 session 和工�
 同一 pane 的後續修正沿用該角色的 session，每次獨立審查會建立新 session。
 停用封存仍會指定 session ID。
 
-非互動的 `pi -p` 或 `pi --print` 預設會自動加上 `--mode json`。在 agent 的 tmux pane
-可以即時看到 Pi 回覆的文字、工具名稱和執行狀態。工具執行期間若沒有新事件，畫面會暫停更新。
-串流顯示會略過思考內容、工具參數與結果原文。Pi 的 stderr 仍直接顯示。
-這也適用於 `direnv exec` 和 `ollama launch pi`。若指定了 Pi 的 `--mode`（例如 `--mode text`），
+非互動的 `pi -p`、`pi --print`、`omp -p` 或 `omp --print` 預設會自動加上 `--mode json`。在 agent 的 tmux pane
+可以即時看到回覆的文字、工具名稱和執行狀態（如 `[bash] started`、`[bash] done`、`[bash] failed`）。工具執行期間若沒有新事件，畫面會暫停更新。
+串流顯示會略過思考內容、工具參數與結果原文。stderr 仍直接顯示。
+這也適用於 `direnv exec`、`ollama launch pi` 和 `ollama launch omp`。若指定了 `--mode`（例如 `--mode text` 或 `--mode=json`），
 或透過自訂 wrapper 啟動，則保留原本的輸出方式。已經啟動的 pane 不會切換模式。
 
 每次派工在 tmux pane 執行一次 CLI，可以 attach 查看輸出。Runner 透過本機 Unix socket
