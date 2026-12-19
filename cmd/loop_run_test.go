@@ -417,7 +417,7 @@ if [ ! -f turn1_done ]; then
   exit 0
 fi
 printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorStatus":401,"errorMessage":"OMP_MODEL_FAILURE"}}'
-exit 0
+exit 1
 `
 		if err := os.WriteFile(filepath.Join(dir, "omp"), []byte(ompScript), 0700); err != nil {
 			t.Fatal(err)
@@ -487,8 +487,15 @@ exit 0
 			t.Fatal(err)
 		}
 		err = a.waitForActiveAgent(ctx)
-		if err == nil || !strings.Contains(err.Error(), "OMP_MODEL_FAILURE") {
-			t.Fatalf("turn 2: got err %v, want OMP_MODEL_FAILURE", err)
+		if err == nil || !strings.Contains(err.Error(), "exit status 1: OMP_MODEL_FAILURE") {
+			t.Fatalf("turn 2: got err %v, want exit status 1: OMP_MODEL_FAILURE", err)
+		}
+		screen, err = ex.CaptureScreenClean(pane)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(screen, "Loop task failed: exit status 1: OMP_MODEL_FAILURE") {
+			t.Fatalf("missing failure reason after turn 2: %s", screen)
 		}
 		data, err := os.ReadFile(filepath.Join(cwd, "sessions"))
 		if ids := strings.Fields(string(data)); err != nil || len(ids) != 2 || ids[0] != ids[1] {

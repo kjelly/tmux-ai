@@ -178,6 +178,7 @@ func TestPiTurnOutcome(t *testing.T) {
 		{failure + success, "0", ""},
 		{toolFail + success, "0", ""},
 		{toolFail + failure, "0", "401 unauthorized"},
+		{failure, "1", "exit status 1: 401 unauthorized"},
 		{success, "17", "exit status 17"},
 		{strings.Replace(success, "stop\"", "length\"", 1), "0", "length"},
 		{strings.Replace(success, "stop\"", "aborted\"", 1), "0", "aborted"},
