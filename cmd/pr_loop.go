@@ -93,7 +93,7 @@ func newLoopCommand(issues bool) *cobra.Command {
 	var background bool
 	var files []string
 	command := &cobra.Command{
-		Use:         "pr-loop (<PR-number>... | - | --file PATH)",
+		Use:         "pr-loop [<PR-number>... | - | --file PATH]",
 		Short:       "Dispatch coding agents according to GitHub PR state",
 		Annotations: map[string]string{noLLMAnnotation: "true"},
 		Long: `Poll GitHub PR state with gh, without an LLM.
@@ -129,10 +129,10 @@ Example:
   tmux-ai pr-loop 333 334 335 \
     --draft-pane 1 --ready-pane 2`,
 		Args: func(cmd *cobra.Command, args []string) error {
-			if len(files) == 0 {
-				return cobra.MinimumNArgs(1)(cmd, args)
+			if len(files) == 0 && len(args) == 0 && !loopTerminal(cmd.InOrStdin()) {
+				return errors.New("selection requires an interactive terminal; specify numbers, - or --file PATH")
 			}
-			if len(files) > 1 || len(args) != 0 {
+			if len(files) > 1 || (len(files) > 0 && len(args) != 0) {
 				return errors.New("cannot combine --file with other number sources")
 			}
 			return nil
@@ -209,6 +209,12 @@ Example:
 			if err := runOptions.validate(); err != nil {
 				return err
 			}
+			if len(args) == 0 && len(files) == 0 {
+				numbers, err = selectLoopNumbers(cmd.Context(), kind, runOptions.Repo, cmd.ErrOrStderr(), pickLoopItems)
+				if err != nil || len(numbers) == 0 {
+					return err
+				}
+			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			out := cmd.OutOrStdout()
@@ -228,7 +234,7 @@ Example:
 		},
 	}
 	if issues {
-		command.Use = "issue-loop (<issue-number>... | - | --file PATH)"
+		command.Use = "issue-loop [<issue-number>... | - | --file PATH]"
 		command.Short = "Implement GitHub issues and process their PRs one at a time"
 		command.Long = `Process GitHub issues in the given order. Reuse an existing linked PR or
 launch an agent to implement the issue and create a Draft PR. Run the same
@@ -243,6 +249,7 @@ Use --observe to resume the existing PR for the first listed issue without resen
 Repeat --review-command and --review-agent to add reviewers before the Ready prompt.
 Use --dry-run to query GitHub and show the plan without launching agents.`
 	}
+	command.Long += "\nOmit numbers in a terminal to select up to 100 listed open items with built-in fzf (Tab to mark, Enter to confirm, Esc to cancel)."
 	command.Long += "\nUse --agent for a shared command or preset. Role flags override --agent, then loop defaults apply.\nUse 'codex app-server', 'codex exec {prompt}', 'agy -p {prompt}', 'omp -p {prompt}', 'pi -p {prompt}' or 'opencode run {prompt}' for non-interactive turns. Legacy 'pi -p', 'pi --print' and 'opencode run' still work.\nThe auto mode recognizes 'direnv exec DIR' and 'ollama launch AGENT --model MODEL --' prefixes."
 	flags := command.Flags()
 	flags.StringArrayVar(&files, "file", nil, "Read whitespace-separated numbers from one file (use positional - for stdin). Blank lines and # comment lines are ignored")

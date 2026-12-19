@@ -501,7 +501,7 @@ func TestPRLoopBatchCommand(t *testing.T) {
 		{name: "mixed file", args: []string{"333", "--file", "missing"}, wantError: "cannot combine"},
 		{name: "multiple files", args: []string{"--file", "a", "--file", "b"}, wantError: "cannot combine"},
 		{name: "missing file", args: []string{"--file", "missing-list.txt"}, wantError: "open missing-list.txt"},
-		{name: "missing input", args: []string{}, wantError: "requires at least 1 arg"},
+		{name: "missing input", args: []string{}, wantError: "interactive terminal"},
 		{
 			name: "dry-run in argument order", args: []string{"335", "334", "333", "--observe", "--dry-run"},
 			// Each PR is first checked for the needs-human label.
