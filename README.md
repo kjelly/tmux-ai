@@ -1327,7 +1327,30 @@ tmux-ai tasks show JOB/ITEM
 
 ---
 
+### 從檔案或 stdin 讀取編號
+
+`pr-loop` 和 `issue-loop` 都可以直接列出編號、用 `--file PATH` 讀取一份檔案，或用單獨的 `-` 讀取 stdin。每次只選一種來源。省略來源會立即報錯。
+
+```bash
+tmux-ai issue-loop --file issues.txt --background
+tmux-ai issue-loop - --dry-run < issues.txt
+gh pr list --json number --jq '.[].number' | tmux-ai pr-loop - --dry-run
+```
+
+檔案和 stdin 使用相同格式。編號以空白、Tab 或換行分隔，會略過空行和去除前導空白後以 `#` 開頭的整行註解。例如下列清單會依序處理 15、12、19。
+
+```text
+# 先處理相依項目
+15
+
+12 19
+```
+
+派工前會驗證整份清單。空清單、重複編號或非正整數都會讓整批停止，編號錯誤會標出來源和行號。`--background` 在提交時就會保存解析好的編號，之後修改檔案不會改變已提交的任務。
+
 ### `pr-loop` — 依 PR 狀態派工
+
+批次輸入也可以[從檔案或 stdin 讀取編號](#從檔案或-stdin-讀取編號)。
 
 可透過[設定檔](#loop-的-agent-預設值)、共用的 `--agent` 或各階段的旗標指定 agent，runner 會依 PR 狀態送出內建提示詞。
 
@@ -2001,6 +2024,8 @@ Draft 任務會以同樣方式回報並移除，即使已出現回執也不採�
 若中斷發生在上一支合併後、`/new` 完成前，重啟前先在兩個 pane 完成 `/new`。
 
 ### `issue-loop` — 逐一實作 Issue 並處理 PR
+
+批次輸入也可以[從檔案或 stdin 讀取編號](#從檔案或-stdin-讀取編號)。
 
 ```bash
 tmux-ai issue-loop 12 15 19 --repo owner/repo \

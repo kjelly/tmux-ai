@@ -487,9 +487,21 @@ fi
 
 func TestPRLoopBatchCommand(t *testing.T) {
 	for _, tt := range []struct {
-		name, wantQueries, wantError string
-		args, wantOutput             []string
+		name, stdin, wantQueries, wantError string
+		args, wantOutput                    []string
 	}{
+		{
+			name: "stdin order", args: []string{"-", "--dry-run"}, stdin: "  # batch\r\n\n335\t334  333",
+			wantQueries: "335\n335\n334\n334\n333\n333\n",
+		},
+		{name: "invalid last line", args: []string{"-"}, stdin: "333\n# skip\nabc", wantError: "stdin:3: PR number must be a positive integer"},
+		{name: "duplicate across lines", args: []string{"-"}, stdin: "333\n0333", wantError: "stdin:2: duplicate PR number: 333"},
+		{name: "empty stdin", args: []string{"-"}, stdin: "# none\n", wantError: "no PR numbers"},
+		{name: "mixed stdin", args: []string{"333", "-"}, wantError: "cannot combine"},
+		{name: "mixed file", args: []string{"333", "--file", "missing"}, wantError: "cannot combine"},
+		{name: "multiple files", args: []string{"--file", "a", "--file", "b"}, wantError: "cannot combine"},
+		{name: "missing file", args: []string{"--file", "missing-list.txt"}, wantError: "open missing-list.txt"},
+		{name: "missing input", args: []string{}, wantError: "requires at least 1 arg"},
 		{
 			name: "dry-run in argument order", args: []string{"335", "334", "333", "--observe", "--dry-run"},
 			// Each PR is first checked for the needs-human label.
@@ -535,6 +547,7 @@ esac
 				t.Fatal(err)
 			}
 			command := newPRLoopCommand()
+			command.SetIn(strings.NewReader(tt.stdin))
 			command.SetArgs(append(tt.args, "--draft-pane", "project:1", "--ready-pane", "project:2", "--stable-polls", "1"))
 			var out bytes.Buffer
 			command.SetOut(&out)

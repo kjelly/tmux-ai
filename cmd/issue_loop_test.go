@@ -98,6 +98,10 @@ esac
 	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(gh), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	path := filepath.Join(t.TempDir(), "issues.txt")
+	if err := os.WriteFile(path, []byte("# ordered\n15\n12\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name       string
 		args       []string
@@ -105,6 +109,10 @@ esac
 		unexpected string
 		wantError  string
 	}{
+		{
+			name: "file order", args: []string{"--file", path},
+			want: []string{"[1/2] Issue #15", "[2/2] Issue #12"},
+		},
 		{
 			name: "default dispatch",
 			args: []string{"12", "15"},
