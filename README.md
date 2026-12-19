@@ -444,7 +444,13 @@ tmux-ai sessions
 列出 `pr-loop`、`issue-loop` 和補充 reviewer 建立的 session。符合命名格式的舊 session 也會列出。
 `CANDIDATE` 排在最前面，表示所有 pane 的程序都已退出、無 client 連線，且相關 runner
 PID 都已不存在。新 session 從各 pane 的 `@tmux-ai-runner-pid` 讀取 runner PID，舊版也支援從名稱讀取。
-有活 pane、仍有 client、PID 仍存在或無法確認狀態時，會標示 `KEEP` 並顯示原因。
+有活 pane、同組仍有 client、PID 仍存在、封存失敗或無法確認狀態時，會標示 `KEEP` 並顯示原因。
+
+`group` 列出共用視窗的 session，包含 Issue 轉 PR 後仍沿用舊名稱的成員。各 pane 會列出
+程序狀態、runner PID 是否存在及可核對的 launch ID。互動式 agent 的忙碌或等待狀態由畫面推測，
+非互動式 wrapper 則透過狀態查詢區分忙碌與閒置。`runner gone` 搭配活 pane 表示先前的 runner
+已離開，請檢查保留的工作。即使顯示 `idle wrapper` 也不會自動關閉。
+封存失敗時會顯示錯誤，可用 `tmux-ai agent-sessions show LAUNCH` 查看，再決定是否重試封存。
 
 這個指令只讀取當下狀態。關閉前請重新查看清單，再用 `tmux choose-tree -s` 選取要清理的 session。
 

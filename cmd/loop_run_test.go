@@ -326,6 +326,9 @@ exec "$(dirname "$0")/opencode" "$@"
 				t.Fatal("accepted exit without a handoff")
 			}
 			if name == "pi" || program == "codex app-server" {
+				if got := loopPaneActivity(ctx, ex, pane); got != "idle wrapper" {
+					t.Fatalf("idle status: %s", got)
+				}
 				marker := "Pi streaming"
 				if name == "codex" {
 					marker = "Codex streaming"
@@ -346,6 +349,9 @@ exec "$(dirname "$0")/opencode" "$@"
 						t.Fatalf("missing live agent output: %s", screen)
 					}
 					time.Sleep(20 * time.Millisecond)
+				}
+				if got := loopPaneActivity(ctx, ex, pane); got != "busy wrapper" {
+					t.Fatalf("busy status: %s", got)
 				}
 				if err := sendNativePRCommand(ctx, ex, pane, "overlap", 0); err == nil {
 					t.Fatal("accepted concurrent turn")
