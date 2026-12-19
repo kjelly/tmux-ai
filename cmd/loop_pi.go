@@ -10,8 +10,9 @@ import (
 	"time"
 )
 
-// Pi's JSON mode can exit zero on a model error. Keep only the last
-// assistant outcome, since an automatic retry can recover in this turn.
+// Pi can exit zero on a model error. OMP exits non-zero and reports the error
+// only in its JSON stream, not on stderr. Keep only the last assistant
+// outcome, since an automatic retry can recover in this turn.
 func runPiTurn(command *exec.Cmd, out io.Writer) error {
 	stream := &piStreamWriter{out: out}
 	command.Stdout = &jsonLineWriter{render: stream.render}
@@ -20,6 +21,9 @@ func runPiTurn(command *exec.Cmd, out io.Writer) error {
 	err := command.Run()
 	stream.newline()
 	if err != nil {
+		if stream.failure != nil {
+			return fmt.Errorf("%w: %w", err, stream.failure)
+		}
 		return err
 	}
 	return stream.failure
@@ -76,7 +80,7 @@ func (w *piStreamWriter) render(line []byte) {
 		w.failure = nil
 		switch msg.StopReason {
 		case "error", "aborted", "length":
-			w.failure = fmt.Errorf("Pi response stopped (%s)", msg.StopReason)
+			w.failure = fmt.Errorf("agent response stopped (%s)", msg.StopReason)
 			if msg.ErrorMessage != "" {
 				w.failure = errors.New(loopDisplayText(msg.ErrorMessage))
 			}

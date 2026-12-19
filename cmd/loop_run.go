@@ -91,7 +91,7 @@ func init() {
 	}
 	command.Flags().BoolVar(&appServer, "codex-app-server", false, "Stream Codex App Server turns over stdio")
 	command.Flags().BoolVar(&codex, "codex", false, "Resume Codex using its thread ID")
-	command.Flags().BoolVar(&piStream, "pi-stream", false, "Render Pi JSON events")
+	command.Flags().BoolVar(&piStream, "pi-stream", false, "Render Pi and OMP JSON events")
 	command.Flags().BoolVar(&agy, "agy", false, "Resume AGY using the previous print result")
 	rootCmd.AddCommand(command)
 }
