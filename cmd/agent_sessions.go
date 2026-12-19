@@ -263,7 +263,7 @@ func archiveLaunch(ctx context.Context, ex tmux.Executor, rec *agentsession.Reco
 		return nil
 	}
 	if pane != "" {
-		if err := stopManagedAgent(ctx, ex, pane, recordServer(rec), adapter.ExitCommand()); err != nil {
+		if err := stopManagedAgent(ctx, ex, pane, recordServer(rec), adapter.ExitCommand(), rec); err != nil {
 			return errors.Join(err, rec.Fail(err))
 		}
 	}
@@ -276,13 +276,69 @@ func archiveLaunch(ctx context.Context, ex tmux.Executor, rec *agentsession.Reco
 	return nil
 }
 
+func (a *managedPRAgents) markCodexDispatch(pane string) error {
+	rec := a.launches[pane]
+	if !a.options.ArchiveSessions || rec == nil || rec.Agent != "codex" {
+		return nil
+	}
+	rec.DispatchedAt = time.Now().UTC()
+	return rec.Save()
+}
+
+var archivePromptStable = time.Second
+
+// waitArchivePrompt retries redraws before typing anything. After the first
+// keystroke the caller only verifies exit and never replays the command.
+func waitArchivePrompt(ctx context.Context, ex tmux.Executor, pane string, state paneState, rec *agentsession.Record) (bool, error) {
+	var since time.Time
+	var previous string
+	for {
+		if state.Known && agentPaneStopped(state) {
+			return true, nil
+		}
+		reason := "not at its input prompt"
+		ready := false
+		if state.Known && !state.InMode && state.Command != "" && state.runSocket == "" {
+			screen, err := ex.CaptureScreenCleanContext(ctx, pane)
+			if err != nil {
+				reason = err.Error()
+			} else if managedPRStartupReady(screen) {
+				ready = true
+				if rec != nil && rec.Agent == "codex" {
+					ready, err = agentsession.CodexTurnComplete(rec)
+					reason = "waiting for Codex main turn completion notification"
+					if err != nil {
+						reason = err.Error()
+					}
+				}
+				if ready {
+					reason = "waiting for a stable input prompt"
+					if since.IsZero() || previous != screen {
+						since = time.Now()
+						previous = screen
+					} else if time.Since(since) >= archivePromptStable {
+						return false, nil
+					}
+				}
+			}
+		}
+		if !ready {
+			since = time.Time{}
+		}
+		if err := waitPRPoll(ctx, 200*time.Millisecond); err != nil {
+			return false, fmt.Errorf("agent in pane %s: %s: %w", pane, reason, err)
+		}
+		state = readPaneStateContext(ctx, ex, pane)
+	}
+}
+
 // stopManagedAgent ends an idle agent so that it stops writing its session.
 // The pane stays open because managed panes remain on exit. It returns only
 // on positive evidence that the agent is gone: tmux shows the pane dead or
 // back at a shell, or shows that the pane or its server no longer exists.
 // server names the pane's tmux server; its zero value accepts the server
 // tmux reaches.
-func stopManagedAgent(ctx context.Context, ex tmux.Executor, pane string, server tmuxServer, exit string) error {
+func stopManagedAgent(ctx context.Context, ex tmux.Executor, pane string, server tmuxServer, exit string, rec *agentsession.Record) error {
 	state := readPaneStateContext(ctx, ex, pane)
 	if state.Known && agentPaneStopped(state) {
 		return nil
@@ -306,12 +362,9 @@ func stopManagedAgent(ctx context.Context, ex tmux.Executor, pane string, server
 			return fmt.Errorf("run agent in pane %s is still working", pane)
 		}
 	} else {
-		screen, err := ex.CaptureScreenCleanContext(ctx, pane)
-		if err != nil {
-			return fmt.Errorf("read pane %s: %w", pane, err)
-		}
-		if state.InMode || !managedPRStartupReady(screen) {
-			return fmt.Errorf("the agent in pane %s is not at its input prompt, so it may still be writing its session", pane)
+		stopped, err := waitArchivePrompt(ctx, ex, pane, state, rec)
+		if err != nil || stopped {
+			return err
 		}
 		if _, err := ex.ExecContext(ctx, "send-keys", "-t", pane, "-l", exit); err != nil {
 			return fmt.Errorf("type %s in pane %s: %w", exit, pane, err)

@@ -72,6 +72,7 @@ type Record struct {
 	Pane          string    `json:"pane,omitempty"`
 	RunnerPID     int       `json:"runner_pid,omitempty"`
 	StartedAt     time.Time `json:"started_at"`
+	DispatchedAt  time.Time `json:"dispatched_at,omitempty"`
 	UpdatedAt     time.Time `json:"updated_at"`
 	Status        Status    `json:"status"`
 	Error         string    `json:"error,omitempty"`

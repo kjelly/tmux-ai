@@ -546,9 +546,17 @@ func codexUnreportedRoot(rec *Record, id string, child *candidate) (*candidate, 
 
 // codexTurnStart returns when a turn started, per its task_started line.
 func codexTurnStart(path, turn string) (time.Time, error) {
+	_, start, err := codexTurn(path, turn)
+	return start, err
+}
+
+// An empty target selects the latest turn, including an unfinished one.
+func codexTurn(path, turn string) (string, time.Time, error) {
+	var latest string
+	var started time.Time
 	f, err := os.Open(path)
 	if err != nil {
-		return time.Time{}, err
+		return "", time.Time{}, err
 	}
 	defer f.Close()
 	reader := bufio.NewReaderSize(f, 1<<20)
@@ -564,15 +572,69 @@ func codexTurnStart(path, turn string) (time.Time, error) {
 				} `json:"payload"`
 			}
 			if json.Unmarshal(line, &entry) == nil && entry.Type == "event_msg" &&
-				entry.Payload.Type == "task_started" && entry.Payload.TurnID == turn {
-				return entry.Timestamp, nil
+				entry.Payload.Type == "task_started" {
+				latest, started = entry.Payload.TurnID, entry.Timestamp
+				if turn != "" && latest == turn {
+					return latest, started, nil
+				}
 			}
 		}
 		if errors.Is(err, io.EOF) {
-			return time.Time{}, nil
+			if turn != "" {
+				return "", time.Time{}, nil
+			}
+			return latest, started, nil
 		}
 		if err != nil {
-			return time.Time{}, fmt.Errorf("read %s: %w", path, err)
+			return "", time.Time{}, fmt.Errorf("read %s: %w", path, err)
 		}
 	}
+}
+
+// CodexTurnComplete checks the latest turn of a saved CLI thread. Internal
+// notifications and completed child turns can precede the main reply.
+func CodexTurnComplete(rec *Record) (bool, error) {
+	events, err := ReadEvents(rec.BindingPath())
+	if err != nil {
+		return false, err
+	}
+	seen := map[string]bool{}
+	for i := len(events) - 1; i >= 0; i-- {
+		e := events[i]
+		if e.Event != "agent-turn-complete" || e.TurnID == "" || e.Time.Before(rec.DispatchedAt) || seen[e.SessionID] {
+			continue
+		}
+		seen[e.SessionID] = true
+		path, _, err := codexRollouts(e.SessionID)
+		if err != nil {
+			return false, err
+		}
+		if path == "" {
+			continue
+		}
+		meta, err := verifyCodexLaunch(rec, e.SessionID, path)
+		if err != nil {
+			return false, err
+		}
+		if len(meta.parents()) != 0 || string(meta.Source) != `"cli"` {
+			continue
+		}
+		first, err := codexFirstTurn(path)
+		if err != nil {
+			return false, err
+		}
+		owned := false
+		for _, event := range events {
+			if event.SessionID == e.SessionID && event.Event == "agent-turn-complete" && event.TurnID == first {
+				owned = true
+				break
+			}
+		}
+		if !owned {
+			return false, nil
+		}
+		latest, started, err := codexTurn(path, "")
+		return latest == e.TurnID && !started.Before(rec.DispatchedAt.Truncate(time.Millisecond)), err
+	}
+	return false, nil
 }

@@ -365,7 +365,7 @@ exec "$(dirname "$0")/opencode" "$@"
 			if err := a.waitRunExit(ctx, pane); err == nil || !strings.Contains(err.Error(), "exit status 17") {
 				t.Fatalf("exit: %v", err)
 			}
-			if err := stopManagedAgent(ctx, ex, pane, tmuxServer{}, "/exit"); err != nil {
+			if err := stopManagedAgent(ctx, ex, pane, tmuxServer{}, "/exit", nil); err != nil {
 				t.Fatal(err)
 			}
 		})
