@@ -44,6 +44,22 @@ func (a reviewAgent) withReady(o prLoopOptions) reviewAgent {
 	return a
 }
 
+// setAgentSource records where a role's agent command was configured for
+// startup error diagnostics without persisting extra fields to job records.
+func (o *prLoopOptions) setAgentSource(phase prPhase, source string) {
+	if source == "" {
+		return
+	}
+	if o.agentSources == nil {
+		o.agentSources = make(map[prPhase]string)
+	}
+	o.agentSources[phase] = source
+}
+
+func (o prLoopOptions) agentSource(phase prPhase) string {
+	return o.agentSources[phase]
+}
+
 // Resolve before submitting a background job. Its worker must use the same
 // commands and modes even if the user's config changes while it is queued.
 func (o *prLoopOptions) resolveAgents(cfg userConfig, shared, issue string, issues bool, changed func(string) bool) (string, error) {
@@ -54,42 +70,56 @@ func (o *prLoopOptions) resolveAgents(cfg userConfig, shared, issue string, issu
 	if changed("draft-pane") || changed("ready-pane") {
 		defaults = loopDefaults{}
 	}
-	resolve := func(role, program string, mode *string) (string, error) {
+	resolve := func(role, program string, mode *string, source string) (string, string, error) {
 		preset, ok := cfg.Agents[program]
 		if !ok {
-			return program, nil
+			return program, source, nil
 		}
 		command := strings.TrimSpace(preset.Command)
 		if command == "" {
-			return "", fmt.Errorf("agent preset %q requires a command", program)
+			return "", "", fmt.Errorf("agent preset %q requires a command", program)
 		}
 		if preset.Mode != "" && !changed(role+"-agent-mode") {
 			*mode = preset.Mode
 		}
-		return command, nil
+		resolvedSource := fmt.Sprintf("agents.%s.command", program)
+		if source != "" {
+			resolvedSource = fmt.Sprintf("agents.%s.command (from %s)", program, source)
+		}
+		return command, resolvedSource, nil
 	}
 	for _, r := range []struct {
-		role, configured string
-		program, mode    *string
+		role, key, configured string
+		phase                 prPhase
+		program, mode         *string
 	}{
-		{"draft", defaults.Draft, &o.DraftAgent, &o.DraftAgentMode},
-		{"ready", defaults.Ready, &o.ReadyAgent, &o.ReadyAgentMode},
+		{"draft", "loop.draft_agent", defaults.Draft, prDraft, &o.DraftAgent, &o.DraftAgentMode},
+		{"ready", "loop.ready_agent", defaults.Ready, prReady, &o.ReadyAgent, &o.ReadyAgentMode},
 	} {
-		if !changed(r.role + "-agent") {
+		var source string
+		if changed(r.role + "-agent") {
+			source = "--" + r.role + "-agent"
+		} else {
 			switch {
 			case changed("agent"):
 				*r.program = shared
+				source = "--agent"
 			case r.configured != "":
 				*r.program = r.configured
+				source = r.key
 			default:
 				*r.program = defaults.Agent
+				if defaults.Agent != "" {
+					source = "loop.agent"
+				}
 			}
 		}
-		command, err := resolve(r.role, *r.program, r.mode)
+		command, resolvedSource, err := resolve(r.role, *r.program, r.mode, source)
 		if err != nil {
 			return "", err
 		}
 		*r.program = command
+		o.setAgentSource(r.phase, resolvedSource)
 	}
 	for _, r := range []struct {
 		role, configured string
@@ -120,7 +150,7 @@ func (o *prLoopOptions) resolveAgents(cfg userConfig, shared, issue string, issu
 		if strings.TrimSpace(a.Program) == "" || strings.ContainsRune(a.Program, 0) {
 			return "", fmt.Errorf("--%s-agent requires a nonempty command or preset name without NUL characters", r.role)
 		}
-		command, err := resolve(r.role, a.Program, &a.Mode)
+		command, _, err := resolve(r.role, a.Program, &a.Mode, "")
 		if err != nil {
 			return "", err
 		}
@@ -135,24 +165,31 @@ func (o *prLoopOptions) resolveAgents(cfg userConfig, shared, issue string, issu
 		default:
 			return "", fmt.Errorf("--sa-plan must be off, auto or always")
 		}
-		if !changed("issue-agent") && !changed("agent") {
+		var issueSource string
+		if changed("issue-agent") {
+			issueSource = "--issue-agent"
+		} else if !changed("agent") && defaults.Issue != "" {
 			issue = defaults.Issue
+			issueSource = "loop.issue_agent"
 		}
 		if issue == "" && !changed("issue-agent-mode") {
 			o.IssueAgentMode = o.DraftAgentMode
 		}
-		if issue != "" {
+		if issue == "" {
+			o.setAgentSource(issueImplementation, o.agentSource(prDraft))
+		} else {
 			var err error
-			issue, err = resolve("issue", issue, &o.IssueAgentMode)
+			issue, issueSource, err = resolve("issue", issue, &o.IssueAgentMode, issueSource)
 			if err != nil {
 				return "", err
 			}
+			o.setAgentSource(issueImplementation, issueSource)
 		}
 	}
 	o.ReviewAgents = slices.Clone(o.ReviewAgents)
 	for i, program := range o.ReviewAgents {
 		mode := o.ReviewAgentMode
-		command, err := resolve("review", program, &mode)
+		command, _, err := resolve("review", program, &mode, "")
 		if err != nil {
 			return "", err
 		}
