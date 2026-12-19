@@ -106,6 +106,12 @@ func TestMissingAgentCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// private-agent exists only in the directory an override PATH adds.
+	private := t.TempDir()
+	if err := os.WriteFile(filepath.Join(private, "private-agent"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
 	for _, tc := range []struct {
 		name    string
 		program string
@@ -120,6 +126,8 @@ func TestMissingAgentCommand(t *testing.T) {
 		{"shell command list not guessed", "foo; bar", "", false},
 		{"shell builtin not misreported", "exit 1", "", false},
 		{"non-executable path not misreported as missing", nonExec, "", false},
+		{"env PATH override not inferred from runner PATH", "env PATH=" + private + " private-agent --flag", "", false},
+		{"inline PATH override not inferred from runner PATH", "PATH=" + private + " private-agent", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd, missing := missingAgentCommand(tc.program)
@@ -600,6 +608,35 @@ loop:
 		}
 		msg := err.Error()
 		for _, want := range []string{"Draft agent", "loop.draft_agent", "%0"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("error %q missing %q", msg, want)
+			}
+		}
+		if strings.Contains(msg, "not found") {
+			t.Fatalf("error %q falsely reported not found", msg)
+		}
+	})
+
+	t.Run("PATH override command that ran is not misreported as missing", func(t *testing.T) {
+		private, err := os.MkdirTemp("", "diag-private-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(private) })
+		script := "#!/bin/sh\ntouch \"$(dirname \"$0\")/ran\"\nexit 2\n"
+		if err := os.WriteFile(filepath.Join(private, "private-test-agent"), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// private-test-agent exists only in the PATH that the launch command sets.
+		err, _, count := runCase(t, "env PATH="+private+string(os.PathListSeparator)+"/usr/bin"+string(os.PathListSeparator)+"/bin private-test-agent", false)
+		if count != 0 {
+			t.Fatalf("draft prompt count = %d, want 0", count)
+		}
+		if _, statErr := os.Stat(filepath.Join(private, "ran")); statErr != nil {
+			t.Fatalf("private-test-agent did not run: %v; error: %v", statErr, err)
+		}
+		msg := err.Error()
+		for _, want := range []string{"Draft agent", "loop.draft_agent"} {
 			if !strings.Contains(msg, want) {
 				t.Fatalf("error %q missing %q", msg, want)
 			}

@@ -742,6 +742,10 @@ func isShellBuiltin(name string) bool {
 // missingAgentCommand returns the executable name when a simple launch command
 // cannot be found in PATH or on disk, omitting flags and arguments so secrets
 // are never included in startup diagnostics.
+//
+// The lookup uses the runner's PATH, so a launch command that overrides PATH
+// inline (env PATH=... cmd or PATH=... cmd) is not checked: its executable may
+// exist only in the overridden PATH, or be missing from it while present here.
 func missingAgentCommand(program string) (string, bool) {
 	program = strings.TrimSpace(program)
 	if program == "" {
@@ -763,6 +767,9 @@ func missingAgentCommand(program string) (string, bool) {
 			continue
 		}
 		if name, _, ok := strings.Cut(fields[0], "="); ok && isShellIdentifier(name) {
+			if name == "PATH" {
+				return "", false
+			}
 			fields = fields[1:]
 			continue
 		}
