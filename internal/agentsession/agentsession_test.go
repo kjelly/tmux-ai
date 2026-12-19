@@ -243,7 +243,7 @@ func (f fakeCodex) rollout(t *testing.T, id, cwd string, created time.Time, prom
 		t.Fatal(err)
 	}
 	lines := []string{
-		fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"timestamp":%q,"cwd":%q}}`, id, created.UTC().Format(time.RFC3339Nano), cwd),
+		fmt.Sprintf(`{"type":"session_meta","payload":{"source":"cli","id":%q,"timestamp":%q,"cwd":%q}}`, id, created.UTC().Format(time.RFC3339Nano), cwd),
 		fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"task_started","turn_id":%q}}`, created.UTC().Format(time.RFC3339Nano), "turn-"+id),
 		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>x</environment_context>"}]}}`,
 		fmt.Sprintf(`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]}}`, prompt),
@@ -1218,4 +1218,34 @@ func TestCodexLegacyRetryFinishesAfterChildArchiveZstd(t *testing.T) {
 	if reloaded.Status != StatusArchived {
 		t.Fatalf("status = %s", reloaded.Status)
 	}
+}
+
+func TestCodexTurnCompleteRequiresCurrentRoot(t *testing.T) {
+	setupState(t)
+	f := newFakeCodex(t)
+	rec := newRecord(t, t.TempDir())
+	notify := func(id, turn string) {
+		hook(t, rec, map[string]string{"type": "agent-turn-complete", "thread-id": id, "turn-id": turn})
+	}
+	check := func(want bool) {
+		t.Helper()
+		if got, err := CodexTurnComplete(rec); err != nil || got != want {
+			t.Fatalf("complete = %t, %v; want %t", got, err, want)
+		}
+	}
+	f.rollout(t, "root", rec.WorkDir, time.Now(), "hello")
+	notify("root", "turn-root")
+	check(true)
+	rec.DispatchedAt = time.Now().Add(3 * time.Millisecond)
+	time.Sleep(5 * time.Millisecond)
+	notify("root", "turn-root")
+	check(false)
+	f.appendTurn(t, "root", "next", time.Now())
+	f.childRollout(t, "child", rec.WorkDir, time.Now(), `"source":{"subagent":{"thread_spawn":{"parent_thread_id":"root"}}}`, "child-turn", "next")
+	notify("child", "child-turn")
+	check(false)
+	notify("root", "next")
+	check(true)
+	f.appendTurn(t, "root", "pending", time.Now())
+	check(false)
 }

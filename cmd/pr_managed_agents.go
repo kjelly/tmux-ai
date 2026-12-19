@@ -234,6 +234,9 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 	}
 	previousCI := a.draftCI
 	a.draftCI = nextCI
+	if err := a.markCodexDispatch(pane); err != nil {
+		return err
+	}
 	err := deliver(ctx, pane, prompt)
 	if errors.Is(err, errPRPromptPreparation) {
 		a.clearDraftCI()

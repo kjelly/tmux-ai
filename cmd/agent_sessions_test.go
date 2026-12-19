@@ -23,6 +23,9 @@ import (
 // and FAKE_CODEX_SLEEP makes it stall.
 func fakeCodexForArchive(t *testing.T) (home, calls string) {
 	t.Helper()
+	oldStable := archivePromptStable
+	archivePromptStable = 100 * time.Millisecond
+	t.Cleanup(func() { archivePromptStable = oldStable })
 	home = t.TempDir()
 	t.Setenv("CODEX_HOME", home)
 	calls = filepath.Join(t.TempDir(), "calls")
@@ -52,7 +55,7 @@ func writeCodexRollout(t *testing.T, home, id, cwd string, created time.Time) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	meta := fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"timestamp":%q,"cwd":%q}}`+"\n", id, created.UTC().Format(time.RFC3339Nano), cwd) +
+	meta := fmt.Sprintf(`{"type":"session_meta","payload":{"source":"cli","id":%q,"timestamp":%q,"cwd":%q}}`+"\n", id, created.UTC().Format(time.RFC3339Nano), cwd) +
 		fmt.Sprintf(`{"type":"event_msg","payload":{"type":"task_started","turn_id":%q}}`+"\n", "turn-"+id)
 	if err := os.WriteFile(filepath.Join(dir, "rollout-2026-12-09T00-00-00-"+id+".jsonl"), []byte(meta), 0o600); err != nil {
 		t.Fatal(err)
@@ -265,7 +268,7 @@ func TestFinishPRArchivesBeforeClosingPane(t *testing.T) {
 	}
 	const thread = "019b0000-0000-7000-8000-000000000007"
 	writeCodexRollout(t, home, thread, work, time.Now())
-	if err := agentsession.RecordEvent(rec.BindingPath(), []byte(`{"thread-id":"`+thread+`","turn-id":"turn-`+thread+`"}`)); err != nil {
+	if err := agentsession.RecordEvent(rec.BindingPath(), []byte(`{"type":"agent-turn-complete","thread-id":"`+thread+`","turn-id":"turn-`+thread+`"}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := agents.finishPR(ctx); err != nil {
@@ -317,6 +320,9 @@ func TestFinishPRKeepsBusyPaneAndClosesUnsupportedAgent(t *testing.T) {
 			launch := rec.ID
 			ex, exited := agentPaneExecutor("%4", &launch)
 			if tc.screen != "" {
+				old := agentSessionArchiveTimeout
+				agentSessionArchiveTimeout = 400 * time.Millisecond
+				t.Cleanup(func() { agentSessionArchiveTimeout = old })
 				ex.Captures["%4"] = tc.screen
 			}
 			var out bytes.Buffer
@@ -516,7 +522,7 @@ func TestRetryArchiveNeedsAKnownPaneState(t *testing.T) {
 			}
 			const thread = "019b0000-0000-7000-8000-000000000011"
 			writeCodexRollout(t, home, thread, work, time.Now())
-			if err := agentsession.RecordEvent(rec.BindingPath(), []byte(`{"thread-id":"`+thread+`","turn-id":"turn-`+thread+`"}`)); err != nil {
+			if err := agentsession.RecordEvent(rec.BindingPath(), []byte(`{"type":"agent-turn-complete","thread-id":"`+thread+`","turn-id":"turn-`+thread+`"}`)); err != nil {
 				t.Fatal(err)
 			}
 			ex := tmux.NewFakeExecutor()
@@ -627,7 +633,7 @@ func TestArchiveNeedsEvidenceThatTheAgentExited(t *testing.T) {
 			}
 			const thread = "019b0000-0000-7000-8000-000000000012"
 			writeCodexRollout(t, home, thread, work, time.Now())
-			if err := agentsession.RecordEvent(rec.BindingPath(), []byte(`{"thread-id":"`+thread+`","turn-id":"turn-`+thread+`"}`)); err != nil {
+			if err := agentsession.RecordEvent(rec.BindingPath(), []byte(`{"type":"agent-turn-complete","thread-id":"`+thread+`","turn-id":"turn-`+thread+`"}`)); err != nil {
 				t.Fatal(err)
 			}
 			if err := agents.finishPR(ctx); err != nil {
@@ -993,5 +999,51 @@ func TestFinishPRKeepsPiPaneWhenNoSessionWasSaved(t *testing.T) {
 	}
 	if countCalls(ex, "kill-pane", "%4") != 1 || !strings.Contains(out.String(), "Archived Issue #60 issue agent, pi") {
 		t.Fatalf("kill-pane calls %d:\n%s", countCalls(ex, "kill-pane", "%4"), out.String())
+	}
+}
+
+func TestArchiveWaitsForMainTurnAndStablePrompt(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	home, _ := fakeCodexForArchive(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	rec, _, err := prepareAgentSession(ctx, "codex", t.TempDir(), false, "PR #1 ready agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "019b0000-0000-7000-8000-000000000001"
+	writeCodexRollout(t, home, id, rec.WorkDir, time.Now())
+	notify := func(thread string) {
+		if err := agentsession.RecordEvent(rec.BindingPath(), []byte(fmt.Sprintf(`{"type":"agent-turn-complete","thread-id":%q,"turn-id":"turn-%s"}`, thread, thread))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notify("internal")
+	ex, exited := agentPaneExecutor("%1", &rec.ID)
+	original := ex.ExecHook
+	prompt := ex.Captures["%1"]
+	polls := 0
+	ex.ExecHook = func(args []string) (string, bool, error) {
+		if args[0] == "display-message" && args[4] == paneStateFormat && !*exited {
+			polls++
+			switch polls {
+			case 2:
+				ex.Captures["%1"] = "Working (esc to interrupt)"
+			case 3:
+				ex.Captures["%1"] = prompt
+			case 5:
+				notify(id)
+			}
+		}
+		if args[0] == "send-keys" && polls < 6 {
+			t.Fatalf("premature exit at poll %d", polls)
+		}
+		return original(args)
+	}
+	if err := archiveLaunch(ctx, ex, rec, "%1"); err != nil {
+		t.Fatal(err)
+	}
+	if !*exited || countCalls(ex, "send-keys", "%1") != 2 {
+		t.Fatalf("unexpected exit sequence %v", ex.ExecCalls)
 	}
 }
