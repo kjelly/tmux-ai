@@ -144,3 +144,23 @@ func TestCodexAppServerMode(t *testing.T) {
 		}
 	}
 }
+
+func TestConfiguredModel(t *testing.T) {
+	for program, want := range map[string]string{
+		"codex exec -m gpt-6.3-astra {prompt}":              "gpt-6.3-astra",
+		"direnv exec . /bin/codex exec --model=gpt-6.2-sol": "gpt-6.2-sol",
+		"ollama launch pi --model qwen:32b -- -p {prompt}":  "qwen:32b",
+		"opencode run -m vendor/name":                       "vendor/name",
+		"pi --model a --model b":                            "",
+		"codex exec -m":                                     "",
+		"codex exec -m $TOKEN":                              "",
+		"codex exec -m good && echo --model secret":         "",
+		"codex exec -- --model fake":                        "",
+		"codex exec":                                        "",
+		"wrapper -m opaque":                                 "",
+	} {
+		if got := ConfiguredModel(program); got != want {
+			t.Errorf("%q: got %q, want %q", program, got, want)
+		}
+	}
+}

@@ -481,6 +481,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 		}
 		number := item
+		if managed != nil {
+			managed.issueDispatch = nil
+		}
 		runOptions.Observe = options.Observe && index == 0
 		if issues != nil {
 			fmt.Fprintf(out, "[%d/%d] Issue #%d\n", index+1, len(numbers), number)
@@ -976,6 +979,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					return "", err
 				}
 				draftGate.out = out
+				draftGate.reviewerModel = agentsession.ConfiguredModel(runOptions.Reviewer.Program)
 				draftGate.maxReviewRounds = runOptions.MaxReviewRounds
 				if advisor != nil {
 					draftGate.convergence = advisor.convergence

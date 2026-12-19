@@ -23,6 +23,7 @@ type prPaneGuard struct {
 }
 
 type genericPRTask struct {
+	dispatch         *draftDispatch
 	dir, url, pane   string
 	number           int
 	phase            prPhase
@@ -47,9 +48,10 @@ type genericPRTask struct {
 	now                                func() time.Time
 }
 
+const maxReportSize = 4096
+
 // Generic reports are small, atomically published files in the active task.
 func readGenericPRReport(path string) ([]byte, error) {
-	const maxReportSize = 4096
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
 		return nil, nil

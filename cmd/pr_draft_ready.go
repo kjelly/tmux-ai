@@ -82,6 +82,7 @@ type draftReadyApproval struct {
 
 type draftReadyGate struct {
 	dir, url           string
+	reviewerModel      string
 	number             int
 	lastObserved       prPhase
 	lastDraftEvent     string
@@ -99,17 +100,25 @@ type draftReadyGate struct {
 	scopeReview func(ctx context.Context, streak []reviewRound) (scopeVerdict, error)
 }
 
-func newDraftReadyGate(prURL string, number int) (*draftReadyGate, error) {
+func draftReadyRoot() (string, error) {
 	root := os.Getenv("XDG_STATE_HOME")
 	if root == "" || !filepath.IsAbs(root) {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		root = filepath.Join(home, ".local", "state")
 	}
+	return filepath.Join(root, "tmux-ai", "draft-ready"), nil
+}
+
+func newDraftReadyGate(prURL string, number int) (*draftReadyGate, error) {
+	root, err := draftReadyRoot()
+	if err != nil {
+		return nil, err
+	}
 	return &draftReadyGate{
-		dir: filepath.Join(root, "tmux-ai", "draft-ready", fmt.Sprintf("%x", sha256.Sum256([]byte(prURL)))),
+		dir: filepath.Join(root, fmt.Sprintf("%x", sha256.Sum256([]byte(prURL)))),
 		url: prURL, number: number,
 	}, nil
 }
@@ -718,7 +727,7 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	if err := g.reviewRoundsExhausted(); err != nil {
 		return false, err
 	}
-	round := reviewRound{Head: candidate.Head, Base: candidate.Base, DraftEvent: draftEvent, Submission: submission}
+	round := reviewRound{PRURL: g.url, Dispatch: task.dispatch, ReviewerModel: g.reviewerModel, Head: candidate.Head, Base: candidate.Base, DraftEvent: draftEvent, Submission: submission}
 	// end records how this round ended and returns err unchanged when the
 	// record is saved.
 	end := func(outcome reviewOutcome, reason, missing, next string, err error) error {

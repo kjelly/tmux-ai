@@ -18,6 +18,7 @@ import (
 )
 
 type draftTaskReceipt struct {
+	Dispatch                                      *draftDispatch `json:"dispatch,omitempty"`
 	Dir, Pane, Identity, Session, Checkout, CIDir string
 	// Process is the pane process's start time and command line when the task
 	// was saved. The pane PID survives an exec, so a launch shell that replaces
@@ -309,7 +310,11 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 	if revision.phase != prDraft {
 		return nil, nil, fmt.Errorf("PR #%d changed phase before the Draft task could be saved", g.number)
 	}
-	receipt := draftTaskReceipt{Dir: task.dir, Pane: task.pane, Identity: identity, DraftEvent: revision.draftEvent}
+	dispatch := &draftDispatch{Head: revision.head, Base: revision.base}
+	if managed != nil {
+		dispatch.Model, dispatch.Issue = managed.draftModel, managed.issueDispatch
+	}
+	receipt := draftTaskReceipt{Dispatch: dispatch, Dir: task.dir, Pane: task.pane, Identity: identity, DraftEvent: revision.draftEvent}
 	// Only automatic CI delivery relies on the agent's process identity, which
 	// needs Linux procfs. A Draft task without a CI handoff must keep working on
 	// platforms that lack it.
@@ -346,13 +351,22 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 			}
 		}
 		receipt.Submitted = time.Now()
+		dispatch.Started = receipt.Submitted.UTC().Format(time.RFC3339)
 		data, err := json.Marshal(receipt)
+		// Optional attribution must not make a previously readable handoff
+		// exceed the report limit (e.g. a long saved process command line).
+		if len(data) > maxReportSize {
+			withoutDispatch := receipt
+			withoutDispatch.Dispatch = nil
+			data, err = json.Marshal(withoutDispatch)
+		}
 		if err != nil {
 			return err
 		}
 		if err := atomicReplaceFile(path, data); err != nil {
 			return err
 		}
+		task.dispatch = dispatch
 		task.resumeReceipt = path
 		task.resumeDraftEvent = receipt.DraftEvent
 		return nil
@@ -495,13 +509,17 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 		}
 		managed.adoptCheckout(receipt.Checkout, receipt.Isolated, g.number, receipt.CheckoutSequence)
 		managed.activePane = receipt.Pane
+		managed.draftModel, managed.issueDispatch = "", nil
+		if receipt.Dispatch != nil {
+			managed.draftModel, managed.issueDispatch = receipt.Dispatch.Model, receipt.Dispatch.Issue
+		}
 		managed.panes = map[prPhase]string{prDraft: receipt.Pane}
 		if managed.options.ArchiveSessions {
 			managed.adoptAgentSession(ctx, receipt.Pane)
 		}
 	}
 	fmt.Fprintf(out, "PR #%d: resumed Draft handoff from pane %s.\n", g.number, receipt.Pane)
-	return &genericPRTask{dir: receipt.Dir, pane: receipt.Pane, number: g.number, phase: prDraft, url: g.url,
+	return &genericPRTask{dispatch: receipt.Dispatch, dir: receipt.Dir, pane: receipt.Pane, number: g.number, phase: prDraft, url: g.url,
 		resumeReceipt: path, resumeDraftEvent: receipt.DraftEvent, recordFinding: g.recordFinding}, nil
 }
 

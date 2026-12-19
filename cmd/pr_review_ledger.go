@@ -47,12 +47,15 @@ const (
 )
 
 type reviewRound struct {
-	Round      int    `json:"round"`
-	Time       string `json:"time"`
-	PR         int    `json:"pr"`
-	Head       string `json:"head_sha"`
-	Base       string `json:"base_sha"`
-	DraftEvent string `json:"draft_event,omitempty"`
+	PRURL         string         `json:"pr_url,omitempty"`
+	Dispatch      *draftDispatch `json:"dispatch,omitempty"`
+	ReviewerModel string         `json:"reviewer_model,omitempty"`
+	Round         int            `json:"round"`
+	Time          string         `json:"time"`
+	PR            int            `json:"pr"`
+	Head          string         `json:"head_sha"`
+	Base          string         `json:"base_sha"`
+	DraftEvent    string         `json:"draft_event,omitempty"`
 	// ReportedChecks and ReportedCoverageChecks are the checks the reviewer
 	// listed. They are the reviewer's claim, not evidence the runner verified.
 	ReportedChecks         []string `json:"reported_checks,omitempty"`
