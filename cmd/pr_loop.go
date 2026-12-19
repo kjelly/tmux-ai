@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -89,8 +90,9 @@ func newLoopCommand(issues bool) *cobra.Command {
 	var options prLoopOptions
 	var sharedAgent, configuredIssueAgent, legacySystemOneModel string
 	var background bool
+	var files []string
 	command := &cobra.Command{
-		Use:         "pr-loop <PR-number> [PR-number...]",
+		Use:         "pr-loop (<PR-number>... | - | --file PATH)",
 		Short:       "Dispatch coding agents according to GitHub PR state",
 		Annotations: map[string]string{noLLMAnnotation: "true"},
 		Long: `Poll GitHub PR state with gh, without an LLM.
@@ -125,13 +127,21 @@ Bare window numbers select windows in the session containing $TMUX_PANE.
 Example:
   tmux-ai pr-loop 333 334 335 \
     --draft-pane 1 --ready-pane 2`,
-		Args: cobra.MinimumNArgs(1),
+		Args: func(cmd *cobra.Command, args []string) error {
+			if len(files) == 0 {
+				return cobra.MinimumNArgs(1)(cmd, args)
+			}
+			if len(files) > 1 || len(args) != 0 {
+				return errors.New("cannot combine --file with other number sources")
+			}
+			return nil
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			kind := "PR"
 			if issues {
 				kind = "Issue"
 			}
-			numbers, err := parseLoopNumbers(args, kind)
+			numbers, err := parseLoopNumbers(args, kind, files, cmd.InOrStdin())
 			if err != nil {
 				return err
 			}
@@ -217,7 +227,7 @@ Example:
 		},
 	}
 	if issues {
-		command.Use = "issue-loop <issue-number> [issue-number...]"
+		command.Use = "issue-loop (<issue-number>... | - | --file PATH)"
 		command.Short = "Implement GitHub issues and process their PRs one at a time"
 		command.Long = `Process GitHub issues in the given order. Reuse an existing linked PR or
 launch an agent to implement the issue and create a Draft PR. Run the same
@@ -234,6 +244,7 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	}
 	command.Long += "\nUse --agent for a shared command or preset. Role flags override --agent, then loop defaults apply.\nUse 'codex app-server', 'codex exec {prompt}', 'agy -p {prompt}', 'omp -p {prompt}', 'pi -p {prompt}' or 'opencode run {prompt}' for non-interactive turns. Legacy 'pi -p', 'pi --print' and 'opencode run' still work.\nThe auto mode recognizes 'direnv exec DIR' and 'ollama launch AGENT --model MODEL --' prefixes."
 	flags := command.Flags()
+	flags.StringArrayVar(&files, "file", nil, "Read whitespace-separated numbers from one file (use positional - for stdin). Blank lines and # comment lines are ignored")
 	flags.StringVar(&sharedAgent, "agent", "", "Shared Draft and Ready command or named preset (role flags take precedence)")
 	flags.BoolVar(&background, "background", false, "Submit this loop to the local tmux-ai server")
 	if issues {
@@ -1112,19 +1123,62 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	return nil
 }
 
-func parseLoopNumbers(args []string, kind string) ([]int, error) {
+func parseLoopNumbers(args []string, kind string, files []string, stdin io.Reader) ([]int, error) {
 	numbers := make([]int, 0, len(args))
 	seen := make(map[int]bool, len(args))
-	for _, arg := range args {
+	add := func(arg string) error {
 		number, err := strconv.Atoi(arg)
 		if err != nil || number <= 0 {
-			return nil, fmt.Errorf("%s number must be a positive integer: %q", kind, arg)
+			return fmt.Errorf("%s number must be a positive integer: %q", kind, arg)
 		}
 		if seen[number] {
-			return nil, fmt.Errorf("duplicate %s number: %d", kind, number)
+			return fmt.Errorf("duplicate %s number: %d", kind, number)
 		}
 		seen[number] = true
 		numbers = append(numbers, number)
+		return nil
+	}
+	source, input := "stdin", stdin
+	switch {
+	case len(files) > 0:
+		file, err := os.Open(files[0])
+		if err != nil {
+			return nil, err
+		}
+		defer file.Close()
+		source, input = file.Name(), file
+	case slices.Contains(args, "-"):
+		if len(args) != 1 {
+			return nil, errors.New("cannot combine stdin (-) with other numbers")
+		}
+	default:
+		for _, arg := range args {
+			if err := add(arg); err != nil {
+				return nil, err
+			}
+		}
+		return numbers, nil
+	}
+
+	reader := bufio.NewReader(input)
+	for line := 1; ; line++ {
+		text, err := reader.ReadString('\n')
+		if err != nil && err != io.EOF {
+			return nil, fmt.Errorf("%s:%d: %w", source, line, err)
+		}
+		if !strings.HasPrefix(strings.TrimSpace(text), "#") {
+			for _, arg := range strings.Fields(text) {
+				if err := add(arg); err != nil {
+					return nil, fmt.Errorf("%s:%d: %w", source, line, err)
+				}
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+	}
+	if len(numbers) == 0 {
+		return nil, fmt.Errorf("%s: no %s numbers", source, kind)
 	}
 	return numbers, nil
 }
