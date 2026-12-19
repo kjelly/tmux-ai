@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -631,30 +632,30 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	}
 	a.panes[phase] = pane
 	if err := a.options.admission.recordPane(ctx, a.executor, pane); err != nil {
-		return "", err
+		return "", a.diagnoseAgentStartupError(ctx, phase, program, pane, err)
 	}
 	fmt.Fprintf(a.out, "%s #%d %s agent %s started in pane %s.\n", kind, number, phase, program, pane)
 	if target.hash != "" {
 		if err := a.markLoopRunner(ctx, pane); err != nil {
-			return "", fmt.Errorf("mark %s agent pane %s: %w", phase, pane, err)
+			return "", a.diagnoseAgentStartupError(ctx, phase, program, pane, fmt.Errorf("mark %s agent pane %s: %w", phase, pane, err))
 		}
 	}
 	if _, err := a.executor.ExecContext(ctx, "rename-window", "-t", pane, paneName); err != nil {
-		return "", fmt.Errorf("name %s agent window for pane %s: %w", phase, pane, err)
+		return "", a.diagnoseAgentStartupError(ctx, phase, program, pane, fmt.Errorf("name %s agent window for pane %s: %w", phase, pane, err))
 	}
 	if _, err := a.executor.ExecContext(ctx, "set-option", "-w", "-t", pane, "remain-on-exit", "on"); err != nil {
-		return "", fmt.Errorf("preserve agent pane %s: %w", pane, err)
+		return "", a.diagnoseAgentStartupError(ctx, phase, program, pane, fmt.Errorf("preserve agent pane %s: %w", pane, err))
 	}
 	if record != nil {
 		if err := a.bindAgentSession(ctx, record, a.sessionName, pane); err != nil {
-			return "", err
+			return "", a.diagnoseAgentStartupError(ctx, phase, program, pane, err)
 		}
 	}
 	if err := refreshLoopPane(ctx, a.executor, a.options, pane, phase); err != nil {
-		return "", err
+		return "", a.diagnoseAgentStartupError(ctx, phase, program, pane, err)
 	}
 	if err := a.waitForStartupMode(ctx, pane, runArgs != nil); err != nil {
-		return "", err
+		return "", a.diagnoseAgentStartupError(ctx, phase, program, pane, err)
 	}
 	if err := a.releasePRSessionHold(ctx); err != nil {
 		return "", err
@@ -663,6 +664,162 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 		a.focusReplacement(ctx, pane)
 	}
 	return pane, nil
+}
+
+type paneExitStatus struct {
+	dead      bool
+	hasStatus bool
+	status    int
+	signal    string
+}
+
+func agentRoleLabel(phase prPhase) string {
+	switch phase {
+	case prDraft:
+		return "Draft agent"
+	case prReady:
+		return "Ready agent"
+	case issueImplementation:
+		return "Issue agent"
+	case prSupplementalReview:
+		return "Review agent"
+	default:
+		return string(phase) + " agent"
+	}
+}
+
+func readPaneExitStatus(ctx context.Context, ex tmux.Executor, pane string) paneExitStatus {
+	probe, cancel := context.WithTimeout(ctx, stallPaneStateTimeout)
+	defer cancel()
+	out, err := ex.ExecContext(probe, "display-message", "-p", "-t", pane, "#{pane_dead}|#{pane_dead_status}|#{pane_dead_signal}")
+	if err != nil {
+		return paneExitStatus{}
+	}
+	fields := strings.Split(strings.TrimRight(out, "\r\n"), "|")
+	if len(fields) != 3 {
+		return paneExitStatus{}
+	}
+	info := paneExitStatus{dead: fields[0] == "1"}
+	if !info.dead {
+		return info
+	}
+	if fields[1] != "" {
+		if status, err := strconv.Atoi(fields[1]); err == nil {
+			info.status = status
+			info.hasStatus = true
+		}
+	}
+	if fields[2] != "" {
+		info.signal = fields[2]
+	}
+	return info
+}
+
+func isShellIdentifier(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && (i == 0 || !isDigit) {
+			return false
+		}
+	}
+	return true
+}
+
+func isShellBuiltin(name string) bool {
+	switch name {
+	case "exit", "exec", "eval", "cd", ".", ":", "return", "set", "export", "unset", "command", "builtin", "true", "false":
+		return true
+	default:
+		return false
+	}
+}
+
+// missingAgentCommand returns the executable name when a simple launch command
+// cannot be found in PATH or on disk, omitting flags and arguments so secrets
+// are never included in startup diagnostics.
+//
+// The lookup uses the runner's PATH, so a launch command that overrides PATH
+// inline (env PATH=... cmd or PATH=... cmd) is not checked: its executable may
+// exist only in the overridden PATH, or be missing from it while present here.
+func missingAgentCommand(program string) (string, bool) {
+	program = strings.TrimSpace(program)
+	if program == "" {
+		return "", false
+	}
+	if _, err := exec.LookPath(program); err == nil {
+		return "", false
+	}
+	if strings.ContainsAny(program, "'\"\\;|&<>()`$*?[]{}#~\n") {
+		return "", false
+	}
+	fields := strings.Fields(program)
+	for len(fields) > 0 {
+		if fields[0] == "env" {
+			fields = fields[1:]
+			if len(fields) > 0 && strings.HasPrefix(fields[0], "-") {
+				return "", false
+			}
+			continue
+		}
+		if name, _, ok := strings.Cut(fields[0], "="); ok && isShellIdentifier(name) {
+			if name == "PATH" {
+				return "", false
+			}
+			fields = fields[1:]
+			continue
+		}
+		break
+	}
+	if len(fields) == 0 {
+		return "", false
+	}
+	executable := fields[0]
+	if isShellBuiltin(executable) {
+		return "", false
+	}
+	_, err := exec.LookPath(executable)
+	if err == nil {
+		return "", false
+	}
+	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+		return executable, true
+	}
+	return "", false
+}
+
+func (a *managedPRAgents) diagnoseAgentStartupError(ctx context.Context, phase prPhase, program, pane string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errPRAgentNeedsConfirmation) || errors.Is(err, errPRAgentUpdateMenu) {
+		return err
+	}
+	role := agentRoleLabel(phase)
+	if source := a.options.agentSource(phase); source != "" {
+		role = fmt.Sprintf("%s (configured via %s)", role, source)
+	}
+	exitInfo := readPaneExitStatus(ctx, a.executor, pane)
+	if exitInfo.signal != "" {
+		return fmt.Errorf("%s: pane %s terminated by signal %s: %w", role, pane, exitInfo.signal, err)
+	}
+	if exitInfo.hasStatus && exitInfo.status != 127 {
+		return fmt.Errorf("%s: pane %s exited with status %d: %w", role, pane, exitInfo.status, err)
+	}
+	if missingCmd, missing := missingAgentCommand(program); missing {
+		if exitInfo.hasStatus {
+			return fmt.Errorf("%s: command %q not found (exit status %d); check the agents preset name spelling or PATH in the launch environment: %w", role, missingCmd, exitInfo.status, err)
+		}
+		return fmt.Errorf("%s: command %q not found; check the agents preset name spelling or PATH in the launch environment: %w", role, missingCmd, err)
+	}
+	if exitInfo.hasStatus {
+		return fmt.Errorf("%s: pane %s exited with status %d: %w", role, pane, exitInfo.status, err)
+	}
+	return fmt.Errorf("%s: %w", role, err)
 }
 
 // removeInterruptedLaunch releases an agent that an interrupted new-session or

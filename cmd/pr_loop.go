@@ -76,8 +76,9 @@ type prLoopOptions struct {
 	MaxParallel int `json:",omitempty"`
 	// admission is this runner's slot in the repository, and jobID the server
 	// job it works for, if any.
-	admission *loopAdmission
-	jobID     string
+	admission    *loopAdmission
+	jobID        string
+	agentSources map[prPhase]string
 }
 
 func init() { rootCmd.AddCommand(newPRLoopCommand(), newIssueLoopCommand()) }
