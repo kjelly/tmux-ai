@@ -852,7 +852,7 @@ fi
 printf`, 1)
 	loop, ex, out := newDraftWaitFixture(t, gh)
 	loop.options.PhaseTimeout = 3 * time.Second
-	pr, err := loop.waitForDraftPR(t.Context(), 12, ex, "%1", filepath.Join(t.TempDir(), "blocker"))
+	pr, err := loop.waitForDraftPR(context.Background(), 12, ex, "%1", filepath.Join(t.TempDir(), "blocker"))
 	if err != nil || pr.Number != 40 {
 		t.Fatalf("pr = %+v, err = %v\n%s", pr, err, out)
 	}
@@ -885,7 +885,7 @@ func TestIssueLoopWaitForDraftPRRecoversAfterRepeatedQueryTimeouts(t *testing.T)
 	t.Setenv("DRAFT_WAIT_HANG", "3")
 	loop, ex, out := newDraftWaitFixture(t, draftWaitGH)
 	loop.options.PhaseTimeout = 3 * time.Second
-	pr, err := loop.waitForDraftPR(t.Context(), 12, ex, "%1", filepath.Join(t.TempDir(), "blocker"))
+	pr, err := loop.waitForDraftPR(context.Background(), 12, ex, "%1", filepath.Join(t.TempDir(), "blocker"))
 	if err != nil || pr.Number != 40 || strings.Count(out.String(), "retrying") != 3 {
 		t.Fatalf("pr = %+v, err = %v\n%s", pr, err, out)
 	}
@@ -900,7 +900,7 @@ echo "$GH_TEST_ERROR" >&2
 exit 1
 `)
 			loop.options.PhaseTimeout = time.Second
-			_, err := loop.waitForDraftPR(t.Context(), 12, ex, "%1", filepath.Join(t.TempDir(), "blocker"))
+			_, err := loop.waitForDraftPR(context.Background(), 12, ex, "%1", filepath.Join(t.TempDir(), "blocker"))
 			if err == nil || !strings.Contains(err.Error(), msg) || strings.Contains(out.String(), "retrying") {
 				t.Fatalf("err = %v\n%s", err, out)
 			}
@@ -915,7 +915,7 @@ exit 1
 `)
 	loop.options.PollInterval = time.Minute
 	loop.options.PhaseTimeout = 200 * time.Millisecond
-	_, err := loop.waitForDraftPR(t.Context(), 12, ex, "%1", filepath.Join(t.TempDir(), "blocker"))
+	_, err := loop.waitForDraftPR(context.Background(), 12, ex, "%1", filepath.Join(t.TempDir(), "blocker"))
 	if !errors.Is(err, context.DeadlineExceeded) || strings.Count(out.String(), "retrying") != 1 {
 		t.Fatalf("err = %v\n%s", err, out)
 	}

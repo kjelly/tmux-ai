@@ -1469,6 +1469,13 @@ func readPRWorkflowView(ctx context.Context, repo string, number int) (prWorkflo
 func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send prCommandSender, reviewReady func(context.Context) error, checkPane func(context.Context, prPhase) (string, error), handBack func(context.Context) (bool, error), waitingForDraftCI func() bool, wait func(context.Context, time.Duration) error, now func() time.Time, out io.Writer) error {
 	var dispatched, candidate prPhase
 	var phaseStarted time.Time
+	phaseTimeoutError := func() error {
+		if dispatched == "" {
+			return fmt.Errorf("PR #%d: timed out waiting for initial PR state after %s: %w", o.Number, o.PhaseTimeout, context.DeadlineExceeded)
+		}
+		return fmt.Errorf("PR #%d stayed in %s for %s; no command resent: %w", o.Number, dispatched, o.PhaseTimeout, context.DeadlineExceeded)
+	}
+	var retryDelay time.Duration
 	stable, actions, queryErrors := 0, 0, 0
 	for {
 		if err := ctx.Err(); err != nil {
@@ -1476,16 +1483,17 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 		}
 		keepCIHandoff := dispatched == prDraft && waitingForDraftCI != nil && waitingForDraftCI()
 		queryCtx, cancelQuery := ctx, func() {}
-		if keepCIHandoff && o.PhaseTimeout > 0 {
+		if (keepCIHandoff || retryDelay > 0) && !phaseStarted.IsZero() && o.PhaseTimeout > 0 {
 			remaining := o.PhaseTimeout - now().Sub(phaseStarted)
 			if remaining <= 0 {
-				return fmt.Errorf("PR #%d stayed in %s for %s; no command resent: %w", o.Number, dispatched, o.PhaseTimeout, context.DeadlineExceeded)
+				return phaseTimeoutError()
 			}
 			queryCtx, cancelQuery = context.WithTimeout(ctx, remaining)
 		}
 		phase, err := query(queryCtx, o.Repo, o.Number)
 		cancelQuery()
 		var inspect prPhase
+		var retryReason string
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -1494,9 +1502,20 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 			if !errors.As(err, &retryable) {
 				return err
 			}
-			queryErrors++
+			kind, reason := classifyGitHubQuery(retryable)
 			candidate, stable = "", 0
-			if keepCIHandoff {
+			if kind == githubPermanentFailure {
+				return err
+			}
+			queryErrors++
+			if kind == githubNetworkFailure {
+				// An outage can start before the first phase is known.
+				if phaseStarted.IsZero() {
+					phaseStarted = now()
+				}
+				retryReason = reason
+				queryErrors = 0
+			} else if keepCIHandoff {
 				fmt.Fprintf(out, "PR #%d: PR query failed (%d consecutive); retrying while waiting for Draft CI: %v\n", o.Number, queryErrors, err)
 			} else if queryErrors >= 3 {
 				return fmt.Errorf("PR query failed 3 consecutive times; no command resent: %w", err)
@@ -1618,7 +1637,12 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 				checkCtx, cancel = context.WithTimeout(ctx, o.PhaseTimeout-now().Sub(phaseStarted))
 			}
 			followup, err := checkPane(checkCtx, inspect)
-			if err == nil && followup != "" {
+			var retry *draftCIRetry
+			if errors.As(err, &retry) {
+				retryReason = retry.reason
+				err = nil
+			}
+			if err == nil && retryReason == "" && followup != "" {
 				if actions >= o.MaxActions {
 					err = fmt.Errorf("reached --max-actions=%d before merge", o.MaxActions)
 				} else {
@@ -1640,12 +1664,21 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 			}
 		}
 		pollDelay := o.PollInterval
+		if retryReason != "" {
+			retryDelay = nextGitHubRetry(retryDelay, o.PollInterval)
+			pollDelay = retryDelay
+		} else {
+			retryDelay = 0
+		}
 		if !phaseStarted.IsZero() && o.PhaseTimeout > 0 {
 			remaining := o.PhaseTimeout - now().Sub(phaseStarted)
 			if remaining <= 0 {
-				return fmt.Errorf("PR #%d stayed in %s for %s; no command resent: %w", o.Number, dispatched, o.PhaseTimeout, context.DeadlineExceeded)
+				return phaseTimeoutError()
 			}
 			pollDelay = min(pollDelay, remaining)
+		}
+		if retryReason != "" {
+			fmt.Fprintf(out, "PR #%d: %s; retrying in %s.\n", o.Number, retryReason, pollDelay)
 		}
 		if err := wait(ctx, pollDelay); err != nil {
 			return err

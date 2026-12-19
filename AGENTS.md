@@ -15,6 +15,12 @@
 - 不要求、也不等待 GitHub approve，不查詢 branch protection 或 ruleset 設定，不額外檢查覆蓋率、code scanning 等規則；這些由 GitHub 在合併時判斷。也不要因為審查者的環境跑不了測試、讀不到設定或權限不足，就退回已有 CI 證據的版本。
 - 要新增任何流程條件，須先在 issue 說明 GitHub 在直接合併時會如何擋下它，並附上重現案例。
 
+## issue-loop 與 pr-loop 的共用機制
+
+- 修改任一 loop 時，先追查另一個 loop 的對應入口與交接路徑。兩者相同的行為共用一份實作，只有階段特有的判斷留在各自的呼叫端。
+- GitHub 唯讀輪詢共用 [錯誤分類與指數退避](cmd/github_query_retry.go)。重試須遵守取消與階段期限，保留原有 agent 和名額。恢復後先取得最新狀態，不得因查詢失敗重送 Enter、重複派工或重放寫入操作。
+- 修改共用機制時，在兩個 loop 的入口驗證相同故障與恢復情境。若行為必須不同，在 PR 說明差異與原因。
+
 ## GitHub PR 工作範圍
 
 - 以 GitHub PR 的直接合併流程作為開發與驗收範圍。只有任務明確要求時，才新增、擴充、修復或測試 GitHub 原生 Merge Queue 的支援。

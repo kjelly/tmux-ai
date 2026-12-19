@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -213,32 +212,6 @@ func (e *issueQueryTimeout) Error() string {
 }
 
 func (e *issueQueryTimeout) Unwrap() error { return e.err }
-
-// gh runs out of process. Match transport diagnostics on stderr only, never
-// the command arguments, GraphQL response, or an arbitrary API error.
-func draftQueryRetryReason(err error) string {
-	var timeout *issueQueryTimeout
-	if errors.As(err, &timeout) {
-		return timeout.Error()
-	}
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) {
-		return ""
-	}
-	msg := strings.TrimSpace(string(exit.Stderr))
-	lower := strings.ToLower(msg)
-	for _, suffix := range []string{
-		": no route to host", ": network is unreachable", ": connection refused",
-		": connection timed out", ": connection reset by peer", ": broken pipe", ": i/o timeout",
-		": temporary failure in name resolution", ": no such host", ": server misbehaving",
-		": tls handshake timeout", ": context deadline exceeded", ": eof", ": unexpected eof",
-	} {
-		if strings.HasSuffix(lower, suffix) {
-			return msg
-		}
-	}
-	return ""
-}
 
 func (l *issueLoop) selectPR(status issueLoopStatus) (issueLoopPR, error) {
 	issue := status.Issue
@@ -853,27 +826,25 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, ex tmux.Exec
 	watch := prPaneWatch{executor: ex, number: number, out: l.out, quiet: !l.options.WatchPane, alertInput: true,
 		diagnoseAfter: l.options.DiagnoseIdleAfter, systemOne: l.systemOne}
 	defer watch.resetSystemOne()
-	delay := l.options.PollInterval
+	var delay time.Duration
 	for {
 		status, err := l.query(ctx, number)
 		if err != nil {
 			if ctx.Err() != nil {
 				return issueLoopPR{}, fmt.Errorf("waiting for a Draft PR for issue #%d stopped by the phase deadline or cancellation: %w", number, ctx.Err())
 			}
-			reason := draftQueryRetryReason(err)
-			if reason == "" {
+			kind, reason := classifyGitHubQuery(err)
+			if kind != githubNetworkFailure {
 				return issueLoopPR{}, err
 			}
+			delay = nextGitHubRetry(delay, l.options.PollInterval)
 			fmt.Fprintf(l.out, "Issue #%d: %s; retrying in %s.\n", number, reason, delay)
 			if err := waitPRPoll(ctx, delay); err != nil {
 				return issueLoopPR{}, fmt.Errorf("waiting for a Draft PR: %w", err)
 			}
-			if delay < time.Minute {
-				delay = min(2*delay, time.Minute)
-			}
 			continue
 		}
-		delay = l.options.PollInterval
+		delay = 0
 		pr, err := l.selectPR(status)
 		if err != nil {
 			return issueLoopPR{}, err
