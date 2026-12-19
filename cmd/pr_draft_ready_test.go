@@ -255,6 +255,27 @@ esac
 		if err != nil || strings.Contains(string(data), "auxv") || !strings.Contains(string(data), `"Process":""`) {
 			t.Fatalf("receipt without CI must carry no process identity: %s, %v", data, err)
 		}
+		// Leave space for the original receipt but not the new metadata.
+		var receipt draftTaskReceipt
+		if err := json.Unmarshal(data, &receipt); err != nil {
+			t.Fatal(err)
+		}
+		receipt.Dispatch = nil
+		plain, err := json.Marshal(receipt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		longPath := strings.Repeat("x", maxReportSize-len(plain)-10)
+		save, _, err = gate.prepareDraftTaskReceipt(ctx, ex, task, &managedPRAgents{checkout: longPath, draftModel: "test-model"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := save(); err != nil {
+			t.Fatal(err)
+		}
+		if data, err := readGenericPRReport(task.resumeReceipt); err != nil || !bytes.Contains(data, []byte(longPath)) || task.dispatch.Model != "test-model" {
+			t.Fatalf("optional metadata broke a long receipt: %v", err)
+		}
 		// Automatic CI delivery still needs the identity, so it must refuse.
 		if _, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, &managedPRAgents{executor: ex, draftCI: &prDraftCI{dir: t.TempDir()}}); err == nil {
 			t.Fatal("a CI handoff was accepted without an agent process identity")
@@ -689,6 +710,7 @@ esac
 		}
 		t.Setenv("PATH", psDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 		agents := &managedPRAgents{executor: ex, options: prLoopOptions{WaitDraftCI: true}, out: io.Discard,
+			draftModel: "original", issueDispatch: &issueDispatch{Number: 12, Model: "author"},
 			checkout: t.TempDir(), session: "$42", panes: map[prPhase]string{prDraft: task.pane}, checkoutSequence: 3,
 			draftCI: &prDraftCI{dir: ciDir}}
 		t.Cleanup(agents.clearDraftCI)
@@ -719,6 +741,9 @@ esac
 			resumed, err := gate.resumeDraftTask(checkCtx, ex, task.pane, observed, opts, io.Discard)
 			if err != nil || resumed.dir != task.dir || observed.draftCI == nil || observed.draftCI.dir != ciDir {
 				t.Fatalf("could not resume acknowledged Draft after GitHub verification: %v", err)
+			}
+			if d := resumed.dispatch; d == nil || d.Head != head || d.Base != base || d.Started == "" || d.Model != "original" || d.Issue == nil || d.Issue.Model != "author" || observed.draftModel != d.Model {
+				t.Fatalf("lost dispatch on resume: %+v", d)
 			}
 		})
 		t.Run("acknowledged handoff replaced during verification", func(t *testing.T) {
@@ -2628,6 +2653,8 @@ esac
 	// a later run can tell which evidence still applies.
 	t.Run("review rounds hand over through an aborted review and a target branch change", func(t *testing.T) {
 		gate, task, log := seed(t)
+		task.dispatch = &draftDispatch{Model: "writer", Head: "before"}
+		gate.reviewerModel = "critic"
 		if err := gate.beginDraft(); err != nil {
 			t.Fatal(err)
 		}
@@ -2687,6 +2714,9 @@ esac
 		rounds, err := gate.reviewRounds()
 		if err != nil || len(rounds) != 4 {
 			t.Fatalf("rounds = %+v, %v", rounds, err)
+		}
+		if r := rounds[0]; r.Dispatch == nil || r.Dispatch.Model != "writer" || r.Dispatch.Head != "before" || r.ReviewerModel != "critic" || r.PRURL != prURL {
+			t.Fatalf("missing review attribution: %+v", r)
 		}
 		for i, want := range []struct {
 			outcome  reviewOutcome

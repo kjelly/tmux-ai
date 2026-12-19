@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -256,3 +257,47 @@ func validateAppServer(args []string) error {
 	}
 	return nil
 }
+
+// ConfiguredModel reports an explicit launch choice, never a runtime inference.
+// Ignore opaque wrappers, shell syntax and ambiguous overrides. Do not persist
+// argv, which can contain credentials or prompts.
+func ConfiguredModel(program string) string {
+	if strings.ContainsAny(program, "'\"\\;|&<>()`$*?[]#~\n") {
+		return ""
+	}
+	parts := splitLaunch(strings.Fields(program))
+	name := filepath.Base(parts.executable)
+	switch name {
+	case "codex", "pi", "omp", "opencode", "agy", "claude":
+	default:
+		return ""
+	}
+	flags := parts.options
+	if len(parts.ollama) != 0 {
+		flags = append(slices.Clone(parts.ollama[3:len(parts.ollama)-1]), flags...)
+	}
+	var model string
+	for i := 0; i < len(flags); i++ {
+		key, value, attached := strings.Cut(flags[i], "=")
+		if key == "--" || key == PromptPlaceholder {
+			break
+		}
+		if key != "--model" && !(key == "-m" && (name == "codex" || name == "opencode")) {
+			continue
+		}
+		if !attached {
+			i++
+			if i == len(flags) {
+				return ""
+			}
+			value = flags[i]
+		}
+		if model != "" || !modelID.MatchString(value) {
+			return ""
+		}
+		model = value
+	}
+	return model
+}
+
+var modelID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/+-]{0,127}$`)

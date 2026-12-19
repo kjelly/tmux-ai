@@ -20,9 +20,11 @@ import (
 )
 
 type managedPRAgents struct {
-	executor tmux.Executor
-	options  prLoopOptions
-	out      io.Writer
+	draftModel    string
+	issueDispatch *issueDispatch
+	executor      tmux.Executor
+	options       prLoopOptions
+	out           io.Writer
 
 	checkout         string
 	ownedCheckout    bool
@@ -631,6 +633,9 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 		a.panes = make(map[prPhase]string, 2)
 	}
 	a.panes[phase] = pane
+	if phase == prDraft {
+		a.draftModel = agentsession.ConfiguredModel(program)
+	}
 	if err := a.options.admission.recordPane(ctx, a.executor, pane); err != nil {
 		return "", a.diagnoseAgentStartupError(ctx, phase, program, pane, err)
 	}

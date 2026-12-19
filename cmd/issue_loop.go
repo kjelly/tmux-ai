@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/llmore/tmux-ai/internal/agentsession"
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
 
@@ -65,6 +66,7 @@ type issueLoopPR struct {
 	Number      int
 	URL         string
 	State       string
+	HeadRefOid  string
 	IsDraft     bool
 	BaseRefName string
 	HeadRefName string
@@ -137,7 +139,7 @@ query($repo: ID!, $issue: Int!, $branch: String!) {
 }
 
 fragment IssueLoopPR on PullRequest {
-  number url state isDraft baseRefName headRefName
+  number url state isDraft baseRefName headRefName headRefOid
   baseRepository { id }
   headRepository { id }
   closingIssuesReferences(first: 10) {
@@ -531,6 +533,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	if err := agent.markCodexDispatch(pane); err != nil {
 		return issueLoopPR{}, err
 	}
+	started := time.Now().UTC().Format(time.RFC3339)
 	if err := sendAgentTask(ctx, ex, pane, dir, "issue", prompt, "", l.options, l.out, nil, false); err != nil {
 		return issueLoopPR{}, err
 	}
@@ -546,6 +549,8 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	if err := agent.finishPR(ctx); err != nil {
 		return pr, fmt.Errorf("finish issue agent before handing off: %w", err)
 	}
+	managed.issueDispatch = &issueDispatch{Number: number, Model: agentsession.ConfiguredModel(l.agent), Started: started,
+		Head: resume.Head, SubmittedHead: pr.HeadRefOid}
 	agent.cleanupCheckout(ctx)
 	return pr, nil
 }

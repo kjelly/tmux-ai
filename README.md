@@ -1327,6 +1327,36 @@ tmux-ai tasks show JOB/ITEM
 
 ---
 
+### `stats` — 比較模型的 Draft 審查結果
+
+```bash
+tmux-ai stats
+tmux-ai stats --since 30d
+tmux-ai stats --since 48h --json
+```
+
+從本機所有 repository 的 `review-rounds.json` 讀取每個 PR 最近 50 輪，依 Issue、Draft、獨立 reviewer 的模型組合分列。
+不呼叫 GitHub 或 LLM。比較 Draft 模型時，請盡量固定 Issue 模型、reviewer 與任務難度。
+
+| 欄位 | 計算方式 |
+|---|---|
+| PRS | 這組模型有有效結果的 PR 數。同一 PR 換模型後可能出現在多列。 |
+| FIRST PASS | PR 第一次有效審查通過數 / 首次有效審查數。若早期紀錄已被裁掉，或首次結果在指定期間之前，後續修正不補算首審。 |
+| PASSED / REJECTED | `passed` 輪數與獨立 reviewer 明確退回的 `needs_fix` 輪數。中止、版本變動和新增發現不計。 |
+| BLOCKERS / ESCALATED | 退回中標記為 `blocker` 的輪數與交給人處理的輪數。 |
+
+例如 `codex exec -m gpt-6.3-astra {prompt}` 會記為 `gpt-6.3-astra`。模型取自啟動指令明示的
+`--model` 或 Codex、OpenCode 的 `-m`，無法確認時顯示 `unknown`，包括既有 pane、預設模型或不透明的 wrapper。
+執行中切換模型或供應商改派模型無法從指令得知。舊版沒有 `dispatch` 的輪次不納入統計。
+
+在 `${XDG_STATE_HOME:-~/.local/state}/tmux-ai/draft-ready/<PR URL 雜湊>/review-rounds.json`，
+`pr_url`、`dispatch.model`、`reviewer_model` 可對照 PR 與雙方模型。`dispatch.started`、`dispatch.head_sha`、
+`dispatch.base_sha` 是 Draft 派工時的時間和版本，外層 `time`、`head_sha`、`base_sha` 是審查結果時間與受審版本。
+同次 `issue-loop` 派工實作並交接新 PR 時，`dispatch.issue` 另記 Issue 編號、模型、開始時間、派工前 HEAD 和發現 Draft PR 時的 HEAD。
+`--observe` 從交接檔恢復原派工資料。若新增欄位會讓交接檔超過 4 KiB，該檔省略派工統計欄位，恢復後該輪不納入統計。
+只有進入獨立審查才留下輪次，未送審的失敗、花費、合併後回歸不在統計內。
+模型組合的結果可用來追查修正過程，單靠退回次數無法認定缺陷的作者。
+
 ### 從檔案或 stdin 讀取編號
 
 `pr-loop` 和 `issue-loop` 都可以直接列出編號、用 `--file PATH` 讀取一份檔案，或用單獨的 `-` 讀取 stdin。每次只選一種來源。省略來源會立即報錯。
