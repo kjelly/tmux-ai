@@ -61,22 +61,26 @@ func localMergeGate(s *localforge.Store) localforge.MergeGate {
 		if latest.Head != rev.Head || latest.Base != rev.Base || latest.Outcome != reviewPassed {
 			return nil, fmt.Errorf("PR #%d needs a passing review for head %s and base %s", rev.PR, rev.Head, rev.Base)
 		}
-		data, err := os.ReadFile(filepath.Join(filepath.Dir(s.Repo.BareDir), "checks.json"))
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		var specs []localforge.CheckSpec
-		decoder := json.NewDecoder(bytes.NewReader(data))
-		decoder.DisallowUnknownFields()
-		if err = decoder.Decode(&specs); err != nil {
-			return nil, err
-		}
-		if specs == nil || !json.Valid(data) {
-			return nil, fmt.Errorf("invalid checks.json: expected an array")
-		}
-		return specs, nil
+		return localCheckSpecs(s)
 	}
+}
+
+func localCheckSpecs(s *localforge.Store) ([]localforge.CheckSpec, error) {
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(s.Repo.BareDir), "checks.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var specs []localforge.CheckSpec
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err = decoder.Decode(&specs); err != nil {
+		return nil, err
+	}
+	if specs == nil || !json.Valid(data) {
+		return nil, fmt.Errorf("invalid checks.json: expected an array")
+	}
+	return specs, nil
 }

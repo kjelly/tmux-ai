@@ -31,8 +31,7 @@ func resolveBackend(cmd *cobra.Command) (string, error) {
 	return name, nil
 }
 
-// Only expose read capabilities until the local dispatch and merge paths
-// exist. In particular, no unsupported method can fall through to gh.
+// Selection and preview use a read-only store.
 type localPreview struct{ store *localforge.Store }
 
 var _ repositoryForge = localPreview{}
@@ -68,14 +67,49 @@ func (p localPreview) list(ctx context.Context, kind, repo string) ([]loopItem, 
 	return items, nil
 }
 
-func localLoopCommand(cmd *cobra.Command, o prLoopOptions, kind string, numbers []int, background bool) error {
+func localLoopCommand(cmd *cobra.Command, o prLoopOptions, kind string, numbers []int, background bool, shared, issueAgent string) error {
 	for _, flag := range []string{"repo", "wait-draft-ci", "ready-to-merge-label", "recommend-close-label", "needs-human-label"} {
 		if cmd.Flags().Changed(flag) {
 			return fmt.Errorf("--%s is GitHub-only; remove it for --forge local", flag)
 		}
 	}
 	if !o.DryRun {
-		return errLocalDispatch
+		cfg, _ := cmd.Context().Value(userConfigKey{}).(userConfig)
+		changed := cmd.Flags().Changed
+		if changed("draft-command") != changed("ready-command") || changed("draft-command") && o.GenericPrompts {
+			return errors.New("specify both --draft-command and --ready-command without --generic-prompts")
+		}
+		o.GenericPrompts = !changed("draft-command")
+		if o.GenericPrompts {
+			o.DraftCommand = "local draft"
+			o.ReadyCommand = "local ready"
+		}
+		var err error
+		issueAgent, err = o.resolveAgents(cfg, shared, issueAgent, kind == "Issue", changed)
+		if err != nil {
+			return err
+		}
+		if !o.launchAgents() {
+			return errors.New("local dispatch requires --agent or configured Draft and Ready agents")
+		}
+		if len(o.ReviewCommands)+len(o.ReviewAgents) > 0 {
+			return errors.New("supplemental GitHub reviews are unavailable locally; use --reviewer-agent")
+		}
+		if err = o.validateAgentModes(issueAgent, kind == "Issue"); err != nil {
+			return err
+		}
+		if err = o.validate(); err != nil {
+			return err
+		}
+		if cfg.Loop.MaxParallel != nil {
+			o.MaxParallel = *cfg.Loop.MaxParallel
+			if o.MaxParallel < 1 {
+				return errors.New("loop.max_parallel must be positive")
+			}
+		}
+		if issueAgent == "" {
+			issueAgent = o.DraftAgent
+		}
 	}
 	ctx := cmd.Context()
 	s, err := localforge.OpenPreview(ctx, ".")
@@ -96,12 +130,15 @@ func localLoopCommand(cmd *cobra.Command, o prLoopOptions, kind string, numbers 
 	}
 	o.Forge, o.ForgeRepoID, o.Repo = p.name(), repo.ID, repo.selector()
 	if background {
-		return submitLoopJob(ctx, cmd.OutOrStdout(), cmd.Name(), o, numbers, "")
+		return submitLoopJob(ctx, cmd.OutOrStdout(), cmd.Name(), o, numbers, issueAgent)
+	}
+	if !o.DryRun {
+		return executeLocal(ctx, cmd.OutOrStdout(), o, numbers, kind == "Issue", issueAgent)
 	}
 	return p.run(ctx, cmd.OutOrStdout(), o, numbers, kind == "Issue")
 }
 
-var errLocalDispatch = errors.New("local agent dispatch is not available yet; use --forge local --dry-run")
+var errLocalDispatch = errors.New("local preview cannot dispatch agents")
 
 func (p localPreview) run(ctx context.Context, out io.Writer, o prLoopOptions, numbers []int, issues bool) error {
 	if !o.DryRun {

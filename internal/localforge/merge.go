@@ -248,3 +248,15 @@ func validateMergeChecks(ctx context.Context, tx *sql.Tx, rev Revision, specs []
 	}
 	return nil
 }
+
+// RecoverCommitted can only finish the metadata of a merge that an agent
+// already committed in Git. A nil gate prevents preparing or moving refs.
+func (s *Store) RecoverCommitted(ctx context.Context, n int) (bool, error) {
+	ref := fmt.Sprintf("refs/tmux-ai/merges/%d", n)
+	oid, err := git(ctx, s.Repo.BareDir, "--git-dir=.", "for-each-ref", "--format=%(objectname)", ref)
+	if err != nil || oid == "" {
+		return false, err
+	}
+	_, err = s.mergeStep(ctx, n, nil, &MergeResult{}, func(string) {})
+	return err == nil, err
+}

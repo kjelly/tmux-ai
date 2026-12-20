@@ -151,7 +151,17 @@ func activeRecord(ctx context.Context, tx *sql.Tx, t Task) (Record, error) {
 // (including before Enter) requires confirmation, never a second submission.
 // Unknown outcomes keep the reservation until reconciliation.
 func (s *Store) DispatchTask(ctx context.Context, t Task, want Reservation, ttl time.Duration, d Dispatcher) (Claim, error) {
-	if ttl <= 0 || want.Operation == "" || want.Pane == "" || want.Receipt == "" || want.Slot == "" || d == nil {
+	return s.dispatchTask(ctx, t, want, ttl, d, false)
+}
+
+// ResumeTask never reserves new work. An expired claim must be reconciled
+// before deciding what stage is next, even if its PR has since advanced.
+func (s *Store) ResumeTask(ctx context.Context, t Task, ttl time.Duration, d Dispatcher) (Claim, error) {
+	return s.dispatchTask(ctx, t, Reservation{}, ttl, d, true)
+}
+
+func (s *Store) dispatchTask(ctx context.Context, t Task, want Reservation, ttl time.Duration, d Dispatcher, resumeOnly bool) (Claim, error) {
+	if ttl <= 0 || d == nil || !resumeOnly && (want.Operation == "" || want.Pane == "" || want.Receipt == "" || want.Slot == "") {
 		return Claim{}, ErrInput
 	}
 	var c Claim
@@ -181,6 +191,9 @@ func (s *Store) DispatchTask(ctx context.Context, t Task, want Reservation, ttl 
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
+		}
+		if resumeOnly {
+			return ErrMissing
 		}
 		var done bool
 		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_claims WHERE kind=? AND number=? AND operation=?)`, c.Kind, c.Number, c.Operation).Scan(&done)
@@ -314,4 +327,25 @@ func (s *Store) ApplyClaim(ctx context.Context, c Claim, effect string, q Reques
 		return Record{}, err
 	}
 	return r, nil
+}
+
+// ReleaseTerminal frees resources after a process died between the final
+// state change and Finish. A terminal record can never be dispatched again.
+func (s *Store) ReleaseTerminal(ctx context.Context, t Task) error {
+	return s.claimTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE task_claims SET done=1 WHERE kind=? AND number=? AND done=0 AND expires<=? AND EXISTS(SELECT 1 FROM records WHERE kind=? AND number=? AND state IN ('merged','closed'))`, t.Kind, t.Number, time.Now().UnixNano(), t.Kind, t.Number)
+		return err
+	})
+}
+
+// CancelUnsent releases only the caller's reservation before submission.
+// Never use it after Enter, including when delivery is ambiguous.
+func (s *Store) CancelUnsent(ctx context.Context, c Claim) error {
+	return s.claimTx(ctx, func(tx *sql.Tx) error {
+		if err := fence(ctx, tx, c, "done", 0); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, "DELETE FROM task_claims WHERE kind=? AND number=? AND operation=? AND owner=?", c.Kind, c.Number, c.Operation, c.owner)
+		return err
+	})
 }
