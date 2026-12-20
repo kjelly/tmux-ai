@@ -84,6 +84,33 @@ func (r *localRunner) view(ctx context.Context, kind string, n int) (localforge.
 
 const localLease = 30 * time.Second
 
+// keepLease renews c in the background until stop is called. Renewal is
+// best-effort here: the synchronous Renew before Enter remains the ownership
+// check, so losing the lease stops the renewer without submitting anything.
+func (d *localDelivery) keepLease(ctx context.Context, c localforge.Claim) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(localLease / 3)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if d.s.Renew(ctx, c, localLease) != nil {
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
 type localDelivery struct {
 	*localRunner
 	task      localTask
@@ -103,6 +130,12 @@ func (d *localDelivery) Send(ctx context.Context, c localforge.Claim, current lo
 	if task.Kind != current.Kind || task.Number != current.Number {
 		return localforge.ErrCompleted
 	}
+	// Checkout and agent startup can outlast one lease even though the agent
+	// is accepting input within --agent-start-timeout. Keep the reservation
+	// alive until this delivery finishes; the ownership check below still
+	// gates Enter.
+	stopLease := d.keepLease(ctx, c)
+	defer stopLease()
 	if task.Kind == "issue" {
 		task.Base = task.OID
 	}

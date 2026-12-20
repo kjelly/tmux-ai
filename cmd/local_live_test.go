@@ -5,7 +5,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/llmore/tmux-ai/internal/localforge"
 )
@@ -14,6 +17,11 @@ import (
 // Each instance reads one paste and one Enter from its PTY.
 const localAgentScript = `
 import json, os, pathlib, re, subprocess, sys, time, traceback, tty
+delay = float(sys.argv[1]) if len(sys.argv) > 1 else 0
+marker = pathlib.Path(__file__).parent / "delay-once"
+if delay and marker.exists():
+    marker.unlink()
+    time.sleep(delay)
 tty.setraw(0)
 print("> ", flush=True)
 prompt = b""
@@ -65,6 +73,13 @@ time.sleep(1)
 `
 
 func localLiveAgent(t *testing.T) string {
+	return localLiveAgentDelay(t, 0)
+}
+
+// localLiveAgentDelay delays the first launched agent by d before it shows
+// its input prompt. Later launches in the same test show the prompt
+// immediately, so one slow startup does not multiply the phase timeout.
+func localLiveAgentDelay(t *testing.T, d time.Duration) string {
 	t.Helper()
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("requires live tmux")
@@ -100,7 +115,14 @@ func localLiveAgent(t *testing.T) string {
 	if err := os.WriteFile(path, []byte(localAgentScript), 0600); err != nil {
 		t.Fatal(err)
 	}
-	return "exec python3 " + shellQuote(path)
+	program := "exec python3 " + shellQuote(path)
+	if d <= 0 {
+		return program
+	}
+	if err := os.WriteFile(filepath.Join(bin, "delay-once"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return program + " " + strconv.Itoa(int(d/time.Second))
 }
 
 func TestLiveDeliveryLocalPR(t *testing.T) {
@@ -124,4 +146,40 @@ func TestLiveDeliveryLocalPR(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLiveDeliveryLocalStartupLease(t *testing.T) {
+	t.Run("slow startup within timeout", func(t *testing.T) {
+		// The prompt appears after the 30s lease but well inside the default
+		// startup timeout, so the delivery must keep renewing its claim.
+		program := localLiveAgentDelay(t, 35*time.Second)
+		s, rev, dir, _ := evidenceFixture(t)
+		t.Chdir(dir)
+		cmd := newPRLoopCommand()
+		cmd.SetArgs([]string{"1", "--forge", "local", "--agent", program, "--agent-start-timeout", "60s", "--phase-timeout", "2m", "--submit-delay", "20ms", "--poll-interval", "75ms"})
+		if err := cmd.ExecuteContext(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		verifyLocalPR(t, s, rev)
+	})
+	t.Run("startup timeout then retry", func(t *testing.T) {
+		// The startup timeout outlives the lease. A failed startup must still
+		// release the unsent claim so a rerun can dispatch from scratch.
+		program := localLiveAgentDelay(t, time.Minute)
+		s, rev, dir, _ := evidenceFixture(t)
+		t.Chdir(dir)
+		args := []string{"1", "--forge", "local", "--agent", program, "--agent-start-timeout", "32s", "--phase-timeout", "1m", "--submit-delay", "20ms", "--poll-interval", "75ms"}
+		cmd := newPRLoopCommand()
+		cmd.SetArgs(args)
+		err := cmd.ExecuteContext(t.Context())
+		if err == nil || !strings.Contains(err.Error(), "input prompt") {
+			t.Fatalf("startup timeout: %v", err)
+		}
+		cmd = newPRLoopCommand()
+		cmd.SetArgs(args)
+		if err := cmd.ExecuteContext(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		verifyLocalPR(t, s, rev)
+	})
 }
