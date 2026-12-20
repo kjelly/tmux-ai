@@ -35,8 +35,8 @@ tmux-ai 是一人使用的工具：`pr-loop` 與 `issue-loop` 預設作者、審
 ## 需求
 
 - Go 1.27.5+
-- tmux 3.6a+（Ubuntu 26.04 LTS 與更新版本提供的 tmux）
-- 使用 loop 需要已登入的 GitHub CLI（`gh`）和對應的 coding agent。
+- tmux 3.6a+（以 `tmux -V` 確認版本）
+- GitHub loop 需要已登入的 GitHub CLI（`gh`）。本機 loop 需要支援 `git merge-tree --write-tree` 的 Git。實際派工皆需要 coding agent。
 - 使用 System One 或 `follow --then` 時，需設定可用的 Ollama 服務與模型。
 
 ---
@@ -61,6 +61,22 @@ sudo mv tmux-ai /usr/local/bin/
 ---
 
 ## 快速開始
+
+### 本機快速開始
+
+使用已有 commit 的工作區。下例假設基底是 `main`，新 Issue 編號是 1。把 `codex` 改成已安裝的互動式 agent 指令或設定中的名稱。請先確認 agent 的 PATH 能找到同一版 `tmux-ai`。
+
+```bash
+tmux-ai forge init --base main
+git config --local tmux-ai.forge local
+tmux-ai issue create --title '修正空輸入' --body '增加回歸測試'
+tmux-ai issue-loop 1 --dry-run
+tmux-ai issue-loop 1 --agent codex
+```
+
+已有本機 PR 時可直接接手，例如 `tmux-ai pr-loop 1 --forge local --agent codex`。兩個入口共用認領、獨立審查和合併流程。合併只更新私有 bare repo，原工作區不會自動切換。見[本機操作與備份](#本機-issue-與-pr)。
+
+### GitHub 快速開始
 
 在目標 repository 的乾淨 checkout 中，將下方的 repository、編號和 agent 換成自己的設定。先用 `--dry-run` 預覽派工，確認後移除該旗標執行。
 
@@ -205,7 +221,7 @@ loop:
 
 在已有 commit 的 Git 工作區執行 `tmux-ai forge init --base main`。預設分支為
 `main`，可換成其他已提交的本機分支。指令會顯示穩定的 repo ID、基底分支與 bare repo 路徑。
-這一步只建立儲存空間，現有 loop 仍走 GitHub，初始化本身不需要網路、gh、帳號或 tmux。
+這一步只建立儲存空間，初始化本身不需要網路、gh、帳號或 tmux。
 
 - 所有 linked worktree 共用 Git common directory 下的 `tmux-ai-forge/repo.git` 和
   `tmux-ai-forge/forge.db`。只複製指定分支的已提交歷史，不更動 origin、upstream 或工作區。
@@ -217,7 +233,7 @@ loop:
 ### 本機 Issue 與 PR
 
 預設 loop 使用 GitHub。選擇順序為 `--forge`、`git config --local tmux-ai.forge`、
-`github`。本機模式共用目前工作區的資料，無需 gh 或 agent。以下假設已有初始
+`github`。本機資料操作和預覽無需 gh 或 agent。以下假設已有初始
 commit，且剛執行過 `forge init`。可省略設定，改在每條指令加上 `--forge local`。
 
 ```bash
@@ -241,16 +257,72 @@ echo 1 | tmux-ai pr-loop - --dry-run
   移除前請先確認沒有需要保留的檔案（含 Git 忽略的檔案）。
 - `pr publish` 僅發布已提交的 HEAD。修正版須比對先前的完整 OID，過期時先
   檢查 `pr view` 與分支差異。若 Git 更新後資料庫提交中斷，可用相同版本與原參數重試。
-- 兩個 loop 目前只支援本機預覽，可用編號、stdin、檔案或互動選單。
-  不接受遠端 `--repo`、標籤或等待 GitHub CI 的選項。實際派工尚未開放。
-  已保存的預覽工作依建立時的後端及 repo ID 恢復。可用 `--forge github`
-  暫時覆寫，或用 `git config --local --unset tmux-ai.forge` 移除設定。
 - Issue 與 PR 各自編號，都支援 `create`、`list`、`view`、`comment`、`close`。
   清單預設列出未關閉項目（PR 含 draft 與 ready），可用 `--state all` 查全部。
   `--json` 的清單為陣列，單筆為物件，`view` 附關聯與留言。PR 記錄建立時的 base 及最後發布的 head OID。
 - `--references 1,2` 僅供引用。只有 `--closes` 會列入 `issue resolve-pr` 的候選，
   找到唯一未關閉 PR 才回傳。無候選回報 `not_found`，多筆回報 `ambiguous_pr` 並列出編號。
   手動關閉 PR 不會關閉 Issue。
+
+#### 選擇後端與工作流程
+
+| 項目 | 本機 | GitHub |
+| --- | --- | --- |
+| 資料來源 | Git common directory 的私有 bare repo 與 SQLite | GitHub repo 和遠端 PR |
+| 連線 | Git 與協作後端可離線，無需帳號或伺服器 | 需要已登入的 gh |
+| 交接 | 唯一開啟中的 `closes` 關聯 | GitHub 關聯與工作流程標籤 |
+| 合併 | 受審 head/base、必要本機檢查、Git ref 交易 | GitHub 直接合併與遠端檢查 |
+
+- 優先序為明確 `--forge local|github`、儲存庫的 `git config --local tmux-ai.forge`、預設 `github`。使用 `git config --local --unset tmux-ai.forge` 回復預設。初始化不會切換後端。連結的 worktree 共用儲存空間。背景工作依保存的後端及 repo ID 恢復。
+- 可用編號、stdin、`--file` 或互動選單。兩個入口皆可用 `--dry-run` 只預覽。實際派工需要互動式 tmux agent，模型與使用者指定的檢查可能自行連網。本機入口不接受 `--repo`、GitHub 標籤、等待遠端 CI 或接管預先開啟的 pane。
+- 每階段使用獨立工作區及工作階段。可用 `--issue-agent`、`--draft-agent`、`--ready-agent` 和 `--reviewer-agent` 覆寫共用 `--agent`。審查退回後由 agent 修正並發布新 head，重驗通過後由 agent 執行 `pr ready` 和 `pr merge`。Ready 起跑也會檢查審查版本。
+- 自訂 `--draft-command` 與 `--ready-command` 須成對使用，只替換 `{pr}`，請自行改用本機命令及相符的發布、轉 Ready 或合併行為。不要沿用會呼叫 gh 或 push 的指令。詳見[本機 PR 迴圈](docs/local-pr-loop.md)和[檢查設定](docs/local-forge-evidence.md)。
+
+#### 取回與備份還原
+
+先檢查 `tmux-ai pr view 1 --forge local --json` 的 `mergeOID`。以下只更新乾淨且能快轉的 main。若歷史分歧，先另存本機工作並人工整合。
+
+```bash
+common=$(git rev-parse --path-format=absolute --git-common-dir)
+bare="$common/tmux-ai-forge/repo.git"
+test "$(git branch --show-current)" = main &&
+  test -z "$(git status --porcelain)" &&
+  git fetch --no-tags -- "$bare" refs/heads/main &&
+  git merge --ff-only --no-autostash --no-overwrite-ignore FETCH_HEAD
+```
+
+備份前停止兩個 loop、背景工作和 agent，確認所有寫入已結束。先另存尚未提交或發布的工作區。以下在原 repo 外建立私有冷備份，包含 `forge.db`、裸庫物件及 refs、回執、檢查設定和日誌，以及使用者層級的審查證據。最後一項可能含其他 repo 的資料或敏感文字，請限制存取。沒有審查紀錄時可省略最後的 `-C "$state" tmux-ai/draft-ready`。
+
+```bash
+common=$(git rev-parse --path-format=absolute --git-common-dir)
+state="${XDG_STATE_HOME:-$HOME/.local/state}"
+backup=$(mktemp -d "$HOME/tmux-ai-backup.XXXXXXXX")
+tar -cf "$backup/store.tar" -C "$common" tmux-ai-forge -C "$state" tmux-ai/draft-ready
+git --git-dir="$common/tmux-ai-forge/repo.git" show-ref --head > "$backup/refs"
+printf '%s\n' "$backup"
+```
+
+還原到相同 repo 和原路徑時，先確認備份來源可信、停止寫入並保留現有資料。下例只解到新的暫存目錄檢查。以 `forge init` 輸出的 ID 對照原始備份紀錄，勿在空白位置先初始化。確認後將現有 `$common/tmux-ai-forge` 移到備援位置，再將解出的同名目錄完整放回。逐一比對並還原自己專案的審查目錄到 `$state/tmux-ai/draft-ready`，勿覆寫其他 repo。回到原工作區檢查 Issue、PR、OID 和 dry-run。若有未完成認領，先核對原 pane、回執和分支。
+
+```bash
+stage=$(mktemp -d)
+tar -xf "$backup/store.tar" -C "$stage"
+restored="$stage/tmux-ai-forge/repo.git"
+git --git-dir="$restored" fsck --full &&
+  git --git-dir="$restored" show-ref --head | diff -u "$backup/refs" -
+```
+
+**清理風險**　所有 linked worktree 共用的私有資料一旦刪除，未取回的 commit、Issue、PR、操作與驗收證據可能永久遺失。停用只需移除後端設定。先用 `git --git-dir="$bare" worktree list` 辨識受管目錄，確認 agent 已結束且沒有未發布、未追蹤或被忽略的檔案，才逐個使用 `git --git-dir="$bare" worktree remove "$work"`。不要刪除來源 repo、Git common directory 或整個使用者狀態目錄。
+
+#### 故障排除
+
+| 現象 | 處理方式 |
+| --- | --- |
+| 未初始化或 ID 不符 | 確認工作目錄。首次使用才執行 forge init，恢復舊工作時請找回原 repo。 |
+| ambiguous_pr | 核對列出的候選，保留唯一正確的開啟中 closes 關聯再重試。 |
+| 版本已變、衝突或必要檢查失敗 | 比對 `pr view`、`pr diff` 與 check-logs，解決後依新版本發布、重審。 |
+| 認領中、無回執或 SQLite 忙碌 | 檢查原 session、worktree 與 receipt。舊程序結束後待租約到期再用原命令恢復。結果不明時不要手動重送 Enter。 |
+| 合併中斷 | 重跑原命令，若完成 ref、base 歷史和資料庫矛盾就停止並比對備份，勿強推或刪除完成 ref。 |
 - 建單、留言與狀態轉換可加 `--operation-id`。同一 repo 的相同請求重試會回傳目前紀錄，
   不重複執行。相同 ID 搭配不同請求會回報 `operation_conflict`。
   輸入、分支和狀態錯誤分別回報 `invalid_input`、`invalid_ref`、`invalid_transition`。
@@ -1456,6 +1528,8 @@ Issue 實作 agent 在 Draft PR 經核實後即完成任務，runner 會先封�
 ---
 
 ## 開發與測試
+
+完整本機驗收使用 `bash scripts/accept-local-forge.sh`，請先準備依賴。見 [A1–A10 驗收表](docs/acceptance/local-forge.md)。
 
 GitHub Actions 的 [CI](.github/workflows/ci.yml) 會在 PR（含 Draft）及推送到
 `main` 時執行。它在 Ubuntu 26.04 上使用 `go.mod` 指定的 Go 版本，依序檢查 `gofmt`、

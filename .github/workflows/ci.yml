@@ -41,15 +41,27 @@ jobs:
       - name: Install tmux and Python
         run: |
           sudo apt-get update
-          sudo apt-get install -y tmux python3
-          tmux -V
+          sudo apt-get install -y python3 autoconf automake bison libevent-dev libncurses-dev pkg-config
+          # The distro package may be 3.6. Exercise the minimum supported release.
+          src="$RUNNER_TEMP/tmux-src"
+          git clone --depth 1 --branch 3.6a https://github.com/tmux/tmux.git "$src"
+          cd "$src"
+          test "$(git rev-parse HEAD)" = cc117b5048f77a4842820f8ebbe3a86e5c077224
+          sh autogen.sh
+          ./configure --prefix="$RUNNER_TEMP/tmux"
+          make -j2
+          make install
+          echo "$RUNNER_TEMP/tmux/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/tmux/bin/tmux" -V
           python3 --version
 
       - name: Run Go tests
         run: go test -count=1 ./...
 
-      - name: Test prompt delivery in tmux
-        env:
-          TMUXAI_LIVE_TMUX: '1'
-          TMUX_TMPDIR: ${{ runner.temp }}
-        run: go test -count=1 -v ./cmd/ -run '^TestLiveDelivery'
+      - name: Test local forge and prompt delivery offline
+        run: |
+          # Only namespace creation needs privilege. Run tests as the runner.
+          sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+            env HOME="$HOME" PATH="$PATH" GOPATH="$(go env GOPATH)" \
+            GOCACHE="$(go env GOCACHE)" GOMODCACHE="$(go env GOMODCACHE)" \
+            bash scripts/accept-local-forge.sh --smoke
