@@ -193,6 +193,34 @@ func TestCheckoutRetainsWork(t *testing.T) {
 	}
 }
 
+func TestCheckoutRetainsIgnoredWork(t *testing.T) {
+	ctx := t.Context()
+	dir := source(t)
+	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(".env\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", ".gitignore")
+	runGit(t, dir, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "ignore secrets")
+	r := mustInit(t, dir)
+	w := checkoutRevision(t, r, "main", runGit(t, dir, "rev-parse", "HEAD"))
+	secret := filepath.Join(w.Path(), ".env")
+	if err := os.WriteFile(secret, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Remove(ctx); err == nil || !strings.Contains(err.Error(), "ignored") {
+		t.Fatalf("removed ignored work: %v", err)
+	}
+	if got, err := os.ReadFile(secret); err != nil || string(got) != "keep" {
+		t.Fatalf("ignored file lost: %q, %v", got, err)
+	}
+	if err := os.Remove(secret); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Remove(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPublishRejectsBrokenBareStore(t *testing.T) {
 	dir := source(t)
 	r := mustInit(t, dir)

@@ -84,7 +84,8 @@ func (r Repository) Checkout(ctx context.Context, branch, expectedOID string) (*
 	return &Workspace{repo: r, path: dir, original: info}, nil
 }
 
-// Remove asks Git to remove this worktree only. Keep dirty or locked work.
+// Remove asks Git to remove this worktree only. Keep dirty or locked work,
+// and keep ignored files: Git would delete them without warning.
 func (w *Workspace) Remove(ctx context.Context) error {
 	current, err := os.Lstat(w.path)
 	if err != nil {
@@ -92,6 +93,13 @@ func (w *Workspace) Remove(ctx context.Context) error {
 	}
 	if !os.SameFile(current, w.original) {
 		return fmt.Errorf("checkout directory %q was replaced", w.path)
+	}
+	ignored, err := git(ctx, w.path, "status", "--porcelain=v1", "--ignored=matching", "--untracked-files=normal")
+	if err != nil {
+		return err
+	}
+	if ignored != "" {
+		return fmt.Errorf("checkout contains ignored files; remove them before deleting %q", w.path)
 	}
 	_, err = git(ctx, w.repo.BareDir, "--git-dir=.", "worktree", "remove", w.path)
 	return err
