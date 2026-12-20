@@ -324,7 +324,7 @@ func executeLoop(ctx context.Context, out io.Writer, options prLoopOptions, numb
 	}
 	var issueBatch *issueLoop
 	var repo issueLoopRepository
-	if issues || !options.DryRun || f.name() != "github" {
+	if issues || !options.DryRun || options.ForgeRepoID != "" || f.name() != "github" {
 		var err error
 		if repo, err = queryIssueLoopRepository(ctx, options.Repo); err != nil {
 			return err

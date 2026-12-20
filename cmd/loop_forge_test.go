@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -164,5 +166,28 @@ func TestForgeSessionAndReviewIdentity(t *testing.T) {
 				t.Fatalf("review identity %+v: %v", change, err)
 			}
 		}
+	}
+}
+
+func TestForgeSavedRepositoryDryRun(t *testing.T) {
+	// Submission resolves an implicit repository before a background PR dry-run.
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(`#!/bin/sh
+case "$1 $2" in
+ "repo view") echo '{"id":"R","url":"https://github.com/o/r","defaultBranchRef":{"name":"main"}}' ;;
+ "pr view") echo '{"number":7,"state":"MERGED"}' ;;
+ *) exit 1 ;;
+esac
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	o := prLoopOptions{Repo: "github.com/o/r", ForgeRepoID: "R", DryRun: true, StablePolls: 1}
+	if err := executeLoop(t.Context(), io.Discard, o, []int{7}, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	o.ForgeRepoID = "different"
+	if err := executeLoop(t.Context(), io.Discard, o, []int{7}, false, ""); err == nil || !strings.Contains(err.Error(), "identity changed") {
+		t.Fatalf("changed repository: %v", err)
 	}
 }
