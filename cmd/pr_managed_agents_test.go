@@ -564,6 +564,7 @@ while True:
     prompt = input("❯\u00a0Try \"fix typecheck errors\" " if role == "draft" else "> ")
     if not native:
         assert len(prompt) < 500
+        pointer = prompt
         task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0]))
         # A recorded Draft task appears only after the runner confirms Enter
         # reached this agent.
@@ -680,6 +681,10 @@ while True:
                 log_line(f"/repair {number} turn {round_number + 1}")
         if not native:
             report = task.with_name("ready.json")
+            if mode == "draft-review-repair":
+                assert "ready.json only beside this prompt.txt" in pointer
+                assert "read back " + json.dumps(str(report)) in prompt
+                assert receipt.parent == report.parent
             temp = report.with_suffix(".tmp")
             temp.write_text(json.dumps({"pr": number, "head_sha": published_head, "base_sha": "b" * 40}))
             temp.replace(report)

@@ -117,13 +117,15 @@ func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt
 		prompt += t.closeRecommendationInstructions()
 	}
 	prompt += t.blockerInstructions() + t.repairInstructions()
+	note := t.mergeAuthorization(options)
 	if t.phase == prDraft {
 		prompt += t.readyCandidateInstructions()
+		note = " Write " + readyCandidateFile + " only beside this prompt.txt if submitting a candidate."
 	}
 	if t.phase == prReady && !t.baseRefreshOnly && options.ReadyToMergeLabel != "" {
 		prompt += t.readyToMergeInstructions()
 	}
-	err := sendAgentTask(ctx, ex, pane, t.dir, "generic PR", prompt, t.mergeAuthorization(options), options, out, beforeEnter, t.phase == prDraft && beforeEnter != nil)
+	err := sendAgentTask(ctx, ex, pane, t.dir, "generic PR", prompt, note, options, out, beforeEnter, t.phase == prDraft && beforeEnter != nil)
 	if t.phase == prReady && errors.Is(err, errTaskAgentExited) {
 		// A Ready agent can acknowledge and exit after queuing the PR. Draft
 		// tasks must stay associated with the process that received them.

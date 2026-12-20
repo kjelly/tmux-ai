@@ -184,10 +184,13 @@ func (g *draftReadyGate) findings() (string, [32]byte, error) {
 }
 
 func (t *genericPRTask) readyCandidateInstructions() string {
+	path := strconv.Quote(filepath.Join(t.dir, readyCandidateFile))
 	return "\n\nKeep the PR in Draft. Once the same pushed HEAD and live base satisfy the repository's pre-Ready requirements, atomically write " +
-		strconv.Quote(filepath.Join(t.dir, readyCandidateFile)) + " as " +
+		path + " as " +
 		`{"pr":` + strconv.Itoa(t.number) + `,"head_sha":"<pushed 40-character PR head SHA>","base_sha":"<current 40-character live base SHA>"}.` +
 		` If you disprove a saved review finding instead of changing the code for it, add "disputed":"<single-line rebuttal naming the finding and why it does not hold>"; tmux-ai shows it to the independent reviewer.` +
+		" Never reuse or recreate a previous task's directory. Before returning, read back " + path +
+		" beside this task's received directory and verify the PR, HEAD and base match your submission." +
 		" Return to the input prompt so tmux-ai can obtain independent review and verify the candidate. Only the runner may mark it Ready.\n"
 }
 

@@ -1620,6 +1620,10 @@ SA 只讀取 PR 說明、關聯 issue、相對於 live base 的 diff 和這三�
 PR 說明已記錄你的範圍決定時，兩種 agent 都依該決定進行。每段連續輪次只在第三輪審查一次，之後恢復一般提醒，
 `--max-review-rounds` 仍是最後的上限。
 
+每輪 Draft 任務都有獨立的交接目錄，即使沿用同一個 pane 也會換目錄。派工訊息會提醒 agent 把
+`ready.json` 寫在本輪 `prompt.txt` 旁。agent 送審前要從本輪 `received` 旁的 `ready.json` 讀回並核對 PR 編號、HEAD 和 base。
+runner 只讀取本輪目錄，寫到舊目錄的候選回報不會觸發審查。
+
 Draft agent 認為某個保存發現不成立、不打算為它改程式時，可以在候選回報 `ready.json` 加上
 `"disputed":"<單行反駁，寫明是哪個發現、為何不成立>"`。runner 會把反駁帶進獨立審查的提示詞，要求 reviewer 回應反駁，
 而不只是重述原本的發現。reviewer 若仍因那個被反駁的發現退回，要在 verdict 加上 `"upholds_disputed":true`；

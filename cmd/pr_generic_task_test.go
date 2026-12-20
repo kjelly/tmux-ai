@@ -901,3 +901,38 @@ func TestReadyTaskPointerAuthorizesMerge(t *testing.T) {
 		})
 	}
 }
+
+// A reused Draft pane acknowledged the repair in its new directory but wrote
+// the candidate to the previous round's path after a long review follow-up.
+func TestDraftRepairNamesCurrentHandoff(t *testing.T) {
+	ex := tmux.NewFakeExecutor()
+	ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||agent"
+	options := testPRLoopOptions()
+	options.Number = 0
+	options.SubmitDelay = 0
+	var previous string
+	for range 2 {
+		task := &genericPRTask{dir: t.TempDir(), phase: prDraft, number: 257}
+		if err := os.Mkdir(filepath.Join(task.dir, "received"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		prompt := genericDraftPRPrompt + strings.Repeat("\nSaved review finding.", 50)
+		if err := task.send(t.Context(), ex, "%1", prompt, options, io.Discard, nil); err != nil {
+			t.Fatal(err)
+		}
+		pointer := ex.SendLinesCalls[len(ex.SendLinesCalls)-1].Content
+		path := strconv.Quote(filepath.Join(task.dir, readyCandidateFile))
+		if !strings.Contains(pointer, strconv.Quote(filepath.Join(task.dir, "prompt.txt"))) ||
+			!strings.Contains(pointer, "ready.json only beside this prompt.txt") || previous != "" && strings.Contains(pointer, previous) {
+			t.Fatalf("Draft pointer must name only the current candidate path %s: %s", path, pointer)
+		}
+		data, err := os.ReadFile(filepath.Join(task.dir, "prompt.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(data), "read back "+path) || !strings.Contains(string(data), "previous task") {
+			t.Fatalf("missing current-task read-back instruction: %s", task.readyCandidateInstructions())
+		}
+		previous = task.dir
+	}
+}
