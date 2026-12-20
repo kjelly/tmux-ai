@@ -305,15 +305,23 @@ func TestClaimPhaseBounds(t *testing.T) {
 			}
 			expire(t, s)
 			d.check = func(Claim, Record) (bool, error) { return false, ErrTransient }
-			short, timeout := context.WithTimeout(ctx, 80*time.Millisecond)
+			// A deadline bounds polling, not the number of SQLite reads a
+			// loaded runner can complete. Check retry progress separately.
+			short, timeout := context.WithTimeout(ctx, 500*time.Millisecond)
 			defer timeout()
-			if err := dispatch(short); !errors.Is(err, context.DeadlineExceeded) || d.checks < 2 {
+			if err := dispatch(short); !errors.Is(err, context.DeadlineExceeded) || d.sends != 1 {
 				t.Fatal(err, d.checks)
 			}
 			expire(t, s)
 			canceled, stop = context.WithCancel(ctx)
-			d.check = func(Claim, Record) (bool, error) { stop(); return false, ErrTransient }
-			if err := dispatch(canceled); !errors.Is(err, context.Canceled) {
+			before := d.checks
+			d.check = func(Claim, Record) (bool, error) {
+				if d.checks == before+2 {
+					stop()
+				}
+				return false, ErrTransient
+			}
+			if err := dispatch(canceled); !errors.Is(err, context.Canceled) || d.checks != before+2 || d.sends != 1 {
 				t.Fatal(err)
 			}
 			expire(t, s)
