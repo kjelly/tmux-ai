@@ -10,6 +10,8 @@ import (
 	"strings"
 )
 
+const storageName = "tmux-ai-forge"
+
 type Repository struct {
 	ID      string
 	Base    string
@@ -17,6 +19,11 @@ type Repository struct {
 }
 
 func git(ctx context.Context, dir string, args ...string) (string, error) {
+	out, err := gitOutput(ctx, dir, args...)
+	return strings.TrimSuffix(out, "\n"), err
+}
+
+func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	// A caller's Git environment must never redirect writes from the private bare repo.
@@ -34,7 +41,7 @@ func git(ctx context.Context, dir string, args ...string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
 	}
-	return strings.TrimSuffix(string(out), "\n"), nil
+	return string(out), nil
 }
 
 // Init atomically publishes a complete store. A crash before rename may leave
@@ -44,7 +51,7 @@ func Init(ctx context.Context, dir, base string) (Repository, error) {
 	if err != nil {
 		return Repository{}, err
 	}
-	root := filepath.Join(common, "tmux-ai-forge")
+	root := filepath.Join(common, storageName)
 	if _, err := os.Lstat(root); errors.Is(err, os.ErrNotExist) {
 		if err := initialize(ctx, dir, common, root, base); err != nil {
 			return Repository{}, err
