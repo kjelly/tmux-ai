@@ -14,6 +14,7 @@ tmux-ai 是一人使用的工具：`pr-loop` 與 `issue-loop` 預設作者、審
 - [快速開始](#快速開始)
 - [全域設定](#全域設定)
 - [指令參考](#指令參考)
+  - [forge init](#forge-init)
   - [list](#list--查看目前-tmux-狀態)
   - [processes](#processes--找出執行中的-tmux-ai)
   - [sessions](#sessions--查看-loop-session-清理候選)
@@ -199,6 +200,19 @@ loop:
 ---
 
 ## 指令參考
+
+### forge init
+
+在已有 commit 的 Git 工作區執行 `tmux-ai forge init --base main`。預設分支為
+`main`，可換成其他已提交的本機分支。指令會顯示穩定的 repo ID、基底分支與 bare repo 路徑。
+這一步只建立儲存空間，現有 loop 仍走 GitHub，初始化本身不需要網路、gh、帳號或 tmux。
+
+- 所有 linked worktree 共用 Git common directory 下的 `tmux-ai-forge/repo.git` 和
+  `tmux-ai-forge/forge.db`。只複製指定分支的已提交歷史，不更動 origin、upstream 或工作區。
+- 重跑不會同步分支或重設資料。指定不同基底會報錯。初次建立中斷可用同一指令重試。
+  強制終止可能留下 `tmux-ai-forge-init-*` 暫存目錄，重試時會另建暫存目錄。
+- 使用純 Go 的 `modernc.org/sqlite`，支援 `CGO_ENABLED=0`，不需系統 SQLite 或 C 編譯器。
+  代價是首次編譯時間和執行檔大小增加。
 
 ### `list` — 查看目前 tmux 狀態
 

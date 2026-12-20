@@ -21,6 +21,30 @@ func TestCLIExitStatus(t *testing.T) {
 		t.Fatalf("build tmux-ai: %v\n%s", err, output)
 	}
 
+	t.Run("local forge init", func(t *testing.T) {
+		repo := t.TempDir()
+		t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+		t.Setenv("GIT_ALLOW_PROTOCOL", "file")
+		for _, args := range [][]string{{"init", "-b", "dev"}, {"-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-m", "first"}} {
+			git := exec.CommandContext(ctx, "git", args...)
+			git.Dir = repo
+			if out, err := git.CombinedOutput(); err != nil {
+				t.Fatalf("%s: %v", out, err)
+			}
+		}
+		var first string
+		for range 2 {
+			cmd := exec.CommandContext(ctx, binary, "--config", filepath.Join(dir, "missing.yaml"), "forge", "init", "--base", "dev")
+			cmd.Dir = repo
+			out, err := cmd.CombinedOutput()
+			if err != nil || !bytes.HasPrefix(out, []byte("Local forge ")) || !bytes.Contains(out, []byte("Base: dev")) || (first != "" && first != string(out)) {
+				t.Fatalf("forge init: %s (%v)", out, err)
+			}
+			first = string(out)
+		}
+	})
+
 	t.Run("failed command", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		command := exec.CommandContext(ctx, binary, "--config", filepath.Join(dir, "missing.yaml"), "pr-loop", "0")
