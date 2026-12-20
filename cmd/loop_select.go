@@ -20,20 +20,9 @@ func loopTerminal(in io.Reader) bool {
 }
 
 func selectLoopNumbers(ctx context.Context, kind, repo string, out io.Writer, pick func(string, []string) ([]string, error)) ([]int, error) {
-	args := []string{strings.ToLower(kind), "list", "--state", "open", "--limit", "100", "--json", "number,title"}
-	if repo != "" {
-		args = append(args, "--repo", repo)
-	}
-	data, err := runPRCheckoutCommand(ctx, "", "gh", args...)
+	items, err := forgeFor(ctx).list(ctx, kind, repo)
 	if err != nil {
 		return nil, err
-	}
-	var items []struct {
-		Number int
-		Title  string
-	}
-	if err := json.Unmarshal(data, &items); err != nil {
-		return nil, fmt.Errorf("decode gh %s list: %w", strings.ToLower(kind), err)
 	}
 	if len(items) == 0 {
 		fmt.Fprintf(out, "No open %ss found.\n", kind)
@@ -101,4 +90,20 @@ func pickLoopItems(kind string, rows []string) ([]string, error) {
 	default:
 		return nil, fmt.Errorf("fzf exited with status %d", code)
 	}
+}
+
+func (githubForge) list(ctx context.Context, kind, repo string) ([]loopItem, error) {
+	args := []string{strings.ToLower(kind), "list", "--state", "open", "--limit", "100", "--json", "number,title"}
+	if repo != "" {
+		args = append(args, "--repo", repo)
+	}
+	data, err := runPRCheckoutCommand(ctx, "", "gh", args...)
+	if err != nil {
+		return nil, err
+	}
+	var items []loopItem
+	if err := json.Unmarshal(data, &items); err != nil {
+		return nil, fmt.Errorf("decode gh %s list: %w", strings.ToLower(kind), err)
+	}
+	return items, nil
 }

@@ -28,6 +28,10 @@ type prCheckoutTarget struct {
 // when checking out in the agent's directory. A same-number PR in a different
 // checkout must never be substituted just because that is the pane's cwd.
 func queryPRCheckoutTarget(ctx context.Context, repo string, number int) (prCheckoutTarget, error) {
+	return forgeFor(ctx).target(ctx, repo, number)
+}
+
+func (githubForge) target(ctx context.Context, repo string, number int) (prCheckoutTarget, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	args := []string{"pr", "view", strconv.Itoa(number)}
@@ -114,6 +118,10 @@ func checkoutPRBranch(ctx context.Context, ex tmux.Executor, pane, repo string, 
 }
 
 func switchPRBranch(ctx context.Context, path string, target prCheckoutTarget, out io.Writer) error {
+	return forgeFor(ctx).checkout(ctx, path, target, out)
+}
+
+func (githubForge) checkout(ctx context.Context, path string, target prCheckoutTarget, out io.Writer) error {
 	status, err := runPRCheckoutCommand(ctx, path, "git", "status", "--porcelain=v1", "--untracked-files=normal")
 	if err != nil {
 		return err
@@ -179,6 +187,9 @@ func runPRCheckoutCommand(ctx context.Context, dir, name string, args ...string)
 }
 
 func runPRCheckoutCommandWithEnv(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error) {
+	if name == "gh" && forgeFor(ctx).name() != "github" {
+		return nil, fmt.Errorf("GitHub operation unavailable for %s", forgeFor(ctx).name())
+	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	command := exec.CommandContext(ctx, name, args...)

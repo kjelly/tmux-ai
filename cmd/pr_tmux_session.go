@@ -235,7 +235,7 @@ func (a *managedPRAgents) holdPRSession(ctx context.Context, prURL string, numbe
 			return err
 		}
 	}
-	target, err := prSessionIdentity(prURL, number)
+	target, err := a.options.sessionTarget("pr", prURL, number)
 	if err != nil {
 		return err
 	}
@@ -332,7 +332,7 @@ func (a *managedPRAgents) moveManagedAgentWindow(ctx context.Context, pane strin
 }
 
 func (a *managedPRAgents) adoptPRSession(ctx context.Context, prURL string, number int, pane string) error {
-	target, err := prSessionIdentity(prURL, number)
+	target, err := a.options.sessionTarget("pr", prURL, number)
 	if err != nil {
 		return err
 	}
@@ -357,4 +357,26 @@ func (a *managedPRAgents) adoptPRSession(ctx context.Context, prURL string, numb
 		return err
 	}
 	return a.moveManagedAgentWindow(ctx, pane)
+}
+
+// Legacy GitHub sessions are keyed by canonical URL. Other backends use
+// opaque IDs, which must not be lowercased or parsed as remote URLs.
+func (o prLoopOptions) sessionTarget(kind, ref string, number int) (prSessionTarget, error) {
+	if o.Forge == "" || o.Forge == "github" {
+		if kind == "pr" {
+			return prSessionIdentity(ref, number)
+		}
+		return loopSessionTarget(kind, number, o.Repo), nil
+	}
+	if o.ForgeRepoID == "" {
+		return prSessionTarget{}, errors.New("missing forge repository identity")
+	}
+	target := loopSessionTarget(kind, number, o.Repo)
+	target.hash = fmt.Sprintf("%x", sha256.Sum256([]byte(o.workKey(kind, number))))
+	target.shared = kind == "pr"
+	return target, nil
+}
+
+func (o prLoopOptions) workKey(kind string, number int) string {
+	return fmt.Sprintf("%s\x00%s\x00%s\x00%d", o.Forge, o.ForgeRepoID, kind, number)
 }

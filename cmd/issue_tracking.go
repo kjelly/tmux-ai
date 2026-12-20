@@ -48,10 +48,14 @@ func (l *issueLoop) deferTrackingIssue(ctx context.Context, number int, hasChild
 }
 
 func (l *issueLoop) openTrackingRelations(ctx context.Context, number int, relation string) ([]string, error) {
+	return forgeFor(ctx).relations(ctx, l.repo, number, relation)
+}
+
+func (githubForge) relations(ctx context.Context, repo issueLoopRepository, number int, relation string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, issueLoopQueryTimeout)
 	defer cancel()
-	endpoint := fmt.Sprintf("repos/%s/issues/%d/%s?per_page=100", l.repo.path, number, relation)
-	data, err := runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", l.repo.host, "--paginate", endpoint)
+	endpoint := fmt.Sprintf("repos/%s/issues/%d/%s?per_page=100", repo.path, number, relation)
+	data, err := runPRCheckoutCommand(ctx, "", "gh", "api", "--hostname", repo.host, "--paginate", endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("read %s for tracking issue #%d: %w", relation, number, err)
 	}

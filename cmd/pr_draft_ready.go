@@ -893,7 +893,7 @@ func (g *draftReadyGate) markReady(ctx context.Context, approval draftReadyAppro
 	if err := g.saveApproval(approval); err != nil {
 		return err
 	}
-	_, updateErr := runPRCheckoutCommand(ctx, "", "gh", "pr", "ready", g.url)
+	updateErr := forgeFor(ctx).setReady(ctx, g.url, true)
 	if updateErr != nil {
 		updateErr = fmt.Errorf("%w: %w", errDraftReadyUpdate, updateErr)
 	} else {
@@ -958,7 +958,7 @@ func (g *draftReadyGate) confirmReadyTransition(ctx context.Context, revision ge
 		}
 	}
 	if ready {
-		if _, err := runPRCheckoutCommand(context.WithoutCancel(ctx), "", "gh", "pr", "ready", g.url, "--undo"); err != nil {
+		if err := forgeFor(ctx).setReady(context.WithoutCancel(ctx), g.url, false); err != nil {
 			return errors.Join(mismatch, fmt.Errorf("could not return PR #%d to Draft: %w", g.number, err))
 		}
 		mismatch = fmt.Errorf("%w; returned to Draft", mismatch)
@@ -974,6 +974,10 @@ type draftReadyCheck struct {
 }
 
 func draftReadyChecks(ctx context.Context, prURL string, required bool) ([]draftReadyCheck, error) {
+	return forgeFor(ctx).checks(ctx, prURL, required)
+}
+
+func (githubForge) checks(ctx context.Context, prURL string, required bool) ([]draftReadyCheck, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	args := []string{"pr", "checks", prURL, "--json", "name,workflow,bucket,startedAt"}
@@ -1007,6 +1011,10 @@ func draftReadyChecks(ctx context.Context, prURL string, required bool) ([]draft
 
 // GitHub's required check rollup only includes runs that have reported.
 func verifyRequiredDraftChecks(ctx context.Context, prURL string, reported []draftReadyCheck) error {
+	return forgeFor(ctx).verifyChecks(ctx, prURL, reported)
+}
+
+func (githubForge) verifyChecks(ctx context.Context, prURL string, reported []draftReadyCheck) error {
 	parsed, err := url.Parse(prURL)
 	if err != nil || parsed.Host == "" {
 		return fmt.Errorf("invalid PR URL for required check lookup")
@@ -1216,4 +1224,15 @@ func waitForAgentReport(ctx context.Context, ex tmux.Executor, pane, path, who s
 		}
 	}
 	return nil, ctx.Err()
+}
+
+func (o prLoopOptions) reviewGate(ref string, number int) (*draftReadyGate, error) {
+	if o.Forge == "" || o.Forge == "github" {
+		return newDraftReadyGate(ref, number)
+	}
+	g, err := newDraftReadyGate(o.workKey("pr", number), number)
+	if err == nil {
+		g.url = ref
+	}
+	return g, err
 }

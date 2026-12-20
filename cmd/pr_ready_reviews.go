@@ -109,7 +109,7 @@ func (r *prReadyReviews) run(ctx context.Context) error {
 		return err
 	}
 	r.target = view
-	repo, err := reviewRepoFromPRURL(view.URL, r.options.Number)
+	repo, err := forgeFor(ctx).reviewRepo(view.URL, r.options.Number)
 	if err != nil {
 		return err
 	}
@@ -223,12 +223,7 @@ func (r *prReadyReviews) runAgent(ctx context.Context, program string) (result e
 	}
 	receipt := filepath.Join(dir, "published")
 	blocked := filepath.Join(dir, "blocked")
-	prompt := fmt.Sprintf("Review PR %s at HEAD %s. Use the GitHub PR URL to read the diff and the repository instructions and files at that revision as needed. "+
-		"The current working directory may belong to a different repository or branch. Verify the PR head before reviewing and again before publishing. "+
-		supplementalReviewRules+
-		"After confirming the review was published, create the empty directory %q as your last action and return to the input prompt. "+
-		"If publishing fails or the head changes, write a short explanation to %q and leave the publication directory absent.",
-		r.target.URL, r.target.Head, receipt, blocked)
+	prompt := forgeFor(ctx).reviewPrompt(r.target, receipt, blocked)
 	if err := sendAgentTask(ctx, r.executor, pane, dir, "PR review", prompt, "", r.options, r.out, nil, false); err != nil {
 		return err
 	}
@@ -262,4 +257,17 @@ func (r *prReadyReviews) runAgent(ctx context.Context, program string) (result e
 		}
 	}
 	return fmt.Errorf("waiting for pane %s to publish its review: %w", pane, ctx.Err())
+}
+
+func (githubForge) reviewRepo(ref string, number int) (string, error) {
+	return reviewRepoFromPRURL(ref, number)
+}
+
+func (githubForge) reviewPrompt(target prWorkflowView, receipt, blocked string) string {
+	return fmt.Sprintf("Review PR %s at HEAD %s. Use the GitHub PR URL to read the diff and the repository instructions and files at that revision as needed. "+
+		"The current working directory may belong to a different repository or branch. Verify the PR head before reviewing and again before publishing. "+
+		supplementalReviewRules+
+		"After confirming the review was published, create the empty directory %q as your last action and return to the input prompt. "+
+		"If publishing fails or the head changes, write a short explanation to %q and leave the publication directory absent.",
+		target.URL, target.Head, receipt, blocked)
 }
