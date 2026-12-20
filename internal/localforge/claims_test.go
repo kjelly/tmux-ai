@@ -3,6 +3,7 @@ package localforge
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -405,5 +406,21 @@ func TestClaimCommitBusy(t *testing.T) {
 	}
 	if err = s.Finish(ctx, c); err != nil || d.sends != 1 {
 		t.Fatal(err, d.sends)
+	}
+}
+
+func TestClaimCancellationBeforeCommit(t *testing.T) {
+	_, s := claimRepo(t, true)
+	ctx, cancel := context.WithCancel(phase(t))
+	defer cancel()
+	err := s.claimTx(ctx, func(tx *sql.Tx) error {
+		cancel()
+		// Synchronize with the automatic rollback to exercise the case where
+		// database/sql returns ErrTxDone rather than the cancellation cause.
+		_ = tx.Rollback()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("lost cancellation: %v", err)
 	}
 }
