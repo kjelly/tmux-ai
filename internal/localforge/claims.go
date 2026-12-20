@@ -135,7 +135,7 @@ func (s *Store) claimTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	if commitErr != nil {
 		// SQLite can leave an active transaction on a failed COMMIT.
 		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-		return commitErr
+		return errors.Join(err, commitErr)
 	}
 	return err
 }
