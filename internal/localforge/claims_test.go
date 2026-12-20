@@ -3,6 +3,7 @@ package localforge
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -368,5 +369,58 @@ func TestClaimRechecksLinksOnRetry(t *testing.T) {
 	}
 	if _, err := s.DispatchTask(ctx, issueTask, next, time.Minute, d); !errors.Is(err, ErrAmbiguous) || d.sends != 1 {
 		t.Fatal(err)
+	}
+}
+
+// A concurrent CLI reader permits BEGIN IMMEDIATE but can block COMMIT.
+// The lease advances only after the reader releases its shared lock.
+func TestClaimCommitBusy(t *testing.T) {
+	dir, s := claimRepo(t, true)
+	ctx := phase(t)
+	d := new(fakeDispatcher)
+	c, err := s.DispatchTask(ctx, prTask, first, time.Minute, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := OpenPreview(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	tx, err := reader.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = readRecord(ctx, tx, "pr", 1); err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, 75*time.Millisecond)
+	defer cancel()
+	if err = s.Renew(short, c, time.Minute); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("locked commit: %v", err)
+	}
+	time.AfterFunc(50*time.Millisecond, func() { tx.Rollback() })
+	if err = s.Renew(ctx, c, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Finish(ctx, c); err != nil || d.sends != 1 {
+		t.Fatal(err, d.sends)
+	}
+}
+
+func TestClaimCancellationBeforeCommit(t *testing.T) {
+	_, s := claimRepo(t, true)
+	ctx, cancel := context.WithCancel(phase(t))
+	defer cancel()
+	err := s.claimTx(ctx, func(tx *sql.Tx) error {
+		cancel()
+		// Synchronize with the automatic rollback to exercise the case where
+		// database/sql returns ErrTxDone rather than the cancellation cause.
+		_ = tx.Rollback()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("lost cancellation: %v", err)
 	}
 }

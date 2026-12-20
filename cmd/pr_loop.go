@@ -155,7 +155,7 @@ Example:
 				return err
 			}
 			if backend == "local" {
-				return localLoopCommand(cmd, options, kind, numbers, background)
+				return localLoopCommand(cmd, options, kind, numbers, background, sharedAgent, configuredIssueAgent)
 			}
 			runOptions := options
 			runOptions.commands = forgeFor(cmd.Context())
@@ -262,7 +262,7 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	command.Long += "\nOmit numbers in a terminal to select up to 100 listed open items with built-in fzf (Tab to mark, Enter to confirm, Esc to cancel)."
 	command.Long += "\nUse --agent for a shared command or preset. Role flags override --agent, then loop defaults apply.\nUse 'codex app-server', 'codex exec {prompt}', 'agy -p {prompt}', 'omp -p {prompt}', 'pi -p {prompt}' or 'opencode run {prompt}' for non-interactive turns. Legacy 'pi -p', 'pi --print' and 'opencode run' still work.\nThe auto mode recognizes 'direnv exec DIR' and 'ollama launch AGENT --model MODEL --' prefixes."
 	flags := command.Flags()
-	flags.String("forge", "", "Backend: github or local (preview only); defaults to tmux-ai.forge, then github")
+	flags.String("forge", "", "Backend: github or local; defaults to tmux-ai.forge, then github")
 	flags.StringArrayVar(&files, "file", nil, "Read whitespace-separated numbers from one file (use positional - for stdin). Blank lines and # comment lines are ignored")
 	flags.StringVar(&sharedAgent, "agent", "", "Shared Draft and Ready command or named preset (role flags take precedence)")
 	flags.BoolVar(&background, "background", false, "Submit this loop to the local tmux-ai server")
@@ -328,7 +328,7 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 func executeLoop(ctx context.Context, out io.Writer, options prLoopOptions, numbers []int, issues bool, issueAgent string) error {
 	if options.Forge == "local" {
 		if !options.DryRun {
-			return errLocalDispatch
+			return executeLocal(ctx, out, options, numbers, issues, issueAgent)
 		}
 		s, err := localforge.OpenPreview(ctx, ".")
 		if err != nil {
