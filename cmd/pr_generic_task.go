@@ -326,7 +326,7 @@ func (t *genericPRTask) mergeAuthorization(options prLoopOptions) string {
 	if t.phase != prReady || t.baseRefreshOnly || options.ReadyToMergeLabel != "" {
 		return ""
 	}
-	return fmt.Sprintf(" I authorize you to merge or enqueue PR #%d (%s) at the HEAD you review, with gh pr merge --match-head-commit as the task describes, once it qualifies.", t.number, t.url)
+	return options.forgeCommands().mergeAuthorization(t.number, t.url)
 }
 
 // agentTaskPointer is the short text pasted into the pane. It names the

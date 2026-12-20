@@ -255,6 +255,10 @@ func (a *managedPRAgents) send(ctx context.Context, number int, phase prPhase, p
 }
 
 func (a *managedPRAgents) prepareCheckout(ctx context.Context, number int) error {
+	return forgeFor(ctx).preparePR(ctx, a, number)
+}
+
+func (githubForge) preparePR(ctx context.Context, a *managedPRAgents, number int) error {
 	target, err := queryPRCheckoutTarget(ctx, a.options.Repo, number)
 	if err != nil {
 		return err
@@ -362,6 +366,10 @@ func (a *managedPRAgents) cloneRepository(ctx context.Context, baseURL, kind str
 }
 
 func queryPRCheckoutHead(ctx context.Context, url string) (string, error) {
+	return forgeFor(ctx).head(ctx, url)
+}
+
+func (githubForge) head(ctx context.Context, url string) (string, error) {
 	data, err := runPRCheckoutCommand(ctx, "", "gh", "pr", "view", url, "--json", "headRefOid")
 	if err != nil {
 		return "", err
@@ -587,9 +595,12 @@ func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prP
 	var target prSessionTarget
 	shared := phase != issueImplementation && a.prURL != ""
 	if phase == issueImplementation {
-		target = loopSessionTarget("issue", number, a.options.Repo)
+		target, err = a.options.sessionTarget("issue", "", number)
+		if err != nil {
+			return "", err
+		}
 	} else if shared {
-		target, err = prSessionIdentity(a.prURL, number)
+		target, err = a.options.sessionTarget("pr", a.prURL, number)
 		if err != nil {
 			return "", err
 		}

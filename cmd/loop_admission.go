@@ -77,7 +77,7 @@ func newLoopAdmission(stateDir string, repo issueLoopRepository, limit int, jobI
 	if limit <= 0 {
 		limit = defaultMaxParallel
 	}
-	sum := sha256.Sum256([]byte(repo.host + "\x00" + repo.ID))
+	sum := sha256.Sum256([]byte(repo.admissionNamespace()))
 	dir := filepath.Join(stateDir, "admission", hex.EncodeToString(sum[:8]))
 	if err := prepareLoopDir(stateDir); err != nil {
 		return nil, fmt.Errorf("admission control is unavailable: %w", err)

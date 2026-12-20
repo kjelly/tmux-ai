@@ -27,6 +27,10 @@ func ghPRArgs(repo string, args ...string) []string {
 
 // prHasLabel reports whether the PR carries the label.
 func prHasLabel(ctx context.Context, repo string, number int, label string) (bool, error) {
+	return forgeFor(ctx).hasLabel(ctx, repo, number, label)
+}
+
+func (githubForge) hasLabel(ctx context.Context, repo string, number int, label string) (bool, error) {
 	data, err := runPRCheckoutCommand(ctx, "", "gh", ghPRArgs(repo, "pr", "view", strconv.Itoa(number), "--json", "labels")...)
 	if err != nil {
 		return false, fmt.Errorf("read labels of PR #%d: %w", number, err)

@@ -11,7 +11,7 @@ import (
 // already Ready and the round keeps the finding, so a failed comment only
 // warns.
 func (g *draftReadyGate) commentFollowUp(ctx context.Context, round reviewRound, out io.Writer) {
-	if _, err := runPRCheckoutCommand(ctx, "", "gh", "pr", "comment", g.url, "--body", round.followUpComment(g.number)); err != nil {
+	if err := forgeFor(ctx).comment(ctx, g.url, round.followUpComment(g.number)); err != nil {
 		fmt.Fprintf(out, "PR #%d: could not comment the review follow-up on the PR; it stays in the review record: %v\n", g.number, err)
 	}
 }

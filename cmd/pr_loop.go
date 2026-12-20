@@ -34,6 +34,9 @@ const (
 )
 
 type prLoopOptions struct {
+	commands                         loopForge
+	ForgeRepoID                      string `json:",omitempty"`
+	Forge                            string `json:",omitempty"`
 	Number                           int
 	Repo, DraftPane, ReadyPane       string
 	DraftAgent, ReadyAgent           string
@@ -147,6 +150,8 @@ Example:
 				return err
 			}
 			runOptions := options
+			runOptions.commands = forgeFor(cmd.Context())
+			runOptions.Forge = forgeFor(cmd.Context()).name()
 			cfg, _ := cmd.Context().Value(userConfigKey{}).(userConfig)
 			if !cmd.Flags().Changed("system-one-model") {
 				if cmd.Flags().Changed("diagnose-systemone-model") {
@@ -188,10 +193,7 @@ Example:
 			}
 			runOptions.GenericPrompts = !customDraft
 			if runOptions.GenericPrompts {
-				runOptions.DraftCommand, runOptions.ReadyCommand = genericDraftPRPrompt, genericReadyPRPrompt
-				if runOptions.ReadyToMergeLabel != "" {
-					runOptions.ReadyCommand = genericLabelReadyPRPrompt
-				}
+				runOptions.DraftCommand, runOptions.ReadyCommand = forgeFor(cmd.Context()).prompts(runOptions.ReadyToMergeLabel != "")
 			}
 			issueAgent, err := runOptions.resolveAgents(cfg, sharedAgent, configuredIssueAgent, issues, cmd.Flags().Changed)
 			if err != nil {
@@ -315,14 +317,24 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 }
 
 func executeLoop(ctx context.Context, out io.Writer, options prLoopOptions, numbers []int, issues bool, issueAgent string) error {
+	f := forgeFor(ctx)
+	options.commands = f
+	if err := options.validateForge(f); err != nil {
+		return err
+	}
 	var issueBatch *issueLoop
 	var repo issueLoopRepository
-	if issues || !options.DryRun {
+	if issues || !options.DryRun || f.name() != "github" {
 		var err error
 		if repo, err = queryIssueLoopRepository(ctx, options.Repo); err != nil {
 			return err
 		}
 	}
+	repo.backend = f.name()
+	if options.ForgeRepoID != "" && options.ForgeRepoID != repo.ID {
+		return fmt.Errorf("saved %s repository identity changed", f.name())
+	}
+	options.ForgeRepoID = repo.ID
 	if !options.DryRun {
 		// Every runner that can dispatch an agent, foreground or background,
 		// takes a slot for the repository GitHub says it is, whichever
@@ -335,8 +347,10 @@ func executeLoop(ctx context.Context, out io.Writer, options prLoopOptions, numb
 			return err
 		}
 	}
-	if issues {
+	if issues || f.name() != "github" {
 		options.Repo = repo.selector()
+	}
+	if issues {
 		if issueAgent == "" {
 			issueAgent = options.DraftAgent
 		}
@@ -722,7 +736,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					text += " Read the supplemental reviewers' PR comments and reviews for the current HEAD and evaluate their findings under repository policy."
 				}
 				if issues != nil && phase == prReady {
-					text += fmt.Sprintf(" Before merging or enqueuing, recheck that GitHub still lists %s/issues/%d in the PR's closing issue references. Report a blocker if that link is missing.", issues.repo.URL, item)
+					text += forgeFor(ctx).closingInstruction(issues.repo, item)
 				}
 				var err error
 				next, err = newGenericPRTask(number, phase, promptURL)
@@ -981,7 +995,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					return "", err
 				}
 				promptURL = target.URL
-				draftGate, err = newDraftReadyGate(promptURL, pr)
+				draftGate, err = runOptions.reviewGate(promptURL, pr)
 				if err != nil {
 					return "", err
 				}
@@ -1321,16 +1335,8 @@ func (o prLoopOptions) validate() error {
 	if o.WaitDraftCI && !o.launchAgents() {
 		return fmt.Errorf("--wait-draft-ci requires --draft-agent and --ready-agent")
 	}
-	if o.Repo != "" {
-		parts := strings.Split(o.Repo, "/")
-		if len(parts) < 2 || len(parts) > 3 || strings.IndexFunc(o.Repo, unicode.IsSpace) >= 0 || strings.ContainsAny(o.Repo, "\\:") {
-			return fmt.Errorf("--repo must be [HOST/]OWNER/REPO")
-		}
-		for _, part := range parts {
-			if part == "" || strings.HasPrefix(part, "-") || part == "." || part == ".." {
-				return fmt.Errorf("--repo must be [HOST/]OWNER/REPO")
-			}
-		}
+	if err := o.forgeCommands().validateSelector(o.Repo); err != nil {
+		return err
 	}
 	if (o.launchAgents() || o.GenericPrompts) && o.AgentStartTimeout <= 0 {
 		return fmt.Errorf("--agent-start-timeout must be positive")
@@ -1417,6 +1423,10 @@ func parsePRPhase(data []byte, number int) (prPhase, error) {
 }
 
 func queryPRPhase(ctx context.Context, repo string, number int) (prPhase, error) {
+	return forgeFor(ctx).phase(ctx, repo, number)
+}
+
+func (githubForge) phase(ctx context.Context, repo string, number int) (prPhase, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	args := []string{"pr", "view", strconv.Itoa(number)}
@@ -1447,6 +1457,10 @@ type prWorkflowView struct {
 var prHeadSHA = regexp.MustCompile("^[a-f0-9]{40}$")
 
 func readPRWorkflowView(ctx context.Context, repo string, number int) (prWorkflowView, error) {
+	return forgeFor(ctx).workflow(ctx, repo, number)
+}
+
+func (githubForge) workflow(ctx context.Context, repo string, number int) (prWorkflowView, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	args := []string{"pr", "view", strconv.Itoa(number), "--json", "number,state,isDraft,labels,headRefOid,url"}
@@ -1996,4 +2010,19 @@ func prForegroundAgentPane(ctx context.Context, ex tmux.Executor, pane string) (
 		return state, fmt.Errorf("pane %s must have a live foreground agent; state=%+v", pane, state)
 	}
 	return state, nil
+}
+
+func (githubForge) validateSelector(repo string) error {
+	if repo != "" {
+		parts := strings.Split(repo, "/")
+		if len(parts) < 2 || len(parts) > 3 || strings.IndexFunc(repo, unicode.IsSpace) >= 0 || strings.ContainsAny(repo, "\\:") {
+			return fmt.Errorf("--repo must be [HOST/]OWNER/REPO")
+		}
+		for _, part := range parts {
+			if part == "" || strings.HasPrefix(part, "-") || part == "." || part == ".." {
+				return fmt.Errorf("--repo must be [HOST/]OWNER/REPO")
+			}
+		}
+	}
+	return nil
 }

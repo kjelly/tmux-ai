@@ -219,12 +219,13 @@ func submitLoopJob(ctx context.Context, out io.Writer, kind string, options prLo
 	if err != nil {
 		return err
 	}
-	if options.Repo == "" {
+	if options.Repo == "" || forgeFor(ctx).name() != "github" {
 		repo, err := queryIssueLoopRepository(ctx, options.Repo)
 		if err != nil {
 			return fmt.Errorf("resolve background job repository: %w", err)
 		}
 		options.Repo = repo.selector()
+		options.ForgeRepoID = repo.ID
 	}
 	spec := loopJobSpec{Kind: kind, Dir: work, TMUX: os.Getenv("TMUX"), TMUXPane: os.Getenv("TMUX_PANE"),
 		Options: options, Numbers: numbers, IssueAgent: issueAgent, Model: model, Host: ollamaHost,

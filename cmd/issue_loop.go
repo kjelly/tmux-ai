@@ -28,13 +28,23 @@ type issueLoopRepository struct {
 	ID      string
 	URL     string
 	Default struct{ Name string } `json:"defaultBranchRef"`
+	backend string
 	host    string
 	path    string
 }
 
-func (r issueLoopRepository) selector() string { return r.host + "/" + r.path }
+func (r issueLoopRepository) selector() string {
+	if r.host == "" {
+		return r.path
+	}
+	return r.host + "/" + r.path
+}
 
 func queryIssueLoopRepository(ctx context.Context, selector string) (issueLoopRepository, error) {
+	return forgeFor(ctx).repository(ctx, selector)
+}
+
+func (githubForge) repository(ctx context.Context, selector string) (issueLoopRepository, error) {
 	var repo issueLoopRepository
 	args := []string{"repo", "view"}
 	if selector != "" {
@@ -166,15 +176,17 @@ const issueLoopQueryTimeout = 30 * time.Second
 func issueLoopBranch(number int) string { return fmt.Sprintf("tmux-ai/issue-%d", number) }
 
 func (l *issueLoop) query(ctx context.Context, number int) (issueLoopStatus, error) {
-	timeout := l.queryTimeout
+	return forgeFor(ctx).issue(ctx, l.repo, number, l.queryTimeout)
+}
+func (githubForge) issue(ctx context.Context, repo issueLoopRepository, number int, timeout time.Duration) (issueLoopStatus, error) {
 	if timeout <= 0 {
 		timeout = issueLoopQueryTimeout
 	}
 	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	data, err := runPRCheckoutCommand(ctx, "", "gh", "api", "graphql", "--hostname", l.repo.host,
-		"-f", "query="+issueLoopQuery, "-f", "repo="+l.repo.ID, "-F", "issue="+strconv.Itoa(number),
+	data, err := runPRCheckoutCommand(ctx, "", "gh", "api", "graphql", "--hostname", repo.host,
+		"-f", "query="+issueLoopQuery, "-f", "repo="+repo.ID, "-F", "issue="+strconv.Itoa(number),
 		"-f", "branch="+issueLoopBranch(number))
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) && parent.Err() == nil {
@@ -193,7 +205,7 @@ func (l *issueLoop) query(ctx context.Context, number int) (issueLoopStatus, err
 		return issueLoopStatus{}, fmt.Errorf("query GitHub issue: %s", response.Errors[0].Message)
 	}
 	status := response.Data.Node
-	if status.Issue.Number != number || status.Issue.URL != fmt.Sprintf("%s/issues/%d", l.repo.URL, number) {
+	if status.Issue.Number != number || status.Issue.URL != fmt.Sprintf("%s/issues/%d", repo.URL, number) {
 		return status, fmt.Errorf("GitHub did not return the expected issue #%d", number)
 	}
 	return status, nil
@@ -317,7 +329,7 @@ func (l *issueLoop) verifyHandoff(ctx context.Context, issue, number int) error 
 	if err != nil {
 		return err
 	}
-	pr, err := l.selectPR(status)
+	pr, err := forgeFor(ctx).linkedPR(l.repo, status)
 	if err != nil {
 		return err
 	}
@@ -346,7 +358,7 @@ func (l *issueLoop) waitForIssueClosure(ctx context.Context, issue, number int) 
 			case "OPEN":
 				pending = fmt.Errorf("PR #%d merged but issue #%d is OPEN", number, issue)
 			case "CLOSED":
-				pr, err := l.selectPR(status)
+				pr, err := forgeFor(ctx).linkedPR(l.repo, status)
 				if err == nil {
 					if pr.Number != number {
 						fmt.Fprintf(l.out, "Warning: issue #%d was closed by PR #%d, not merged PR #%d; continuing.\n", issue, pr.Number, number)
@@ -390,7 +402,7 @@ func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRA
 	if status.Issue.State == "OPEN" && tracking {
 		return 0, l.deferTrackingIssue(ctx, number, hasChildren)
 	}
-	pr, err := l.selectPR(status)
+	pr, err := forgeFor(ctx).linkedPR(l.repo, status)
 	if err != nil {
 		return 0, err
 	}
@@ -459,7 +471,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	recheck := func() bool {
 		status, err = l.query(ctx, number)
 		if err == nil {
-			pr, err = l.selectPR(status)
+			pr, err = forgeFor(ctx).linkedPR(l.repo, status)
 		}
 		if err != nil || pr.Number != 0 {
 			agent.cleanupCheckout(ctx)
@@ -513,8 +525,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 		}
 	}()
 	blocker := filepath.Join(dir, "blocked.txt")
-	prompt := fmt.Sprintf(`Implement GitHub issue %s in this checkout. Read the issue and repository instructions. Make and validate only the changes needed for issue #%d. Do not add persisted state, flags, options or special cases for rare inputs that the issue does not ask for; list such cases as known limitations instead. Use the current branch %q, which may contain work from an interrupted run. Commit and push to origin without force, then open one Draft PR in %s targeting %q with "Closes #%d" in its body. In the PR body, also record the original failure, the expected result, the acceptance cases you ran, and a short list of what the PR does not do and its known limitations, so a later reviewer can tell which evidence belongs to which revision and leave out-of-scope cases to a follow-up instead of blocking the PR. If that PR already exists, reuse it. Leave it in Draft for the runner. Do not close the issue, mark the PR ready, merge it, or start other issues. Report the PR URL when you finish. If you cannot complete the task, atomically write the concrete reason as plain text under 4096 bytes to %q and return to the input prompt.`,
-		issueURL, number, issueLoopBranch(number), l.repo.selector(), l.repo.Default.Name, number, blocker)
+	prompt := forgeFor(ctx).implementationPrompt(l.repo, issueURL, number, blocker)
 	if note := resume.describe(); note != "" {
 		prompt += "\n\nVerified workspace state, read from git by the runner rather than from the earlier agent's report: " + note +
 			" Redispatch starts a new agent with no memory of the earlier session, so review this work, finish only what remains, and do not repeat a commit, push or PR that already exists."
@@ -551,6 +562,10 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 }
 
 func (l *issueLoop) prepareCheckout(ctx context.Context, agent *managedPRAgents, number int) error {
+	return forgeFor(ctx).prepareIssue(ctx, l, agent, number)
+}
+
+func (githubForge) prepareIssue(ctx context.Context, l *issueLoop, agent *managedPRAgents, number int) error {
 	if agent.options.IsolatedCheckout {
 		if err := agent.cloneRepository(ctx, l.repo.URL, "Issue"); err != nil {
 			return err
@@ -845,7 +860,7 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, ex tmux.Exec
 			continue
 		}
 		delay = 0
-		pr, err := l.selectPR(status)
+		pr, err := forgeFor(ctx).linkedPR(l.repo, status)
 		if err != nil {
 			return issueLoopPR{}, err
 		}

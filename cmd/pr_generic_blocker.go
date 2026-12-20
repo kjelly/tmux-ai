@@ -234,6 +234,10 @@ type prQueueEvent struct {
 }
 
 func readGenericPRRevision(ctx context.Context, prURL string, number int) (genericPRRevision, error) {
+	return forgeFor(ctx).revision(ctx, prURL, number)
+}
+
+func (githubForge) revision(ctx context.Context, prURL string, number int) (genericPRRevision, error) {
 	parsed, err := url.Parse(prURL)
 	if err != nil || parsed.Host == "" {
 		return genericPRRevision{}, fmt.Errorf("invalid URL for PR #%d", number)
