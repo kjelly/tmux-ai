@@ -388,7 +388,11 @@ func projectJobTasks(ctx context.Context, ex tmux.Executor, job loopJob, progres
 				observeTaskPane(ctx, ex, &t, progress)
 			}
 		}
-		attachTaskPR(&t)
+		if job.Spec.Options.Forge == "local" {
+			t.Repo = "local:" + job.Spec.Options.ForgeRepoID
+		} else {
+			attachTaskPR(&t)
+		}
 		for _, rec := range launches {
 			if rec.JobID == job.ID && rec.Item == number {
 				t.Attempts = append(t.Attempts, taskAttemptOf(rec))

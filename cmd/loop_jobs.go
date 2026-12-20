@@ -219,7 +219,7 @@ func submitLoopJob(ctx context.Context, out io.Writer, kind string, options prLo
 	if err != nil {
 		return err
 	}
-	if options.Repo == "" || forgeFor(ctx).name() != "github" {
+	if options.Forge != "local" && (options.Repo == "" || forgeFor(ctx).name() != "github") {
 		repo, err := queryIssueLoopRepository(ctx, options.Repo)
 		if err != nil {
 			return fmt.Errorf("resolve background job repository: %w", err)

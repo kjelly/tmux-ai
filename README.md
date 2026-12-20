@@ -216,27 +216,42 @@ loop:
 
 ### 本機 Issue 與 PR
 
-目前須明確指定 `--forge local`。以下為全新儲存庫的範例，建立 PR 前需在
-bare repo 已有 `feature` 分支。這些指令只管理紀錄，不會推送、合併或啟動 agent。
+預設 loop 使用 GitHub。選擇順序為 `--forge`、`git config --local tmux-ai.forge`、
+`github`。本機模式共用目前工作區的資料，無需 gh 或 agent。以下假設已有初始
+commit，且剛執行過 `forge init`。可省略設定，改在每條指令加上 `--forge local`。
 
 ```bash
-tmux-ai issue create --forge local --title "修正空輸入" --operation-id fix-1
-tmux-ai issue list --forge local --state open --json
-tmux-ai pr create --forge local --head feature --draft --title "拒絕空輸入" --closes 1
-tmux-ai issue resolve-pr 1 --forge local --json
-tmux-ai pr comment 1 --forge local --body "請補回歸測試" --operation-id review-1
-tmux-ai pr ready 1 --forge local
-tmux-ai pr draft 1 --forge local
-tmux-ai pr view 1 --forge local --json
+git config --local tmux-ai.forge local
+tmux-ai issue create --title "修正空輸入" --operation-id fix-1
+tmux-ai issue-loop 1 --dry-run
+# 在來源 repo 的開發分支完成修改與 commit 後，首次發布目前 HEAD
+old=$(tmux-ai pr publish --head feature)
+tmux-ai pr create --head feature --draft --title "拒絕空輸入" --closes 1
+tmux-ai issue resolve-pr 1 --json
+tmux-ai pr diff 1
+work=$(tmux-ai pr checkout 1)
+# 在隔離工作區完成修正並 commit 後，使用先前的完整 headOID 發布
+(cd "$work" && tmux-ai pr publish 1 --expected-head "$old")
+tmux-ai pr view 1 --json
+echo 1 | tmux-ai pr-loop - --dry-run
 ```
 
+- `pr checkout` 輸出 detached worktree 路徑。保留要發布的 commit 後，可從來源
+  repo 執行 `git --git-dir="$(git rev-parse --git-common-dir)/tmux-ai-forge/repo.git" worktree remove "$work"`。
+  移除前請先確認沒有需要保留的檔案（含 Git 忽略的檔案）。
+- `pr publish` 僅發布已提交的 HEAD。修正版須比對先前的完整 OID，過期時先
+  檢查 `pr view` 與分支差異。若 Git 更新後資料庫提交中斷，可用相同版本與原參數重試。
+- 兩個 loop 目前只支援本機預覽，可用編號、stdin、檔案或互動選單。
+  不接受遠端 `--repo`、標籤或等待 GitHub CI 的選項。實際派工尚未開放。
+  已保存的預覽工作依建立時的後端及 repo ID 恢復。可用 `--forge github`
+  暫時覆寫，或用 `git config --local --unset tmux-ai.forge` 移除設定。
 - Issue 與 PR 各自編號，都支援 `create`、`list`、`view`、`comment`、`close`。
   清單預設列出未關閉項目（PR 含 draft 與 ready），可用 `--state all` 查全部。
-  `--json` 的清單為陣列，單筆為物件，`view` 附關聯與留言。PR 記錄建立時的分支與 OID。
+  `--json` 的清單為陣列，單筆為物件，`view` 附關聯與留言。PR 記錄建立時的 base 及最後發布的 head OID。
 - `--references 1,2` 僅供引用。只有 `--closes` 會列入 `issue resolve-pr` 的候選，
   找到唯一未關閉 PR 才回傳。無候選回報 `not_found`，多筆回報 `ambiguous_pr` 並列出編號。
   手動關閉 PR 不會關閉 Issue。
-- 寫入可加 `--operation-id`。同一 repo 的相同請求重試會回傳目前紀錄，
+- 建單、留言與狀態轉換可加 `--operation-id`。同一 repo 的相同請求重試會回傳目前紀錄，
   不重複執行。相同 ID 搭配不同請求會回報 `operation_conflict`。
   輸入、分支和狀態錯誤分別回報 `invalid_input`、`invalid_ref`、`invalid_transition`。
   錯誤寫至 stderr，程式退出碼為 1。

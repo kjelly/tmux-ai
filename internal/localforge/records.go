@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -57,15 +58,30 @@ type Store struct {
 
 // Open never initializes a missing forge or changes the selected backend.
 func Open(ctx context.Context, dir string) (*Store, error) {
-	common, err := git(ctx, dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	return openRecords(ctx, dir, false)
+}
+
+// OpenPreview cannot create or migrate the database, even in an older checkout.
+func OpenPreview(ctx context.Context, dir string) (*Store, error) {
+	return openRecords(ctx, dir, true)
+}
+
+func openRecords(ctx context.Context, dir string, preview bool) (*Store, error) {
+	common, err := sourceCommon(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
-	root := filepath.Join(common, "tmux-ai-forge")
+	root := filepath.Join(common, storageName)
 	if _, err = os.Stat(filepath.Join(root, "forge.db")); errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("%w: run tmux-ai forge init --base <branch>", ErrMissing)
 	}
-	db, err := openDB(ctx, root, false)
+	var db *sql.DB
+	if preview {
+		uri := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(root, "forge.db")), RawQuery: "mode=ro&_pragma=busy_timeout(3000)"}
+		db, err = sql.Open("sqlite", uri.String())
+	} else {
+		db, err = openDB(ctx, root, false)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -309,11 +325,7 @@ func (s *Store) Apply(ctx context.Context, q Request, op string) (Record, error)
 }
 
 func (s *Store) branchOID(ctx context.Context, name string) (string, error) {
-	ref := "refs/heads/" + name
-	if _, err := git(ctx, s.Repo.BareDir, "--git-dir=.", "check-ref-format", ref); err != nil || strings.HasPrefix(name, "-") {
-		return "", fmt.Errorf("%w: branch %q", ErrRef, name)
-	}
-	oid, err := git(ctx, s.Repo.BareDir, "--git-dir=.", "rev-parse", "--verify", ref+"^{commit}")
+	oid, err := s.Repo.BranchOID(ctx, name)
 	if err != nil {
 		return "", fmt.Errorf("%w: missing bare branch %q: %v", ErrRef, name, err)
 	}
