@@ -21,6 +21,7 @@ func recordCommand(kind string) *cobra.Command {
 	group.PersistentFlags().BoolVar(&asJSON, "json", false, "Print records as JSON")
 	actions := []string{"create", "view", "list", "comment", "close"}
 	if kind == "pr" {
+		group.AddCommand(localMergeCommand(&asJSON))
 		actions = append(actions, "ready", "draft", "diff", "checkout", "publish")
 	} else {
 		actions = append(actions, "resolve-pr")
