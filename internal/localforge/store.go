@@ -18,6 +18,7 @@ var migrations = []string{
     id TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))),
     base TEXT NOT NULL
  )`,
+	recordsSchema,
 }
 
 func openDB(ctx context.Context, dir string, create bool) (*sql.DB, error) {

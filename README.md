@@ -214,6 +214,33 @@ loop:
 - 使用純 Go 的 `modernc.org/sqlite`，支援 `CGO_ENABLED=0`，不需系統 SQLite 或 C 編譯器。
   代價是首次編譯時間和執行檔大小增加。
 
+### 本機 Issue 與 PR
+
+目前須明確指定 `--forge local`。以下為全新儲存庫的範例，建立 PR 前需在
+bare repo 已有 `feature` 分支。這些指令只管理紀錄，不會推送、合併或啟動 agent。
+
+```bash
+tmux-ai issue create --forge local --title "修正空輸入" --operation-id fix-1
+tmux-ai issue list --forge local --state open --json
+tmux-ai pr create --forge local --head feature --draft --title "拒絕空輸入" --closes 1
+tmux-ai issue resolve-pr 1 --forge local --json
+tmux-ai pr comment 1 --forge local --body "請補回歸測試" --operation-id review-1
+tmux-ai pr ready 1 --forge local
+tmux-ai pr draft 1 --forge local
+tmux-ai pr view 1 --forge local --json
+```
+
+- Issue 與 PR 各自編號，都支援 `create`、`list`、`view`、`comment`、`close`。
+  清單預設列出未關閉項目（PR 含 draft 與 ready），可用 `--state all` 查全部。
+  `--json` 的清單為陣列，單筆為物件，`view` 附關聯與留言。PR 記錄建立時的分支與 OID。
+- `--references 1,2` 僅供引用。只有 `--closes` 會列入 `issue resolve-pr` 的候選，
+  找到唯一未關閉 PR 才回傳。無候選回報 `not_found`，多筆回報 `ambiguous_pr` 並列出編號。
+  手動關閉 PR 不會關閉 Issue。
+- 寫入可加 `--operation-id`。同一 repo 的相同請求重試會回傳目前紀錄，
+  不重複執行。相同 ID 搭配不同請求會回報 `operation_conflict`。
+  輸入、分支和狀態錯誤分別回報 `invalid_input`、`invalid_ref`、`invalid_transition`。
+  錯誤寫至 stderr，程式退出碼為 1。
+
 ### `list` — 查看目前 tmux 狀態
 
 ```
