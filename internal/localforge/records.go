@@ -211,6 +211,10 @@ func (s *Store) ResolvePR(ctx context.Context, issue int) (Record, error) {
 	if _, err = readRecord(ctx, tx, "issue", issue); err != nil {
 		return Record{}, err
 	}
+	return resolvePR(ctx, tx, issue)
+}
+
+func resolvePR(ctx context.Context, tx *sql.Tx, issue int) (Record, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT pr FROM links JOIN records ON kind='pr' AND number=pr
  WHERE issue=? AND relation='closes' AND state IN ('draft','ready') ORDER BY pr`, issue)
 	if err != nil {
@@ -257,6 +261,19 @@ func (s *Store) Apply(ctx context.Context, q Request, op string) (Record, error)
 		return zero, err
 	}
 	defer tx.Rollback()
+	r, err := s.applyRecord(ctx, tx, q, op)
+	if err != nil {
+		return zero, err
+	}
+	if err = tx.Commit(); err != nil {
+		return zero, err
+	}
+	return r, nil
+}
+
+func (s *Store) applyRecord(ctx context.Context, tx *sql.Tx, q Request, op string) (Record, error) {
+	var zero Record
+	var err error
 	// BEGIN IMMEDIATE serializes number allocation and the check/insert pair.
 	var request []byte
 	if op != "" {
@@ -316,9 +333,6 @@ func (s *Store) Apply(ctx context.Context, q Request, op string) (Record, error)
 		}
 	}
 	if err = details(ctx, tx, &r); err != nil {
-		return zero, err
-	}
-	if err = tx.Commit(); err != nil {
 		return zero, err
 	}
 	return r, nil
