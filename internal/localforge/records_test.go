@@ -139,7 +139,7 @@ func TestUpgradeInitializedForge(t *testing.T) {
 	dir := source(t)
 	repo := mustInit(t, dir)
 	s := testStore(t, dir)
-	if _, err := s.db.Exec("DROP TABLE local_checks; DROP TABLE review_index; DROP TABLE record_operations; DROP TABLE comments; DROP TABLE links; DROP TABLE records; PRAGMA user_version=1"); err != nil {
+	if _, err := s.db.Exec("DROP TABLE task_claims; DROP TABLE local_checks; DROP TABLE review_index; DROP TABLE record_operations; DROP TABLE comments; DROP TABLE links; DROP TABLE records; PRAGMA user_version=1"); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
