@@ -19,6 +19,7 @@ var migrations = []string{
     base TEXT NOT NULL
  )`,
 	recordsSchema,
+	evidenceSchema,
 }
 
 func openDB(ctx context.Context, dir string, create bool) (*sql.DB, error) {
