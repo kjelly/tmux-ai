@@ -146,6 +146,84 @@ func TestLocalPRChangedBaseAndChecks(t *testing.T) {
 	}
 }
 
+func TestLocalPRKeepsFixClaimAfterBaseAdvance(t *testing.T) {
+	r, rev, dir := testLocalPR(t)
+	r.o.PhaseTimeout = 500 * time.Millisecond
+	fixDir := ""
+	var unexpected []string
+	r.send = func(ctx context.Context, task localTask) error {
+		stage, _, _ := strings.Cut(task.Operation, "/")
+		switch {
+		case stage == "review" && task.OID == rev.Head && task.Base == rev.Base:
+			return localTestEffect(t, task, "needs_fix")
+		case stage == "fix" && task.OID == rev.Head && fixDir == "":
+			checkoutGit(t, dir, "checkout", "--detach", rev.Base)
+			checkoutGit(t, dir, "-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "--allow-empty", "-m", "advance base")
+			checkoutGit(t, r.s.Repo.BareDir, "fetch", dir, "HEAD:refs/heads/main")
+			fixDir = task.Dir
+			return nil
+		default:
+			unexpected = append(unexpected, task.Operation)
+			return errors.New("dispatch while the fix claim was active")
+		}
+	}
+	// The phase ends while the fix agent is still working, so await must keep
+	// the claim instead of starting a review of the unchanged head.
+	err := r.runPR(t.Context(), 1)
+	newBase := checkoutGit(t, r.s.Repo.BareDir, "rev-parse", "refs/heads/main")
+	if len(unexpected) != 0 || !errors.Is(err, context.DeadlineExceeded) || fixDir == "" {
+		t.Fatalf("dispatched %v before publication: %v", unexpected, err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(filepath.Dir(r.s.Repo.BareDir), "forge.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var done int
+	if err = db.QueryRow("SELECT done FROM task_claims WHERE kind='pr' AND number=1").Scan(&done); err != nil || done != 0 {
+		t.Fatalf("fix claim done=%d: %v", done, err)
+	}
+
+	// Publish the delayed fix and reconcile the expired claim. The next review
+	// must use the published head and the base that advanced meanwhile.
+	checkoutGit(t, fixDir, "-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "--allow-empty", "-m", "fix")
+	head, err := r.s.PublishHead(t.Context(), fixDir, "", 1, rev.Head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec("UPDATE task_claims SET expires=0"); err != nil {
+		t.Fatal(err)
+	}
+	reviewed := ""
+	r.send = func(ctx context.Context, task localTask) error {
+		if strings.HasPrefix(task.Operation, "review/") {
+			if task.OID != head || task.Base != newBase {
+				t.Fatalf("reviewed %s/%s, want %s/%s", task.OID, task.Base, head, newBase)
+			}
+			reviewed = task.Operation
+		}
+		return localTestEffect(t, task, "passed")
+	}
+	if err = r.runPR(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if reviewed == "" {
+		t.Fatal("published fix was not reviewed")
+	}
+	pr, err := r.s.Apply(t.Context(), localforge.Request{Kind: "pr", Action: "view", Number: 1}, "")
+	if err != nil || pr.State != "merged" || pr.HeadOID != head || pr.MergeOID == "" {
+		t.Fatal(pr, err)
+	}
+	gate, err := (prLoopOptions{Forge: "local", ForgeRepoID: r.s.Repo.ID}).reviewGate("", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rounds, err := gate.reviewRounds()
+	if err != nil || len(rounds) != 2 || rounds[0].Outcome != reviewNeedsFix || rounds[0].Head != rev.Head || rounds[0].Base != rev.Base || rounds[1].Outcome != reviewPassed || rounds[1].Head != head || rounds[1].Base != newBase {
+		t.Fatal(rounds, err)
+	}
+}
+
 func TestLocalPRReceiptRecovery(t *testing.T) {
 	r, _, _ := testLocalPR(t)
 	stop := errors.New("interrupted")

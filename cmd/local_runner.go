@@ -257,7 +257,12 @@ func (r *localRunner) await(ctx context.Context, c localforge.Claim, rev *localf
 			if err == nil {
 				err = localforge.RetryRead(ctx, func(ctx context.Context) error { var e error; done, e = r.changed(ctx, c, rec); return e })
 			}
-			if !done && err == nil && rev != nil {
+			// A newer base does not invalidate a fix: its publication still
+			// targets the same head. Keep the claim until that publication so
+			// a second agent cannot fix the same finding concurrently. An agent
+			// that stops without publishing is reconciled from the saved claim.
+			stage, _, _ := strings.Cut(c.Operation, "/")
+			if !done && err == nil && rev != nil && stage != "fix" {
 				live, e := r.s.CurrentRevision(ctx, c.Number)
 				if e != nil {
 					return e
