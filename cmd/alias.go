@@ -23,8 +23,8 @@ Examples:
   tmux-ai alias list
   tmux-ai alias delete claude-sport
 
-  tmux-ai run --pane claude-sport "explain what you just did"
-  tmux-ai watch claude-sport "Task complete" --notify "done"`,
+  tmux-ai ask claude-sport "explain what you just did"
+  tmux-ai follow claude-sport --until "Task complete" --notify "done"`,
 }
 
 var aliasSetCmd = &cobra.Command{

@@ -96,3 +96,17 @@ func TestRootStillReportsLLMForUnmarkedCommands(t *testing.T) {
 		t.Fatalf("LLM configuration log was lost: %s", stderr.String())
 	}
 }
+
+func TestLoopFocusedCLI(t *testing.T) {
+	for _, name := range strings.Fields("pingpong coordinate workflow handoff relay schedule broadcast repl popup template context pipe watch run") {
+		if _, _, err := rootCmd.Find([]string{name}); err == nil {
+			t.Errorf("retired command %q still resolves", name)
+		}
+	}
+	for _, name := range strings.Fields("issue-loop pr-loop server jobs monitor tasks stats processes sessions agent-sessions list ask follow alias") {
+		cmd, _, err := rootCmd.Find([]string{name})
+		if err != nil || cmd.Name() != name || cmd.Hidden {
+			t.Errorf("expected visible command %q, got %v", name, err)
+		}
+	}
+}
