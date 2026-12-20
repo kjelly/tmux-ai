@@ -321,7 +321,10 @@ func TestFinishPRKeepsBusyPaneAndClosesUnsupportedAgent(t *testing.T) {
 			ex, exited := agentPaneExecutor("%4", &launch)
 			if tc.screen != "" {
 				old := agentSessionArchiveTimeout
-				agentSessionArchiveTimeout = 400 * time.Millisecond
+				// Expire between the 200ms polls. At exactly two polls the
+				// deadline can cancel CaptureScreenCleanContext itself, masking
+				// the busy-pane diagnostic this case is testing.
+				agentSessionArchiveTimeout = 300 * time.Millisecond
 				t.Cleanup(func() { agentSessionArchiveTimeout = old })
 				ex.Captures["%4"] = tc.screen
 			}
