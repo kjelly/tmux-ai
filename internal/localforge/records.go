@@ -104,6 +104,7 @@ type Record struct {
 	Head     string    `json:"head,omitempty"`
 	BaseOID  string    `json:"baseOID,omitempty"`
 	HeadOID  string    `json:"headOID,omitempty"`
+	MergeOID string    `json:"mergeOID,omitempty"`
 	Links    []Link    `json:"links,omitempty"`
 	Comments []Comment `json:"comments,omitempty"`
 }
@@ -117,11 +118,11 @@ type Comment struct {
 	Body string `json:"body"`
 }
 
-const selectRecord = "SELECT kind,number,title,body,state,base,head,base_oid,head_oid FROM records"
+const selectRecord = "SELECT kind,number,title,body,state,base,head,base_oid,head_oid,COALESCE(merge_oid,'') FROM records"
 
 func scanRecord(row interface{ Scan(...any) error }) (Record, error) {
 	var r Record
-	err := row.Scan(&r.Kind, &r.Number, &r.Title, &r.Body, &r.State, &r.Base, &r.Head, &r.BaseOID, &r.HeadOID)
+	err := row.Scan(&r.Kind, &r.Number, &r.Title, &r.Body, &r.State, &r.Base, &r.Head, &r.BaseOID, &r.HeadOID, &r.MergeOID)
 	return r, err
 }
 

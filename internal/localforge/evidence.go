@@ -187,6 +187,12 @@ func (s *Store) CheckResults(ctx context.Context, rev Revision, specs []CheckSpe
 	if err := s.VerifyRevision(ctx, rev); err != nil {
 		return nil, err
 	}
+	return checkResults(ctx, s.db, rev, specs)
+}
+
+func checkResults(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, rev Revision, specs []CheckSpec) ([]CheckResult, error) {
 	var results []CheckResult
 	for _, spec := range specs {
 		r := CheckResult{Revision: rev, CheckSpec: spec}
@@ -195,7 +201,7 @@ func (s *Store) CheckResults(ctx context.Context, rev Revision, specs []CheckSpe
 			return nil, err
 		}
 		var recorded string
-		err = s.db.QueryRowContext(ctx, `SELECT id,spec,output,exit_code,timed_out FROM local_checks
+		err = db.QueryRowContext(ctx, `SELECT id,spec,output,exit_code,timed_out FROM local_checks
    WHERE repo=? AND pr=? AND head=? AND base=? AND name=? ORDER BY id DESC LIMIT 1`, rev.RepoID, rev.PR, rev.Head, rev.Base, spec.Name).Scan(&r.ID, &recorded, &r.Output, &r.ExitCode, &r.TimedOut)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err

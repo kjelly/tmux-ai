@@ -24,7 +24,16 @@ func git(ctx context.Context, dir string, args ...string) (string, error) {
 }
 
 func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {
+	out, err := gitInput(ctx, dir, "", args...)
+	if err != nil {
+		return "", err
+	}
+	return out, nil
+}
+
+func gitInput(ctx context.Context, dir, input string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Stdin = strings.NewReader(input)
 	cmd.Dir = dir
 	// A caller's Git environment must never redirect writes from the private bare repo.
 	for _, v := range cmd.Environ() {
@@ -39,7 +48,7 @@ func gitOutput(ctx context.Context, dir string, args ...string) (string, error) 
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
+		return string(out), fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
 	}
 	return string(out), nil
 }
