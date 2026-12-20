@@ -20,7 +20,10 @@ func loopTerminal(in io.Reader) bool {
 }
 
 func selectLoopNumbers(ctx context.Context, kind, repo string, out io.Writer, pick func(string, []string) ([]string, error)) ([]int, error) {
-	items, err := forgeFor(ctx).list(ctx, kind, repo)
+	return selectForgeNumbers(ctx, forgeFor(ctx), kind, repo, out, pick)
+}
+func selectForgeNumbers(ctx context.Context, f repositoryForge, kind, repo string, out io.Writer, pick func(string, []string) ([]string, error)) ([]int, error) {
+	items, err := f.list(ctx, kind, repo)
 	if err != nil {
 		return nil, err
 	}
