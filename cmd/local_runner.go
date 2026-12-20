@@ -237,9 +237,15 @@ func (r *localRunner) dispatch(ctx context.Context, task localTask, rev *localfo
 }
 
 func (r *localRunner) await(ctx context.Context, c localforge.Claim, rev *localforge.Revision) error {
+	// DispatchTask and ResumeTask just renewed the lease. Avoid taking
+	// a SQLite writer lock on every poll while an agent reads its PR.
+	renewed := time.Now()
 	for {
-		if err := r.s.Renew(ctx, c, localLease); err != nil {
-			return err
+		if time.Since(renewed) >= localLease/3 {
+			if err := r.s.Renew(ctx, c, localLease); err != nil {
+				return err
+			}
+			renewed = time.Now()
 		}
 		var done bool
 		var err error
