@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"fmt"
-	cfg "github.com/llmore/tmux-ai/internal/config"
 	"os/exec"
 
 	"github.com/llmore/tmux-ai/internal/ollama"
@@ -11,17 +10,14 @@ import (
 )
 
 type Runner struct {
-	ollamaClient      ollama.Client
-	tmux              tmux.Executor
-	tools             *ToolRegistry
-	maxIterations     int
-	verbose           bool
-	CheckpointFile    string
-	ReportFile        string
-	TargetPane        string // hint: agent should focus on this pane
-	ExtraContext      string // prepended as "Captured context" in the initial message
-	LastOutput        string // final text response from the agent (set after Run completes)
-	SkipGlobalContext bool   // set true to suppress ~/.config/tmux-ai/context.md
+	ollamaClient  ollama.Client
+	tmux          tmux.Executor
+	tools         *ToolRegistry
+	maxIterations int
+	verbose       bool
+	TargetPane    string // hint: agent should focus on this pane
+	ExtraContext  string // prepended as "Captured context" in the initial message
+	LastOutput    string // final text response from the agent (set after Run completes)
 }
 
 func NewRunner(ollamaHost, model string, maxIterations int, verbose bool) *Runner {
@@ -39,37 +35,14 @@ func NewRunner(ollamaHost, model string, maxIterations int, verbose bool) *Runne
 }
 
 func (r *Runner) Run(ctx context.Context, instruction string) error {
-	var messages []ollama.Message
-	defer func() {
-		if r.ReportFile != "" && len(messages) > 0 {
-			r.generateReport(messages)
-		}
-	}()
-
-	if saved, ok := r.loadCheckpoint(); ok {
-		messages = saved
+	tmuxState, err := r.getTmuxState()
+	if err != nil {
+		return fmt.Errorf("get tmux state: %w", err)
 	}
-	if len(messages) == 0 {
-		tmuxState, err := r.getTmuxState()
-		if err != nil {
-			return fmt.Errorf("get tmux state: %w", err)
-		}
 
-		extra := r.ExtraContext
-		if !r.SkipGlobalContext {
-			if gc := cfg.LoadGlobalContext(); gc != "" {
-				if extra != "" {
-					extra = "Global context:\n" + gc + "\n\n" + extra
-				} else {
-					extra = "Global context:\n" + gc
-				}
-			}
-		}
-
-		messages = []ollama.Message{
-			{Role: "system", Content: buildSystemPrompt(r.tools)},
-			BuildInitialMessage(instruction, tmuxState, r.TargetPane, extra),
-		}
+	messages := []ollama.Message{
+		{Role: "system", Content: buildSystemPrompt(r.tools)},
+		BuildInitialMessage(instruction, tmuxState, r.TargetPane, r.ExtraContext),
 	}
 
 	for i := 0; i < r.maxIterations; i++ {
@@ -100,16 +73,12 @@ func (r *Runner) Run(ctx context.Context, instruction string) error {
 					Content:    result,
 				})
 			}
-			if (i+1)%5 == 0 {
-				r.saveCheckpoint(messages)
-			}
 			continue
 		}
 
 		if resp.Message.Content != "" {
 			fmt.Println(resp.Message.Content)
 			r.LastOutput = resp.Message.Content
-			r.saveCheckpoint(messages)
 			return nil
 		}
 	}

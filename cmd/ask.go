@@ -29,7 +29,7 @@ var askCmd = &cobra.Command{
 	Short: "Send a question directly to a pane and capture the response (no LLM intermediary)",
 	Long: `Send text to a tmux pane and wait for the response to stabilize, then print it.
 
-Unlike 'run', this does not use a local LLM — it types the question directly into
+This command types the question directly into
 the pane (useful for interacting with AI agents like claude, opencode, agy that are
 already running in a pane) and captures whatever they output.
 

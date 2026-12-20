@@ -39,7 +39,7 @@ type userConfig struct {
 
 var rootCmd = &cobra.Command{
 	Use:           "tmux-ai",
-	Short:         "AI-powered tmux automation via natural language",
+	Short:         "Automate GitHub issues and pull requests with agents in tmux",
 	Version:       buildVersion(),
 	SilenceUsage:  true,
 	SilenceErrors: true,
@@ -104,16 +104,16 @@ func loadUserConfig(path string) (userConfig, bool, error) {
 	decoder := yaml.NewDecoder(strings.NewReader(string(data)))
 	decoder.KnownFields(true)
 	if err := decoder.Decode(&config); err != nil {
-		return userConfig{}, false, appendYAMLCommandHint(fmt.Errorf("parse config %q: %w", path, err), data, "global config")
+		return userConfig{}, false, fmt.Errorf("parse config %q: %w", path, err)
 	}
 	if config.MaxIterations != nil && *config.MaxIterations <= 0 {
-		return userConfig{}, false, appendYAMLCommandHint(fmt.Errorf("config %q: max_iterations must be positive", path), data, "global config")
+		return userConfig{}, false, fmt.Errorf("config %q: max_iterations must be positive", path)
 	}
 	if config.Timeout != nil && *config.Timeout < 0 {
-		return userConfig{}, false, appendYAMLCommandHint(fmt.Errorf("config %q: timeout must not be negative", path), data, "global config")
+		return userConfig{}, false, fmt.Errorf("config %q: timeout must not be negative", path)
 	}
 	if config.Loop.DiagnoseIdleAfter != nil && *config.Loop.DiagnoseIdleAfter < 0 {
-		return userConfig{}, false, appendYAMLCommandHint(fmt.Errorf("config %q: loop.diagnose_idle_after must not be negative", path), data, "global config")
+		return userConfig{}, false, fmt.Errorf("config %q: loop.diagnose_idle_after must not be negative", path)
 	}
 	return config, true, nil
 }
