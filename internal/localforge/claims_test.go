@@ -370,3 +370,40 @@ func TestClaimRechecksLinksOnRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A concurrent CLI reader permits BEGIN IMMEDIATE but can block COMMIT.
+// The lease advances only after the reader releases its shared lock.
+func TestClaimCommitBusy(t *testing.T) {
+	dir, s := claimRepo(t, true)
+	ctx := phase(t)
+	d := new(fakeDispatcher)
+	c, err := s.DispatchTask(ctx, prTask, first, time.Minute, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := OpenPreview(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	tx, err := reader.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = readRecord(ctx, tx, "pr", 1); err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, 75*time.Millisecond)
+	defer cancel()
+	if err = s.Renew(short, c, time.Minute); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("locked commit: %v", err)
+	}
+	time.AfterFunc(50*time.Millisecond, func() { tx.Rollback() })
+	if err = s.Renew(ctx, c, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Finish(ctx, c); err != nil || d.sends != 1 {
+		t.Fatal(err, d.sends)
+	}
+}

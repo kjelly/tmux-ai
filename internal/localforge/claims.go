@@ -120,6 +120,16 @@ func (s *Store) claimTx(ctx context.Context, fn func(*sql.Tx) error) error {
 			return err
 		}
 		commitErr = tx.Commit()
+		// A reader can still block the RESERVED -> EXCLUSIVE upgrade.
+		// SQLITE_BUSY means COMMIT did not apply. modernc.org/sqlite rolls
+		// this transaction back before returning. Retry only the DB work,
+		// never the external dispatch or any ambiguous commit failure.
+		var se *sqlite.Error
+		if errors.As(commitErr, &se) && se.Code()&255 == 5 {
+			busy := commitErr
+			commitErr = nil
+			return busy
+		}
 		return nil
 	})
 	if commitErr != nil {
