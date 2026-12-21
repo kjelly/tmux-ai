@@ -215,7 +215,7 @@ esac
 		t.Fatal(err)
 	}
 	command := newIssueLoopCommand()
-	command.SetArgs([]string{"124", "136", "137", "138", "130", "--repo", "owner/repo", "--draft-agent", "claude", "--ready-agent", "codex", "--dry-run"})
+	command.SetArgs([]string{"124", "136", "137", "138", "130", "--repo", "owner/repo", "--draft-agent", "claude", "--ready-agent", "codex", "--tracking", "defer", "--dry-run"})
 	var out bytes.Buffer
 	command.SetOut(&out)
 	err := command.Execute()
@@ -648,6 +648,7 @@ input("> ")
 	}
 	if mode == "success-deferred" {
 		args = append([]string{"12", "136"}, args[1:]...)
+		args = append(args, "--tracking", "defer")
 	}
 	timeout := 20 * time.Second
 	if mode == "merged-without-closing" {
