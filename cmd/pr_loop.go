@@ -1862,6 +1862,10 @@ var errPRSubmitRejected = errors.New("tmux rejected prompt submission")
 var errPRSubmitForegroundChanged = errors.New("pane foreground process changed during prompt submission")
 
 func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text string, delay time.Duration, confirmPaste, beforeEnter func() error) error {
+	return submitPRPrompt(ctx, ex, pane, loopRunRequest{Prompt: text}, delay, confirmPaste, beforeEnter)
+}
+
+func submitPRPrompt(ctx context.Context, ex tmux.Executor, pane string, req loopRunRequest, delay time.Duration, confirmPaste, beforeEnter func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1894,10 +1898,10 @@ func submitNativePRCommand(ctx context.Context, ex tmux.Executor, pane, text str
 				return err
 			}
 		}
-		_, err := state.runRequest(ctx, loopRunRequest{Prompt: text})
+		_, err := state.runRequest(ctx, req)
 		return err
 	}
-	if err := ex.SendTextContext(ctx, pane, text); err != nil {
+	if err := ex.SendTextContext(ctx, pane, req.Prompt); err != nil {
 		return err
 	}
 	if err := waitPRPoll(ctx, delay); err != nil {

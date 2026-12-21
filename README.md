@@ -796,6 +796,9 @@ runner 附加的 session 參數和提示詞參數。Codex wrapper 也要轉交�
 runner 不會自動開啟免確認模式。請讓 runner 指定 session 和工作目錄。
 同一 pane 的後續修正沿用該角色的 session，每次獨立審查會建立新 session。
 停用封存仍會指定 session ID。
+透過非互動指令派送檔案任務時，runner 會在每輪子程序的環境變數 `TMUX_AI_TASK_FILE` 提供當輪
+`prompt.txt` 的絕對路徑。對話壓縮後若摘要中有多個舊目錄，交接前可用
+`cat "$TMUX_AI_TASK_FILE"` 重讀本輪指示，確認回報檔案的位置。
 
 非互動的 `pi -p`、`pi --print`、`omp -p` 或 `omp --print` 預設會自動加上 `--mode json`。在 agent 的 tmux pane
 可以即時看到回覆的文字、工具名稱和執行狀態（如 `[bash] started`、`[bash] done`、`[bash] failed`）。工具執行期間若沒有新事件，畫面會暫停更新。

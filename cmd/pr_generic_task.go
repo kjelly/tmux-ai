@@ -279,7 +279,8 @@ func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, promp
 			return nil
 		}
 	}
-	err := submitNativePRCommand(ctx, ex, pane, pointer, options.SubmitDelay, nil, guard)
+	req := loopRunRequest{Prompt: pointer, TaskFile: path}
+	err := submitPRPrompt(ctx, ex, pane, req, options.SubmitDelay, nil, guard)
 	if publishAfterEnter {
 		if err == nil || reachedEnter && !errors.Is(err, errPRSubmitForegroundChanged) && !errors.Is(err, errPRSubmitRejected) {
 			// Enter reached the recorded agent, or the outcome is ambiguous and
