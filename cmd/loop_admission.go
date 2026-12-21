@@ -283,7 +283,8 @@ func (p admissionPane) recoveryHint() string {
 	if !ok || socket == "" || !prefix || id == "" || strings.Trim(id, "0123456789") != "" {
 		return "Check the previous agent before retrying."
 	}
-	return fmt.Sprintf("Inspect pane %s on tmux server %q. Only if the task has stopped, run tmux kill-pane -t %s there and retry.", p.ID, socket, p.ID)
+	return fmt.Sprintf("On tmux server %q, switch to the pane to inspect it:\n  tmux switch-client -t %s\n"+
+		"Only if the task has stopped, close the pane and retry:\n  tmux kill-pane -t %s", socket, p.ID, p.ID)
 }
 
 func (s admissionScan) limit(requested int) int {

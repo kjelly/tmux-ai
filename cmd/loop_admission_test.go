@@ -849,13 +849,18 @@ esac
 				defer cancel()
 				return cmd.ExecuteContext(ctx)
 			}
-			if err := retry(); !errors.Is(err, errAdmissionDuplicate) || strings.Contains(err.Error(), "kill-pane") {
+			if err := retry(); !errors.Is(err, errAdmissionDuplicate) || strings.Contains(err.Error(), "kill-pane") || strings.Contains(err.Error(), "switch-client") {
 				t.Fatalf("live runner: %v", err)
 			}
 			first.abandon()
 			t.Setenv("RUN_SOCKET", socket+".missing")
-			if err := retry(); !errors.Is(err, errAdmissionDuplicate) || !strings.Contains(err.Error(), "tmux kill-pane -t %721") {
-				t.Fatalf("unreachable helper: %v", err)
+			retryErr := retry()
+			if !errors.Is(retryErr, errAdmissionDuplicate) {
+				t.Fatalf("unreachable helper: %v", retryErr)
+			}
+			_, afterInspect, found := strings.Cut(retryErr.Error(), "tmux switch-client -t %721")
+			if !found || !strings.Contains(afterInspect, "tmux kill-pane -t %721") {
+				t.Fatalf("unreachable helper: %v", retryErr)
 			}
 			t.Setenv("RUN_SOCKET", socket)
 			for _, busy := range []bool{true, false} {
