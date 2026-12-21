@@ -97,10 +97,11 @@ func init() {
 }
 
 type loopRunRequest struct {
-	PID    int
-	Prompt string
-	Stop   bool
-	Cancel bool
+	PID      int
+	Prompt   string
+	TaskFile string
+	Stop     bool
+	Cancel   bool
 }
 
 type loopRunStatus struct {
@@ -175,6 +176,11 @@ func serveLoopRuns(ctx context.Context, listener net.Listener, args []string, ag
 		case req.Prompt != "" && status.Busy:
 			reply.Failure = "agent already running"
 		case req.Prompt != "" && status.Failure == "":
+			// A resumed conversation may remember several obsolete task paths.
+			// Bind the published path to this child only, even across compaction.
+			if req.TaskFile != "" {
+				req.Prompt += ` Before reporting results or a missing task directory, re-read this task with cat "$TMUX_AI_TASK_FILE" in this turn's shell (if unset, use the file named above). Use its handoff paths, never paths from earlier turns or summaries.`
+			}
 			argv := slices.Clone(args)
 			argv[promptIndex] = req.Prompt
 			if appServer {
@@ -200,6 +206,9 @@ func serveLoopRuns(ctx context.Context, listener net.Listener, args []string, ag
 			}
 			turnCtx, cancelTurn := context.WithCancel(ctx)
 			command := exec.CommandContext(turnCtx, argv[0], argv[1:]...)
+			if req.TaskFile != "" {
+				command.Env = append(command.Environ(), "TMUX_AI_TASK_FILE="+req.TaskFile)
+			}
 			command.Stderr = os.Stderr
 			setPRReviewCommandCancellation(command)
 			done = make(chan error, 1)

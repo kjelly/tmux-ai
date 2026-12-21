@@ -177,7 +177,22 @@ case "$4" in
  verdict) echo ok > verdict; sleep 0.1; exit 17;;
  wait) sleep 30;;
  Read*) path=$(printf '%s' "$4" | cut -d '"' -f 2)
-        mkdir "$(dirname "$path")/received";;
+        mkdir "$(dirname "$path")/received"
+        if [ "${0##*/}" = omp ]; then
+          if [ -f previous ]; then
+            # Simulate resuming with only the obsolete path in memory.
+            file=${TMUX_AI_TASK_FILE:-$(cat previous)}
+            case "$4" in
+              *TMUX_AI_TASK_FILE*) if [ -f "$file" ]; then
+                case "$4" in
+                  "Read the entire tmux-ai issue "*) grep '^blocked' "$file" > "$(dirname "$file")/blocked.txt";;
+                  *) grep '^{' "$file" > "$(dirname "$file")/ready.json";;
+                esac
+              fi;;
+            esac
+          fi
+          printf '%s' "$path" > previous
+        fi;;
 esac
 `
 			if name == "agy" {
@@ -324,6 +339,40 @@ exec "$(dirname "$0")/opencode" "$@"
 			}
 			if err := watch.poll(ctx, prDraft, pane, time.Now()); err == nil {
 				t.Fatal("accepted exit without a handoff")
+			}
+			if name == "omp" {
+				if err := os.RemoveAll(taskDir); err != nil {
+					t.Fatal(err)
+				}
+				const candidate = `{"pr":1,"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","base_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}`
+				for _, kind := range []string{"generic PR", "issue"} {
+					next := filepath.Join(t.TempDir(), "next task")
+					if err := os.Mkdir(next, 0700); err != nil {
+						t.Fatal(err)
+					}
+					report, content := "blocked.txt", "blocked by fixture"
+					var guard func() error
+					if kind == "generic PR" {
+						report, content = readyCandidateFile, candidate
+						guard = func() error { return nil }
+					}
+					if err := sendAgentTask(ctx, ex, pane, next, kind, content, "", a.options, io.Discard, guard, guard != nil); err != nil {
+						t.Fatal(err)
+					}
+					if err := a.waitForActiveAgent(ctx); err != nil {
+						t.Fatal(err)
+					}
+					if data, err := os.ReadFile(filepath.Join(next, report)); err != nil || strings.TrimSpace(string(data)) != content {
+						t.Fatalf("%s missing current handoff: %q, %v", kind, data, err)
+					}
+					if _, err := os.Stat(taskDir); !os.IsNotExist(err) {
+						t.Fatalf("obsolete task recreated: %v", err)
+					}
+					if err := os.RemoveAll(next); err != nil {
+						t.Fatal(err)
+					}
+					taskDir = next
+				}
 			}
 			if name == "pi" || program == "codex app-server" {
 				if got := loopPaneActivity(ctx, ex, pane); got != "idle wrapper" {
