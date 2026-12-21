@@ -166,7 +166,7 @@ func (l *issueLoop) queryWithRetry(ctx context.Context, number int) (issueLoopSt
 	}
 	var delay time.Duration
 	for {
-		status, err := l.query(ctx, number)
+		status, err := l.queryOnce(ctx, number)
 		if err == nil {
 			return status, nil
 		}

@@ -688,24 +688,67 @@ func TestIssueLoopTrackingTransientQueryRetry(t *testing.T) {
 	}
 }
 
+func TestIssueLoopDispatchReadsRetryTransientFailure(t *testing.T) {
+	_, agentCmd, _ := setupAcceptanceAgent(t)
+	ctxFor := func(f *trackingTestForge) (context.Context, *issueLoop, *bytes.Buffer) {
+		var out bytes.Buffer
+		l, _ := newTestIssueLoop(f, &out, agentCmd)
+		return context.WithValue(context.Background(), forgeContextKey{}, f), l, &out
+	}
+
+	// Before handing off to a linked Draft PR one dropped read must not abort
+	// the handoff, which would fail the child and defer its tracking parent.
+	f := newTrackingTestForge("kjelly/hufu")
+	f.issues[250] = &trackingTestIssue{state: "OPEN", pr: issueLoopPR{
+		Number: 251, URL: f.repo.URL + "/pull/251", State: "OPEN",
+	}}
+	f.transientLeft["issue:250"] = 1
+	ctx, l, out := ctxFor(f)
+	if err := l.verifyHandoff(ctx, 250, 251); err != nil {
+		t.Fatalf("verify handoff after a transient read: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "retrying in") {
+		t.Fatalf("handoff did not retry the read:\n%s", out.String())
+	}
+
+	// The refresh before dispatch happens after the checkout is prepared, so a
+	// dropped read there must be retried instead of discarding the checkout.
+	f2 := newTrackingTestForge("kjelly/hufu")
+	f2.issues[250] = &trackingTestIssue{state: "OPEN"}
+	f2.transientLeft["issue:250"] = 1
+	ctx2, l2, out2 := ctxFor(f2)
+	status, pr, err := l2.recheckLinkedPR(ctx2, 250)
+	if err != nil || pr.Number != 0 || status.Issue.Number != 250 {
+		t.Fatalf("recheck after a transient read = #%d pr %d, %v\n%s", status.Issue.Number, pr.Number, err, out2.String())
+	}
+	if !strings.Contains(out2.String(), "retrying in") {
+		t.Fatalf("recheck did not retry the read:\n%s", out2.String())
+	}
+}
+
 func TestIssueLoopTrackingHufuAndResume(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		numbers   []int
 		preOpenPR bool
 		resumeJob bool
+		transient string
 	}{
 		{name: "hufu-default", numbers: []int{206, 207, 265}},
 		{name: "dedup-and-existing-pr", numbers: []int{207, 250, 265}, preOpenPR: true},
 		{name: "job-resume-during-child", numbers: []int{206, 207, 265}, preOpenPR: true, resumeJob: true},
+		// One dropped read right after the child checkout and right before the
+		// handoff to the linked Draft PR must not defer the tracking parent.
+		{name: "transient-read-after-checkout", numbers: []int{206, 207, 265}, transient: "checkout"},
+		{name: "transient-read-before-handoff", numbers: []int{207, 250, 265}, preOpenPR: true, transient: "handoff"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runHufuEndToEndScenario(t, tc.numbers, tc.preOpenPR, tc.resumeJob)
+			runHufuEndToEndScenario(t, tc.numbers, tc.preOpenPR, tc.resumeJob, tc.transient)
 		})
 	}
 }
 
-func runHufuEndToEndScenario(t *testing.T, numbers []int, preOpenPR, resumeJob bool) {
+func runHufuEndToEndScenario(t *testing.T, numbers []int, preOpenPR, resumeJob bool, transient string) {
 	t.Helper()
 	dir := t.TempDir()
 	stateDir := filepath.Join(dir, "state")
@@ -765,6 +808,11 @@ func runHufuEndToEndScenario(t *testing.T, numbers []int, preOpenPR, resumeJob b
 		SubIssues map[string][]int    `json:"sub_issues"`
 		PRs       map[string]ghPR     `json:"prs"`
 		Events    []string            `json:"events"`
+		// Drop one graphql read for issue 250 once armed by the marker below.
+		Arm           string         `json:"arm"`
+		FailGraphql   map[string]int `json:"fail_graphql"`
+		CheckoutArmed bool           `json:"checkout_armed"`
+		HandoffArmed  bool           `json:"handoff_armed"`
 	}
 	st := ghState{
 		Issues: map[string]string{
@@ -779,8 +827,10 @@ func runHufuEndToEndScenario(t *testing.T, numbers []int, preOpenPR, resumeJob b
 		SubIssues: map[string][]int{
 			"207": {250},
 		},
-		PRs:    make(map[string]ghPR),
-		Events: []string{},
+		PRs:         make(map[string]ghPR),
+		Events:      []string{},
+		Arm:         transient,
+		FailGraphql: map[string]int{},
 	}
 	if preOpenPR {
 		// Create branch tmux-ai/issue-250 and push it to origin so checkout succeeds.
@@ -829,10 +879,19 @@ with open(lock_path, "w") as lf:
     if args[:2] == ["repo", "view"]:
         print(json.dumps({"id": "repo-id", "url": repo, "defaultBranchRef": {"name": "main"}}))
     elif args[:2] == ["repo", "clone"]:
+        if s.get("arm") == "checkout" and not s.get("checkout_armed"):
+            s.setdefault("fail_graphql", {})["250"] = 1
+            s["checkout_armed"] = True
+            save(s)
         subprocess.run(["git", "clone", "-q", str(root / "origin.git"), args[3]], check=True)
     elif args[:2] == ["api", "graphql"]:
         n = int([a for a in args if a.startswith("issue=")][0].split("=", 1)[1])
         sn = str(n)
+        if s.get("fail_graphql", {}).get(sn, 0) > 0:
+            s["fail_graphql"][sn] -= 1
+            save(s)
+            sys.stderr.write("connecting to api.github.com: connection reset by peer\n")
+            sys.exit(1)
         state = s["issues"][sn]
         labels = [{"name": l} for l in s["labels"].get(sn, [])]
         subs = s["sub_issues"].get(sn, [])
@@ -879,6 +938,10 @@ with open(lock_path, "w") as lf:
     elif args[:2] == ["pr", "view"]:
         target = args[2].rsplit("/", 1)[-1]
         pr_num = int(target)
+        if s.get("arm") == "handoff" and pr_num == 251 and not s.get("handoff_armed"):
+            s.setdefault("fail_graphql", {})["250"] = 1
+            s["handoff_armed"] = True
+            save(s)
         found = None
         for sn, pr in s["prs"].items():
             if pr["number"] == pr_num:
@@ -1051,6 +1114,9 @@ elif role == "ready":
 	}
 	if err := json.Unmarshal(raw, &st); err != nil {
 		t.Fatal(err)
+	}
+	if transient != "" && !strings.Contains(out.String(), "retrying in") {
+		t.Fatalf("transient %s read was not retried:\n%s", transient, out.String())
 	}
 	if resumeJob {
 		want := []string{"draft:250", "merge:250", "accept:207", "close:207", "implement:265", "draft:265", "merge:265"}

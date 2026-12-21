@@ -178,7 +178,10 @@ const issueLoopQueryTimeout = 30 * time.Second
 
 func issueLoopBranch(number int) string { return fmt.Sprintf("tmux-ai/issue-%d", number) }
 
-func (l *issueLoop) query(ctx context.Context, number int) (issueLoopStatus, error) {
+// queryOnce performs a single GitHub read. Dispatch paths must go through
+// queryWithRetry, or classify and back off themselves like the wait loops
+// below; one transient read must never fail a child or defer its parent.
+func (l *issueLoop) queryOnce(ctx context.Context, number int) (issueLoopStatus, error) {
 	return forgeFor(ctx).issue(ctx, l.repo, number, l.queryTimeout)
 }
 func (githubForge) issue(ctx context.Context, repo issueLoopRepository, number int, timeout time.Duration) (issueLoopStatus, error) {
@@ -328,7 +331,7 @@ func (l *issueLoop) verifyPR(pr issueLoopPR, issue int) error {
 var errIssuePRHandoff = errors.New("issue-to-PR link could not be verified before dispatch")
 
 func (l *issueLoop) verifyHandoff(ctx context.Context, issue, number int) error {
-	status, err := l.query(ctx, issue)
+	status, err := l.queryWithRetry(ctx, issue)
 	if err != nil {
 		return err
 	}
@@ -350,7 +353,7 @@ func (l *issueLoop) waitForIssueClosure(ctx context.Context, issue, number int) 
 	defer cancel()
 	var pending error
 	for {
-		status, err := l.query(waitCtx, issue)
+		status, err := l.queryOnce(waitCtx, issue)
 		if waitCtx.Err() != nil {
 			break
 		}
@@ -466,6 +469,18 @@ func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRA
 	return pr.Number, nil
 }
 
+// recheckLinkedPR refreshes the issue before a dispatch. The checkout is
+// already prepared by then, so a transient read is retried instead of failing
+// the child and deferring its tracking parent.
+func (l *issueLoop) recheckLinkedPR(ctx context.Context, number int) (issueLoopStatus, issueLoopPR, error) {
+	status, err := l.queryWithRetry(ctx, number)
+	if err != nil {
+		return status, issueLoopPR{}, err
+	}
+	pr, err := forgeFor(ctx).linkedPR(l.repo, status)
+	return status, pr, err
+}
+
 func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, managed *managedPRAgents) (result issueLoopPR, runErr error) {
 	ex := managed.executor
 	agent := &managedPRAgents{executor: ex, options: l.options, out: l.out}
@@ -490,10 +505,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	var pr issueLoopPR
 	var err error
 	recheck := func() bool {
-		status, err = l.query(ctx, number)
-		if err == nil {
-			pr, err = forgeFor(ctx).linkedPR(l.repo, status)
-		}
+		status, pr, err = l.recheckLinkedPR(ctx, number)
 		if err != nil || pr.Number != 0 {
 			agent.cleanupCheckout(ctx)
 			return false
@@ -864,7 +876,7 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, ex tmux.Exec
 	defer watch.resetSystemOne()
 	var delay time.Duration
 	for {
-		status, err := l.query(ctx, number)
+		status, err := l.queryOnce(ctx, number)
 		if err != nil {
 			if ctx.Err() != nil {
 				return issueLoopPR{}, fmt.Errorf("waiting for a Draft PR for issue #%d stopped by the phase deadline or cancellation: %w", number, ctx.Err())
