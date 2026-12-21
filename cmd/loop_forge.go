@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 )
 
@@ -33,6 +34,7 @@ type issueForge interface {
 	issue(context.Context, issueLoopRepository, int, time.Duration) (issueLoopStatus, error)
 	linkedPR(issueLoopRepository, issueLoopStatus) (issueLoopPR, error)
 	relations(context.Context, issueLoopRepository, int, string) ([]string, error)
+	closeIssue(context.Context, issueLoopRepository, int, string) error
 	implementationPrompt(issueLoopRepository, string, int, string) string
 	closingInstruction(issueLoopRepository, int) string
 }
@@ -141,4 +143,17 @@ func (githubForge) setReady(ctx context.Context, url string, ready bool) error {
 func (githubForge) comment(ctx context.Context, url, body string) error {
 	_, err := runPRCheckoutCommand(ctx, "", "gh", "pr", "comment", url, "--body", body)
 	return err
+}
+
+func (githubForge) closeIssue(ctx context.Context, repo issueLoopRepository, number int, comment string) error {
+	ctx, cancel := context.WithTimeout(ctx, issueLoopQueryTimeout)
+	defer cancel()
+	args := []string{"issue", "close", fmt.Sprintf("%d", number), "--repo", repo.selector()}
+	if strings.TrimSpace(comment) != "" {
+		args = append(args, "--comment", comment)
+	}
+	if _, err := runPRCheckoutCommand(ctx, "", "gh", args...); err != nil {
+		return fmt.Errorf("close tracking issue #%d: %w", number, err)
+	}
+	return nil
 }

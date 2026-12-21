@@ -376,8 +376,8 @@ func projectJobTasks(ctx context.Context, ex tmux.Executor, job loopJob, progres
 			projectLaterTask(&t, job, job.Spec.Numbers[current], resume)
 		}
 		if slices.Contains(progress.DeferredIssues, number) {
-			t.State, t.Reason = taskBlocked, "tracking issue deferred: review its acceptance criteria before closing it"
-			t.Next = "check the tracking issue, then run it again"
+			t.State, t.Reason = taskBlocked, "deferred: its remaining work is not finished"
+			t.Next = "check the issue or its blockers, then run it again"
 		}
 		if i == current && progress.Item == number {
 			if kind == "issue" {

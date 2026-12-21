@@ -38,6 +38,7 @@ type prLoopOptions struct {
 	commands                         loopForge
 	ForgeRepoID                      string `json:",omitempty"`
 	Forge                            string `json:",omitempty"`
+	Tracking                         string `json:",omitempty"`
 	Number                           int
 	Repo, DraftPane, ReadyPane       string
 	DraftAgent, ReadyAgent           string
@@ -258,7 +259,8 @@ Example:
 		command.Long = `Process GitHub issues in the given order. Reuse an existing linked PR or
 launch an agent to implement the issue and create a Draft PR. Run the same
 Draft, Ready and merge flow as pr-loop before starting the next issue.
-Defer tracking issues and continue the batch.
+Expand tracking issues by processing same-repo open sub-issues first, then verify parent acceptance criteria before closing.
+Use --tracking defer to defer tracking issues and continue the batch.
 After labeling a PR for a Draft or Ready agent blocker, continue with the next issue.
 The issue agent defaults to --draft-agent.
 Issue implementation, Draft and Ready use the current working directory by default.
@@ -278,6 +280,7 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	flags.BoolVar(&background, "background", false, "Submit this loop to the local tmux-ai server")
 	if issues {
 		flags.StringVar(&options.SAPlan, "sa-plan", "auto", "Plan new issues before implementation: auto, always or off")
+		flags.StringVar(&options.Tracking, "tracking", "expand", "How to handle tracking issues: expand or defer")
 		flags.StringVar(&options.SA.Program, "sa-agent", "", "Issue planning command or preset (defaults to scope agent)")
 		flags.StringVar(&options.SA.Mode, "sa-agent-mode", "auto", agentModeHelp+" (issue planning)")
 		flags.StringVar(&options.IssueAgentMode, "issue-agent-mode", "auto", agentModeHelp+" (inherits Draft mode when --issue-agent is omitted)")
@@ -502,99 +505,32 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		}
 		return pane, recordLoopPane(ctx, ex, runOptions, pane)
 	}
-	for index, item := range numbers {
-		options.admission.release()
-		claim, label := fmt.Sprintf("pr#%d", item), fmt.Sprintf("PR #%d", item)
-		if issues != nil {
-			claim, label = fmt.Sprintf("issue#%d", item), fmt.Sprintf("Issue #%d", item)
-		}
-		if options.admission != nil {
-			options.admission.resume = options.Observe && index == 0
-		}
-		if p := options.jobProgress; p != nil {
-			// Name the item before it waits for a slot. Item stays unset until
-			// the slot is taken, so a restart still sees a runner that has
-			// dispatched nothing, but the saved position says which item waits.
-			p.Index = options.jobStartIndex + index
-		}
-		if err := options.admission.admitItem(ctx, out, options, []string{claim}); err != nil {
-			return fmt.Errorf("%s [%d/%d]: %w", label, index+1, len(numbers), err)
-		}
-		if p := options.jobProgress; p != nil {
-			// A resumed item keeps its saved phase and Ready agent until
-			// GitHub answers, so a failed query does not lose them (#89).
-			if index > 0 || p.Item != item {
-				p.Item, p.PR, p.Phase = item, 0, "checking GitHub"
-				p.ReadyPane, p.ReadyIdentity = "", ""
-			}
-			if err := options.saveJobProgress(); err != nil {
-				return err
-			}
-		}
-		number := item
-		if managed != nil {
-			managed.issueDispatch = nil
-		}
-		runOptions.Observe = options.Observe && index == 0
-		if issues != nil {
-			fmt.Fprintf(out, "[%d/%d] Issue #%d\n", index+1, len(numbers), number)
-			resolved, err := issues.resolve(ctx, item, managed, runOptions.Observe)
-			var waiting deferredTrackingIssue
-			isDeferred := errors.As(err, &waiting)
-			if err != nil && !isDeferred {
-				return fmt.Errorf("Issue #%d [%d/%d]: %w", number, index+1, len(numbers), err)
-			}
-			if isDeferred {
-				fmt.Fprintf(out, "Tracking issue #%d deferred: %s. Continuing the batch.\n", item, waiting.reason)
-				if !slices.Contains(deferred, item) {
-					deferred = append(deferred, item)
-				}
-			} else if i := slices.Index(deferred, item); i >= 0 {
-				deferred = slices.Delete(deferred, i, i+1)
-			}
-			if p := options.jobProgress; p != nil {
-				p.DeferredIssues = deferred
-			}
-			if resolved == 0 {
-				if p := options.jobProgress; p != nil {
-					switch {
-					case isDeferred:
-						p.Phase = "tracking issue deferred"
-					case runOptions.DryRun:
-						p.Phase = "preview complete"
-					default:
-						p.Phase = "no PR work needed"
-					}
-					if err := options.saveJobProgress(); err != nil {
-						return err
-					}
-				}
-				continue
-			}
-			number = resolved
-			if err := options.admission.bindClaim(ctx, fmt.Sprintf("pr#%d", number)); err != nil {
-				return fmt.Errorf("Issue #%d [%d/%d]: PR #%d: %w", item, index+1, len(numbers), number, err)
-			}
-		}
+	attemptedSubIssues := make(map[int]string)
+	simulatedDone := make(map[int]bool)
+	if issues != nil {
+		issues.simulatedDone = simulatedDone
+	}
+	runPR := func(ctx context.Context, item, number, index int, observe, hasNextIssue, inTracking bool) (bool, error) {
+		runOptions.Observe = observe
 		if pausedForPerson(ctx, options, number, out) {
 			if managed != nil && managed.sessionAnchor != "" {
 				if err := managed.finishPR(ctx); err != nil {
-					return err
+					return false, err
 				}
 			}
 			if p := options.jobProgress; p != nil {
 				p.PR = number
 				p.Phase = "left to a person: label " + strconv.Quote(options.NeedsHumanLabel)
 				if err := options.saveJobProgress(); err != nil {
-					return err
+					return false, err
 				}
 			}
-			continue
+			return true, nil
 		}
 		if p := options.jobProgress; p != nil {
 			p.PR = number
 			if err := options.saveJobProgress(); err != nil {
-				return err
+				return false, err
 			}
 		}
 		runOptions.Number = number
@@ -1123,7 +1059,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		err := runPRLoop(ctx, runOptions, query, send, reviewReady, checkPane, handBack, waitingForDraftCI, wait, time.Now, out)
 		var blocked bool
 		if err != nil {
-			hasNextIssue := issues != nil && index+1 < len(numbers)
 			err = handlePRStop(ctx, runOptions, err, hasNextIssue, out)
 			blocked = err == nil
 		}
@@ -1138,39 +1073,218 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			guard.clearCIAdvice()
 		}
 		if err != nil {
+			if inTracking {
+				genericTask.cleanup(out)
+				genericTask = nil
+				return false, err
+			}
 			if issues != nil {
-				return fmt.Errorf("Issue #%d -> PR #%d [%d/%d]: %w", item, number, index+1, len(numbers), err)
+				return false, fmt.Errorf("Issue #%d -> PR #%d [%d/%d]: %w", item, number, index+1, len(numbers), err)
 			}
 			if len(numbers) == 1 {
-				return err
+				return false, err
 			}
-			return fmt.Errorf("PR #%d [%d/%d]: %w", number, index+1, len(numbers), err)
+			return false, fmt.Errorf("PR #%d [%d/%d]: %w", number, index+1, len(numbers), err)
 		}
 		if managed != nil {
 			if err := managed.finishPR(ctx); err != nil {
 				advisor.recovery(ctx, runOptions, 0, lastDispatch, genericTask, managed, err)
-				if issues != nil {
-					return fmt.Errorf("after Issue #%d -> PR #%d: %w", item, number, err)
+				if inTracking {
+					return false, err
 				}
-				return fmt.Errorf("after PR #%d: %w", number, err)
+				if issues != nil {
+					return false, fmt.Errorf("after Issue #%d -> PR #%d: %w", item, number, err)
+				}
+				return false, fmt.Errorf("after PR #%d: %w", number, err)
 			}
 		} else if resetPanes && prActive {
 			draft, err := paneForPhase(ctx, prDraft)
 			if err != nil {
-				return fmt.Errorf("after PR #%d: %w", number, err)
+				return false, fmt.Errorf("after PR #%d: %w", number, err)
 			}
 			ready, err := paneForPhase(ctx, prReady)
 			if err != nil {
-				return fmt.Errorf("after PR #%d: %w", number, err)
+				return false, fmt.Errorf("after PR #%d: %w", number, err)
 			}
 			if err := resetPRPanes(ctx, ex, []string{draft, ready}, runOptions, out); err != nil {
-				return fmt.Errorf("after PR #%d: %w", number, err)
+				return false, fmt.Errorf("after PR #%d: %w", number, err)
 			}
 		}
 		if blocked {
 			genericTask.cleanup(out)
 			genericTask = nil
-			fmt.Fprintf(out, "Issue #%d -> PR #%d left to a person. Continuing with Issue #%d.\n", item, number, numbers[index+1])
+			if !inTracking && index+1 < len(numbers) {
+				fmt.Fprintf(out, "Issue #%d -> PR #%d left to a person. Continuing with Issue #%d.\n", item, number, numbers[index+1])
+			} else {
+				fmt.Fprintf(out, "Issue #%d -> PR #%d left to a person.\n", item, number)
+			}
+			return true, nil
+		}
+		return false, nil
+	}
+	for index, item := range numbers {
+		options.admission.release()
+		claim, label := fmt.Sprintf("pr#%d", item), fmt.Sprintf("PR #%d", item)
+		if issues != nil {
+			claim, label = fmt.Sprintf("issue#%d", item), fmt.Sprintf("Issue #%d", item)
+		}
+		if options.admission != nil {
+			options.admission.resume = options.Observe && index == 0
+		}
+		if p := options.jobProgress; p != nil {
+			// Name the item before it waits for a slot. Item stays unset until
+			// the slot is taken, so a restart still sees a runner that has
+			// dispatched nothing, but the saved position says which item waits.
+			p.Index = options.jobStartIndex + index
+		}
+		if err := options.admission.admitItem(ctx, out, options, []string{claim}); err != nil {
+			return fmt.Errorf("%s [%d/%d]: %w", label, index+1, len(numbers), err)
+		}
+		if p := options.jobProgress; p != nil {
+			// A resumed item keeps its saved phase and Ready agent until
+			// GitHub answers, so a failed query does not lose them (#89).
+			if index > 0 || p.Item != item {
+				p.Item, p.PR, p.Phase = item, 0, "checking GitHub"
+				p.ReadyPane, p.ReadyIdentity = "", ""
+			}
+			if err := options.saveJobProgress(); err != nil {
+				return err
+			}
+		}
+		number := item
+		if managed != nil {
+			managed.issueDispatch = nil
+		}
+		runOptions.Observe = options.Observe && index == 0
+		if issues != nil {
+			fmt.Fprintf(out, "[%d/%d] Issue #%d\n", index+1, len(numbers), number)
+			if reason, done := attemptedSubIssues[item]; done {
+				if runOptions.DryRun && simulatedDone[item] {
+					fmt.Fprintf(out, "Issue #%d was already planned under a tracking issue; skipping.\n", item)
+					if p := options.jobProgress; p != nil {
+						p.Phase = "preview complete"
+						if err := options.saveJobProgress(); err != nil {
+							return err
+						}
+					}
+					continue
+				}
+				if reason != "" {
+					fmt.Fprintf(out, "Issue #%d was already attempted under a tracking issue (%s); skipping.\n", item, reason)
+					if p := options.jobProgress; p != nil {
+						p.Phase = "no PR work needed"
+						if err := options.saveJobProgress(); err != nil {
+							return err
+						}
+					}
+					continue
+				}
+			}
+			if !runOptions.deferTracking() {
+				status, err := issues.queryWithRetry(ctx, item)
+				if err != nil {
+					return fmt.Errorf("Issue #%d [%d/%d]: %w", item, index+1, len(numbers), err)
+				}
+				tracking, err := issues.isOpenTracking(ctx, status)
+				if err != nil {
+					return fmt.Errorf("Issue #%d [%d/%d]: %w", item, index+1, len(numbers), err)
+				}
+				if tracking {
+					tr := &trackingRunner{
+						admission:       options.admission,
+						jobProgress:     options.jobProgress,
+						saveJobProgress: options.saveJobProgress,
+						attempted:       attemptedSubIssues,
+						simulatedDone:   simulatedDone,
+						observe:         runOptions.Observe,
+						runLeaf: func(ctx context.Context, child int, obs bool) (bool, error) {
+							if managed != nil {
+								managed.issueDispatch = nil
+							}
+							resolved, err := issues.resolve(ctx, child, managed, obs)
+							if err != nil {
+								return false, err
+							}
+							if resolved == 0 {
+								return false, nil
+							}
+							if err := options.admission.bindClaim(ctx, fmt.Sprintf("pr#%d", resolved)); err != nil {
+								return false, fmt.Errorf("PR #%d: %w", resolved, err)
+							}
+							return runPR(ctx, child, resolved, index, obs, true, true)
+						},
+					}
+					err = issues.processTracking(ctx, item, []int{item}, managed, tr)
+					var waiting deferredTrackingIssue
+					isDeferred := errors.As(err, &waiting)
+					if err != nil && !isDeferred {
+						return fmt.Errorf("Issue #%d [%d/%d]: %w", item, index+1, len(numbers), err)
+					}
+					if isDeferred {
+						fmt.Fprintf(out, "Tracking issue #%d deferred: %s. Continuing the batch.\n", item, waiting.reason)
+						if !slices.Contains(deferred, item) {
+							deferred = append(deferred, item)
+						}
+					} else if i := slices.Index(deferred, item); i >= 0 {
+						deferred = slices.Delete(deferred, i, i+1)
+					}
+					if p := options.jobProgress; p != nil {
+						p.DeferredIssues = deferred
+						switch {
+						case isDeferred:
+							p.Phase = "issue deferred"
+						case runOptions.DryRun:
+							p.Phase = "preview complete"
+						default:
+							p.Phase = "tracking issue closed"
+						}
+						if err := options.saveJobProgress(); err != nil {
+							return err
+						}
+					}
+					continue
+				}
+			}
+			resolved, err := issues.resolve(ctx, item, managed, runOptions.Observe)
+			var waiting deferredTrackingIssue
+			isDeferred := errors.As(err, &waiting)
+			if err != nil && !isDeferred {
+				return fmt.Errorf("Issue #%d [%d/%d]: %w", number, index+1, len(numbers), err)
+			}
+			if isDeferred {
+				fmt.Fprintln(out, waiting.summary(item))
+				if !slices.Contains(deferred, item) {
+					deferred = append(deferred, item)
+				}
+			} else if i := slices.Index(deferred, item); i >= 0 {
+				deferred = slices.Delete(deferred, i, i+1)
+			}
+			if p := options.jobProgress; p != nil {
+				p.DeferredIssues = deferred
+			}
+			if resolved == 0 {
+				if p := options.jobProgress; p != nil {
+					switch {
+					case isDeferred:
+						p.Phase = "issue deferred"
+					case runOptions.DryRun:
+						p.Phase = "preview complete"
+					default:
+						p.Phase = "no PR work needed"
+					}
+					if err := options.saveJobProgress(); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			number = resolved
+			if err := options.admission.bindClaim(ctx, fmt.Sprintf("pr#%d", number)); err != nil {
+				return fmt.Errorf("Issue #%d [%d/%d]: PR #%d: %w", item, index+1, len(numbers), number, err)
+			}
+		}
+		if _, err := runPR(ctx, item, number, index, runOptions.Observe, issues != nil && index+1 < len(numbers), false); err != nil {
+			return err
 		}
 	}
 	if managed != nil {
@@ -1334,7 +1448,14 @@ func (o prLoopOptions) validateAgentModes(issueAgent string, issues bool) error 
 	return nil
 }
 
+func (o prLoopOptions) deferTracking() bool { return o.Tracking == "defer" }
+
 func (o prLoopOptions) validate() error {
+	switch o.Tracking {
+	case "", "expand", "defer":
+	default:
+		return fmt.Errorf("invalid --tracking %q: choose expand or defer", o.Tracking)
+	}
 	if o.IsolatedCheckout && !o.launchAgents() {
 		return fmt.Errorf("--isolated-checkout requires --draft-agent and --ready-agent")
 	}

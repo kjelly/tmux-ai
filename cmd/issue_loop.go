@@ -169,13 +169,19 @@ type issueLoop struct {
 	advisor   *loopSystemOne
 	// queryTimeout bounds one GitHub issue query; zero means issueLoopQueryTimeout.
 	queryTimeout time.Duration
+	// simulatedDone records issues this dry run planned without writing to
+	// GitHub, so later batch items treat planned blockers as satisfied.
+	simulatedDone map[int]bool
 }
 
 const issueLoopQueryTimeout = 30 * time.Second
 
 func issueLoopBranch(number int) string { return fmt.Sprintf("tmux-ai/issue-%d", number) }
 
-func (l *issueLoop) query(ctx context.Context, number int) (issueLoopStatus, error) {
+// queryOnce performs a single GitHub read. Dispatch paths must go through
+// queryWithRetry, or classify and back off themselves like the wait loops
+// below; one transient read must never fail a child or defer its parent.
+func (l *issueLoop) queryOnce(ctx context.Context, number int) (issueLoopStatus, error) {
 	return forgeFor(ctx).issue(ctx, l.repo, number, l.queryTimeout)
 }
 func (githubForge) issue(ctx context.Context, repo issueLoopRepository, number int, timeout time.Duration) (issueLoopStatus, error) {
@@ -325,7 +331,7 @@ func (l *issueLoop) verifyPR(pr issueLoopPR, issue int) error {
 var errIssuePRHandoff = errors.New("issue-to-PR link could not be verified before dispatch")
 
 func (l *issueLoop) verifyHandoff(ctx context.Context, issue, number int) error {
-	status, err := l.query(ctx, issue)
+	status, err := l.queryWithRetry(ctx, issue)
 	if err != nil {
 		return err
 	}
@@ -347,7 +353,7 @@ func (l *issueLoop) waitForIssueClosure(ctx context.Context, issue, number int) 
 	defer cancel()
 	var pending error
 	for {
-		status, err := l.query(waitCtx, issue)
+		status, err := l.queryOnce(waitCtx, issue)
 		if waitCtx.Err() != nil {
 			break
 		}
@@ -387,7 +393,7 @@ func (l *issueLoop) waitForIssueClosure(ctx context.Context, issue, number int) 
 // resolve runs for just the current batch item. Zero means that no PR work is
 // needed, either because the issue was resolved or this is a creation preview.
 func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRAgents, observe bool) (int, error) {
-	status, err := l.query(ctx, number)
+	status, err := l.queryWithRetry(ctx, number)
 	if err != nil {
 		return 0, err
 	}
@@ -410,12 +416,27 @@ func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRA
 		fmt.Fprintf(l.out, "Issue #%d was resolved by merged PR #%d; skipping.\n", number, pr.Number)
 		return 0, nil
 	}
+	// An open PR owns the work even when the issue still lists sub-issues,
+	// including closed ones; only issues without a PR wait for children.
+	if hasChildren && pr.Number == 0 {
+		return 0, l.deferTrackingIssue(ctx, number, true)
+	}
+	// Gate every hand-off, including an existing PR, on live blockers: a batch
+	// item waited on earlier in the run may have just closed one.
+	blockers, err := l.openTrackingRelationsWithRetry(ctx, number, "dependencies/blocked_by")
+	if err != nil {
+		return 0, err
+	}
+	blockers = filterSimulatedIssues(blockers, l.repo, l.simulatedDone)
+	if len(blockers) > 0 {
+		return 0, deferredTrackingIssue{
+			reason: "open blocking issues: " + strings.Join(blockers, ", "),
+			plain:  true,
+		}
+	}
 	if pr.Number != 0 {
 		fmt.Fprintf(l.out, "Issue #%d -> existing PR %s\n", number, pr.URL)
 		return pr.Number, nil
-	}
-	if hasChildren {
-		return 0, l.deferTrackingIssue(ctx, number, true)
 	}
 	if observe {
 		return 0, fmt.Errorf("--observe requires an existing open PR for the first issue; omit --observe to start implementation")
@@ -432,6 +453,9 @@ func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRA
 		}
 		fmt.Fprintf(l.out, "Would implement issue #%d with %s in %s, create a Draft PR from %s and run the PR loop.\n",
 			number, l.options.agentDisplay(issueImplementation, l.agent), checkout, issueLoopBranch(number))
+		if l.simulatedDone != nil {
+			l.simulatedDone[number] = true
+		}
 		return 0, nil
 	}
 	pr, err = l.implement(ctx, number, status.Issue.URL, managed)
@@ -443,6 +467,18 @@ func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRA
 	}
 	fmt.Fprintf(l.out, "Issue #%d -> PR %s\n", number, pr.URL)
 	return pr.Number, nil
+}
+
+// recheckLinkedPR refreshes the issue before a dispatch. The checkout is
+// already prepared by then, so a transient read is retried instead of failing
+// the child and deferring its tracking parent.
+func (l *issueLoop) recheckLinkedPR(ctx context.Context, number int) (issueLoopStatus, issueLoopPR, error) {
+	status, err := l.queryWithRetry(ctx, number)
+	if err != nil {
+		return status, issueLoopPR{}, err
+	}
+	pr, err := forgeFor(ctx).linkedPR(l.repo, status)
+	return status, pr, err
 }
 
 func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, managed *managedPRAgents) (result issueLoopPR, runErr error) {
@@ -469,10 +505,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	var pr issueLoopPR
 	var err error
 	recheck := func() bool {
-		status, err = l.query(ctx, number)
-		if err == nil {
-			pr, err = forgeFor(ctx).linkedPR(l.repo, status)
-		}
+		status, pr, err = l.recheckLinkedPR(ctx, number)
 		if err != nil || pr.Number != 0 {
 			agent.cleanupCheckout(ctx)
 			return false
@@ -843,7 +876,7 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, ex tmux.Exec
 	defer watch.resetSystemOne()
 	var delay time.Duration
 	for {
-		status, err := l.query(ctx, number)
+		status, err := l.queryOnce(ctx, number)
 		if err != nil {
 			if ctx.Err() != nil {
 				return issueLoopPR{}, fmt.Errorf("waiting for a Draft PR for issue #%d stopped by the phase deadline or cancellation: %w", number, ctx.Err())

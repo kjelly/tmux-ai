@@ -255,6 +255,10 @@ elif args[:2] == ["api", "graphql"]:
     issue = dict(number=222, url=f"{repo}/issues/222", state="OPEN",
                  closedByPullRequestsReferences=dict(totalCount=1, nodes=[pr]))
     print(json.dumps(dict(data=dict(node=dict(issue=issue)))))
+elif args[:2] == ["api", "--hostname"]:
+    if "blocked_by" not in args[-1]:
+        raise AssertionError(args)
+    print("[]")
 elif args[:2] == ["pr", "view"]:
     if args[2] == repo + "/pull/254":
         if args[-1] == "headRefOid":
@@ -502,6 +506,10 @@ elif args[:2] == ["api", "graphql"]:
         if n == 222:
             issue["closedByPullRequestsReferences"] = dict(totalCount=1, nodes=[pr])
     print(json.dumps(dict(data=dict(node=dict(issue=issue)))))
+elif args[:2] == ["api", "--hostname"]:
+    if "blocked_by" not in args[-1]:
+        raise AssertionError(args)
+    print("[]")
 elif args[:2] == ["pr", "view"]:
     if args[2] == repo + "/pull/254":
         if args[-1] == "headRefOid":

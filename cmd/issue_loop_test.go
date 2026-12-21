@@ -86,6 +86,11 @@ case "$1 $2" in
         printf '{"data":{"node":{"issue":{"number":%s,"url":"https://github.com/owner/repo/issues/%s","state":"OPEN","closedByPullRequestsReferences":{"totalCount":1,"nodes":[{"number":%s,"url":"https://github.com/owner/repo/pull/%s","state":"OPEN","baseRepository":{"id":"repo"}}]}}}}}' "$n" "$n" "$pr" "$pr" ;;
       *) exit 2 ;;
     esac ;;
+  'api --hostname')
+    case "$5" in
+      */dependencies/blocked_by\?*) printf '%s' '[]' ;;
+      *) exit 2 ;;
+    esac ;;
   'pr view')
     case "$3" in
       40) printf '%s' '{"number":40,"state":"OPEN","isDraft":true}' ;;
@@ -184,6 +189,149 @@ esac
 	}
 }
 
+func TestIssueLoopDryRunGatesExistingPRAndPlannedBlockers(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	const gh = `#!/bin/sh
+case "$1 $2" in
+  'repo view') printf '%s' '{"id":"repo","url":"https://github.com/owner/repo","defaultBranchRef":{"name":"main"}}' ;;
+  'api graphql')
+    case "${10}" in
+      issue=250)
+        printf '%s' '{"data":{"node":{"issue":{"number":250,"url":"https://github.com/owner/repo/issues/250","state":"OPEN","closedByPullRequestsReferences":{"totalCount":1,"nodes":[{"number":251,"url":"https://github.com/owner/repo/pull/251","state":"OPEN","baseRepository":{"id":"repo"}}]}}}}}' ;;
+      issue=251|issue=252|issue=265)
+        n=${10#issue=}
+        printf '{"data":{"node":{"issue":{"number":%s,"url":"https://github.com/owner/repo/issues/%s","state":"OPEN"}}}}' "$n" "$n" ;;
+      *) exit 2 ;;
+    esac ;;
+  'api --hostname')
+    case "$5" in
+      */250/dependencies/blocked_by\?*) printf '%s' '[{"state":"open","html_url":"https://github.com/owner/repo/issues/253"}]' ;;
+      */251/dependencies/blocked_by\?*) printf '%s' '[{"state":"open","html_url":"https://github.com/owner/repo/issues/252"}]' ;;
+      */dependencies/blocked_by\?*) printf '%s' '[]' ;;
+      *) exit 2 ;;
+    esac ;;
+  *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(gh), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	command := newIssueLoopCommand()
+	command.SetArgs([]string{"--repo", "owner/repo", "--draft-agent", "claude", "--ready-agent", "codex",
+		"--dry-run", "--stable-polls", "1", "252", "251", "250", "265"})
+	var out bytes.Buffer
+	command.SetOut(&out)
+	command.SetErr(&out)
+	err := command.Execute()
+	var batch deferredIssueBatch
+	if !errors.As(err, &batch) || len(batch) != 1 || batch[0] != 250 {
+		t.Fatalf("dry run batch error = %v\n%s", err, &out)
+	}
+	for _, want := range []string{
+		// #251's only blocker was planned earlier in the same dry run.
+		"Would implement issue #252",
+		"Would implement issue #251",
+		// #250's open blocker wins over its open PR, and #265 still runs.
+		"Issue #250 deferred: open blocking issues: https://github.com/owner/repo/issues/253",
+		"Would implement issue #265",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("missing %q in plan:\n%s", want, &out)
+		}
+	}
+	for _, unwanted := range []string{"PR github.com/owner/repo#251", "Issue #251 deferred", "Would implement issue #250"} {
+		if strings.Contains(out.String(), unwanted) {
+			t.Fatalf("unexpected %q in plan:\n%s", unwanted, &out)
+		}
+	}
+}
+
+func TestIssueLoopResumesPRWithClosedChild(t *testing.T) {
+	for _, tc := range []struct {
+		tracking string
+		blocked  bool
+	}{
+		{"expand", false},
+		{"defer", false},
+		{"expand", true},
+		{"defer", true},
+	} {
+		t.Run(tc.tracking+"/blocked="+strconv.FormatBool(tc.blocked), func(t *testing.T) {
+			blockers := "[]"
+			if tc.blocked {
+				blockers = `[{"state":"open","html_url":"https://github.com/owner/repo/issues/304"}]`
+			}
+			dir := t.TempDir()
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			gh := `#!/bin/sh
+case "$1 $2" in
+  'repo view') printf '%s' '{"id":"repo","url":"https://github.com/owner/repo","defaultBranchRef":{"name":"main"}}' ;;
+  'api graphql')
+    case "${10}" in
+      issue=300)
+        printf '%s' '{"data":{"node":{"issue":{"number":300,"url":"https://github.com/owner/repo/issues/300","state":"OPEN","subIssues":{"totalCount":1},"closedByPullRequestsReferences":{"totalCount":1,"nodes":[{"number":302,"url":"https://github.com/owner/repo/pull/302","state":"OPEN","baseRepository":{"id":"repo"}}]}}}}}' ;;
+      *) exit 2 ;;
+    esac ;;
+  'api --hostname')
+    case "$5" in
+      */300/dependencies/blocked_by\?*) printf '%s' '` + blockers + `' ;;
+      *) exit 2 ;;
+    esac ;;
+  'pr view')
+    case "$3" in
+      302) printf '%s' '{"number":302,"state":"OPEN","isDraft":true}' ;;
+      *) exit 2 ;;
+    esac ;;
+  *) exit 2 ;;
+esac
+`
+			if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(gh), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			command := newIssueLoopCommand()
+			command.SetArgs([]string{"300", "--repo", "owner/repo", "--draft-agent", "claude",
+				"--ready-agent", "codex", "--dry-run", "--tracking", tc.tracking})
+			var out bytes.Buffer
+			command.SetOut(&out)
+			command.SetErr(&out)
+			err := command.Execute()
+			if tc.blocked {
+				// The open blocker wins over the open PR in both tracking modes.
+				var batch deferredIssueBatch
+				if !errors.As(err, &batch) || len(batch) != 1 || batch[0] != 300 {
+					t.Fatalf("blocked batch result = %v\n%s", err, &out)
+				}
+				for _, want := range []string{"Issue #300 deferred: open blocking issues: https://github.com/owner/repo/issues/304"} {
+					if !strings.Contains(out.String(), want) {
+						t.Fatalf("missing %q in:\n%s", want, &out)
+					}
+				}
+				if strings.Contains(out.String(), "/pull/302") {
+					t.Fatalf("blocked issue must not reach its PR:\n%s", &out)
+				}
+				return
+			}
+			// A closed child no longer defers an unlabeled issue whose PR is open.
+			if err != nil {
+				t.Fatalf("resume PR: %v\n%s", err, &out)
+			}
+			for _, want := range []string{
+				"existing PR https://github.com/owner/repo/pull/302",
+				"built-in draft prompt",
+			} {
+				if !strings.Contains(out.String(), want) {
+					t.Fatalf("missing %q in:\n%s", want, &out)
+				}
+			}
+			if strings.Contains(out.String(), "Issue #300 deferred") {
+				t.Fatalf("closed child deferred an open PR:\n%s", &out)
+			}
+		})
+	}
+}
+
 func TestIssueLoopTrackingDryRun(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -198,6 +346,7 @@ case "$1 $2" in
       137) fields='"state":"OPEN","labels":{"nodes":[{"name":"Tracking"}]}' ;;
       138) fields='"state":"CLOSED","labels":{"nodes":[{"name":"tracking"}]}' ;;
       130) fields='"state":"OPEN"' ;;
+      131) fields='"state":"OPEN"' ;;
       *) exit 2 ;;
     esac
     printf '{"data":{"node":{"issue":{"number":%s,"url":"https://github.com/owner/repo/issues/%s",%s}}}}' "$n" "$n" "$fields" ;;
@@ -206,6 +355,8 @@ case "$1 $2" in
       */136/sub_issues\?*) printf '%s\n' '[{"state":"closed","html_url":"https://github.com/owner/repo/issues/139"}]' '[{"state":"open","html_url":"https://github.com/owner/repo/issues/140"}]' ;;
       */136/dependencies/blocked_by\?*) printf '%s' '[{"state":"open","html_url":"https://github.com/other/repo/issues/140"}]' ;;
       */137/dependencies/blocked_by\?*) printf '%s' '[]' ;;
+      */130/dependencies/blocked_by\?*) printf '%s' '[]' ;;
+      */131/dependencies/blocked_by\?*) printf '%s' '[{"state":"open","html_url":"https://github.com/owner/repo/issues/141"}]' ;;
       *) exit 2 ;;
     esac ;;
   *) exit 2 ;;
@@ -215,12 +366,12 @@ esac
 		t.Fatal(err)
 	}
 	command := newIssueLoopCommand()
-	command.SetArgs([]string{"124", "136", "137", "138", "130", "--repo", "owner/repo", "--draft-agent", "claude", "--ready-agent", "codex", "--dry-run"})
+	command.SetArgs([]string{"124", "136", "137", "138", "130", "131", "--repo", "owner/repo", "--draft-agent", "claude", "--ready-agent", "codex", "--tracking", "defer", "--dry-run"})
 	var out bytes.Buffer
 	command.SetOut(&out)
 	err := command.Execute()
 	var batch deferredIssueBatch
-	if !errors.As(err, &batch) || batch.Error() != "tracking issues deferred: #136, #137; run them again after checking their acceptance criteria" {
+	if !errors.As(err, &batch) || batch.Error() != "issues deferred: #136, #137, #131; run them again once their remaining work is finished" {
 		t.Fatalf("unexpected batch result: %v\n%s", err, &out)
 	}
 	for _, want := range []string{
@@ -229,12 +380,13 @@ esac
 		"Tracking issue #137 deferred: review the tracking issue's acceptance criteria",
 		"Tracking issue #138 is closed; skipping",
 		"Would implement issue #130",
+		"Issue #131 deferred: open blocking issues: https://github.com/owner/repo/issues/141",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("missing %q in:\n%s", want, &out)
 		}
 	}
-	if strings.Contains(out.String(), "Would implement issue #136") || strings.Contains(out.String(), "/issues/139") {
+	if strings.Contains(out.String(), "Would implement issue #136") || strings.Contains(out.String(), "Would implement issue #131") || strings.Contains(out.String(), "/issues/139") {
 		t.Fatalf("unexpected tracking issue action:\n%s", &out)
 	}
 }
@@ -648,6 +800,7 @@ input("> ")
 	}
 	if mode == "success-deferred" {
 		args = append([]string{"12", "136"}, args[1:]...)
+		args = append(args, "--tracking", "defer")
 	}
 	timeout := 20 * time.Second
 	if mode == "merged-without-closing" {
@@ -770,6 +923,7 @@ case "$1 $2" in
         "baseRepository":{"id":"repo"},"closingIssuesReferences":{"totalCount":1,"nodes":[{"number":15,"repository":{"id":"repo"}}]}}]}}}}}' ;;
       *) exit 2 ;;
     esac ;;
+  'api --hostname') printf '%s' '[]' ;;
   'pr view') printf '%s' '{"number":40,"state":"OPEN","isDraft":true,"labels":[{"name":"needs-human"}]}' ;;
   *) exit 2 ;;
 esac
