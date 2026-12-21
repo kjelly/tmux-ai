@@ -22,12 +22,13 @@ type repositoryForge interface {
 	name() string
 	validateSelector(string) error
 	repository(context.Context, string) (issueLoopRepository, error)
-	list(context.Context, string, string) ([]loopItem, error)
+	list(context.Context, string, string, string) ([]loopItem, error)
 }
 
 type loopItem struct {
 	Number int
 	Title  string
+	Labels []string
 }
 
 type issueForge interface {

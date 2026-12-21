@@ -51,7 +51,7 @@ func (p localPreview) repository(_ context.Context, selector string) (issueLoopR
 	return r, p.validateSelector(selector)
 }
 
-func (p localPreview) list(ctx context.Context, kind, repo string) ([]loopItem, error) {
+func (p localPreview) list(ctx context.Context, kind, repo, _ string) ([]loopItem, error) {
 	if err := p.validateSelector(repo); err != nil {
 		return nil, err
 	}
@@ -123,7 +123,7 @@ func localLoopCommand(cmd *cobra.Command, o prLoopOptions, kind string, numbers 
 		return err
 	}
 	if len(numbers) == 0 {
-		numbers, err = selectForgeNumbers(ctx, p, kind, "", cmd.ErrOrStderr(), pickLoopItems)
+		numbers, err = selectForgeNumbers(ctx, p, kind, "", "", cmd.ErrOrStderr(), pickLoopItems)
 		if err != nil || len(numbers) == 0 {
 			return err
 		}

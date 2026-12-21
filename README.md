@@ -725,14 +725,14 @@ tmux-ai stats --since 48h --json
 
 ### 互動選取編號
 
-在終端機省略編號時，`issue-loop` 和 `pr-loop` 會用 `gh issue list` 或 `gh pr list` 列出最多 100 筆開啟中的項目，顯示編號與標題。可用 `--repo` 指定來源。
+在終端機省略編號時，`issue-loop` 和 `pr-loop` 會用 `gh issue list` 或 `gh pr list` 列出開啟中的項目（顯示編號與標題），依項目自身的標籤排除帶有 `--needs-human-label`（預設 `needs-human`，不分大小寫）的項目，再套用最多 100 筆的上限。傳入 `--needs-human-label ""` 會停用此過濾，列出所有開啟中的項目。可用 `--repo` 指定來源。
 
 ```bash
 tmux-ai issue-loop --agent codex --dry-run
 tmux-ai pr-loop --repo owner/repo --agent codex --background
 ```
 
-內建 [fzf](https://github.com/junegunn/fzf)，不需要另外安裝。可輸入關鍵字搜尋，按 Enter 選取目前項目，或用 Tab 依序勾選多筆後按 Enter。按 Esc 取消。依選取順序處理，`--background` 也會先完成選取才提交。其他項目可直接指定編號。
+內建 [fzf](https://github.com/junegunn/fzf)，不需要另外安裝。可輸入關鍵字搜尋，按 Enter 選取目前項目，或用 Tab 依序勾選多筆後按 Enter。按 Esc 取消。依選取順序處理，`--background` 也會先完成選取才提交。若沒有可選項目，會印出提示並直接結束，不啟動 agent 或提交 `--background` 任務。明確指定編號、`--file` 和 stdin（`-`）維持既有行為，不受互動清單過濾影響。
 
 ### 從檔案或 stdin 讀取編號
 

@@ -230,7 +230,7 @@ Example:
 				return err
 			}
 			if len(args) == 0 && len(files) == 0 {
-				numbers, err = selectLoopNumbers(cmd.Context(), kind, runOptions.Repo, cmd.ErrOrStderr(), pickLoopItems)
+				numbers, err = selectLoopNumbers(cmd.Context(), kind, runOptions.Repo, runOptions.NeedsHumanLabel, cmd.ErrOrStderr(), pickLoopItems)
 				if err != nil || len(numbers) == 0 {
 					return err
 				}

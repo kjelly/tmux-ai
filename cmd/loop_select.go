@@ -14,21 +14,55 @@ import (
 	"golang.org/x/term"
 )
 
-func loopTerminal(in io.Reader) bool {
+const maxLoopSelectItems = 100
+
+var loopTerminal = func(in io.Reader) bool {
 	f, ok := in.(*os.File)
 	return ok && term.IsTerminal(int(f.Fd()))
 }
 
-func selectLoopNumbers(ctx context.Context, kind, repo string, out io.Writer, pick func(string, []string) ([]string, error)) ([]int, error) {
-	return selectForgeNumbers(ctx, forgeFor(ctx), kind, repo, out, pick)
+func selectLoopNumbers(ctx context.Context, kind, repo, excludeLabel string, out io.Writer, pick func(string, []string) ([]string, error)) ([]int, error) {
+	return selectForgeNumbers(ctx, forgeFor(ctx), kind, repo, excludeLabel, out, pick)
 }
-func selectForgeNumbers(ctx context.Context, f repositoryForge, kind, repo string, out io.Writer, pick func(string, []string) ([]string, error)) ([]int, error) {
-	items, err := f.list(ctx, kind, repo)
+
+func loopItemHasLabel(item loopItem, label string) bool {
+	if label == "" {
+		return false
+	}
+	for _, current := range item.Labels {
+		if strings.EqualFold(current, label) {
+			return true
+		}
+	}
+	return false
+}
+
+func filterLoopItems(items []loopItem, excludeLabel string, limit int) []loopItem {
+	filtered := make([]loopItem, 0, len(items))
+	for _, item := range items {
+		if loopItemHasLabel(item, excludeLabel) {
+			continue
+		}
+		filtered = append(filtered, item)
+		if limit > 0 && len(filtered) >= limit {
+			break
+		}
+	}
+	return filtered
+}
+
+func selectForgeNumbers(ctx context.Context, f repositoryForge, kind, repo, excludeLabel string, out io.Writer, pick func(string, []string) ([]string, error)) ([]int, error) {
+	items, err := f.list(ctx, kind, repo, excludeLabel)
 	if err != nil {
 		return nil, err
 	}
+	items = filterLoopItems(items, excludeLabel, maxLoopSelectItems)
 	if len(items) == 0 {
-		fmt.Fprintf(out, "No open %ss found.\n", kind)
+		if excludeLabel != "" {
+			fmt.Fprintf(out, "No open %ss found without label %q.\n", kind, excludeLabel)
+		} else {
+			fmt.Fprintf(out, "No open %ss found.\n", kind)
+		}
 		return nil, nil
 	}
 	rows := make([]string, 0, len(items))
@@ -63,7 +97,7 @@ func selectForgeNumbers(ctx context.Context, f repositoryForge, kind, repo strin
 	return parseLoopNumbers(chosen, kind, nil, nil)
 }
 
-func pickLoopItems(kind string, rows []string) ([]string, error) {
+var pickLoopItems = func(kind string, rows []string) ([]string, error) {
 	return runLoopPicker(rows, "--multi", "--prompt", kind+"> ", "--header", "Tab: mark | Enter: confirm | Esc: cancel")
 }
 
@@ -99,8 +133,11 @@ func runLoopPicker(rows []string, args ...string) ([]string, error) {
 	}
 }
 
-func (githubForge) list(ctx context.Context, kind, repo string) ([]loopItem, error) {
-	args := []string{strings.ToLower(kind), "list", "--state", "open", "--limit", "100", "--json", "number,title"}
+func (githubForge) list(ctx context.Context, kind, repo, excludeLabel string) ([]loopItem, error) {
+	args := []string{strings.ToLower(kind), "list", "--state", "open", "--limit", strconv.Itoa(maxLoopSelectItems), "--json", "number,title,labels"}
+	if excludeLabel != "" {
+		args = append(args, "--search", `-label:"`+excludeLabel+`"`)
+	}
 	if repo != "" {
 		args = append(args, "--repo", repo)
 	}
@@ -108,9 +145,23 @@ func (githubForge) list(ctx context.Context, kind, repo string) ([]loopItem, err
 	if err != nil {
 		return nil, err
 	}
-	var items []loopItem
-	if err := json.Unmarshal(data, &items); err != nil {
+	var raw []struct {
+		Number int    `json:"number"`
+		Title  string `json:"title"`
+		Labels []struct {
+			Name string `json:"name"`
+		} `json:"labels"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("decode gh %s list: %w", strings.ToLower(kind), err)
+	}
+	items := make([]loopItem, 0, len(raw))
+	for _, entry := range raw {
+		labels := make([]string, 0, len(entry.Labels))
+		for _, label := range entry.Labels {
+			labels = append(labels, label.Name)
+		}
+		items = append(items, loopItem{Number: entry.Number, Title: entry.Title, Labels: labels})
 	}
 	return items, nil
 }
