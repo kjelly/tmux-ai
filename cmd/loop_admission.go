@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -39,7 +40,7 @@ var admissionPoll = 250 * time.Millisecond
 // A flock disappears with its process, which says nothing about the tmux
 // agents the process started. A lease whose runner is gone therefore keeps
 // its slot until it is shown to be idle: it never dispatched, or every agent
-// pane it recorded is gone or has exited.
+// pane it recorded is gone, has exited or is idle.
 type admissionRecord struct {
 	Token      string
 	JobID      string `json:",omitempty"`
@@ -71,7 +72,7 @@ type loopAdmission struct {
 	record admissionRecord
 }
 
-var errAdmissionDuplicate = errors.New("is already being handled by another tmux-ai runner")
+var errAdmissionDuplicate = errors.New("is already claimed")
 
 func newLoopAdmission(stateDir string, repo issueLoopRepository, limit int, jobID string) (*loopAdmission, error) {
 	if limit <= 0 {
@@ -90,8 +91,8 @@ func newLoopAdmission(stateDir string, repo issueLoopRepository, limit int, jobI
 
 // probeAdmissionPane reports whether the agent in a recorded pane may still be
 // working. It is shown to be stopped when the pane is gone, was reused, has
-// exited, or is a shell or an agent sitting at its input prompt: the same
-// screen test the loop uses to decide a pane is ready for the next task.
+// exited, or is a shell or an agent sitting at its input prompt: non-interactive
+// helpers instead report their child status over the run socket.
 func probeAdmissionPane(ctx context.Context, pane admissionPane) (bool, error) {
 	socket, _, ok := strings.Cut(pane.Identity, "\t")
 	if !ok {
@@ -99,19 +100,29 @@ func probeAdmissionPane(ctx context.Context, pane admissionPane) (bool, error) {
 	}
 	ex := tmux.NewExecutor()
 	out, err := ex.ExecContext(ctx, "-S", socket, "display-message", "-p", "-t", pane.ID,
-		loopPaneIdentity+"\t#{pane_dead}\t#{pane_in_mode}\t#{pane_current_command}")
+		loopPaneIdentity+"\t#{pane_dead}\t#{pane_in_mode}\t#{pane_current_command}\t#{"+loopRunOption+"}")
 	if err != nil {
 		if isTmuxServerAbsent(err) || strings.Contains(err.Error(), "can't find pane") {
 			return false, nil
 		}
 		return true, err
 	}
-	fields := strings.Split(strings.TrimRight(out, "\n"), "\t")
-	if len(fields) != 6 {
+	fields := strings.SplitN(strings.TrimRight(out, "\n"), "\t", 7)
+	if len(fields) != 7 {
 		return true, fmt.Errorf("could not identify pane %s", pane.ID)
 	}
 	if strings.Join(fields[:3], "\t") != pane.Identity || fields[3] == "1" {
 		return false, nil
+	}
+	// Helpers stay alive between turns. Their output (even a success line)
+	// may be from a previous turn, and copy mode only hides the screen.
+	if fields[6] != "" {
+		pid, err := strconv.Atoi(fields[2])
+		if err != nil || pid <= 0 {
+			return true, fmt.Errorf("invalid PID for pane %s", pane.ID)
+		}
+		state := paneState{PID: pid, HasPID: true, runSocket: fields[6]}
+		return state.runRequest(ctx, loopRunRequest{})
 	}
 	if fields[4] == "1" {
 		return true, nil // a mode hides the screen
@@ -149,9 +160,10 @@ func (a *loopAdmission) withGate(ctx context.Context, fn func() error) error {
 }
 
 type admissionScan struct {
-	leases  []admissionRecord
-	orphans []string
-	waiters int
+	leases       []admissionRecord
+	orphans      []string
+	blockingPane map[string]admissionPane // first unresolved pane per exited runner token
+	waiters      int
 	// inherited are an exited runner's leases that this runner replaces: a
 	// resumed job's own, or the same item's under --observe. They hold no slot
 	// of their own. Their locks stay held, and the files in place, until the
@@ -222,6 +234,10 @@ func (a *loopAdmission) scan(ctx context.Context) (admissionScan, error) {
 				for _, pane := range record.Panes {
 					if alive, err := a.probe(ctx, pane); alive || err != nil {
 						reclaim = false
+						if result.blockingPane == nil {
+							result.blockingPane = make(map[string]admissionPane)
+						}
+						result.blockingPane[token] = pane
 						break
 					}
 				}
@@ -243,18 +259,31 @@ func (a *loopAdmission) scan(ctx context.Context) (admissionScan, error) {
 	return result, nil
 }
 
-func (s admissionScan) conflict(claims []string, except string) string {
+func (s admissionScan) conflict(claims []string, except string) error {
 	for _, lease := range s.leases {
 		if lease.Token == except {
 			continue
 		}
 		for _, claim := range claims {
-			if slices.Contains(lease.Claims, claim) {
-				return claim
+			if !slices.Contains(lease.Claims, claim) {
+				continue
 			}
+			if pane, ok := s.blockingPane[lease.Token]; ok {
+				return fmt.Errorf("%s %w by an exited runner. %s", claim, errAdmissionDuplicate, pane.recoveryHint())
+			}
+			return fmt.Errorf("%s %w by another tmux-ai runner", claim, errAdmissionDuplicate)
 		}
 	}
-	return ""
+	return nil
+}
+
+func (p admissionPane) recoveryHint() string {
+	socket, _, ok := strings.Cut(p.Identity, "\t")
+	id, prefix := strings.CutPrefix(p.ID, "%")
+	if !ok || socket == "" || !prefix || id == "" || strings.Trim(id, "0123456789") != "" {
+		return "Check the previous agent before retrying."
+	}
+	return fmt.Sprintf("Inspect pane %s on tmux server %q. Only if the task has stopped, run tmux kill-pane -t %s there and retry.", p.ID, socket, p.ID)
 }
 
 func (s admissionScan) limit(requested int) int {
@@ -300,8 +329,8 @@ func (a *loopAdmission) acquire(ctx context.Context, claims []string, onWait fun
 				return err
 			}
 			defer scan.unlock()
-			if claim := scan.conflict(claims, ""); claim != "" {
-				return fmt.Errorf("%s %w", claim, errAdmissionDuplicate)
+			if err := scan.conflict(claims, ""); err != nil {
+				return err
 			}
 			limit := scan.limit(a.limit)
 			// A replaced lease already counted: taking it over adds no slot.
@@ -398,8 +427,8 @@ func (a *loopAdmission) bindClaim(ctx context.Context, claim string) error {
 			return err
 		}
 		defer scan.unlock()
-		if scan.conflict([]string{claim}, a.token) != "" {
-			return fmt.Errorf("%s %w", claim, errAdmissionDuplicate)
+		if err := scan.conflict([]string{claim}, a.token); err != nil {
+			return err
 		}
 		a.record.Claims = append(a.record.Claims, claim)
 		return a.save()
