@@ -49,8 +49,8 @@ func (*memoryLoopForge) hasLabel(context.Context, string, int, string) (bool, er
 	return false, nil
 }
 
-func (*memoryLoopForge) list(context.Context, string, string) ([]loopItem, error) {
-	return []loopItem{{7, "task"}}, nil
+func (*memoryLoopForge) list(context.Context, string, string, string) ([]loopItem, error) {
+	return []loopItem{{Number: 7, Title: "task"}}, nil
 }
 
 func (*memoryLoopForge) relations(context.Context, issueLoopRepository, int, string) ([]string, error) {
@@ -118,7 +118,7 @@ func TestForgeBindingAndRecovery(t *testing.T) {
 	if _, err := queryPRPhase(ctx, "demo", 7); !errors.Is(err, f.fail) || len(f.reads) != 1 {
 		t.Fatal(err)
 	}
-	ids, err := selectLoopNumbers(ctx, "PR", "demo", io.Discard, func(_ string, rows []string) ([]string, error) { return rows, nil })
+	ids, err := selectLoopNumbers(ctx, "PR", "demo", "", io.Discard, func(_ string, rows []string) ([]string, error) { return rows, nil })
 	if err != nil || len(ids) != 1 || ids[0] != 7 {
 		t.Fatalf("%v: %v", ids, err)
 	}

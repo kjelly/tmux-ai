@@ -126,7 +126,7 @@ func TestLocalPreviewAndPublication(t *testing.T) {
 				t.Fatal(out)
 			}
 		}
-		ids, err := selectForgeNumbers(ctx, localPreview{s}, kind, "", os.Stderr, func(_ string, rows []string) ([]string, error) { return rows, nil })
+		ids, err := selectForgeNumbers(ctx, localPreview{s}, kind, "", "", os.Stderr, func(_ string, rows []string) ([]string, error) { return rows, nil })
 		if err != nil || len(ids) != 1 || ids[0] != 1 {
 			t.Fatalf("menu: %v %v", ids, err)
 		}
