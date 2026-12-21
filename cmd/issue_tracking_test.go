@@ -422,7 +422,11 @@ func TestIssueLoopResolveRechecksBlockedIssue(t *testing.T) {
 	_, agentCmd, _ := setupAcceptanceAgent(t)
 	f := newTrackingTestForge("kjelly/hufu")
 	u := func(n int) string { return fmt.Sprintf("%s/issues/%d", f.repo.URL, n) }
-	f.issues[250] = &trackingTestIssue{state: "OPEN", blockers: []string{u(253)}}
+	f.issues[250] = &trackingTestIssue{
+		state:    "OPEN",
+		blockers: []string{u(253)},
+		pr:       issueLoopPR{Number: 251, URL: fmt.Sprintf("%s/pull/251", f.repo.URL), State: "OPEN"},
+	}
 	f.issues[253] = &trackingTestIssue{state: "OPEN"}
 	f.transientLeft["issue:250"] = 1
 
@@ -441,11 +445,15 @@ func TestIssueLoopResolveRechecksBlockedIssue(t *testing.T) {
 	if want := "Issue #250 deferred: open blocking issues: " + u(253); !strings.Contains(def.summary(250), want) {
 		t.Fatalf("unexpected batch summary %q, want %q", def.summary(250), want)
 	}
+	if strings.Contains(out.String(), "/pull/251") {
+		t.Fatalf("open blocker must win over the open PR:\n%s", out.String())
+	}
 
-	// Once the blocker closes, the same batch item is dispatched.
+	// Once the blocker closes, the same batch item is handed to its open PR.
 	f.issues[253].state = "CLOSED"
 	out.Reset()
-	if pr, err := l.resolve(ctx, 250, nil, false); err != nil || pr != 0 || !strings.Contains(out.String(), "Would implement issue #250") {
+	if pr, err := l.resolve(ctx, 250, nil, false); err != nil || pr != 251 ||
+		!strings.Contains(out.String(), "existing PR "+fmt.Sprintf("%s/pull/251", f.repo.URL)) {
 		t.Fatalf("resolve after unblock = %d, %v\n%s", pr, err, out.String())
 	}
 }

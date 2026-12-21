@@ -88,7 +88,7 @@ case "$1 $2" in
     esac ;;
   'api --hostname')
     case "$5" in
-      */12/dependencies/blocked_by\?*) printf '%s' '[]' ;;
+      */dependencies/blocked_by\?*) printf '%s' '[]' ;;
       *) exit 2 ;;
     esac ;;
   'pr view')
@@ -186,6 +186,65 @@ esac
 				t.Fatalf("unexpected %q in plan:\n%s", tc.unexpected, &out)
 			}
 		})
+	}
+}
+
+func TestIssueLoopDryRunGatesExistingPRAndPlannedBlockers(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	const gh = `#!/bin/sh
+case "$1 $2" in
+  'repo view') printf '%s' '{"id":"repo","url":"https://github.com/owner/repo","defaultBranchRef":{"name":"main"}}' ;;
+  'api graphql')
+    case "${10}" in
+      issue=250)
+        printf '%s' '{"data":{"node":{"issue":{"number":250,"url":"https://github.com/owner/repo/issues/250","state":"OPEN","closedByPullRequestsReferences":{"totalCount":1,"nodes":[{"number":251,"url":"https://github.com/owner/repo/pull/251","state":"OPEN","baseRepository":{"id":"repo"}}]}}}}}' ;;
+      issue=251|issue=252|issue=265)
+        n=${10#issue=}
+        printf '{"data":{"node":{"issue":{"number":%s,"url":"https://github.com/owner/repo/issues/%s","state":"OPEN"}}}}' "$n" "$n" ;;
+      *) exit 2 ;;
+    esac ;;
+  'api --hostname')
+    case "$5" in
+      */250/dependencies/blocked_by\?*) printf '%s' '[{"state":"open","html_url":"https://github.com/owner/repo/issues/253"}]' ;;
+      */251/dependencies/blocked_by\?*) printf '%s' '[{"state":"open","html_url":"https://github.com/owner/repo/issues/252"}]' ;;
+      */dependencies/blocked_by\?*) printf '%s' '[]' ;;
+      *) exit 2 ;;
+    esac ;;
+  *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(gh), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	command := newIssueLoopCommand()
+	command.SetArgs([]string{"--repo", "owner/repo", "--draft-agent", "claude", "--ready-agent", "codex",
+		"--dry-run", "--stable-polls", "1", "252", "251", "250", "265"})
+	var out bytes.Buffer
+	command.SetOut(&out)
+	command.SetErr(&out)
+	err := command.Execute()
+	var batch deferredIssueBatch
+	if !errors.As(err, &batch) || len(batch) != 1 || batch[0] != 250 {
+		t.Fatalf("dry run batch error = %v\n%s", err, &out)
+	}
+	for _, want := range []string{
+		// #251's only blocker was planned earlier in the same dry run.
+		"Would implement issue #252",
+		"Would implement issue #251",
+		// #250's open blocker wins over its open PR, and #265 still runs.
+		"Issue #250 deferred: open blocking issues: https://github.com/owner/repo/issues/253",
+		"Would implement issue #265",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("missing %q in plan:\n%s", want, &out)
+		}
+	}
+	for _, unwanted := range []string{"PR github.com/owner/repo#251", "Issue #251 deferred", "Would implement issue #250"} {
+		if strings.Contains(out.String(), unwanted) {
+			t.Fatalf("unexpected %q in plan:\n%s", unwanted, &out)
+		}
 	}
 }
 

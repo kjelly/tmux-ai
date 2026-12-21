@@ -283,12 +283,18 @@ type trackingRunner struct {
 }
 
 func (tr *trackingRunner) filterSimulated(urls []string, repo issueLoopRepository) []string {
-	if len(tr.simulatedDone) == 0 {
+	return filterSimulatedIssues(urls, repo, tr.simulatedDone)
+}
+
+// filterSimulatedIssues drops relation URLs that this dry run already planned
+// or closed, treating them as satisfied without a live GitHub write.
+func filterSimulatedIssues(urls []string, repo issueLoopRepository, done map[int]bool) []string {
+	if len(done) == 0 {
 		return urls
 	}
 	var out []string
 	for _, u := range urls {
-		if n, ok := repo.parseIssueURL(u); ok && tr.simulatedDone[n] {
+		if n, ok := repo.parseIssueURL(u); ok && done[n] {
 			continue
 		}
 		out = append(out, u)

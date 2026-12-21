@@ -507,6 +507,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	}
 	attemptedSubIssues := make(map[int]string)
 	simulatedDone := make(map[int]bool)
+	if issues != nil {
+		issues.simulatedDone = simulatedDone
+	}
 	runPR := func(ctx context.Context, item, number, index int, observe, hasNextIssue, inTracking bool) (bool, error) {
 		runOptions.Observe = observe
 		if pausedForPerson(ctx, options, number, out) {

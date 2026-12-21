@@ -169,6 +169,9 @@ type issueLoop struct {
 	advisor   *loopSystemOne
 	// queryTimeout bounds one GitHub issue query; zero means issueLoopQueryTimeout.
 	queryTimeout time.Duration
+	// simulatedDone records issues this dry run planned without writing to
+	// GitHub, so later batch items treat planned blockers as satisfied.
+	simulatedDone map[int]bool
 }
 
 const issueLoopQueryTimeout = 30 * time.Second
@@ -410,24 +413,25 @@ func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRA
 		fmt.Fprintf(l.out, "Issue #%d was resolved by merged PR #%d; skipping.\n", number, pr.Number)
 		return 0, nil
 	}
-	if pr.Number != 0 {
-		fmt.Fprintf(l.out, "Issue #%d -> existing PR %s\n", number, pr.URL)
-		return pr.Number, nil
-	}
 	if hasChildren {
 		return 0, l.deferTrackingIssue(ctx, number, true)
 	}
-	// Recheck blockers against live GitHub before dispatching so a batch item
-	// waited on elsewhere earlier in the run can start once its blocker closed.
+	// Gate every hand-off, including an existing PR, on live blockers: a batch
+	// item waited on earlier in the run may have just closed one.
 	blockers, err := l.openTrackingRelationsWithRetry(ctx, number, "dependencies/blocked_by")
 	if err != nil {
 		return 0, err
 	}
+	blockers = filterSimulatedIssues(blockers, l.repo, l.simulatedDone)
 	if len(blockers) > 0 {
 		return 0, deferredTrackingIssue{
 			reason: "open blocking issues: " + strings.Join(blockers, ", "),
 			plain:  true,
 		}
+	}
+	if pr.Number != 0 {
+		fmt.Fprintf(l.out, "Issue #%d -> existing PR %s\n", number, pr.URL)
+		return pr.Number, nil
 	}
 	if observe {
 		return 0, fmt.Errorf("--observe requires an existing open PR for the first issue; omit --observe to start implementation")
@@ -444,6 +448,9 @@ func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRA
 		}
 		fmt.Fprintf(l.out, "Would implement issue #%d with %s in %s, create a Draft PR from %s and run the PR loop.\n",
 			number, l.options.agentDisplay(issueImplementation, l.agent), checkout, issueLoopBranch(number))
+		if l.simulatedDone != nil {
+			l.simulatedDone[number] = true
+		}
 		return 0, nil
 	}
 	pr, err = l.implement(ctx, number, status.Issue.URL, managed)

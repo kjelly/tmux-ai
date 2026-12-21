@@ -53,6 +53,10 @@ func (*memoryLoopForge) list(context.Context, string, string) ([]loopItem, error
 	return []loopItem{{7, "task"}}, nil
 }
 
+func (*memoryLoopForge) relations(context.Context, issueLoopRepository, int, string) ([]string, error) {
+	return nil, nil
+}
+
 func TestForgeLoopEntrypoints(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	for _, issues := range []bool{true, false} {
