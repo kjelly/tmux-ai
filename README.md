@@ -172,12 +172,35 @@ tmux-ai issue-loop 12 --agent 'pi -p {prompt}' --ready-agent codex
   只改 reviewer 時，scope 仍跟隨 Ready。`--agent` 會略過兩個角色的設定檔預設值，
   各角色的 CLI 旗標優先。`--dry-run` 會顯示這兩個角色，範圍審查只在符合觸發條件時執行。
 - 以上值和 `--review-agent` 都能填 preset 名稱或啟動指令。完全符合 `agents` 中的名稱時
-  才展開一次。補充審查仍須明確指定 `--review-agent`。指定既有 pane 時跳過 `loop` 的 agent 預設值。
+  才展開一次。補充審查可用 `--review-agent` 或在選單中新增。指定既有 pane 時跳過 `loop` 的 agent 預設值。
 - 每個 preset 只需填 `command`。Codex、Pi、oh-my-pi、OpenCode 和 AGY 的非互動指令用 `{prompt}` 標出提示詞位置，
   例如 `pi --provider openai -p {prompt}`。互動式指令如 `codex` 直接填啟動指令。
   所有引數都寫在 `command`，例如 `opencode run {prompt} --title 審查`；沒有獨立的 `args` 欄位。
   非互動引數遵循和 CLI 旗標相同的限制。
   背景任務在提交時就會決定使用的指令與模式。請透過環境變數或 direnv 提供密鑰。
+
+### 啟動前選擇各角色的 agent
+
+在互動式終端機加上 `-a`（`--select-agents`），即可用內建 fzf 從設定檔的 `agents` 清單選擇。
+上面的 YAML 可直接使用。
+
+```bash
+tmux-ai pr-loop 333 --select-agents --dry-run
+tmux-ai issue-loop 12 15 -a
+tmux-ai pr-loop -a
+```
+
+- 選單依照 `loop` 預設值和本次命令列旗標顯示各角色。直接按 Enter 確認
+  `Continue with these agents` 即可沿用。若未設定 Draft 或 Ready，先選好這兩個角色。
+- 用 ↑、↓ 或 Tab 移動，Enter 或 Space 選角色，再用相同按鍵選 preset。
+  搜尋欄空白時，按 Backspace 可從 preset 清單返回總覽並保留原值。
+  例如改選 Ready 時，未單獨指定的 reviewer 和 scope 會一起更新。
+  GitHub 的 `issue-loop` 也能選實作和 SA 規劃角色，`--sa-plan off` 會隱藏規劃角色。
+  用 `Add supplemental review` 可依序追加補充審查。
+- 在任一畫面按 Esc 取消整次啟動。省略編號時，確認角色後才會開啟編號選單，
+  用 ↑、↓ 移動、Tab 多選、Enter 確認，全程不必輸入文字。
+  選擇只套用到本次批次，包含 `--background` 提交的工作，不會修改設定檔。
+  使用既有 `--draft-pane` 或 `--ready-pane` 時不能搭配此旗標。
 
 ### Loop 的 System One 設定
 
@@ -1266,6 +1289,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | Flag | 預設 | 說明 |
 |------|------|------|
 | `--repo` | 目前 repo | 選填；`[HOST/]OWNER/REPO`，省略時由 `gh` 判斷 |
+| `-a`, `--select-agents` | 關閉 | 啟動前用內建 fzf 為各角色選擇設定檔中的 preset |
 | `--agent` | 設定檔 | 共用的 agent 指令或 preset，可由個別角色旗標覆寫 |
 | `--draft-agent` / `--ready-agent` | 設定檔 | 草稿修正／Ready 審查的啟動指令或 preset，與 pane 參數擇一組 |
 | `--reviewer-agent` | Ready | 內建 Draft 候選版本的獨立審查指令或 preset |

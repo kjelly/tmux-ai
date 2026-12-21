@@ -64,8 +64,12 @@ func selectForgeNumbers(ctx context.Context, f repositoryForge, kind, repo strin
 }
 
 func pickLoopItems(kind string, rows []string) ([]string, error) {
+	return runLoopPicker(rows, "--multi", "--prompt", kind+"> ", "--header", "Tab: mark | Enter: confirm | Esc: cancel")
+}
+
+func runLoopPicker(rows []string, args ...string) ([]string, error) {
 	// Ignore FZF_DEFAULT_OPTS so --filter and --select-1 cannot bypass confirmation.
-	opts, err := fzf.ParseOptions(false, []string{"--multi", "--layout=reverse", "--prompt", kind + "> ", "--header", "Tab: mark | Enter: confirm | Esc: cancel"})
+	opts, err := fzf.ParseOptions(false, append([]string{"--layout=reverse"}, args...))
 	if err != nil {
 		return nil, err
 	}

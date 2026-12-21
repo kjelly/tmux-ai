@@ -94,7 +94,7 @@ func newIssueLoopCommand() *cobra.Command { return newLoopCommand(true) }
 func newLoopCommand(issues bool) *cobra.Command {
 	var options prLoopOptions
 	var sharedAgent, configuredIssueAgent, legacySystemOneModel string
-	var background bool
+	var background, selectAgents bool
 	var files []string
 	command := &cobra.Command{
 		Use:         "pr-loop [<PR-number>... | - | --file PATH]",
@@ -154,13 +154,22 @@ Example:
 			if err != nil {
 				return err
 			}
+			cfg, _ := cmd.Context().Value(userConfigKey{}).(userConfig)
+			if selectAgents {
+				if !loopTerminal(cmd.InOrStdin()) {
+					return errors.New("--select-agents requires an interactive terminal")
+				}
+				ok, err := options.selectLoopAgents(cmd, cfg, sharedAgent, issues, backend == "local", pickAgentRow)
+				if err != nil || !ok {
+					return err
+				}
+			}
 			if backend == "local" {
 				return localLoopCommand(cmd, options, kind, numbers, background, sharedAgent, configuredIssueAgent)
 			}
 			runOptions := options
 			runOptions.commands = forgeFor(cmd.Context())
 			runOptions.Forge = forgeFor(cmd.Context()).name()
-			cfg, _ := cmd.Context().Value(userConfigKey{}).(userConfig)
 			if !cmd.Flags().Changed("system-one-model") {
 				if cmd.Flags().Changed("diagnose-systemone-model") {
 					runOptions.SystemOneModel = legacySystemOneModel
@@ -265,6 +274,7 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	flags.String("forge", "", "Backend: github or local; defaults to tmux-ai.forge, then github")
 	flags.StringArrayVar(&files, "file", nil, "Read whitespace-separated numbers from one file (use positional - for stdin). Blank lines and # comment lines are ignored")
 	flags.StringVar(&sharedAgent, "agent", "", "Shared Draft and Ready command or named preset (role flags take precedence)")
+	flags.BoolVarP(&selectAgents, "select-agents", "a", false, "Choose agent presets by role with built-in fzf before starting the loop")
 	flags.BoolVar(&background, "background", false, "Submit this loop to the local tmux-ai server")
 	if issues {
 		flags.StringVar(&options.SAPlan, "sa-plan", "auto", "Plan new issues before implementation: auto, always or off")
