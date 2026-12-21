@@ -413,7 +413,9 @@ func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRA
 		fmt.Fprintf(l.out, "Issue #%d was resolved by merged PR #%d; skipping.\n", number, pr.Number)
 		return 0, nil
 	}
-	if hasChildren {
+	// An open PR owns the work even when the issue still lists sub-issues,
+	// including closed ones; only issues without a PR wait for children.
+	if hasChildren && pr.Number == 0 {
 		return 0, l.deferTrackingIssue(ctx, number, true)
 	}
 	// Gate every hand-off, including an existing PR, on live blockers: a batch
