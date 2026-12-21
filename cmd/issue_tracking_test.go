@@ -381,6 +381,75 @@ func TestIssueLoopTrackingRecursiveAndBlockedBy(t *testing.T) {
 	}
 }
 
+func TestIssueLoopTrackingRetriesChildBlockedBySibling(t *testing.T) {
+	_, agentCmd, _ := setupAcceptanceAgent(t)
+	f := newTrackingTestForge("kjelly/hufu")
+	u := func(n int) string { return fmt.Sprintf("%s/issues/%d", f.repo.URL, n) }
+	// #207 -> #210 (tracking) whose only child #251 is blocked by sibling #253.
+	f.issues[207] = &trackingTestIssue{state: "OPEN", subURLs: []string{u(210), u(253)}}
+	f.issues[210] = &trackingTestIssue{state: "OPEN", subURLs: []string{u(251)}}
+	f.issues[251] = &trackingTestIssue{state: "OPEN", blockers: []string{u(253)}}
+	f.issues[253] = &trackingTestIssue{state: "OPEN"}
+
+	var out bytes.Buffer
+	l, managed := newTestIssueLoop(f, &out, agentCmd)
+	var leafOrder []int
+	tr := &trackingRunner{
+		attempted:     make(map[int]string),
+		simulatedDone: make(map[int]bool),
+		runLeaf: func(_ context.Context, num int, _ bool) (bool, error) {
+			leafOrder = append(leafOrder, num)
+			f.issues[num].state = "CLOSED"
+			return false, nil
+		},
+	}
+	ctx := context.WithValue(context.Background(), forgeContextKey{}, f)
+	if err := l.processTracking(ctx, 207, []int{207}, managed, tr); err != nil {
+		t.Fatalf("processTracking failed: %v\n%s", err, out.String())
+	}
+	if !slices.Equal(leafOrder, []int{253, 251}) {
+		t.Fatalf("leaf order = %v, want [253 251]", leafOrder)
+	}
+	if !slices.Equal(f.closed, []int{210, 207}) {
+		t.Fatalf("closed order = %v, want [210 207]", f.closed)
+	}
+	if !strings.Contains(out.String(), "sub-issue #210 deferred for open blockers") {
+		t.Fatalf("missing blocker deferral log:\n%s", out.String())
+	}
+}
+
+func TestIssueLoopResolveRechecksBlockedIssue(t *testing.T) {
+	_, agentCmd, _ := setupAcceptanceAgent(t)
+	f := newTrackingTestForge("kjelly/hufu")
+	u := func(n int) string { return fmt.Sprintf("%s/issues/%d", f.repo.URL, n) }
+	f.issues[250] = &trackingTestIssue{state: "OPEN", blockers: []string{u(253)}}
+	f.issues[253] = &trackingTestIssue{state: "OPEN"}
+	f.transientLeft["issue:250"] = 1
+
+	var out bytes.Buffer
+	l, _ := newTestIssueLoop(f, &out, agentCmd)
+	l.options.DryRun = true
+	ctx := context.WithValue(context.Background(), forgeContextKey{}, f)
+
+	// The relations read is retried after a transient failure, then the open
+	// blocker defers the explicitly listed issue without starting the agent.
+	_, err := l.resolve(ctx, 250, nil, false)
+	var def deferredTrackingIssue
+	if !errors.As(err, &def) || def.retryable || !strings.Contains(def.reason, "open blocking issues") {
+		t.Fatalf("expected blocked issue deferral, got %v\n%s", err, out.String())
+	}
+	if want := "Issue #250 deferred: open blocking issues: " + u(253); !strings.Contains(def.summary(250), want) {
+		t.Fatalf("unexpected batch summary %q, want %q", def.summary(250), want)
+	}
+
+	// Once the blocker closes, the same batch item is dispatched.
+	f.issues[253].state = "CLOSED"
+	out.Reset()
+	if pr, err := l.resolve(ctx, 250, nil, false); err != nil || pr != 0 || !strings.Contains(out.String(), "Would implement issue #250") {
+		t.Fatalf("resolve after unblock = %d, %v\n%s", pr, err, out.String())
+	}
+}
+
 func TestIssueLoopTrackingAcceptanceGuards(t *testing.T) {
 	_, agentCmd, writeDecision := setupAcceptanceAgent(t)
 

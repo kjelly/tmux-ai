@@ -387,7 +387,7 @@ func (l *issueLoop) waitForIssueClosure(ctx context.Context, issue, number int) 
 // resolve runs for just the current batch item. Zero means that no PR work is
 // needed, either because the issue was resolved or this is a creation preview.
 func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRAgents, observe bool) (int, error) {
-	status, err := l.query(ctx, number)
+	status, err := l.queryWithRetry(ctx, number)
 	if err != nil {
 		return 0, err
 	}
@@ -416,6 +416,18 @@ func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRA
 	}
 	if hasChildren {
 		return 0, l.deferTrackingIssue(ctx, number, true)
+	}
+	// Recheck blockers against live GitHub before dispatching so a batch item
+	// waited on elsewhere earlier in the run can start once its blocker closed.
+	blockers, err := l.openTrackingRelationsWithRetry(ctx, number, "dependencies/blocked_by")
+	if err != nil {
+		return 0, err
+	}
+	if len(blockers) > 0 {
+		return 0, deferredTrackingIssue{
+			reason: "open blocking issues: " + strings.Join(blockers, ", "),
+			plain:  true,
+		}
 	}
 	if observe {
 		return 0, fmt.Errorf("--observe requires an existing open PR for the first issue; omit --observe to start implementation")

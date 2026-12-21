@@ -86,6 +86,11 @@ case "$1 $2" in
         printf '{"data":{"node":{"issue":{"number":%s,"url":"https://github.com/owner/repo/issues/%s","state":"OPEN","closedByPullRequestsReferences":{"totalCount":1,"nodes":[{"number":%s,"url":"https://github.com/owner/repo/pull/%s","state":"OPEN","baseRepository":{"id":"repo"}}]}}}}}' "$n" "$n" "$pr" "$pr" ;;
       *) exit 2 ;;
     esac ;;
+  'api --hostname')
+    case "$5" in
+      */12/dependencies/blocked_by\?*) printf '%s' '[]' ;;
+      *) exit 2 ;;
+    esac ;;
   'pr view')
     case "$3" in
       40) printf '%s' '{"number":40,"state":"OPEN","isDraft":true}' ;;
@@ -198,6 +203,7 @@ case "$1 $2" in
       137) fields='"state":"OPEN","labels":{"nodes":[{"name":"Tracking"}]}' ;;
       138) fields='"state":"CLOSED","labels":{"nodes":[{"name":"tracking"}]}' ;;
       130) fields='"state":"OPEN"' ;;
+      131) fields='"state":"OPEN"' ;;
       *) exit 2 ;;
     esac
     printf '{"data":{"node":{"issue":{"number":%s,"url":"https://github.com/owner/repo/issues/%s",%s}}}}' "$n" "$n" "$fields" ;;
@@ -206,6 +212,8 @@ case "$1 $2" in
       */136/sub_issues\?*) printf '%s\n' '[{"state":"closed","html_url":"https://github.com/owner/repo/issues/139"}]' '[{"state":"open","html_url":"https://github.com/owner/repo/issues/140"}]' ;;
       */136/dependencies/blocked_by\?*) printf '%s' '[{"state":"open","html_url":"https://github.com/other/repo/issues/140"}]' ;;
       */137/dependencies/blocked_by\?*) printf '%s' '[]' ;;
+      */130/dependencies/blocked_by\?*) printf '%s' '[]' ;;
+      */131/dependencies/blocked_by\?*) printf '%s' '[{"state":"open","html_url":"https://github.com/owner/repo/issues/141"}]' ;;
       *) exit 2 ;;
     esac ;;
   *) exit 2 ;;
@@ -215,12 +223,12 @@ esac
 		t.Fatal(err)
 	}
 	command := newIssueLoopCommand()
-	command.SetArgs([]string{"124", "136", "137", "138", "130", "--repo", "owner/repo", "--draft-agent", "claude", "--ready-agent", "codex", "--tracking", "defer", "--dry-run"})
+	command.SetArgs([]string{"124", "136", "137", "138", "130", "131", "--repo", "owner/repo", "--draft-agent", "claude", "--ready-agent", "codex", "--tracking", "defer", "--dry-run"})
 	var out bytes.Buffer
 	command.SetOut(&out)
 	err := command.Execute()
 	var batch deferredIssueBatch
-	if !errors.As(err, &batch) || batch.Error() != "tracking issues deferred: #136, #137; run them again after checking their acceptance criteria" {
+	if !errors.As(err, &batch) || batch.Error() != "issues deferred: #136, #137, #131; run them again once their remaining work is finished" {
 		t.Fatalf("unexpected batch result: %v\n%s", err, &out)
 	}
 	for _, want := range []string{
@@ -229,12 +237,13 @@ esac
 		"Tracking issue #137 deferred: review the tracking issue's acceptance criteria",
 		"Tracking issue #138 is closed; skipping",
 		"Would implement issue #130",
+		"Issue #131 deferred: open blocking issues: https://github.com/owner/repo/issues/141",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("missing %q in:\n%s", want, &out)
 		}
 	}
-	if strings.Contains(out.String(), "Would implement issue #136") || strings.Contains(out.String(), "/issues/139") {
+	if strings.Contains(out.String(), "Would implement issue #136") || strings.Contains(out.String(), "Would implement issue #131") || strings.Contains(out.String(), "/issues/139") {
 		t.Fatalf("unexpected tracking issue action:\n%s", &out)
 	}
 }
@@ -771,6 +780,7 @@ case "$1 $2" in
         "baseRepository":{"id":"repo"},"closingIssuesReferences":{"totalCount":1,"nodes":[{"number":15,"repository":{"id":"repo"}}]}}]}}}}}' ;;
       *) exit 2 ;;
     esac ;;
+  'api --hostname') printf '%s' '[]' ;;
   'pr view') printf '%s' '{"number":40,"state":"OPEN","isDraft":true,"labels":[{"name":"needs-human"}]}' ;;
   *) exit 2 ;;
 esac

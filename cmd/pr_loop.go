@@ -1229,7 +1229,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 						p.DeferredIssues = deferred
 						switch {
 						case isDeferred:
-							p.Phase = "tracking issue deferred"
+							p.Phase = "issue deferred"
 						case runOptions.DryRun:
 							p.Phase = "preview complete"
 						default:
@@ -1249,7 +1249,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				return fmt.Errorf("Issue #%d [%d/%d]: %w", number, index+1, len(numbers), err)
 			}
 			if isDeferred {
-				fmt.Fprintf(out, "Tracking issue #%d deferred: %s. Continuing the batch.\n", item, waiting.reason)
+				fmt.Fprintln(out, waiting.summary(item))
 				if !slices.Contains(deferred, item) {
 					deferred = append(deferred, item)
 				}
@@ -1263,7 +1263,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if p := options.jobProgress; p != nil {
 					switch {
 					case isDeferred:
-						p.Phase = "tracking issue deferred"
+						p.Phase = "issue deferred"
 					case runOptions.DryRun:
 						p.Phase = "preview complete"
 					default:

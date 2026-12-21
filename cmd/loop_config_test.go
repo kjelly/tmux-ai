@@ -100,6 +100,7 @@ func TestIssueAgentDefaults(t *testing.T) {
 case "$1 $2" in
  'repo view') echo '{"id":"repo","url":"https://github.com/owner/repo","defaultBranchRef":{"name":"main"}}' ;;
  'api graphql') echo '{"data":{"node":{"issue":{"number":12,"url":"https://github.com/owner/repo/issues/12","state":"OPEN"}}}}' ;;
+ 'api --hostname') echo '[]' ;;
  *) exit 1 ;;
 esac
 `
