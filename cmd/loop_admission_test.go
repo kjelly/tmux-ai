@@ -3,8 +3,10 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -780,4 +782,118 @@ func TestAdmissionAbandonedItemKeepsDispatchedSlot(t *testing.T) {
 			t.Fatalf("retry = %v", err)
 		}
 	})
+}
+
+func TestAdmissionRunPaneRetry(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	script := `#!/bin/sh
+case "$3" in
+ display-message)
+   if [ "$6" = "%719" ]; then echo "can't find pane" >&2; exit 1; fi
+   printf '/server\t123\t456\t0\t0\ttmux-ai'
+   case "$7" in *@tmux_ai_run_socket*) printf '\t%s' "$RUN_SOCKET";; esac ;;
+ capture-pane) echo 'Loop task exited successfully.' ;;
+ *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	gh := `#!/bin/sh
+case "$1 $2" in
+ "repo view") echo '{"id":"r","url":"https://github.com/owner/r","defaultBranchRef":{"name":"main"}}' ;;
+ "api graphql") echo '{"data":{"node":{"issue":{"number":26,"url":"https://github.com/owner/r/issues/26","state":"CLOSED","timelineItems":{"nodes":[{"closer":{"number":32,"state":"MERGED","baseRepository":{"id":"r"}}}]}}}}}' ;;
+ "pr view") echo '{"number":32,"state":"MERGED","url":"https://github.com/owner/r/pull/32","headRefName":"pr-32"}' ;;
+ *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(gh), 0700); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(dir, "run")
+	t.Setenv("RUN_SOCKET", socket)
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	for _, claim := range []string{"issue#26", "pr#32"} {
+		t.Run(claim, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", admissionState(t))
+			state, err := loopStateDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			first := testAdmission(t, state, "r", 2)
+			mustAdmit(t, first, claim)
+			defer first.release()
+			first.record.Panes = []admissionPane{
+				{ID: "%719", Identity: "/server\t123\t444"},
+				{ID: "%721", Identity: "/server\t123\t456"},
+			}
+			if err := first.markDispatch(); err != nil {
+				t.Fatal(err)
+			}
+			retry := func() error {
+				cmd := newPRLoopCommand()
+				if claim == "issue#26" {
+					cmd = newIssueLoopCommand()
+				}
+				_, number, _ := strings.Cut(claim, "#")
+				cmd.SetArgs([]string{number, "--repo", "owner/r", "--draft-agent", "claude", "--ready-agent", "codex", "--stable-polls", "1"})
+				var out bytes.Buffer
+				cmd.SetOut(&out)
+				cmd.SetErr(&out)
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				return cmd.ExecuteContext(ctx)
+			}
+			if err := retry(); !errors.Is(err, errAdmissionDuplicate) || strings.Contains(err.Error(), "kill-pane") || strings.Contains(err.Error(), "switch-client") {
+				t.Fatalf("live runner: %v", err)
+			}
+			first.abandon()
+			t.Setenv("RUN_SOCKET", socket+".missing")
+			retryErr := retry()
+			if !errors.Is(retryErr, errAdmissionDuplicate) {
+				t.Fatalf("unreachable helper: %v", retryErr)
+			}
+			_, afterInspect, found := strings.Cut(retryErr.Error(), "tmux switch-client -t %721")
+			if !found || !strings.Contains(afterInspect, "tmux kill-pane -t %721") {
+				t.Fatalf("unreachable helper: %v", retryErr)
+			}
+			t.Setenv("RUN_SOCKET", socket)
+			for _, busy := range []bool{true, false} {
+				done := make(chan error, 1)
+				go func() {
+					conn, err := listener.Accept()
+					if err == nil {
+						defer conn.Close()
+						conn.SetDeadline(time.Now().Add(3 * time.Second))
+						var req loopRunRequest
+						err = json.NewDecoder(conn).Decode(&req)
+						if err == nil && req != (loopRunRequest{PID: 456}) {
+							err = fmt.Errorf("unexpected request %+v", req)
+						}
+						if err == nil {
+							err = json.NewEncoder(conn).Encode(loopRunStatus{Busy: busy})
+						}
+					}
+					done <- err
+				}()
+				err := retry()
+				if busy && !errors.Is(err, errAdmissionDuplicate) || !busy && err != nil {
+					t.Fatalf("busy=%v: %v", busy, err)
+				}
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("missing helper status query")
+				}
+			}
+		})
+	}
 }
