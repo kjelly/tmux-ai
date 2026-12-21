@@ -1823,6 +1823,9 @@ func waitForPRPaneScreen(ctx context.Context, ex tmux.Executor, pane string, pol
 	reported := false
 	for ctx.Err() == nil {
 		state, err := prForegroundAgentPane(ctx, ex, pane)
+		if ctx.Err() != nil {
+			break
+		}
 		if err != nil {
 			return err
 		}
@@ -1833,6 +1836,9 @@ func waitForPRPaneScreen(ctx context.Context, ex tmux.Executor, pane string, pol
 			}
 		} else if !state.InMode {
 			screen, err := ex.CaptureScreenCleanContext(ctx, pane)
+			if ctx.Err() != nil {
+				break
+			}
 			if err != nil {
 				return fmt.Errorf("read pane %s before starting the next PR: %w", pane, err)
 			}

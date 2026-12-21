@@ -1161,3 +1161,37 @@ exit 1
 		t.Fatalf("phase deadline: %v", err)
 	}
 }
+
+func TestPaneWaitDeadlineDuringRead(t *testing.T) {
+	for _, step := range []string{"foreground", "screen", "startup"} {
+		t.Run(step, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+			ex := tmux.NewFakeExecutor()
+			ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||codex"
+			if step == "foreground" {
+				ex.ExecHook = func([]string) (string, bool, error) {
+					<-ctx.Done()
+					return "", true, ctx.Err()
+				}
+			}
+			ex.CaptureHook = func(string, int) (string, error) {
+				<-ctx.Done()
+				return "", ctx.Err()
+			}
+			want := "finish /new"
+			var err error
+			if step == "startup" {
+				want = "input prompt"
+				agents := managedPRAgents{executor: ex, options: testPRLoopOptions()}
+				err = agents.waitForStartup(ctx, "%1")
+			} else {
+				err = waitForPRPaneScreen(ctx, ex, "%1", time.Millisecond, time.Second, want, io.Discard,
+					func(string) (bool, error) { return false, nil })
+			}
+			if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), want) {
+				t.Fatalf("expected deadline waiting for %s, got %v", want, err)
+			}
+		})
+	}
+}

@@ -914,6 +914,9 @@ func (a *managedPRAgents) waitForStartupMode(ctx context.Context, pane string, r
 			}
 		} else if state.Command != "" && !state.InMode && !isShellCommand(state.Command) {
 			screen, err := a.executor.CaptureScreenCleanContext(ctx, pane)
+			if ctx.Err() != nil {
+				break
+			}
 			if err != nil {
 				return fmt.Errorf("read agent startup in pane %s: %w", pane, err)
 			}
