@@ -35,3 +35,30 @@ unshare -Urn bash scripts/accept-local-forge.sh --smoke
 | A10 | 全套 go test 及 race | 包含 TestManualMergeLabelRequiresCurrentReviewAndSuccessfulMutation、TestPRTaskReceiptWarnsAndAcceptsLateReceipt、TestPRLoopNetworkBackoff、TestIssueLoopWaitForDraftPRDeadlineDuringBackoff 和 TestPRLoopCustomSkillsAndDryRun |
 
 保留腳本開頭的 Git commit、實際工具版本及結束狀態。每次暫存 repo 的 OID 可能不同，請以同一次輸出的 head、base、merged 或 target 交叉比對。失敗時保留案例名與日誌，先釐清原任務狀態，勿重送 Enter 或強推。操作和還原步驟見 [README](../../README.md#本機-issue-與-pr)。
+
+## #165 總驗收紀錄
+
+受測版本與當時的 `origin/main` 均為 `834c17e948bd5bc4b58541e411aa8645421e0f32`。使用 Go 1.27.5、Git 2.53.0、tmux 3.8。下列 OID 來自測試建立的暫存 repo，與 tmux-ai 本身的版本分開記錄。
+
+### A1–A9 本機驗收
+
+依上方判定表執行 `--smoke` 的三組測試。暫存目錄改放在本次任務目錄下。前兩組在無外網的沙箱執行。沙箱禁止建立 tmux socket，因此另以 seccomp 限制只能建立 Unix socket，重跑 `TMUXAI_LIVE_TMUX=1 go test -count=1 -v ./cmd -run '^TestLiveDelivery'`。兩階段均清除 Token、停用模組代理，並用會記錄呼叫的 gh 替身。
+
+- A1、A2、A9 通過。兩個 linked worktree 共用資料，另一個 repo 的同號 Issue 隔離。兩個入口的預覽未改動 refs、資料或 worktree，未操作 pane。選單、stdin、錯誤輸入和後端識別均通過。
+- A3、A4 通過。互動式 agent 從 Issue 建立 Draft，經獨立審查後合併，僅關閉指定 Issue。既有 Draft 和 Ready 各退回修正一次，新 HEAD 通過審查後合併。兩者重跑後仍各有兩輪審查，合併 OID 不變。
+- A5、A8 通過。head 或 base 移動、衝突與競爭合併均未覆寫新版本。必要檢查失敗或逾時後可重跑，base 更新後重新審查。
+- A6 通過。跨程序認領、SQLite 鎖定、取消和兩入口中斷恢復均通過。實際 pane 延遲 35 秒啟動仍能完成任務，另一例超過 32 秒啟動期限後可重新派工。
+- A7 通過。下表最後三列為強制中斷點。寫入意圖後 Git 仍在原 base，更新 Git 後 SQLite 尚未結案，完成 SQLite 後兩者一致。每例重啟兩次都沿用原操作 ID，bare base、完成 ref 和 PR 合併 OID 一致。冷備份還原也通過。
+
+| 入口或中斷點 | 受審 HEAD | live base | 合併 OID |
+| --- | --- | --- | --- |
+| Issue | `2ed9cbb6558c13cf0b0c7e09f18bfdccb8d850d5` | `dd2b01223a7a1c6157985f1b700906f5fed55772` | `0d32c4efd23080809dfce1757e5431dd92fb51d2` |
+| Draft | `d31bf158e2a0dbcb3f60d43cad68220b0ca7c829` | `11fb2adc335a3c9a8164094407c941d763ac09b1` | `c372c5e7faafec57f211678af89d74b91e08a98e` |
+| Ready | `589f5690e48b10f466ad8dab03f25eb4df5e0bcf` | `68eedf3ae97cfa01c3ce0f1b53bb56baaad82e60` | `149070e88e826a49e82ca63bae263c0914dc0ab9` |
+| intent | `3d6b5a12b0e1ea89a6dee899163345ef8b025df0` | `04c2ba895ea8194e5cf6115b483cc79eb65ba845` | `6f1b8ee5eb0336db1203be9003601a03b8b77eb1` |
+| git | `3d6b5a12b0e1ea89a6dee899163345ef8b025df0` | `04c2ba895ea8194e5cf6115b483cc79eb65ba845` | `6f1b8ee5eb0336db1203be9003601a03b8b77eb1` |
+| sqlite | `d70c3569645b7cf6f38f996dbc72f3fc190941cf` | `04c2ba895ea8194e5cf6115b483cc79eb65ba845` | `14290fc56ab7ad835416b0f07d99ee12909bd269` |
+
+### A10 全套回歸
+
+以 `GOMAXPROCS=2` 執行。`gofmt -l .` 未列出檔案，`go vet -p 2 ./...`、`go build -p 2 -o /dev/null .`、`go test -p 2 -count=1 ./...` 和 `go test -p 2 -race -count=1 ./...` 全部通過。這組測試允許假 HTTP 服務使用 localhost。
