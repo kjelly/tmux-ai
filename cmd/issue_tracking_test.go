@@ -482,6 +482,51 @@ func (p *postAcceptForge) issue(ctx context.Context, repo issueLoopRepository, n
 	return p.trackingTestForge.issue(ctx, repo, number, timeout)
 }
 
+func TestIssueLoopTrackingAcceptanceWithoutManagedAgents(t *testing.T) {
+	_, agentCmd, _ := setupAcceptanceAgent(t)
+	f := newTrackingTestForge("kjelly/hufu")
+	f.issues[206] = &trackingTestIssue{state: "OPEN", labels: []string{"tracking"}}
+	f.issues[207] = &trackingTestIssue{state: "OPEN", labels: []string{"tracking"}}
+
+	// An issue-loop whose implementation runs native commands has no managed
+	// agent for the batch; the acceptance reviewer still uses its agent pane.
+	var out bytes.Buffer
+	opts := prLoopOptions{
+		GenericPrompts:     true,
+		DraftCommand:       "draft {prompt}",
+		ReadyCommand:       "ready {prompt}",
+		Reviewer:           reviewAgent{Program: agentCmd, Mode: "interactive"},
+		PollInterval:       20 * time.Millisecond,
+		MaxActions:         5,
+		AgentStartTimeout:  5 * time.Second,
+		TaskReceiptTimeout: 5 * time.Second,
+		PhaseTimeout:       10 * time.Second,
+		SubmitDelay:        20 * time.Millisecond,
+	}
+	l := &issueLoop{repo: f.repo, options: opts, out: &out}
+	tr := &trackingRunner{attempted: make(map[int]string), simulatedDone: make(map[int]bool)}
+	ctx := context.WithValue(context.Background(), forgeContextKey{}, f)
+	if err := l.processTracking(ctx, 206, []int{206}, nil, tr); err != nil {
+		t.Fatalf("expected acceptance without managed agents, got %v\n%s", err, out.String())
+	}
+	if !slices.Equal(f.closed, []int{206}) {
+		t.Fatalf("expected #206 closed after acceptance, got %v", f.closed)
+	}
+
+	// The same batch without a reviewer agent cannot verify the parent: it
+	// defers with an actionable reason instead of launching an empty pane.
+	opts.Reviewer = reviewAgent{}
+	l.options = opts
+	var def deferredTrackingIssue
+	err := l.processTracking(ctx, 207, []int{207}, nil, tr)
+	if !errors.As(err, &def) || !strings.Contains(def.reason, "needs a reviewer agent") {
+		t.Fatalf("expected missing reviewer deferral, got %v\n%s", err, out.String())
+	}
+	if len(f.closed) != 1 || f.issues[207].state != "OPEN" {
+		t.Fatalf("parent must stay open without a reviewer: closed=%v", f.closed)
+	}
+}
+
 func TestIssueLoopTrackingChildFailureNeedsHumanAndCycles(t *testing.T) {
 	_, agentCmd, _ := setupAcceptanceAgent(t)
 

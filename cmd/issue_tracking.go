@@ -499,8 +499,11 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 		}
 
 		// No open sub-issues and no open blockers: proceed to parent acceptance verification.
+		reviewer := l.options.Reviewer.withReady(l.options)
+		if reviewer.Program == "" {
+			return deferredTrackingIssue{reason: "acceptance verification needs a reviewer agent; set --reviewer-agent or --ready-agent"}
+		}
 		if l.options.DryRun {
-			reviewer := l.options.Reviewer.withReady(l.options)
 			fmt.Fprintf(l.out, "Would verify acceptance criteria for tracking issue #%d with %s and close it if all criteria are met.\n",
 				number, l.options.agentDisplay(prReady, reviewer.Program))
 			tr.simulatedDone[number] = true
@@ -634,7 +637,15 @@ func (l *issueLoop) verifyTrackingAcceptance(ctx context.Context, status issueLo
 	}
 	defer os.RemoveAll(dir)
 
-	verifier := managedPRAgents{executor: managed.executor, options: l.options, out: l.out}
+	// The batch may run implementation commands instead of managed agents; the
+	// supplemental acceptance reviewer still gets its own pane from the same
+	// tmux server.
+	verifier := managedPRAgents{options: l.options, out: l.out}
+	if managed != nil {
+		verifier.executor = managed.executor
+	} else {
+		verifier.executor = loopExecutor(l.options)
+	}
 	if l.options.IsolatedCheckout {
 		if err := verifier.cloneRepository(ctx, l.repo.URL, "Tracking"); err != nil {
 			return trackingAcceptanceReport{}, err
