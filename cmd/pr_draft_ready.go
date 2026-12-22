@@ -48,6 +48,9 @@ type draftReadyReview struct {
 	UpholdsDisputed bool `json:"upholds_disputed,omitempty"`
 }
 
+var errDraftRepairSuperseded = errors.New("Draft changed before repair submission")
+var errDraftCandidateNeeded = errors.New("no current Draft candidate after revision change")
+
 type draftReadyRejection struct {
 	draftReadyCandidate
 	draftEvent string
@@ -686,7 +689,12 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	if task == nil || task.phase != prDraft {
 		return false, nil
 	}
+	refresh := task.refreshCandidate
+	task.refreshCandidate = false
 	data, err := readGenericPRReport(filepath.Join(task.dir, readyCandidateFile))
+	if refresh && err == nil && data == nil {
+		return false, errDraftCandidateNeeded
+	}
 	if err != nil || data == nil {
 		return false, err
 	}
@@ -695,6 +703,10 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 		return false, fmt.Errorf("PR #%d Draft pane %s submitted an invalid Ready candidate", g.number, task.pane)
 	}
 	draftEvent, err := g.checkedDraft(ctx, candidate)
+	if refresh && (errors.As(err, new(*draftRevisionChangedError)) ||
+		err == nil && task.resumeReceipt != "" && task.resumeDraftEvent != draftEvent) {
+		return false, errDraftCandidateNeeded
+	}
 	if err != nil {
 		return false, err
 	}

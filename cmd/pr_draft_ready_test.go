@@ -244,7 +244,7 @@ esac
 		t.Cleanup(func() { setPIDImage("401", "1000"); setPIDImage("403", "1000") })
 		ex := tmux.NewFakeExecutor()
 		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{pane_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
-		save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, &managedPRAgents{executor: ex})
+		save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, &managedPRAgents{executor: ex}, nil)
 		if err != nil {
 			t.Fatalf("a task with no CI handoff was refused without procfs: %v", err)
 		}
@@ -266,7 +266,7 @@ esac
 			t.Fatal(err)
 		}
 		longPath := strings.Repeat("x", maxReportSize-len(plain)-10)
-		save, _, err = gate.prepareDraftTaskReceipt(ctx, ex, task, &managedPRAgents{checkout: longPath, draftModel: "test-model"})
+		save, _, err = gate.prepareDraftTaskReceipt(ctx, ex, task, &managedPRAgents{checkout: longPath, draftModel: "test-model"}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -277,7 +277,7 @@ esac
 			t.Fatalf("optional metadata broke a long receipt: %v", err)
 		}
 		// Automatic CI delivery still needs the identity, so it must refuse.
-		if _, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, &managedPRAgents{executor: ex, draftCI: &prDraftCI{dir: t.TempDir()}}); err == nil {
+		if _, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, &managedPRAgents{executor: ex, draftCI: &prDraftCI{dir: t.TempDir()}}, nil); err == nil {
 			t.Fatal("a CI handoff was accepted without an agent process identity")
 		}
 	})
@@ -356,7 +356,7 @@ exec sleep 3
 				task.pane = "%33"
 				ex := tmux.NewFakeExecutor()
 				ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{pane_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401\n"
-				save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, nil)
+				save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, nil, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -414,7 +414,7 @@ esac
 		task.pane = "%33"
 		ex := tmux.NewFakeExecutor()
 		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{pane_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
-		save, rollback, err := gate.prepareDraftTaskReceipt(ctx, ex, task, nil)
+		save, rollback, err := gate.prepareDraftTaskReceipt(ctx, ex, task, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -464,7 +464,7 @@ esac
 			return task
 		}
 		previous := newDraftTask()
-		save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, previous, nil)
+		save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, previous, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -473,7 +473,7 @@ esac
 		}
 		publishTestDraftTask(t, previous)
 		next := newDraftTask()
-		save, rollback, err := gate.prepareDraftTaskReceipt(ctx, ex, next, nil)
+		save, rollback, err := gate.prepareDraftTaskReceipt(ctx, ex, next, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -517,7 +517,7 @@ esac
 			return task
 		}
 		previous := newDraftTask()
-		save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, previous, nil)
+		save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, previous, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -530,7 +530,7 @@ esac
 		}
 		t.Setenv("TMUXAI_GATE_DRAFT_EVENT", "different-draft-assignment")
 		next := newDraftTask()
-		save, rollback, err := gate.prepareDraftTaskReceipt(ctx, ex, next, nil)
+		save, rollback, err := gate.prepareDraftTaskReceipt(ctx, ex, next, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -575,7 +575,7 @@ esac
 		agents := &managedPRAgents{executor: ex, options: prLoopOptions{WaitDraftCI: true}, out: io.Discard,
 			checkout: t.TempDir(), session: "$42", panes: map[prPhase]string{prDraft: task.pane},
 			draftCI: &prDraftCI{dir: ciDir}}
-		save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, agents)
+		save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, agents, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -625,7 +625,7 @@ esac
 		ex := tmux.NewFakeExecutor()
 		ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{pane_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n$42\n401"
 		ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
-		save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, nil)
+		save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -714,7 +714,7 @@ esac
 			checkout: t.TempDir(), session: "$42", panes: map[prPhase]string{prDraft: task.pane}, checkoutSequence: 3,
 			draftCI: &prDraftCI{dir: ciDir}}
 		t.Cleanup(agents.clearDraftCI)
-		saveReceipt, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, agents)
+		saveReceipt, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, agents, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -762,7 +762,7 @@ esac
 			}
 			t.Cleanup(func() { replacement.cleanup(io.Discard) })
 			replacement.pane = task.pane
-			saveReplacement, _, err := gate.prepareDraftTaskReceipt(ctx, ex, replacement, agents)
+			saveReplacement, _, err := gate.prepareDraftTaskReceipt(ctx, ex, replacement, agents, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1058,7 +1058,7 @@ esac
 			}
 			return "", false, nil
 		}
-		saveReplacement, restorePrevious, err := gate.prepareDraftTaskReceipt(ctx, ex, next, nil)
+		saveReplacement, restorePrevious, err := gate.prepareDraftTaskReceipt(ctx, ex, next, nil, nil)
 		if err != nil || restorePrevious == nil {
 			t.Fatalf("prepare replacement after restart: %v", err)
 		}
