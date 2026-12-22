@@ -1203,11 +1203,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 						attempted:       attemptedSubIssues,
 						simulatedDone:   simulatedDone,
 						observe:         runOptions.Observe,
-						runLeaf: func(ctx context.Context, child int, obs bool) (bool, error) {
+						runLeaf: func(ctx context.Context, child int, obs bool, parent *issueLoopStatus) (bool, error) {
 							if managed != nil {
 								managed.issueDispatch = nil
 							}
-							resolved, err := issues.resolve(ctx, child, managed, obs)
+							resolved, err := issues.resolve(ctx, child, managed, obs, parent)
 							if err != nil {
 								return false, err
 							}
@@ -1251,7 +1251,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					continue
 				}
 			}
-			resolved, err := issues.resolve(ctx, item, managed, runOptions.Observe)
+			resolved, err := issues.resolve(ctx, item, managed, runOptions.Observe, nil)
 			var waiting deferredTrackingIssue
 			isDeferred := errors.As(err, &waiting)
 			if err != nil && !isDeferred {
