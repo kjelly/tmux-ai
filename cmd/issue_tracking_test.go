@@ -110,6 +110,7 @@ func TestParseTrackingAcceptance(t *testing.T) {
 }
 
 type trackingTestIssue struct {
+	body     string
 	state    string
 	labels   []string
 	subURLs  []string
@@ -171,6 +172,7 @@ func (f *trackingTestForge) issue(_ context.Context, _ issueLoopRepository, numb
 	}
 	var st issueLoopStatus
 	st.Issue.Number = number
+	st.Issue.Body = iss.body
 	st.Issue.URL = fmt.Sprintf("%s/issues/%d", f.repo.URL, number)
 	st.Issue.State = iss.state
 	for _, lbl := range iss.labels {
@@ -329,7 +331,7 @@ func TestIssueLoopTrackingRecursiveAndBlockedBy(t *testing.T) {
 	tr := &trackingRunner{
 		attempted:     make(map[int]string),
 		simulatedDone: make(map[int]bool),
-		runLeaf: func(_ context.Context, num int, _ bool) (bool, error) {
+		runLeaf: func(_ context.Context, num int, _ bool, _ *issueLoopStatus) (bool, error) {
 			leafOrder = append(leafOrder, num)
 			f.issues[num].state = "CLOSED"
 			return false, nil
@@ -358,7 +360,7 @@ func TestIssueLoopTrackingRecursiveAndBlockedBy(t *testing.T) {
 	tr2 := &trackingRunner{
 		attempted:     make(map[int]string),
 		simulatedDone: make(map[int]bool),
-		runLeaf: func(context.Context, int, bool) (bool, error) {
+		runLeaf: func(context.Context, int, bool, *issueLoopStatus) (bool, error) {
 			dispatched = true
 			return false, nil
 		},
@@ -397,7 +399,7 @@ func TestIssueLoopTrackingRetriesChildBlockedBySibling(t *testing.T) {
 	tr := &trackingRunner{
 		attempted:     make(map[int]string),
 		simulatedDone: make(map[int]bool),
-		runLeaf: func(_ context.Context, num int, _ bool) (bool, error) {
+		runLeaf: func(_ context.Context, num int, _ bool, _ *issueLoopStatus) (bool, error) {
 			leafOrder = append(leafOrder, num)
 			f.issues[num].state = "CLOSED"
 			return false, nil
@@ -437,7 +439,7 @@ func TestIssueLoopResolveRechecksBlockedIssue(t *testing.T) {
 
 	// The relations read is retried after a transient failure, then the open
 	// blocker defers the explicitly listed issue without starting the agent.
-	_, err := l.resolve(ctx, 250, nil, false)
+	_, err := l.resolve(ctx, 250, nil, false, nil)
 	var def deferredTrackingIssue
 	if !errors.As(err, &def) || def.retryable || !strings.Contains(def.reason, "open blocking issues") {
 		t.Fatalf("expected blocked issue deferral, got %v\n%s", err, out.String())
@@ -452,7 +454,7 @@ func TestIssueLoopResolveRechecksBlockedIssue(t *testing.T) {
 	// Once the blocker closes, the same batch item is handed to its open PR.
 	f.issues[253].state = "CLOSED"
 	out.Reset()
-	if pr, err := l.resolve(ctx, 250, nil, false); err != nil || pr != 251 ||
+	if pr, err := l.resolve(ctx, 250, nil, false, nil); err != nil || pr != 251 ||
 		!strings.Contains(out.String(), "existing PR "+fmt.Sprintf("%s/pull/251", f.repo.URL)) {
 		t.Fatalf("resolve after unblock = %d, %v\n%s", pr, err, out.String())
 	}
@@ -524,7 +526,7 @@ func TestIssueLoopTrackingAcceptanceGuards(t *testing.T) {
 	tr2 := &trackingRunner{
 		attempted:     make(map[int]string),
 		simulatedDone: make(map[int]bool),
-		runLeaf: func(_ context.Context, num int, _ bool) (bool, error) {
+		runLeaf: func(_ context.Context, num int, _ bool, _ *issueLoopStatus) (bool, error) {
 			leafOrder = append(leafOrder, num)
 			f2.mu.Lock()
 			f2.issues[num].state = "CLOSED"
@@ -617,7 +619,7 @@ func TestIssueLoopTrackingChildFailureNeedsHumanAndCycles(t *testing.T) {
 	tr := &trackingRunner{
 		attempted:     make(map[int]string),
 		simulatedDone: make(map[int]bool),
-		runLeaf: func(context.Context, int, bool) (bool, error) {
+		runLeaf: func(context.Context, int, bool, *issueLoopStatus) (bool, error) {
 			return false, errors.New("boom")
 		},
 	}
@@ -632,7 +634,7 @@ func TestIssueLoopTrackingChildFailureNeedsHumanAndCycles(t *testing.T) {
 	}
 
 	// Sub-issue needs-human defers parent with reason.
-	tr.runLeaf = func(context.Context, int, bool) (bool, error) { return true, nil }
+	tr.runLeaf = func(context.Context, int, bool, *issueLoopStatus) (bool, error) { return true, nil }
 	err = l.processTracking(ctx, 207, []int{207}, managed, tr)
 	if !errors.As(err, &def) || !strings.Contains(def.reason, "needs human intervention") {
 		t.Fatalf("expected needs-human deferral, got %v", err)
@@ -734,6 +736,7 @@ func TestIssueLoopTrackingHufuAndResume(t *testing.T) {
 		resumeJob bool
 		transient string
 	}{
+		{name: "parent-own-pr", numbers: []int{208}},
 		{name: "hufu-default", numbers: []int{206, 207, 265}},
 		{name: "dedup-and-existing-pr", numbers: []int{207, 250, 265}, preOpenPR: true},
 		{name: "job-resume-during-child", numbers: []int{206, 207, 265}, preOpenPR: true, resumeJob: true},
@@ -828,6 +831,8 @@ func runHufuEndToEndScenario(t *testing.T, numbers []int, preOpenPR, resumeJob b
 		Issues: map[string]string{
 			"206": "OPEN",
 			"207": "OPEN",
+			"208": "OPEN",
+			"244": "CLOSED",
 			"250": "OPEN",
 			"265": "OPEN",
 		},
@@ -836,6 +841,7 @@ func runHufuEndToEndScenario(t *testing.T, numbers []int, preOpenPR, resumeJob b
 		},
 		SubIssues: map[string][]int{
 			"207": {250},
+			"208": {244},
 		},
 		PRs:         make(map[string]ghPR),
 		Events:      []string{},
@@ -925,6 +931,7 @@ with open(lock_path, "w") as lf:
         print(json.dumps({"data": {"node": {
             "issue": {
                 "number": n, "url": f"{repo}/issues/{n}", "state": state, "title": f"issue {n}",
+                "body": "Implement the final PR here after #244." if n == 208 else "",
                 "labels": {"nodes": labels}, "subIssues": {"totalCount": len(subs)},
                 "closedByPullRequestsReferences": {"totalCount": len(pr_nodes), "nodes": pr_nodes},
                 "timelineItems": {"nodes": timeline},
@@ -1039,7 +1046,11 @@ elif role == "ready":
         report = pathlib.Path(json.loads(task.split("write only the report to ", 1)[1].split(" as JSON", 1)[0]))
         num = int(re.search(r'/issues/(\d+)', task).group(1))
         tmp = report.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"issue": num, "passed": True, "summary": f"verified {num}", "gaps": []}))
+        result = {"issue": num, "passed": True, "summary": f"verified {num}", "gaps": []}
+        if num == 208:
+            assert "implementation_required" in task and "evidence" in task
+            result.update(passed=False, intent="implementation_required", evidence="Implement the final PR here after #244.", summary="shared quota missing", gaps=["shared quota"])
+        tmp.write_text(json.dumps(result))
         tmp.replace(report)
         def record(s):
             s["events"].append(f"accept:{num}")
@@ -1125,6 +1136,13 @@ elif role == "ready":
 	if err := json.Unmarshal(raw, &st); err != nil {
 		t.Fatal(err)
 	}
+	if slices.Equal(numbers, []int{208}) {
+		want := []string{"accept:208", "implement:208", "draft:208", "merge:208"}
+		if !slices.Equal(st.Events, want) || st.Issues["208"] != "CLOSED" {
+			t.Fatalf("events=%v issues=%v\n%s", st.Events, st.Issues, &out)
+		}
+		return
+	}
 	if transient != "" && !strings.Contains(out.String(), "retrying in") {
 		t.Fatalf("transient %s read was not retried:\n%s", transient, out.String())
 	}
@@ -1150,5 +1168,95 @@ elif role == "ready":
 	}
 	if !strings.Contains(out.String(), "Tracking issue #207 -> sub-issue #250") {
 		t.Fatalf("missing parent-child progress line:\n%s", out.String())
+	}
+}
+
+func TestIssueLoopTrackingParentImplementation(t *testing.T) {
+	_, agent, decide := setupAcceptanceAgent(t)
+	f := newTrackingTestForge("kjelly/hufu")
+	f.issues[206] = &trackingTestIssue{state: "OPEN", body: "本單等 #244 合併後實作。", subURLs: []string{f.repo.URL + "/issues/244"}}
+	f.issues[244] = &trackingTestIssue{state: "CLOSED"}
+	decide(206, `{"issue":206,"passed":false,"intent":"implementation_required","evidence":"本單等 #244 合併後實作。","summary":"shared quota missing","gaps":["shared quota"]}`)
+	var out bytes.Buffer
+	l, managed := newTestIssueLoop(f, &out, agent)
+	ctx := context.WithValue(t.Context(), forgeContextKey{}, f)
+	var calls []int
+	tr := &trackingRunner{runLeaf: func(_ context.Context, n int, _ bool, reviewed *issueLoopStatus) (bool, error) {
+		calls = append(calls, n)
+		// The PR appeared while the acceptance reviewer was working.
+		f.issues[n].pr = issueLoopPR{Number: 300, State: "OPEN"}
+		if pr, err := l.resolve(ctx, n, managed, false, reviewed); err != nil || pr != 300 {
+			t.Fatalf("resume PR: %d %v", pr, err)
+		}
+		return false, nil
+	}}
+	if err := l.processTracking(ctx, 206, []int{206}, managed, tr); err != nil || !slices.Equal(calls, []int{206}) || len(f.closed) > 0 {
+		t.Fatalf("parent handoff calls=%v closed=%v err=%v\n%s", calls, f.closed, err, &out)
+	}
+
+	f.issues[206].pr = issueLoopPR{}
+	for _, tc := range []struct {
+		name   string
+		labels []string
+		body   string
+	}{
+		{"explicit tracking", []string{"Tracking"}, "本單等 #244 合併後實作。"},
+		{"invented quote", nil, "Only verify the completed work."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.issues[206].labels, f.issues[206].body = tc.labels, tc.body
+			var deferred deferredTrackingIssue
+			if err := l.processTracking(ctx, 206, []int{206}, managed, tr); !errors.As(err, &deferred) || len(calls) != 1 || len(f.closed) > 0 {
+				t.Fatalf("unsafe handoff calls=%v closed=%v err=%v", calls, f.closed, err)
+			}
+		})
+	}
+}
+
+func TestParentIntentRecheck(t *testing.T) {
+	f := newTrackingTestForge("kjelly/hufu")
+	issue := &trackingTestIssue{state: "OPEN", body: "Own PR", subURLs: []string{f.repo.URL + "/issues/244"}}
+	f.issues[206], f.issues[244] = issue, &trackingTestIssue{state: "CLOSED"}
+	l, _ := newTestIssueLoop(f, &bytes.Buffer{}, "")
+	ctx := context.WithValue(t.Context(), forgeContextKey{}, f)
+	reviewed, err := l.queryWithRetry(ctx, 206)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []string{"body", "blocker", "child", "label"} {
+		t.Run(change, func(t *testing.T) {
+			copyIssue := *issue
+			f.issues[206] = &copyIssue
+			switch change {
+			case "body":
+				copyIssue.body = "changed"
+			case "blocker":
+				copyIssue.blockers = []string{f.repo.URL + "/issues/300"}
+			case "child":
+				copyIssue.subURLs = []string{f.repo.URL + "/issues/300"}
+			case "label":
+				copyIssue.labels = []string{"tracking"}
+			}
+			var deferred deferredTrackingIssue
+			if _, err := l.resolve(ctx, 206, nil, true, &reviewed); !errors.As(err, &deferred) {
+				t.Fatalf("expected deferral, got %v", err)
+			}
+		})
+	}
+}
+
+func TestTrackingIntentValidation(t *testing.T) {
+	for _, fields := range []string{
+		`"intent":"implementation_required","evidence":"own PR","gaps":["missing"]`,
+		`"intent":"implementation_required","passed":false,"gaps":["missing"]`,
+		`"intent":"implementation_required","passed":false,"evidence":"own PR"`,
+		`"intent":"implementation_required","passed":true,"evidence":"own PR"`,
+		`"intent":"other","passed":true`,
+		`"intent":"uncertain","passed":true`,
+		`"intent":"satisfied","passed":false`,
+	} {
+		if _, err := parseTrackingAcceptance([]byte(`{"issue":206,"summary":"test",`+fields+`}`), 206); err == nil {
+			t.Errorf("accepted %s", fields)
+		}
 	}
 }

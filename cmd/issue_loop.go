@@ -106,10 +106,12 @@ type issueLoopStatus struct {
 	Issue struct {
 		Number int
 		Title  string
+		Body   string
 		URL    string
 		State  string
 		Labels struct {
-			Nodes []struct{ Name string }
+			TotalCount int
+			Nodes      []struct{ Name string }
 		}
 		SubIssues struct{ TotalCount int }
 		Linked    issueLoopConnection `json:"closedByPullRequestsReferences"`
@@ -125,8 +127,8 @@ query($repo: ID!, $issue: Int!, $branch: String!) {
   node(id: $repo) {
     ... on Repository {
       issue(number: $issue) {
-        number url state title
-        labels(first: 100) { nodes { name } }
+        number url state title body
+        labels(first: 100) { totalCount nodes { name } }
         subIssues(first: 1) { totalCount }
         closedByPullRequestsReferences(first: 10) { totalCount nodes { ...IssueLoopPR } }
         timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) {
@@ -392,15 +394,12 @@ func (l *issueLoop) waitForIssueClosure(ctx context.Context, issue, number int) 
 
 // resolve runs for just the current batch item. Zero means that no PR work is
 // needed, either because the issue was resolved or this is a creation preview.
-func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRAgents, observe bool) (int, error) {
+func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRAgents, observe bool, parent *issueLoopStatus) (int, error) {
 	status, err := l.queryWithRetry(ctx, number)
 	if err != nil {
 		return 0, err
 	}
-	tracking := slices.ContainsFunc(status.Issue.Labels.Nodes, func(label struct{ Name string }) bool {
-		return strings.EqualFold(label.Name, "tracking")
-	})
-	hasChildren := status.Issue.SubIssues.TotalCount > 0
+	tracking, hasChildren := isTrackingIssue(status)
 	if status.Issue.State == "CLOSED" && (tracking || hasChildren) {
 		fmt.Fprintf(l.out, "Tracking issue #%d is closed; skipping.\n", number)
 		return 0, nil
@@ -418,21 +417,13 @@ func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRA
 	}
 	// An open PR owns the work even when the issue still lists sub-issues,
 	// including closed ones; only issues without a PR wait for children.
-	if hasChildren && pr.Number == 0 {
+	if hasChildren && pr.Number == 0 && parent == nil {
 		return 0, l.deferTrackingIssue(ctx, number, true)
 	}
 	// Gate every hand-off, including an existing PR, on live blockers: a batch
 	// item waited on earlier in the run may have just closed one.
-	blockers, err := l.openTrackingRelationsWithRetry(ctx, number, "dependencies/blocked_by")
-	if err != nil {
+	if err := l.checkIssueDependencies(ctx, number, parent, status); err != nil {
 		return 0, err
-	}
-	blockers = filterSimulatedIssues(blockers, l.repo, l.simulatedDone)
-	if len(blockers) > 0 {
-		return 0, deferredTrackingIssue{
-			reason: "open blocking issues: " + strings.Join(blockers, ", "),
-			plain:  true,
-		}
 	}
 	if pr.Number != 0 {
 		fmt.Fprintf(l.out, "Issue #%d -> existing PR %s\n", number, pr.URL)
@@ -458,7 +449,7 @@ func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRA
 		}
 		return 0, nil
 	}
-	pr, err = l.implement(ctx, number, status.Issue.URL, managed)
+	pr, err = l.implement(ctx, number, status.Issue.URL, managed, parent)
 	if err != nil {
 		if pr.URL != "" {
 			return 0, fmt.Errorf("PR %s: %w", pr.URL, err)
@@ -467,6 +458,33 @@ func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRA
 	}
 	fmt.Fprintf(l.out, "Issue #%d -> PR %s\n", number, pr.URL)
 	return pr.Number, nil
+}
+
+func (l *issueLoop) checkIssueDependencies(ctx context.Context, number int, reviewed *issueLoopStatus, current issueLoopStatus) error {
+	if reviewed != nil {
+		if err := checkParentIntent(reviewed, current); err != nil {
+			return err
+		}
+		open, err := l.openTrackingRelationsWithRetry(ctx, number, "sub_issues")
+		if err != nil {
+			return err
+		}
+		if len(open) > 0 {
+			return deferredTrackingIssue{reason: "open sub-issues: " + strings.Join(open, ", ")}
+		}
+	}
+	blockers, err := l.openTrackingRelationsWithRetry(ctx, number, "dependencies/blocked_by")
+	if err != nil {
+		return err
+	}
+	blockers = filterSimulatedIssues(blockers, l.repo, l.simulatedDone)
+	if len(blockers) > 0 {
+		return deferredTrackingIssue{
+			reason: "open blocking issues: " + strings.Join(blockers, ", "),
+			plain:  true,
+		}
+	}
+	return nil
 }
 
 // recheckLinkedPR refreshes the issue before a dispatch. The checkout is
@@ -481,7 +499,7 @@ func (l *issueLoop) recheckLinkedPR(ctx context.Context, number int) (issueLoopS
 	return status, pr, err
 }
 
-func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, managed *managedPRAgents) (result issueLoopPR, runErr error) {
+func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, managed *managedPRAgents, parent *issueLoopStatus) (result issueLoopPR, runErr error) {
 	ex := managed.executor
 	agent := &managedPRAgents{executor: ex, options: l.options, out: l.out}
 	agent.options.DraftAgent = l.agent
@@ -506,6 +524,9 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	var err error
 	recheck := func() bool {
 		status, pr, err = l.recheckLinkedPR(ctx, number)
+		if err == nil && parent != nil {
+			err = l.checkIssueDependencies(ctx, number, parent, status)
+		}
 		if err != nil || pr.Number != 0 {
 			agent.cleanupCheckout(ctx)
 			return false
