@@ -644,10 +644,10 @@ func (githubForge) prepareIssue(ctx context.Context, l *issueLoop, agent *manage
 	for _, args := range [][]string{{"remote", "get-url", "--all", "origin"}, {"remote", "get-url", "--push", "--all", "origin"}} {
 		data, err := agent.runCheckoutCommand(ctx, "git", args...)
 		if err != nil {
-			return fmt.Errorf("issue checkout requires an origin for %s (or use --isolated-checkout): %w", l.repo.selector(), err)
+			return fmt.Errorf("issue checkout requires an origin for %s (or use --isolated): %w", l.repo.selector(), err)
 		}
 		if !l.repo.matchesRemote(strings.TrimSuffix(string(data), "\n")) {
-			return fmt.Errorf("origin fetch and push URLs in %q must both point to %s; use --isolated-checkout for a dedicated clone", dir, l.repo.selector())
+			return fmt.Errorf("origin fetch and push URLs in %q must both point to %s; use --isolated for a dedicated clone", dir, l.repo.selector())
 		}
 	}
 	status, err := agent.runCheckoutCommand(ctx, "git", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none")
@@ -655,7 +655,7 @@ func (githubForge) prepareIssue(ctx context.Context, l *issueLoop, agent *manage
 		return err
 	}
 	if len(status) != 0 {
-		return fmt.Errorf("issue checkout %q has uncommitted changes that were not saved to a commit and were left untouched (%s); commit or stash them before retrying, or use --isolated-checkout", dir, summarizeStatusLines(string(status)))
+		return fmt.Errorf("issue checkout %q has uncommitted changes that were not saved to a commit and were left untouched (%s); commit or stash them before retrying, or use --isolated", dir, summarizeStatusLines(string(status)))
 	}
 	// Refresh the default branch and Issue branch namespace without using the
 	// caller's configured fetch refspecs or pruning unrelated origin refs.

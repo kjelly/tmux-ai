@@ -12,6 +12,7 @@ tmux-ai 是一人使用的工具：`pr-loop` 與 `issue-loop` 預設作者、審
 - [需求](#需求)
 - [安裝](#安裝)
 - [快速開始](#快速開始)
+  - [Loop 常用短參數](#loop-常用短參數)
 - [全域設定](#全域設定)
 - [指令參考](#指令參考)
   - [forge init](#forge-init)
@@ -78,15 +79,38 @@ tmux-ai issue-loop 1 --agent codex
 
 ### GitHub 快速開始
 
-在目標 repository 的乾淨 checkout 中，將下方的 repository、編號和 agent 換成自己的設定。先用 `--dry-run` 預覽派工，確認後移除該旗標執行。
+在目標 repository 的乾淨 checkout 中，將下方的 repository、編號和 agent 換成自己的設定。先用 `-n`（`--dry-run`）預覽派工，確認後移除該旗標執行。
 
 ```bash
 # 從 Issue 開始
-tmux-ai issue-loop 12 --repo owner/repo --agent codex --dry-run
+tmux-ai issue-loop 12 -R owner/repo -A codex -n
 
 # 或直接接手已有的 PR
-tmux-ai pr-loop 80 --repo owner/repo --agent codex --dry-run
+tmux-ai pr-loop 80 -R owner/repo -A codex -n
 ```
+
+### Loop 常用短參數
+
+`issue-loop` 和 `pr-loop` 的短參數區分大小寫。例如 `-A codex` 直接指定 agent，`-a` 開啟互動選單。
+
+| 用途 | 短參數 | 長參數 |
+|------|--------|--------|
+| 指定 GitHub repository | `-R` | `--repo` |
+| 從檔案讀取編號 | `-f` | `--file` |
+| 共用 agent、互動選擇 agent | `-A`、`-a` | `--agent`、`--select-agents` |
+| Draft 修正、Ready 處理 | `-d`、`-r` | `--draft`、`--ready` |
+| Issue 實作（僅 `issue-loop`） | `-i` | `--issue` |
+| 預覽、背景執行 | `-n`、`-b` | `--dry-run`、`--background` |
+| 接續首筆任務、監看 pane | `-o`、`-w` | `--observe`、`--watch` |
+| 使用專用 clone、等待 Draft CI | `-I`、`-c` | `--isolated`、`--wait-ci` |
+| 輪詢間隔、階段逾時 | `-p`、`-t` | `--poll`、`--phase-timeout` |
+| Draft 獨立審查連續阻擋上限（預設 6 輪） | `-m` | `--max-review-rounds` |
+
+舊長參數仍可使用，YAML 設定鍵維持原名。角色旗標省略 `-agent`，例如 `--draft-agent` 和
+`--draft-agent-mode` 可寫成 `--draft` 和 `--draft-mode`。內建獨立審查用 `--reviewer`，
+補充審查的 `--review-agent` 和 `--review-agent-mode` 則改稱 `--extra-review` 和 `--extra-review-mode`。
+`--isolated-checkout`、`--wait-draft-ci`、`--watch-pane`、`--poll-interval` 分別簡化為
+`--isolated`、`--wait-ci`、`--watch`、`--poll`。
 
 升級提醒：本版移除 `pingpong`、`coordinate`、`workflow`、`handoff complete`、`relay`、`schedule`、`broadcast`、`repl`、`popup`、`template`、`context`、`pipe`、`watch` 與 `run`。舊的工作流程和交接 preset 無法直接匯入 loop。請更新相關腳本與 tmux 快捷鍵。對既有 pane 送出問題可用 `ask`，追蹤輸出可用 `follow`。`follow --then` 不再自動載入 `context.md`。
 
@@ -159,20 +183,20 @@ loop:
 tmux-ai pr-loop 333
 tmux-ai issue-loop 12 15
 tmux-ai pr-loop 333 --agent pi-openai --dry-run
-tmux-ai pr-loop 333 --reviewer-agent opencode-local --scope-agent codex --dry-run
-tmux-ai issue-loop 12 --agent 'pi -p {prompt}' --ready-agent codex
+tmux-ai pr-loop 333 --reviewer opencode-local --scope codex --dry-run
+tmux-ai issue-loop 12 --agent 'pi -p {prompt}' --ready codex
 ```
 
 - Draft 和 Ready 依序採用個別角色旗標、`--agent`、`loop.draft_agent` 或
   `loop.ready_agent`、`loop.agent`。若兩個角色相同，只需設定 `loop.agent`。
 - Issue 實作預設沿用選定的 Draft 指令與模式。可在 `loop.issue_agent` 單獨指定。
-  `--agent` 會略過這個設定，`--issue-agent` 優先於兩者。
-- 內建 Draft 驗收使用 `--reviewer-agent` 或 `loop.reviewer_agent`，範圍審查使用
-  `--scope-agent` 或 `loop.scope_agent`。兩者各自預設沿用 Ready 的指令和模式。
+  `--agent` 會略過這個設定，`--issue` 優先於兩者。
+- 內建 Draft 驗收使用 `--reviewer` 或 `loop.reviewer_agent`，範圍審查使用
+  `--scope` 或 `loop.scope_agent`。兩者各自預設沿用 Ready 的指令和模式。
   只改 reviewer 時，scope 仍跟隨 Ready。`--agent` 會略過兩個角色的設定檔預設值，
   各角色的 CLI 旗標優先。`--dry-run` 會顯示這兩個角色，範圍審查只在符合觸發條件時執行。
-- 以上值和 `--review-agent` 都能填 preset 名稱或啟動指令。完全符合 `agents` 中的名稱時
-  才展開一次。補充審查可用 `--review-agent` 或在選單中新增。指定既有 pane 時跳過 `loop` 的 agent 預設值。
+- 以上值和 `--extra-review` 都能填 preset 名稱或啟動指令。完全符合 `agents` 中的名稱時
+  才展開一次。補充審查可用 `--extra-review` 或在選單中新增。指定既有 pane 時跳過 `loop` 的 agent 預設值。
 - 每個 preset 只需填 `command`。Codex、Pi、oh-my-pi、OpenCode 和 AGY 的非互動指令用 `{prompt}` 標出提示詞位置，
   例如 `pi --provider openai -p {prompt}`。互動式指令如 `codex` 直接填啟動指令。
   所有引數都寫在 `command`，例如 `opencode run {prompt} --title 審查`；沒有獨立的 `args` 欄位。
@@ -299,7 +323,7 @@ echo 1 | tmux-ai pr-loop - --dry-run
 
 - 優先序為明確 `--forge local|github`、儲存庫的 `git config --local tmux-ai.forge`、預設 `github`。使用 `git config --local --unset tmux-ai.forge` 回復預設。初始化不會切換後端。連結的 worktree 共用儲存空間。背景工作依保存的後端及 repo ID 恢復。
 - 可用編號、stdin、`--file` 或互動選單。兩個入口皆可用 `--dry-run` 只預覽。實際派工需要互動式 tmux agent，模型與使用者指定的檢查可能自行連網。本機入口不接受 `--repo`、GitHub 標籤、等待遠端 CI 或接管預先開啟的 pane。
-- 每階段使用獨立工作區及工作階段。可用 `--issue-agent`、`--draft-agent`、`--ready-agent` 和 `--reviewer-agent` 覆寫共用 `--agent`。審查退回後由 agent 修正並發布新 head，重驗通過後由 agent 執行 `pr ready` 和 `pr merge`。Ready 起跑也會檢查審查版本。
+- 每階段使用獨立工作區及工作階段。可用 `--issue`、`--draft`、`--ready` 和 `--reviewer` 覆寫共用 `--agent`。審查退回後由 agent 修正並發布新 head，重驗通過後由 agent 執行 `pr ready` 和 `pr merge`。Ready 起跑也會檢查審查版本。
 - 自訂 `--draft-command` 與 `--ready-command` 須成對使用，只替換 `{pr}`，請自行改用本機命令及相符的發布、轉 Ready 或合併行為。不要沿用會呼叫 gh 或 push 的指令。詳見[本機 PR 迴圈](docs/local-pr-loop.md)和[檢查設定](docs/local-forge-evidence.md)。
 
 #### 取回與備份還原
@@ -637,8 +661,8 @@ tmux-ai follow %25 --from-start | tee build-$(date +%s).log
 
 ```bash
 tmux-ai server start
-tmux-ai pr-loop 80 --repo owner/repo --draft-agent claude --ready-agent codex --background
-tmux-ai issue-loop 12 15 --repo owner/repo --draft-agent claude --ready-agent codex --background
+tmux-ai pr-loop 80 --repo owner/repo --draft claude --ready codex --background
+tmux-ai issue-loop 12 15 --repo owner/repo --draft claude --ready codex --background
 tmux-ai monitor
 ```
 
@@ -647,7 +671,7 @@ tmux-ai monitor
 指定 pane 的背景任務會在提交時記下每個 pane 的身分。之後 pane 被 respawn 或換成別的 process 時，runner 不會對它送任何指令，任務會停下，要重新提交。
 背景 loop 依序執行，派工前會等前景 loop 結束。停止或中斷後，可先檢查保留的 pane，再接續或釋放佇列。
 接續一般用 `jobs resume ID --confirmed --retry`：先查看保留的工作，runner 再從 GitHub 現況重跑目前項目，不接手先前派出的 agent。
-例外是用 `--ready-agent` 自行啟動 Ready agent 的任務停在 Ready 階段，而且這個任務啟動的 Ready agent 已經不在時，可以直接 `jobs resume ID`。
+例外是用 `--ready` 自行啟動 Ready agent 的任務停在 Ready 階段，而且這個任務啟動的 Ready agent 已經不在時，可以直接 `jobs resume ID`。
 server 以 tmux socket 與 pane 行程核對：pane 已關閉、已換成別的行程，或 tmux server 已結束，才再從 GitHub 現況重跑、啟動新的 Ready agent，不會讓同一個 PR 有兩個 Ready agent。
 server 不會自己關掉 pane（關掉最後一個 pane 會連帶結束 session 或 tmux server）。Ready agent 仍開著時，檢查後自行關掉那個 pane 再接續，或用 `--confirmed --retry`。如果那是提交時 tmux server 的最後一個 pane，關掉它會連帶結束 server，之後接續就無法再啟動 agent，請先留著其他 session。
 沒有記錄 Ready agent pane（例如升級前存下的任務，或 Ready agent 啟動到一半就停止）或無法確認那個 pane 時，也要求 `--confirmed --retry`。
@@ -739,7 +763,7 @@ tmux-ai pr-loop --repo owner/repo --agent codex --background
 `pr-loop` 和 `issue-loop` 都可以直接列出編號、用 `--file PATH` 讀取一份檔案，或用單獨的 `-` 讀取 stdin。每次只選一種來源。在非互動環境必須明確指定來源。
 
 ```bash
-tmux-ai issue-loop --file issues.txt --background
+tmux-ai issue-loop -f issues.txt -b
 tmux-ai issue-loop - --dry-run < issues.txt
 gh pr list --json number --jq '.[].number' | tmux-ai pr-loop - --dry-run
 ```
@@ -763,12 +787,12 @@ gh pr list --json number --jq '.[].number' | tmux-ai pr-loop - --dry-run
 
 ```bash
 tmux-ai pr-loop 333 334 335 --repo owner/repo \
-  --draft-agent claude --ready-agent codex --wait-draft-ci
+  --draft claude --ready codex --wait-ci
 ```
 
 此模式可從一般 shell 或 tmux 執行，需安裝 tmux、已登入的 GitHub CLI，以及指定的 agent。
-`--draft-agent` 和 `--ready-agent` 接受執行檔路徑或由 tmux 的 shell 執行的啟動指令。
-啟動指令有參數時，請將整串指令引起來，例如 `--ready-agent 'agy --dangerously-skip-permissions'`。
+`--draft` 和 `--ready` 接受執行檔路徑或由 tmux 的 shell 執行的啟動指令。
+啟動指令有參數時，請將整串指令引起來，例如 `--ready 'agy --dangerously-skip-permissions'`。
 如需使用自己的 agent 指令，請同時指定 `--draft-command` 和 `--ready-command`。
 兩者都接受單行文字，runner 會將 `{pr}` 換成 PR 編號。
 
@@ -786,18 +810,18 @@ Runner 會加入各工具所需的對話參數，並保留提示詞中的換行�
 
 ```bash
 tmux-ai issue-loop 12 15 --repo owner/repo \
-  --draft-agent 'opencode run {prompt}' --ready-agent 'direnv exec . pi -p {prompt}'
+  --draft 'opencode run {prompt}' --ready 'direnv exec . pi -p {prompt}'
 
 tmux-ai pr-loop 333 --repo owner/repo \
-  --draft-agent 'ollama launch pi --model qwen3-coder -- -p {prompt}' \
-  --ready-agent 'direnv exec . ollama launch opencode --model qwen3-coder -- run --standalone {prompt}'
+  --draft 'ollama launch pi --model qwen3-coder -- -p {prompt}' \
+  --ready 'direnv exec . ollama launch opencode --model qwen3-coder -- run --standalone {prompt}'
 ```
 
 **[Codex CLI 非互動模式](https://developers.openai.com/codex/noninteractive/)**
 
 ```bash
 tmux-ai pr-loop 333 --agent 'codex exec -s workspace-write'
-tmux-ai issue-loop 12 --issue-agent 'codex exec {prompt}'
+tmux-ai issue-loop 12 --issue 'codex exec {prompt}'
 ```
 
 `auto` 會辨識 `codex exec` 和 `codex e`。每輪透過標準輸入傳入提示詞，`{prompt}` 可省略。
@@ -809,8 +833,8 @@ Runner 會加上 `--json`，在 pane 顯示 Codex 的回覆，並從 `thread.sta
 **[Codex App Server 串流模式](https://developers.openai.com/codex/app-server/)**
 
 ```bash
-tmux-ai pr-loop 333 --draft-agent 'codex app-server'
-tmux-ai issue-loop 12 --issue-agent 'codex app-server -c sandbox_mode=workspace-write'
+tmux-ai pr-loop 333 --draft 'codex app-server'
+tmux-ai issue-loop 12 --issue 'codex app-server -c sandbox_mode=workspace-write'
 ```
 
 可沿用 Codex CLI 的 ChatGPT 訂閱登入。先用 `codex login status` 確認登入方式。
@@ -828,7 +852,7 @@ Agent pane 隨 `item/agentMessage/delta` 顯示文字片段，也顯示指令、
 
 ```bash
 tmux-ai issue-loop 12 --agent 'omp -p {prompt}'
-tmux-ai pr-loop 333 --draft-agent 'omp --print' --ready-agent codex
+tmux-ai pr-loop 333 --draft 'omp --print' --ready codex
 ```
 
 `auto` 會辨識 `omp -p` 和 `omp --print`。省略 `{prompt}` 時，runner 會將提示詞放在最後。
@@ -842,7 +866,7 @@ tmux-ai 僅支援 omp 非互動派工，會略過封存，對話由 omp 自行�
 tmux-ai 不需要取得 OAuth 憑證，也不會自動加入免確認旗標。
 
 ```bash
-tmux-ai pr-loop 333 --draft-agent 'agy -p {prompt}' --ready-agent codex
+tmux-ai pr-loop 333 --draft 'agy -p {prompt}' --ready codex
 tmux-ai issue-loop 12 --agent 'agy --print {prompt}'
 ```
 
@@ -855,10 +879,10 @@ tmux-ai issue-loop 12 --agent 'agy --print {prompt}'
 依 [Google 使用條款](https://antigravity.google/terms/)，請以官方 CLI 作為工具或子代理使用，
 遵守方案用量限制，勿將它改為原始模型代理服務或跨使用者共用個人額度。
 
-Draft 和 Ready 可用 `--draft-agent-mode`、`--ready-agent-mode` 指定模式。
-Issue 實作預設沿用 Draft，可用 `--issue-agent-mode` 覆寫。
-獨立審查和範圍審查可分別用 `--reviewer-agent-mode`、`--scope-agent-mode` 覆寫模式。
-為角色指定其他指令時，使用該 preset 的模式或 `auto`。補充審查共用 `--review-agent-mode`，
+Draft 和 Ready 可用 `--draft-mode`、`--ready-mode` 指定模式。
+Issue 實作預設沿用 Draft，可用 `--issue-mode` 覆寫。
+獨立審查和範圍審查可分別用 `--reviewer-mode`、`--scope-mode` 覆寫模式。
+為角色指定其他指令時，使用該 preset 的模式或 `auto`。補充審查共用 `--extra-review-mode`，
 混用不同工具時建議保留 `auto`。
 
 | 模式 | 行為 |
@@ -872,8 +896,8 @@ Issue 實作預設沿用 Draft，可用 `--issue-agent-mode` 覆寫。
 
 ```bash
 tmux-ai pr-loop 333 --repo owner/repo \
-  --draft-agent 'direnv exec . pi' --draft-agent-mode pi \
-  --ready-agent 'ollama launch opencode --model qwen3-coder' --ready-agent-mode opencode \
+  --draft 'direnv exec . pi' --draft-mode pi \
+  --ready 'ollama launch opencode --model qwen3-coder' --ready-mode opencode \
   --dry-run
 ```
 
@@ -883,8 +907,8 @@ tmux-ai pr-loop 333 --repo owner/repo \
 runner 附加的 session 參數和提示詞參數。Codex wrapper 也要轉交標準輸入並保留 JSON 事件。
 
 `direnv exec .` 每輪從 agent 工作目錄載入環境，適用於既有 tmux server 和 `--background`。
-若使用 `--isolated-checkout`，專用 clone 可能沒有原本的 `.envrc`，可指定固定目錄，
-例如 `--ready-agent 'direnv exec /home/me/project pi -p'`。請先確認該目錄的 `.envrc`
+若使用 `--isolated`，專用 clone 可能沒有原本的 `.envrc`，可指定固定目錄，
+例如 `--ready 'direnv exec /home/me/project pi -p'`。請先確認該目錄的 `.envrc`
 可信且已獲授權，runner 不會執行 `direnv allow`。查詢版本及 OpenCode 匯出、匯入 session
 也會透過 direnv。恢復對話時，相對路徑以恢復時選用的工作目錄為準。
 
@@ -914,7 +938,7 @@ runner 不會自動開啟免確認模式。請讓 runner 指定 session 和工�
 內建提示詞會指定完整的 GitHub PR URL，要求 draft agent 修正並驗證後提交 Ready 候選版本，
 ready agent 則依 repo 規則審查、合併或入列。Draft 候選須先通過獨立審查，
 啟動模式會在這支 PR 的 tmux session 另開視窗，啟動新的 reviewer agent 做這次審查，審查完關閉；
-範圍審查與 `--review-agent` 也一樣。Runner 向 GitHub 核對 head、live base 與送審所需的
+範圍審查與 `--extra-review` 也一樣。Runner 向 GitHub 核對 head、live base 與送審所需的
 CI，驗收通過後才轉 Ready。若 PR 提早轉 Ready，runner 會停止並顯示原因。
 基底分支的 GitHub 必要 checks 由 runner 自行讀取。內建提示詞要求 agent 不要查詢 branch
 protection 設定；token 沒有管理權限時，讀不到這些設定不算缺少證據。
@@ -971,14 +995,14 @@ reviewer 會在候選 HEAD 與 live base 跑同一個重現案例，把它分類
 
 連續阻擋的審查輪數（從上一次通過算起；`aborted`、`revision_changed` 與 `findings_changed` 不計入，也不會中斷計數）達到
 `--max-review-rounds` 時，runner 會停止修正迴圈並以錯誤結束，請你決定縮小範圍、改變做法或手動合併。
-重跑時若次數仍達上限，runner 不會再派送 Draft 修正任務（包括 CI 失敗後的修正），也不會再啟動 reviewer；提高 `--max-review-rounds` 或設為 `0` 可繼續。
+重跑時若次數仍達上限，runner 不會再派送 Draft 修正任務（包括 CI 失敗後的修正），也不會再啟動 reviewer。可在原指令加上 `-m 12` 把上限提高到 12 輪，或用 `-m 0` 取消此上限。
 每輪記錄都存有當時的連續阻擋輪數，所以即使紀錄只保留最近 50 輪，大於 50 的上限仍會生效。
 上限或 System One 讓 runner 停下時，觸發的那一輪會標上 `escalated`，`next_action` 記為交給人處理，
 不會再指示 Draft agent 修正。System One 的停止只作用於當次執行，你決定繼續時重跑即可。
 連續兩輪阻擋的發現提到相同檔案時，runner 在下一個 Draft 任務提醒 agent 先檢查做法本身或範圍是否需要調整，
 再逐案修正。連續三輪阻擋都落在相同檔案（每輪與前一輪至少有一個相同檔案；中止或版本已變的輪次不計數也不中斷）時，
 runner 在記錄第三輪前，讓範圍審查 agent 以軟體架構師（SA）的角色分析根因。
-`pr-loop` 和 `issue-loop` 都沿用 `--scope-agent` 或 `loop.scope_agent`，預設使用 Ready 的指令和模式。
+`pr-loop` 和 `issue-loop` 都沿用 `--scope` 或 `loop.scope_agent`，預設使用 Ready 的指令和模式。
 SA 只讀取 PR 說明、關聯 issue、相對於 live base 的 diff 和這三輪發現，追查哪個元件最先違反預期行為。
 它只寫審查報告，不修改程式或 GitHub 狀態。
 
@@ -1010,7 +1034,7 @@ Draft agent 的反駁與 reviewer 的理由、加上 label，不等連續阻擋�
 runner 因上限或 System One 停下時，會在 PR 留一則留言，寫明停止原因、連續阻擋輪數、最後一個阻擋發現與
 `review-rounds.json` 的位置，並加上 `--needs-human-label` 指定的 label（預設 `needs-human`；repo 沒有這個 label 時
 會先建立）。PR 維持 Draft。這個 label 也是暫停開關：pr-loop 與 issue-loop 遇到帶有它的 PR 會跳過，不派送任務也不審查，
-issue-loop 會繼續處理下一個 issue。runner 執行中由你加上這個 label 時，runner 會在下一次把 PR 交給另一個 agent（派送 Draft／Ready 任務、啟動獨立審查、範圍審查或 `--review-agent`）前停下並以錯誤結束，不再留言；已在工作的 agent 會做完手上的任務。查詢 label 失敗時照常繼續。你決定好之後移除 label 再重跑即可繼續；若是上限讓 runner 停下，還需要提高
+issue-loop 會繼續處理下一個 issue。runner 執行中由你加上這個 label 時，runner 會在下一次把 PR 交給另一個 agent（派送 Draft／Ready 任務、啟動獨立審查、範圍審查或 `--extra-review`）前停下並以錯誤結束，不再留言；已在工作的 agent 會做完手上的任務。查詢 label 失敗時照常繼續。你決定好之後移除 label 再重跑即可繼續；若是上限讓 runner 停下，還需要提高
 `--max-review-rounds`。PR 已經帶有這個 label 時不會再留言。`--needs-human-label ""` 停用留言、label 與暫停。
 Draft 或 Ready agent 回報 blocker（`blocker.json`）時也一樣：runner 在 PR 留言貼出 blocker 內容與 HEAD，加上同一個
 label。若 `issue-loop` 還有下一筆，貼標成功後會等目前的 agent 結束任務，再繼續下一個 Issue。
@@ -1044,7 +1068,7 @@ runner 會把完整提示詞放在本機的私有暫存檔，送給 agent 一段
 會合併的 Ready 任務（沒有 `--ready-to-merge-label`）在短指令裡另外寫明授權 agent 以 `--match-head-commit` 合併或加入佇列：
 Codex 的 auto review 這類核准機制只依使用者訊息判斷需要網路的指令，授權只寫在暫存檔裡時，會把 `gh pr merge` 當成未授權而拒絕。
 
-可重複指定 `--review-command` 和 `--review-agent`，讓多個 reviewer 在 Ready agent 接手前
+可重複指定 `--review-command` 和 `--extra-review`，讓多個 reviewer 在 Ready agent 接手前
 把結果發佈到同一支 PR。Runner 先依指定順序執行外部命令，再依指定順序啟動互動 coding agent。
 兩種 reviewer 可各自使用或混用，也可搭配已啟動的 Draft／Ready panes。Ready agent 仍負責
 依 repository 規則審查、合併、入列或交付手動合併。
@@ -1060,9 +1084,9 @@ SH
 )
 
 tmux-ai pr-loop 91 --repo kjelly/hufu \
-  --draft-agent claude --ready-agent codex --generic-prompts \
+  --draft claude --ready codex --generic-prompts \
   --review-command "$hufu_review" \
-  --review-agent 'agy --dangerously-skip-permissions'
+  --extra-review 'agy --dangerously-skip-permissions'
 ```
 
 外部命令由 `sh -c` 在 runner 的工作目錄執行，從環境變數取得目標 PR：
@@ -1109,7 +1133,7 @@ runner 會停止整批，並顯示 PR、審查的 head 和原因。PR head 已�
 
 ```bash
 tmux-ai pr-loop 333 334 --repo owner/repo \
-  --draft-agent claude --ready-agent codex --ready-to-merge-label ready-to-merge
+  --draft claude --ready codex --ready-to-merge-label ready-to-merge
 ```
 
 `--ready-to-merge-label` 會啟用內建提示詞。Ready agent 照常審查並確認必要的 CI；
@@ -1123,7 +1147,7 @@ PR URL。Runner 核對 GitHub 上的版本和階段後，會輸出建議並繼�
 此結果保留 PR 的原有狀態。若指定 `--recommend-close-label recommended-close`，
 runner 也會嘗試加上儲存庫中已有的標籤。加標籤失敗時會顯示原因，批次仍可繼續。
 
-使用 `--draft-agent` / `--ready-agent` 時，runner 預設沿用目前工作目錄，只會
+使用 `--draft` / `--ready` 時，runner 預設沿用目前工作目錄，只會
 fast-forward 與 PR head 相容的分支。有未提交變更、目標分支含本機獨有提交，或
 目標分支已在另一個 worktree 使用時，runner 會停止並回報原因。
 
@@ -1141,13 +1165,13 @@ Draft、Ready 和補充 reviewer 各有自己的 window，PR 一開始就是 Rea
 重新派工時，若目前選中的 window 只有一個受管 pane，舊 runner 已退出，且 pane 已結束或非互動式
 agent 已閒置，tmux-ai 會選中新 window，並保留舊 window 的輸出。使用者在 copy mode
 翻閱紀錄、agent 仍在工作或無法確認狀態時，會保留目前的選擇。
-使用既有 pane 時，獨立審查與範圍審查預設使用 Ready pane。明確指定 `--reviewer-agent`、
-`--scope-agent` 或 `--review-agent` 時，該角色會在 Ready pane 所在的 session 另開 window。
+使用既有 pane 時，獨立審查與範圍審查預設使用 Ready pane。明確指定 `--reviewer`、
+`--scope` 或 `--extra-review` 時，該角色會在 Ready pane 所在的 session 另開 window。
 
-Pi 可透過 `--draft-agent 'pi --provider openai --model gpt-6.2-sol'` 啟動。Runner 會在
+Pi 可透過 `--draft 'pi --provider openai --model gpt-6.2-sol'` 啟動。Runner 會在
 Pi 的預設輸入框可接收指令時送出通用提示詞。
 
-加上 `--isolated-checkout` 可在使用者的 cache 目錄建立專用 clone。此模式每次
+加上 `--isolated` 可在使用者的 cache 目錄建立專用 clone。此模式每次
 派工前會抓取 PR head，核對 GitHub SHA，並從該 SHA 建立新的本機分支。
 分支已設定直接用 `git push` 推送到 PR 的來源分支，包含 fork PR。遠端 rebase 或
 force-push 後，下一次派工可以使用新版 head，先前的本機分支仍保留在 clone。
@@ -1190,10 +1214,10 @@ tmux 無法列出 pane（沒有 tmux server 除外），以及以 `--observe` �
 啟動 agent 時若無法取得 pane 所屬的 tmux server，啟動會失敗，以免日後無法判斷 pane 是否已關閉。封存結果與 PR 任務結果分開回報：PR 已合併時不會因封存失敗
 而停止或重新派工，runner 會繼續下一支 PR。目前支援 Claude Code、Codex、OpenCode 與 Pi，轉接器說明見
 [`agent-sessions`](#agent-sessions--查閱與恢復受管理-agent-的原生對話)。
-獨立審查與 `--review-agent` 啟動的 reviewer 不封存，審查結束後照常關閉。
+獨立審查與 `--extra-review` 啟動的 reviewer 不封存，審查結束後照常關閉。
 加上 `--archive-sessions=false` 可停用封存，恢復任務完成後直接關閉 pane 的行為。
 
-加上 `--wait-draft-ci` 可讓 runner 接手等待 Draft PR 的 CI。派送 draft 指令時，runner
+加上 `--wait-ci` 可讓 runner 接手等待 Draft PR 的 CI。派送 draft 指令時，runner
 會附上交接檔路徑和格式。draft agent 完成送審前的修正、push、審查和本機驗證後，
 會將本輪交接 ID、已驗證的 head SHA、base SHA 和需要等的 checks 寫進交接檔，
 並在同一任務等待 runner 發布結果檔。check 名稱使用 GitHub 顯示的 `workflow / check`、
@@ -1207,10 +1231,10 @@ CI 通過後，draft agent 讀取結果檔並重核專案的送審條件。CI �
 agent 可讀取原因並決定後續處理。缺少或尚未完成的 checks 會繼續等待，受
 `--phase-timeout` 限制。等待已交接的 CI 時，若 `gh pr view` 執行失敗，runner 會
 保留交接並在階段時限內重試。GitHub 再次確認 PR 仍為 Draft 後，才會繼續查 CI。
-需要轉 Ready 才會開始的 checks 須依專案規則處理。`--wait-draft-ci` 適用於
-`--draft-agent` / `--ready-agent` 啟動模式。若 `--observe` 遇到舊版 CI 交接檔，
+需要轉 Ready 才會開始的 checks 須依專案規則處理。`--wait-ci` 適用於
+`--draft` / `--ready` 啟動模式。若 `--observe` 遇到舊版 CI 交接檔，
 請重新派送 Draft 任務以使用結果檔。
-`--wait-draft-ci` 會用 `/proc` 記錄並比對 agent 的程序映像，以免結果送進被 exec 取代的程序，
+`--wait-ci` 會用 `/proc` 記錄並比對 agent 的程序映像，以免結果送進被 exec 取代的程序，
 因此需要可讀的 Linux procfs；沒有 `/proc` 的平台請不要使用此旗標，未啟用時 Draft 任務不受影響。
 
 若要沿用已啟動的 agent，改用 `--draft-pane` 和 `--ready-pane`：
@@ -1296,16 +1320,16 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 
 | Flag | 預設 | 說明 |
 |------|------|------|
-| `--repo` | 目前 repo | 選填；`[HOST/]OWNER/REPO`，省略時由 `gh` 判斷 |
+| `-R`, `--repo` | 目前 repo | 選填；`[HOST/]OWNER/REPO`，省略時由 `gh` 判斷 |
 | `-a`, `--select-agents` | 關閉 | 啟動前用內建 fzf 為各角色選擇設定檔中的 preset |
-| `--agent` | 設定檔 | 共用的 agent 指令或 preset，可由個別角色旗標覆寫 |
-| `--draft-agent` / `--ready-agent` | 設定檔 | 草稿修正／Ready 審查的啟動指令或 preset，與 pane 參數擇一組 |
-| `--reviewer-agent` | Ready | 內建 Draft 候選版本的獨立審查指令或 preset |
-| `--scope-agent` | Ready | 連續阻擋時負責根因與範圍審查的 SA 指令或 preset |
+| `-A`, `--agent` | 設定檔 | 共用的 agent 指令或 preset，可由個別角色旗標覆寫 |
+| `-d`, `--draft` / `-r`, `--ready` | 設定檔 | 草稿修正／Ready 審查的啟動指令或 preset，與 pane 參數擇一組 |
+| `--reviewer` | Ready | 內建 Draft 候選版本的獨立審查指令或 preset |
+| `--scope` | Ready | 連續阻擋時負責根因與範圍審查的 SA 指令或 preset |
 | `--review-command` | 空 | 在 runner 的目錄執行並將審查結果發佈到 PR 的 shell 命令，可重複指定 |
-| `--review-agent` | 空 | 將審查結果發佈到 PR 的 coding agent 啟動指令，可重複指定 |
-| `--wait-draft-ci` | `false` | draft agent 交接已驗證的候選版本後，由 runner 等待 CI |
-| `--isolated-checkout` | `false` | 為 PR agent 建立專用 clone |
+| `--extra-review` | 空 | 將審查結果發佈到 PR 的 coding agent 啟動指令，可重複指定 |
+| `-c`, `--wait-ci` | `false` | draft agent 交接已驗證的候選版本後，由 runner 等待 CI |
+| `-I`, `--isolated` | `false` | 為 PR agent 建立專用 clone |
 | `--archive-sessions` | `true` | 任務完成後先封存啟動的 agent 原生對話再關閉 pane；封存失敗時保留 pane，沒有轉接器的 agent 不封存、照舊關閉 |
 | `--generic-prompts` | 未指定自訂指令時啟用 | 明確選擇內建 Draft／Ready 提示詞 |
 | `--ready-to-merge-label` | 空 | 審查通過後貼上既有的 GitHub 標籤，供手動合併。啟用內建提示詞，與自訂階段指令擇一 |
@@ -1315,24 +1339,24 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--draft-pane` / `--ready-pane` | 空 | 已啟動 agent 的 window 編號或完整 pane target，與 agent 參數擇一組 |
 | `--draft-command` | 內建提示詞 | 自訂 Draft 階段指令，需同時指定 `--ready-command` |
 | `--ready-command` | 內建提示詞 | 自訂 Ready 階段指令，需同時指定 `--draft-command` |
-| `--poll-interval` | `10s` | GitHub 查詢間隔 |
+| `-p`, `--poll` | `10s` | GitHub 查詢間隔 |
 | `--stable-polls` | `2` | 送出指令前，連續觀察到相同狀態的次數；merged 立即完成該 PR |
-| `--phase-timeout` | `24h` | 補充審查、等待狀態變更、merge train 或 pane 輸入提示的各階段上限；`0` 不限制 |
+| `-t`, `--phase-timeout` | `24h` | 補充審查、等待狀態變更、merge train 或 pane 輸入提示的各階段上限；`0` 不限制 |
 | `--submit-delay` | `1s` | 貼上後等待多久再送 Enter |
 | `--max-actions` | `20` | 每支 PR 派送提示詞的次數上限，超過時以錯誤結束 |
 | `--max-auto-drafts` | `3` | 每支 PR 交還給 draft agent 的 bot 轉 Draft 次數上限（例如 CI 失敗後），超過時以錯誤結束；`0` 表示第一次就停止 |
-| `--max-review-rounds` | `6` | 連續阻擋 Draft 的獨立審查輪數上限，達到時停止並交給人；`0` 不限制 |
+| `-m`, `--max-review-rounds` | `6` | 連續阻擋 Draft 的獨立審查輪數上限，達到時停止並交給人；`0` 不限制 |
 | `--needs-human-label` | `needs-human` | runner 因審查不收斂或 agent 回報 blocker 而停下交給人時，在 PR 留言並加上的 label；帶有它的 PR 會被跳過，移除後繼續；空字串停用 |
-| `--observe` | `false` | 跳過清單中第一支 PR 起始階段的指令，等待下一次狀態變更；接回已儲存的內建 Draft 任務 |
-| `--watch-pane` | `false` | 監看目前階段的 agent 畫面並提醒 |
+| `-o`, `--observe` | `false` | 跳過清單中第一支 PR 起始階段的指令，等待下一次狀態變更；接回已儲存的內建 Draft 任務 |
+| `-w`, `--watch` | `false` | 監看目前階段的 agent 畫面並提醒 |
 | `--diagnose-idle-after` | `0`（System One 為 `1m`） | 畫面持續多久未有可辨識進展後，請 Ollama 診斷；明確指定 `0` 時停用 |
 | `--system-one-model` | 空 | 使用指定的 Ollama decision 模型提供流程建議及 pane 狀態分類，例如 `tev1:4b` |
-| `--dry-run` | `false` | 依序查詢並印出每支 PR 的初始動作，不連線 tmux、不切 branch、不送指令 |
+| `-n`, `--dry-run` | `false` | 依序查詢並印出每支 PR 的初始動作，不連線 tmux、不切 branch、不送指令 |
 
 若要透過畫面追蹤 agent 的工作，可以開啟 pane 監看：
 
 ```bash
-tmux-ai pr-loop 333 --draft-pane 1 --ready-pane 2 --watch-pane
+tmux-ai pr-loop 333 --draft-pane 1 --ready-pane 2 --watch
 ```
 
 每次確認 PR 仍在目前階段時，runner 會讀取對應 pane 的可見畫面，回報可辨識的執行指示
@@ -1345,23 +1369,23 @@ runner 在每次取得本階段相同的 GitHub 狀態後，也會檢查 pane �
 已退出、回到 shell，或 pane 無法讀取時，runner 會指出 PR 和階段並結束。GitHub 已顯示
 入列或合併時，可以繼續等待 merge train 或完成該 PR。
 
-`--diagnose-idle-after` 可搭配 `--watch-pane`。它只把有限長度的最近可見畫面送到
+`--diagnose-idle-after` 可搭配 `--watch`。它只把有限長度的最近可見畫面送到
 設定的 Ollama `--host` 和 `--model`，用來提示是否在等輸入、遇到工具錯誤或仍在工作。
 每次持續停滯只會查一次；模型結果和錯誤只會顯示在 runner，GitHub 狀態仍決定交接。
 
 ```bash
-tmux-ai pr-loop 333 --draft-agent claude --ready-agent codex \
-  --watch-pane --diagnose-idle-after 5m --phase-timeout 2h
+tmux-ai pr-loop 333 --draft claude --ready codex \
+  --watch --diagnose-idle-after 5m --phase-timeout 2h
 ```
 
 若設定 `--system-one-model` 或 `loop.system_one_model`，`pr-loop` 和 `issue-loop` 會用設定的 Ollama `--host`
 呼叫 `/v1/systemone`。從監看 pane 的第一個有效畫面或最後一次可辨識的輸出／狀態變化
 開始計時，預設滿一分鐘後在下一次輪詢觸發。會送出兩張有長度限制的近期可見畫面：
 開始停滯時的畫面和現在的畫面。每一段持續停滯只查一次，已辨識出人工核准提示、
-pane 在 copy mode、或 runner 已接手等待 CI 時會跳過。這個功能可獨立於 `--watch-pane` 使用。
+pane 在 copy mode、或 runner 已接手等待 CI 時會跳過。這個功能可獨立於 `--watch` 使用。
 
 ```bash
-tmux-ai pr-loop 333 --draft-agent claude --ready-agent codex \
+tmux-ai pr-loop 333 --draft claude --ready codex \
   --host http://rog:11434 --system-one-model tev1:4b --diagnose-idle-after 45s
 ```
 
@@ -1372,7 +1396,7 @@ tmux-ai pr-loop 333 --draft-agent claude --ready-agent codex \
 
 `issue-loop` 等待 Draft PR 時，若 agent pane 停在需要人工回應的提示（權限確認、選單、登入），
 runner 會輸出一次 `Issue #N pane %P needs human input ("提示文字"); respond in the pane…` 並響鈴，
-即使沒有加 `--watch-pane`。runner 先沿用上述的明確提示辨識；辨識不到時，若 System One 對同一張
+即使沒有加 `--watch`。runner 先沿用上述的明確提示辨識；辨識不到時，若 System One 對同一張
 畫面回報 `needs_input`，且該畫面在查詢期間沒有改變、沒有執行中的指示，並且最後幾行確實有要求回應的提示
 （例如 `(y/n)`、`Press enter`、`Select …` 或兩個以上的編號選項），才採用；一般輸入框畫面不會因此提醒。
 畫面上的登入指示或「Enter 1 for … or 2 for …」這類選擇題可以和輸入框同時存在。單有輸入框不代表已回答，
@@ -1426,7 +1450,7 @@ tmux-ai pr-loop 333 --draft-pane 1 --ready-pane 2 --phase-timeout 0
 `pr-loop` 輪詢 PR 狀態、等待 Draft CI，以及 `issue-loop` 等待實作 agent 建立 Draft PR 時，共用以下規則。
 
 - 查詢逾時或遇到可辨識的暫時性網路錯誤時，runner 保留原有 agent 和名額，只重試唯讀查詢。恢復後先核對最新狀態，不會用舊資料派工。
-- 等待時間從 `--poll-interval`（預設 10 秒）開始，每次加倍到 1 分鐘。若設定的間隔已超過 1 分鐘，就沿用該間隔。輪詢成功後恢復原間隔。重試不限次數，仍受取消與已開始的階段期限限制。
+- 等待時間從 `--poll`（預設 10 秒）開始，每次加倍到 1 分鐘。若設定的間隔已超過 1 分鐘，就沿用該間隔。輪詢成功後恢復原間隔。重試不限次數，仍受取消與已開始的階段期限限制。
 - 認證失敗、權限不足或找不到資源（HTTP 401、403、404）立即回報。其他錯誤沿用各階段原有處理，例如一般 PR 狀態查詢連續三次取不到可用的版本資料就停止。
 
 傳送失敗可能已部分貼上，runner 會停止，不會自動重送 Enter。Ctrl-C 或
@@ -1457,8 +1481,7 @@ Draft 任務會以同樣方式回報並移除，即使已出現回執也不採�
 可以[互動選取編號](#互動選取編號)，也可以[從檔案或 stdin 讀取編號](#從檔案或-stdin-讀取編號)。
 
 ```bash
-tmux-ai issue-loop 12 15 19 --repo owner/repo \
-  --issue-agent codex --draft-agent claude --ready-agent codex --generic-prompts
+tmux-ai issue-loop 12 15 19 -R owner/repo -i codex -d claude -r codex
 ```
 
 依輸入順序處理 Issue。若有唯一一支在同一 repository、且經 GitHub 確認有關聯的
@@ -1468,11 +1491,11 @@ tmux-ai issue-loop 12 15 19 --repo owner/repo \
 接續遠端分支，或在本地只落後時快轉。若兩邊已分歧，runner 會停止並保留既有分支。
 中斷後重跑時，runner 從 Git 與 GitHub 現況重新核對，不依賴上一個 agent 的回報：確認目前分支就是 `tmux-ai/issue-<number>`，並把 HEAD、預設分支 SHA、領先與尚未推送的提交數，以及下一步（推送、建立 Draft PR）顯示出來並附在實作提示詞。已有關聯 PR 時直接接續，不重複建立；重新派工的 agent 沒有先前 session 的記憶，只能依這份已核實的狀態接手。
 工作樹有未提交的變更時，runner 在錯誤訊息列出變更的路徑並保持原樣，明確回報這些尚未存成提交的內容。
-使用 `--isolated-checkout` 重跑時會建立新的 clone；若先前保留的 `issue-loop-*` clone 內有 origin 沒有的該 Issue 分支提交或未提交變更，runner 會停止並列出該 clone 的位置，不會當成全新工作派工。
+使用 `--isolated` 重跑時會建立新的 clone；若先前保留的 `issue-loop-*` clone 內有 origin 沒有的該 Issue 分支提交或未提交變更，runner 會停止並列出該 clone 的位置，不會當成全新工作派工。
 agent 會驗證變更、push 並建立以預設分支為目標的 Draft PR。PR 說明使用
 `Closes #<number>` 建立關聯，並記錄原始失敗、預期結果、已執行的驗收案例，以及這支 PR 不做的事與已知限制。
-實作提示詞也要求 agent 不為 Issue 沒要求的罕見輸入新增保存的狀態、旗標、選項或特例，改列為已知限制；獨立審查依 PR 說明寫明的限制，把範圍外的情況列為 follow-up 而不阻擋。省略 `--issue-agent` 時使用 `--draft-agent` 的啟動指令。
-也可使用 [pr-loop](#pr-loop--依-pr-狀態派工) 的非互動派工方式，例如 `--issue-agent 'pi -p'`。
+實作提示詞也要求 agent 不為 Issue 沒要求的罕見輸入新增保存的狀態、旗標、選項或特例，改列為已知限制；獨立審查依 PR 說明寫明的限制，把範圍外的情況列為 follow-up 而不阻擋。省略 `--issue` 時使用 `--draft` 的啟動指令。
+也可使用 [pr-loop](#pr-loop--依-pr-狀態派工) 的非互動派工方式，例如 `--issue 'pi -p'`。
 
 等待實作 agent 建立 Draft PR 期間若斷線，runner 會保留原有 agent 並自動重試，詳見 [GitHub 查詢失敗時的重試](#github-查詢失敗時的重試)。
 
@@ -1489,12 +1512,12 @@ agent 會驗證變更、push 並建立以預設分支為目標的 Draft PR。PR 
 
 `auto` 使用中英文關鍵字，例如「狀態機」、「競態」、「跨模組」、`data loss` 和 `public API`。
 這項判斷只看標題和標籤，可能漏掉只在內文提到的風險。用 `--dry-run` 可預覽觸發原因與指令。
-指定 `--sa-agent` 或 `loop.sa_agent` 可選擇規劃用的指令或 preset，省略時沿用範圍審查 agent。
-`--sa-agent-mode` 可覆寫執行模式。
+指定 `--sa` 或 `loop.sa_agent` 可選擇規劃用的指令或 preset，省略時沿用範圍審查 agent。
+`--sa-mode` 可覆寫執行模式。
 
 ```bash
 tmux-ai issue-loop 12 15 --agent codex --dry-run
-tmux-ai issue-loop 12 --agent pi --sa-plan always --sa-agent codex
+tmux-ai issue-loop 12 --agent pi --sa-plan always --sa codex
 tmux-ai issue-loop 15 --agent codex --sa-plan off
 ```
 
@@ -1557,11 +1580,11 @@ Draft 或 Ready agent 回報 blocker 時，runner 會在關聯 PR 留言並加�
 後續 Issue 照常處理。第一個 Issue 若需要建立 PR，`--observe` 會停止並提示移除此旗標才能開始實作。
 要重新派工時，先確認先前的 agent 已停止。遇到失敗時會保留既有的 agent pane 與 checkout 供檢查。
 
-`--review-command` 與 `--review-agent` 可重複指定，在每支 PR 派送 Ready 指令前執行額外審查。
+`--review-command` 與 `--extra-review` 可重複指定，在每支 PR 派送 Ready 指令前執行額外審查。
 
 此指令需要受管理的 Draft 與 Ready agent，可用[設定檔](#loop-的-agent-預設值)、`--agent` 或個別角色旗標指定。需要建立 PR 時，實作 agent
 也需要 repo 的 push 與建立 PR 權限。Draft／Ready 階段也預設使用目前工作目錄。
-加上 `--isolated-checkout` 可讓 Issue 實作與 Draft／Ready 分別使用專用 clone。
+加上 `--isolated` 可讓 Issue 實作與 Draft／Ready 分別使用專用 clone。
 Issue 實作 agent 在 Draft PR 經核實後即完成任務，runner 會先封存它的對話再關閉 pane，
 規則與 `pr-loop` 相同，`--archive-sessions=false` 可停用。
 加上 `--dry-run` 可查詢現有關聯並預覽動作，期間只會讀取 GitHub。

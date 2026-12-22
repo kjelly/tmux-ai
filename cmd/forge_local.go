@@ -68,7 +68,7 @@ func (p localPreview) list(ctx context.Context, kind, repo, _ string) ([]loopIte
 }
 
 func localLoopCommand(cmd *cobra.Command, o prLoopOptions, kind string, numbers []int, background bool, shared, issueAgent string) error {
-	for _, flag := range []string{"repo", "wait-draft-ci", "ready-to-merge-label", "recommend-close-label", "needs-human-label"} {
+	for _, flag := range []string{"repo", "wait-ci", "ready-to-merge-label", "recommend-close-label", "needs-human-label"} {
 		if cmd.Flags().Changed(flag) {
 			return fmt.Errorf("--%s is GitHub-only; remove it for --forge local", flag)
 		}
@@ -93,7 +93,7 @@ func localLoopCommand(cmd *cobra.Command, o prLoopOptions, kind string, numbers 
 			return errors.New("local dispatch requires --agent or configured Draft and Ready agents")
 		}
 		if len(o.ReviewCommands)+len(o.ReviewAgents) > 0 {
-			return errors.New("supplemental GitHub reviews are unavailable locally; use --reviewer-agent")
+			return errors.New("supplemental GitHub reviews are unavailable locally; use --reviewer")
 		}
 		if err = o.validateAgentModes(issueAgent, kind == "Issue"); err != nil {
 			return err

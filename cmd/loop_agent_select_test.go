@@ -22,11 +22,11 @@ func TestSelectLoopAgents(t *testing.T) {
 			cmd := &cobra.Command{}
 			var o prLoopOptions
 			flags := cmd.Flags()
-			flags.StringVar(&o.ReadyAgent, "ready-agent", "", "")
-			flags.StringArrayVar(&o.ReviewAgents, "review-agent", nil, "")
+			flags.StringVar(&o.ReadyAgent, "ready", "", "")
+			flags.StringArrayVar(&o.ReviewAgents, "extra-review", nil, "")
 			var issue string
 			if issues {
-				flags.StringVar(&issue, "issue-agent", "", "")
+				flags.StringVar(&issue, "issue", "", "")
 				o.SAPlan = "auto"
 			}
 			steps := []string{"Draft reviewer", "\tBack", "Ready", "alpha", "Add supplemental review", "beta", "Continue"}
@@ -99,7 +99,7 @@ func TestAgentMenuDefaultsAndCancel(t *testing.T) {
 				}
 				return -1, nil
 			})
-			if err != nil || ok || calls != 2 || cmd.Flags().Changed("draft-agent") {
+			if err != nil || ok || calls != 2 || cmd.Flags().Changed("draft") {
 				t.Fatalf("cancel: %v %v calls=%d", ok, err, calls)
 			}
 		})

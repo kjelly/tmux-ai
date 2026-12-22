@@ -39,7 +39,7 @@ func prSessionIdentity(prURL string, number int) (prSessionTarget, error) {
 
 func loopSessionTarget(kind string, number int, repo string) prSessionTarget {
 	repo = strings.TrimPrefix(strings.ToLower(repo), "github.com/")
-	// The launch directory stays meaningful even with --isolated-checkout.
+	// The launch directory stays meaningful even with --isolated.
 	dir, _ := os.Getwd()
 	slug := prSessionSlug(dir, repo)
 	prefix := fmt.Sprintf("ai-%s-%d-", kind, number)

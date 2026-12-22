@@ -23,6 +23,7 @@ import (
 	"github.com/llmore/tmux-ai/internal/ollama"
 	"github.com/llmore/tmux-ai/internal/tmux"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 type prPhase string
@@ -92,6 +93,29 @@ func newPRLoopCommand() *cobra.Command { return newLoopCommand(false) }
 
 func newIssueLoopCommand() *cobra.Command { return newLoopCommand(true) }
 
+// Normalize before parsing so old scripts share the same Changed state,
+// precedence and repeatable values as the names shown in --help.
+func normalizeLoopFlag(_ *pflag.FlagSet, name string) pflag.NormalizedName {
+	switch name {
+	case "draft-agent", "ready-agent", "issue-agent", "reviewer-agent", "scope-agent", "sa-agent",
+		"draft-agent-mode", "ready-agent-mode", "issue-agent-mode", "reviewer-agent-mode", "scope-agent-mode", "sa-agent-mode":
+		name = strings.Replace(name, "-agent", "", 1)
+	case "review-agent":
+		name = "extra-review"
+	case "review-agent-mode":
+		name = "extra-review-mode"
+	case "isolated-checkout":
+		name = "isolated"
+	case "wait-draft-ci":
+		name = "wait-ci"
+	case "watch-pane":
+		name = "watch"
+	case "poll-interval":
+		name = "poll"
+	}
+	return pflag.NormalizedName(name)
+}
+
 func newLoopCommand(issues bool) *cobra.Command {
 	var options prLoopOptions
 	var sharedAgent, configuredIssueAgent, legacySystemOneModel string
@@ -106,11 +130,11 @@ Draft and Ready PRs receive built-in instructions by default; merged PRs are don
 Set both --draft-command and --ready-command to use your own agent commands.
 Ready PRs labeled merge-queue wait for the merge train without dispatching a command.
 PRs are processed in the given order. A merge or a verified generic close recommendation advances the batch.
-Use --draft-agent and --ready-agent to launch agents in the current working directory.
-Use --isolated-checkout to launch them in a dedicated clone.
-Use --wait-draft-ci to let the runner poll CI after the managed draft agent hands off a verified revision.
+Use --draft and --ready to launch agents in the current working directory.
+Use --isolated to launch them in a dedicated clone.
+Use --wait-ci to let the runner poll CI after the managed draft agent hands off a verified revision.
 Use --ready-to-merge-label to use the built-in prompts and label a reviewed PR for manual merge.
-Repeat --review-command and --review-agent to add reviewers before the Ready prompt.
+Repeat --review-command and --extra-review to add reviewers before the Ready prompt.
 External commands run first, then reviewer agents. Each reviewer publishes its findings to the PR.
 With prestarted panes, wait for both panes between PRs. Native commands also use /new.
 An error stops the batch. A PR that is already merged is skipped.
@@ -124,13 +148,12 @@ finishes before the draft command is sent; more than --max-auto-drafts such
 conversions stop the runner.
 When using --draft-pane and --ready-pane, start both agents before invoking pr-loop.
 Use --observe to wait for the next state change on the first listed PR when resuming.
-Use --watch-pane to report visible agent activity and alert on prompts that may need attention.
+Use --watch to report visible agent activity and alert on prompts that may need attention.
 Use --diagnose-idle-after to optionally ask Ollama for a diagnostic when a pane stops progressing.
 Use --system-one-model for optional workflow advice and pane classification.
 Without --repo, gh selects the repository from the working directory (or GH_REPO).
-Bare window numbers select windows in the session containing $TMUX_PANE.
-
-Example:
+Bare window numbers select windows in the session containing $TMUX_PANE.`,
+		Example: `  tmux-ai pr-loop 333 -R owner/repo -d claude -r codex -n
   tmux-ai pr-loop 333 334 335 \
     --draft-pane 1 --ready-pane 2`,
 		Args: func(cmd *cobra.Command, args []string) error {
@@ -218,10 +241,10 @@ Example:
 				return err
 			}
 			if issues && !runOptions.launchAgents() {
-				return fmt.Errorf("issue-loop requires --draft-agent and --ready-agent, --agent, or loop defaults")
+				return fmt.Errorf("issue-loop requires --draft and --ready, --agent, or loop defaults")
 			}
 			if issues && issueAgent != "" && strings.TrimSpace(issueAgent) == "" {
-				return fmt.Errorf("--issue-agent must be a nonempty shell command")
+				return fmt.Errorf("--issue must be a nonempty shell command")
 			}
 			if err := runOptions.validateAgentModes(issueAgent, issues); err != nil {
 				return err
@@ -262,54 +285,56 @@ Draft, Ready and merge flow as pr-loop before starting the next issue.
 Expand tracking issues by processing same-repo open sub-issues first, then verify parent acceptance criteria before closing.
 Use --tracking defer to defer tracking issues and continue the batch.
 After labeling a PR for a Draft or Ready agent blocker, continue with the next issue.
-The issue agent defaults to --draft-agent.
+The issue agent defaults to --draft.
 Issue implementation, Draft and Ready use the current working directory by default.
 Issue implementation requires a clean checkout with origin pointing to the target repository.
-Use --isolated-checkout for dedicated clones in all stages.
+Use --isolated for dedicated clones in all stages.
 Use --observe to resume the existing PR for the first listed issue without resending its initial command.
-Repeat --review-command and --review-agent to add reviewers before the Ready prompt.
+Repeat --review-command and --extra-review to add reviewers before the Ready prompt.
 Use --dry-run to query GitHub and show the plan without launching agents.`
+		command.Example = "  tmux-ai issue-loop 12 15 -R owner/repo -A codex -i pi -n"
 	}
 	command.Long += "\nOmit numbers in a terminal to select up to 100 listed open items with built-in fzf (Tab to mark, Enter to confirm, Esc to cancel)."
 	command.Long += "\nUse --agent for a shared command or preset. Role flags override --agent, then loop defaults apply.\nUse 'codex app-server', 'codex exec {prompt}', 'agy -p {prompt}', 'omp -p {prompt}', 'pi -p {prompt}' or 'opencode run {prompt}' for non-interactive turns. Legacy 'pi -p', 'pi --print' and 'opencode run' still work.\nThe auto mode recognizes 'direnv exec DIR' and 'ollama launch AGENT --model MODEL --' prefixes."
 	flags := command.Flags()
+	flags.SetNormalizeFunc(normalizeLoopFlag)
 	flags.String("forge", "", "Backend: github or local; defaults to tmux-ai.forge, then github")
-	flags.StringArrayVar(&files, "file", nil, "Read whitespace-separated numbers from one file (use positional - for stdin). Blank lines and # comment lines are ignored")
-	flags.StringVar(&sharedAgent, "agent", "", "Shared Draft and Ready command or named preset (role flags take precedence)")
+	flags.StringArrayVarP(&files, "file", "f", nil, "Read whitespace-separated numbers from one file (use positional - for stdin). Blank lines and # comment lines are ignored")
+	flags.StringVarP(&sharedAgent, "agent", "A", "", "Shared Draft and Ready command or named preset (role flags take precedence)")
 	flags.BoolVarP(&selectAgents, "select-agents", "a", false, "Choose agent presets by role with built-in fzf before starting the loop")
-	flags.BoolVar(&background, "background", false, "Submit this loop to the local tmux-ai server")
+	flags.BoolVarP(&background, "background", "b", false, "Submit this loop to the local tmux-ai server")
 	if issues {
 		flags.StringVar(&options.SAPlan, "sa-plan", "auto", "Plan new issues before implementation: auto, always or off")
 		flags.StringVar(&options.Tracking, "tracking", "expand", "How to handle tracking issues: expand or defer")
-		flags.StringVar(&options.SA.Program, "sa-agent", "", "Issue planning command or preset (defaults to scope agent)")
-		flags.StringVar(&options.SA.Mode, "sa-agent-mode", "auto", agentModeHelp+" (issue planning)")
-		flags.StringVar(&options.IssueAgentMode, "issue-agent-mode", "auto", agentModeHelp+" (inherits Draft mode when --issue-agent is omitted)")
-		flags.StringVar(&configuredIssueAgent, "issue-agent", "", "Command or preset for issue implementation (defaults to Draft)")
-		flags.BoolVar(&options.Observe, "observe", false, "Observe the first listed issue's existing PR and resume its saved Draft task without resending the initial command")
+		flags.StringVar(&options.SA.Program, "sa", "", "Issue planning command or preset (defaults to scope agent)")
+		flags.StringVar(&options.SA.Mode, "sa-mode", "auto", agentModeHelp+" (issue planning)")
+		flags.StringVar(&options.IssueAgentMode, "issue-mode", "auto", agentModeHelp+" (inherits Draft mode when --issue is omitted)")
+		flags.StringVarP(&configuredIssueAgent, "issue", "i", "", "Command or preset for issue implementation (defaults to Draft)")
+		flags.BoolVarP(&options.Observe, "observe", "o", false, "Observe the first listed issue's existing PR and resume its saved Draft task without resending the initial command")
 	} else {
 		flags.StringVar(&options.DraftPane, "draft-pane", "", "Prestarted agent for draft PRs: window number, alias, %ID, or session:window.pane")
 		flags.StringVar(&options.ReadyPane, "ready-pane", "", "Prestarted agent for ready PRs: window number, alias, %ID, or session:window.pane")
-		flags.BoolVar(&options.Observe, "observe", false, "Skip the first listed PR's initial command and wait for a state change; resume its saved Draft task, even before receipt")
+		flags.BoolVarP(&options.Observe, "observe", "o", false, "Skip the first listed PR's initial command and wait for a state change; resume its saved Draft task, even before receipt")
 		flags.StringVar(&options.ReadyToMergeLabel, "ready-to-merge-label", "", "Use built-in prompts and apply this existing GitHub label after review for manual merge")
 	}
 	flags.StringArrayVar(&options.ReviewCommands, "review-command", nil, "Run a shell command that posts its review to the PR before the Ready prompt (repeatable)")
-	flags.StringArrayVar(&options.ReviewAgents, "review-agent", nil, "Command or preset for an agent that posts its review before the Ready prompt (repeatable)")
-	flags.StringVar(&options.Repo, "repo", "", "GitHub repository: [HOST/]OWNER/REPO (default: gh's current repository)")
-	flags.StringVar(&options.DraftAgentMode, "draft-agent-mode", "auto", agentModeHelp)
-	flags.StringVar(&options.ReadyAgentMode, "ready-agent-mode", "auto", agentModeHelp+" (default for Draft acceptance and scope reviews)")
-	flags.StringVar(&options.ReviewAgentMode, "review-agent-mode", "auto", agentModeHelp+" (all supplemental review agents)")
-	flags.StringVar(&options.DraftAgent, "draft-agent", "", "Command or preset for draft PRs")
-	flags.StringVar(&options.Reviewer.Program, "reviewer-agent", "", "Independent Draft acceptance command or preset (defaults to Ready)")
-	flags.StringVar(&options.Scope.Program, "scope-agent", "", "Architecture and scope review command or preset (defaults to Ready)")
-	flags.StringVar(&options.Reviewer.Mode, "reviewer-agent-mode", "auto", agentModeHelp+" (independent Draft review)")
-	flags.StringVar(&options.Scope.Mode, "scope-agent-mode", "auto", agentModeHelp+" (scope review)")
-	flags.StringVar(&options.ReadyAgent, "ready-agent", "", "Command or preset for ready PRs")
-	flags.BoolVar(&options.WaitDraftCI, "wait-draft-ci", false, "Poll CI after the managed draft agent hands off a verified revision")
+	flags.StringArrayVar(&options.ReviewAgents, "extra-review", nil, "Supplemental reviewer command or preset before the Ready prompt (repeatable)")
+	flags.StringVarP(&options.Repo, "repo", "R", "", "GitHub repository: [HOST/]OWNER/REPO (default: gh's current repository)")
+	flags.StringVar(&options.DraftAgentMode, "draft-mode", "auto", agentModeHelp)
+	flags.StringVar(&options.ReadyAgentMode, "ready-mode", "auto", agentModeHelp+" (default for Draft acceptance and scope reviews)")
+	flags.StringVar(&options.ReviewAgentMode, "extra-review-mode", "auto", agentModeHelp+" (all supplemental review agents)")
+	flags.StringVarP(&options.DraftAgent, "draft", "d", "", "Command or preset for draft PRs")
+	flags.StringVar(&options.Reviewer.Program, "reviewer", "", "Independent Draft acceptance command or preset (defaults to Ready)")
+	flags.StringVar(&options.Scope.Program, "scope", "", "Architecture and scope review command or preset (defaults to Ready)")
+	flags.StringVar(&options.Reviewer.Mode, "reviewer-mode", "auto", agentModeHelp+" (independent Draft review)")
+	flags.StringVar(&options.Scope.Mode, "scope-mode", "auto", agentModeHelp+" (scope review)")
+	flags.StringVarP(&options.ReadyAgent, "ready", "r", "", "Command or preset for ready PRs")
+	flags.BoolVarP(&options.WaitDraftCI, "wait-ci", "c", false, "Poll CI after the managed draft agent hands off a verified revision")
 	checkoutHelp := "Use a dedicated clone for managed PR agents"
 	if issues {
 		checkoutHelp = "Use dedicated clones for Issue implementation and PR stages"
 	}
-	flags.BoolVar(&options.IsolatedCheckout, "isolated-checkout", false, checkoutHelp)
+	flags.BoolVarP(&options.IsolatedCheckout, "isolated", "I", false, checkoutHelp)
 	flags.BoolVar(&options.ArchiveSessions, "archive-sessions", true, "Archive each launched agent's native session before closing its pane; agents without a session adapter close their pane without archiving")
 	flags.BoolVar(&options.GenericPrompts, "generic-prompts", false, "Explicitly select the built-in prompts, also used without custom commands")
 	flags.StringVar(&options.CloseRecommendationLabel, "recommend-close-label", "", "Apply this existing GitHub label to a verified generic close recommendation")
@@ -317,23 +342,23 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	flags.DurationVar(&options.TaskReceiptTimeout, "task-receipt-timeout", defaultTaskReceiptTimeout, "Maximum wait for an agent to confirm receipt of a submitted task")
 	flags.StringVar(&options.DraftCommand, "draft-command", "", "Custom Draft agent command; requires --ready-command; {pr} is replaced by the PR number")
 	flags.StringVar(&options.ReadyCommand, "ready-command", "", "Custom Ready agent command; requires --draft-command; {pr} is replaced by the PR number")
-	flags.DurationVar(&options.PollInterval, "poll-interval", 10*time.Second, "Interval between GitHub state queries")
+	flags.DurationVarP(&options.PollInterval, "poll", "p", 10*time.Second, "Interval between GitHub state queries")
 	flags.IntVar(&options.StablePolls, "stable-polls", 2, "Consecutive observations required before dispatch")
-	flags.DurationVar(&options.PhaseTimeout, "phase-timeout", 24*time.Hour, "Maximum wait for a workflow phase or for panes to return to a prompt between PRs (0 disables)")
+	flags.DurationVarP(&options.PhaseTimeout, "phase-timeout", "t", 24*time.Hour, "Maximum wait for a workflow phase or for panes to return to a prompt between PRs (0 disables)")
 	flags.DurationVar(&options.SubmitDelay, "submit-delay", time.Second, "Delay between pasting the native command and pressing Enter")
 	flags.IntVar(&options.MaxActions, "max-actions", 20, "Maximum agent prompt dispatches per PR")
 	flags.IntVar(&options.MaxAutoDrafts, "max-auto-drafts", 3, "Maximum bot-made Draft conversions per PR, such as after CI failures, handed back to the draft agent")
-	flags.IntVar(&options.MaxReviewRounds, "max-review-rounds", 6, "Consecutive blocking independent Draft reviews before the runner stops for a person (0 disables)")
+	flags.IntVarP(&options.MaxReviewRounds, "max-review-rounds", "m", 6, "Consecutive blocking independent Draft reviews before the runner stops for a person (0 disables)")
 	flags.StringVar(&options.NeedsHumanLabel, "needs-human-label", defaultNeedsHumanLabel, "Label and comment on a PR the runner stops for a person, and skip PRs with this label until it is removed (empty disables)")
-	flags.BoolVar(&options.WatchPane, "watch-pane", false, "Report visible activity in the active agent pane and alert when it may need attention")
+	flags.BoolVarP(&options.WatchPane, "watch", "w", false, "Report visible activity in the active agent pane and alert when it may need attention")
 	flags.DurationVar(&options.DiagnoseIdleAfter, "diagnose-idle-after", 0, "Idle interval for Ollama diagnostics (loop.diagnose_idle_after, 1m with System One, 0 disables)")
 	flags.StringVar(&options.SystemOneModel, "system-one-model", "", "Ollama decision model for workflow advice and idle diagnostics (loop.system_one_model, empty disables System One)")
 	flags.StringVar(&legacySystemOneModel, "diagnose-systemone-model", "", "Legacy pane-only System One model")
 	_ = flags.MarkHidden("diagnose-systemone-model")
 	if issues {
-		flags.BoolVar(&options.DryRun, "dry-run", false, "Preview issue and PR actions without launching agents or writing to GitHub")
+		flags.BoolVarP(&options.DryRun, "dry-run", "n", false, "Preview issue and PR actions without launching agents or writing to GitHub")
 	} else {
-		flags.BoolVar(&options.DryRun, "dry-run", false, "Show the initial action for each PR without sending input or connecting to tmux")
+		flags.BoolVarP(&options.DryRun, "dry-run", "n", false, "Show the initial action for each PR without sending input or connecting to tmux")
 	}
 	return command
 }
@@ -1430,7 +1455,7 @@ func (o prLoopOptions) validateAgentModes(issueAgent string, issues bool) error 
 		{"ready", o.ReadyAgentMode, []string{o.ReadyAgent}},
 		{"reviewer", o.Reviewer.Mode, []string{o.Reviewer.Program}},
 		{"scope", o.Scope.Mode, []string{o.Scope.Program}},
-		{"review", o.ReviewAgentMode, o.ReviewAgents},
+		{"extra-review", o.ReviewAgentMode, o.ReviewAgents},
 		{"issue", o.IssueAgentMode, []string{issueAgent}},
 		{"sa", o.SA.Mode, []string{o.SA.Program}},
 	}
@@ -1439,15 +1464,15 @@ func (o prLoopOptions) validateAgentModes(issueAgent string, issues bool) error 
 			continue
 		}
 		if r.mode != "" && r.mode != "auto" && (len(r.programs) == 0 || r.programs[0] == "") {
-			return fmt.Errorf("--%s-agent-mode requires --%s-agent", r.role, r.role)
+			return fmt.Errorf("--%s-mode requires --%s", r.role, r.role)
 		}
 		for i, program := range r.programs {
 			mode := r.mode
-			if r.role == "review" {
+			if r.role == "extra-review" {
 				mode = o.reviewOptions(i).ReviewAgentMode
 			}
 			if _, err := agentsession.ParseRun(program, mode); err != nil {
-				return fmt.Errorf("--%s-agent-mode: %w", r.role, err)
+				return fmt.Errorf("--%s-mode: %w", r.role, err)
 			}
 		}
 	}
@@ -1463,7 +1488,7 @@ func (o prLoopOptions) validate() error {
 		return fmt.Errorf("invalid --tracking %q: choose expand or defer", o.Tracking)
 	}
 	if o.IsolatedCheckout && !o.launchAgents() {
-		return fmt.Errorf("--isolated-checkout requires --draft-agent and --ready-agent")
+		return fmt.Errorf("--isolated requires --draft and --ready")
 	}
 	if label := o.CloseRecommendationLabel; label != "" {
 		if !o.GenericPrompts {
@@ -1490,7 +1515,7 @@ func (o prLoopOptions) validate() error {
 		}
 	}
 	if o.WaitDraftCI && !o.launchAgents() {
-		return fmt.Errorf("--wait-draft-ci requires --draft-agent and --ready-agent")
+		return fmt.Errorf("--wait-ci requires --draft and --ready")
 	}
 	if err := o.forgeCommands().validateSelector(o.Repo); err != nil {
 		return err
@@ -1503,10 +1528,10 @@ func (o prLoopOptions) validate() error {
 	}
 	if o.launchAgents() {
 		if strings.TrimSpace(o.DraftAgent) == "" || strings.TrimSpace(o.ReadyAgent) == "" {
-			return fmt.Errorf("--draft-agent and --ready-agent must be specified together")
+			return fmt.Errorf("--draft and --ready must be specified together")
 		}
 		if o.DraftPane != "" || o.ReadyPane != "" {
-			return fmt.Errorf("choose either --draft-agent and --ready-agent or --draft-pane and --ready-pane")
+			return fmt.Errorf("choose either --draft and --ready or --draft-pane and --ready-pane")
 		}
 	} else if strings.TrimSpace(o.DraftPane) == "" || strings.TrimSpace(o.ReadyPane) == "" || o.DraftPane == o.ReadyPane {
 		return fmt.Errorf("--draft-pane and --ready-pane must be nonempty, different targets")
@@ -1519,7 +1544,7 @@ func (o prLoopOptions) validate() error {
 	for _, commands := range [][]string{o.ReviewCommands, o.ReviewAgents} {
 		for _, command := range commands {
 			if strings.TrimSpace(command) == "" || strings.ContainsRune(command, 0) {
-				return fmt.Errorf("--review-command and --review-agent require nonempty shell commands without NUL characters")
+				return fmt.Errorf("--review-command and --extra-review require nonempty shell commands without NUL characters")
 			}
 		}
 	}

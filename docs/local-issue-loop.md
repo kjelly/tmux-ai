@@ -9,7 +9,7 @@ tmux-ai issue-loop 1 --forge local --dry-run
 tmux-ai issue-loop 1 --forge local --agent codex
 ```
 
-範例假設新建 Issue 的編號為 1。可用 `--issue-agent` 覆寫實作階段的指令。Git 與協作資料只用本機儲存庫，agent 或使用者設定的檢查可能自行連網。
+範例假設新建 Issue 的編號為 1。可用 `--issue` 覆寫實作階段的指令。Git 與協作資料只用本機儲存庫，agent 或使用者設定的檢查可能自行連網。
 
 - 尚無對應 PR 時，runner 從本機 bare base 建立隔離的 detached worktree，交由 agent 實作、測試、提交、執行 `pr publish` 及 `pr create --draft --closes 1`。這些命令均明確選用 `--forge local`。
 - 單一開啟中的 `closes` 關聯會沿用既有 Draft 或 Ready PR，直接進入共用的 [PR 審查與合併](local-forge-evidence.md)。`references` 和內文提及的編號不會觸發交接或關閉。
