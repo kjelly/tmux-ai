@@ -123,6 +123,14 @@ func serveLoopRuns(ctx context.Context, listener net.Listener, args []string, ag
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
 	defer stop()
+	// loopRunCommand puts the managed Pi/OMP session flags immediately
+	// before the prompt, even with a wrapper or an explicit output mode.
+	piSession := promptIndex >= 2 && args[promptIndex-2] == "--session-id"
+	var taskFile, sessionDir string
+	if piSession && promptIndex >= 4 && args[promptIndex-4] == "--session-dir" {
+		sessionDir = args[promptIndex-3]
+	}
+
 	// Only one turn runs at a time. Receiving from done synchronizes the
 	// conversation ID before the next command is built.
 	var conversation string
@@ -176,6 +184,19 @@ func serveLoopRuns(ctx context.Context, listener net.Listener, args []string, ag
 		case req.Prompt != "" && status.Busy:
 			reply.Failure = "agent already running"
 		case req.Prompt != "" && status.Failure == "":
+			// Reuse the launch ID for the first task. A new task must not
+			// inherit obsolete handoff paths from a compacted conversation.
+			if piSession && req.TaskFile != "" {
+				if taskFile != "" && req.TaskFile != taskFile {
+					id, err := agentsession.NextPiSession(sessionDir)
+					if err != nil {
+						reply.Failure = fmt.Sprintf("prepare task session: %v", err)
+						break
+					}
+					args[promptIndex-1] = id
+				}
+				taskFile = req.TaskFile
+			}
 			// A resumed conversation may remember several obsolete task paths.
 			// Bind the published path to this child only, even across compaction.
 			if req.TaskFile != "" {
