@@ -944,6 +944,10 @@ Runner 在 `${XDG_STATE_HOME:-~/.local/state}/tmux-ai/draft-ready` 保留已收�
 指派、head 與 live base；發布 CI 結果前也會確認記錄的 agent 仍在原 pane 的前景，
 tmux 暫時查不到時保留交接供 `--observe` 恢復，pane 已換手則不發布。若同一候選經修正交接後再次收到相同發現，或已達
 `--max-actions`，runner 會停止。重跑時也會附上先前的發現。
+若等待 Draft agent 結束時指派、HEAD 或 live base 已變動，runner 會在貼上修正任務前放棄舊交接，
+重新查詢 PR。確認仍為 Draft 後，若原任務已交回符合目前版本與指派的候選，就直接重新審查；
+否則會附上保存的發現，請 agent 提交新候選。未送出的修正任務不計入 `--max-actions`，也不重設階段期限。
+若已貼入互動式 pane 才發現版本變動，runner 會停止且不送 Enter，避免下次輸入接在殘留文字後面。
 runner 若在退回後、送出修正任務前結束，以 `--observe` 接續時會恢復同一個 Draft 任務。
 最後一輪若是獨立 reviewer 以阻擋發現退回同一次提交（同一個 Draft 任務的同一份候選回報，且 HEAD、live base 與 Draft 指派相同），
 而且保存的發現與該次退回時記下的相同，runner 不再啟動 reviewer，也不記錄新的審查輪次，直接送出該次退回的修正任務。

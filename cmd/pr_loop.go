@@ -643,6 +643,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			rejection := draftReviewFollowup
 			draftReviewFollowup = nil
 			defer func() {
+				if rejection != nil && errors.Is(sendErr, errDraftRepairSuperseded) {
+					genericTask.refreshCandidate = true
+				}
 				if sendErr == nil {
 					lastDispatch = phase
 					if rejection != nil {
@@ -747,7 +750,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					if phase == prDraft && draftGate != nil {
 						next.pane = pane
 						var err error
-						saveReceipt, rollbackReceipt, err = draftGate.prepareDraftTaskReceipt(ctx, ex, next, managed)
+						saveReceipt, rollbackReceipt, err = draftGate.prepareDraftTaskReceipt(ctx, ex, next, managed, rejection)
 						if err != nil {
 							return fmt.Errorf("prepare Draft handoff for --observe before sending: %w", err)
 						}
@@ -918,6 +921,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if !genericTask.readyAccepted {
 					accepted, err := draftGate.accept(ctx, genericTask, reviewDraft, out)
 					if err != nil {
+						if errors.Is(err, errDraftCandidateNeeded) {
+							return "The reviewed revision changed before repair. Check the saved findings against the current HEAD and live base and submit a fresh candidate.", nil
+						}
 						var rejection *draftReadyRejection
 						if !errors.As(err, &rejection) {
 							return "", err
@@ -1820,11 +1826,17 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 				} else {
 					text := strings.ReplaceAll(o.DraftCommand, "{pr}", strconv.Itoa(o.Number))
 					err = send(checkCtx, prDraft, text+" "+followup)
-					if err != nil && !errors.As(err, new(*reviewEscalation)) {
-						err = fmt.Errorf("dispatch Draft follow-up: %w", err)
+					if errors.Is(err, errDraftRepairSuperseded) {
+						fmt.Fprintf(out, "PR #%d: Draft changed before repair delivery; no task sent. Checking the current candidate.\n", o.Number)
+						candidate, stable = "", 0
+						err = nil
+					} else {
+						if err != nil && !errors.As(err, new(*reviewEscalation)) {
+							err = fmt.Errorf("dispatch Draft follow-up: %w", err)
+						}
+						actions++
+						phaseStarted = now()
 					}
-					actions++
-					phaseStarted = now()
 				}
 			}
 			cancel()
@@ -2032,6 +2044,11 @@ func submitPRPrompt(ctx context.Context, ex tmux.Executor, pane string, req loop
 				return errPRSubmitForegroundChanged
 			}
 			if err := beforeEnter(); err != nil {
+				// Socket delivery has not written anything yet. An interactive
+				// pane below may already contain pasted text, so never retry it.
+				if errors.Is(err, errDraftAssignmentChanged) {
+					return fmt.Errorf("%w: %w", errDraftRepairSuperseded, err)
+				}
 				return err
 			}
 		}

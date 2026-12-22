@@ -759,7 +759,17 @@ func runHufuEndToEndScenario(t *testing.T, numbers []int, preOpenPR, resumeJob b
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	socket := filepath.Join(dir, "tmux.sock")
+	// A long subtest name in t.TempDir can exceed the Unix socket path limit.
+	socketDir, socketErr := os.MkdirTemp("", "tracking-")
+	if socketErr != nil {
+		t.Fatal(socketErr)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(socketDir); err != nil {
+			t.Error(err)
+		}
+	})
+	socket := filepath.Join(socketDir, "tmux.sock")
 	t.Setenv("TMUX", socket+",1,0")
 	t.Setenv("TMUX_PANE", "")
 	t.Cleanup(func() { _ = exec.Command("tmux", "-S", socket, "kill-server").Run() })

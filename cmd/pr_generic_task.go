@@ -35,6 +35,7 @@ type genericPRTask struct {
 	draftNudges      int
 	recordFinding    func(genericPRBlocker) error
 	readyAccepted    bool
+	refreshCandidate bool
 	baseRefreshOnly  bool
 	readyDraftEvent  string
 	resumeReceipt    string

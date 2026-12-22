@@ -298,7 +298,7 @@ func (g *draftReadyGate) verifyDraftCIResult(ctx context.Context, ex tmux.Execut
 // The returned rollback undoes an unsent save. It reports whether a saved
 // handoff from before the save is still offered to --observe. A previous task
 // whose handoff it removes can no longer be resumed.
-func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Executor, task *genericPRTask, managed *managedPRAgents) (save func() error, rollback func(previous *genericPRTask) (bool, error), err error) {
+func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Executor, task *genericPRTask, managed *managedPRAgents, rejection *draftReadyRejection) (save func() error, rollback func(previous *genericPRTask) (bool, error), err error) {
 	identity, err := draftPaneIdentity(ctx, ex, task.pane)
 	if err != nil || strings.TrimSpace(identity) == "" {
 		return nil, nil, fmt.Errorf("could not identify Draft pane %s", task.pane)
@@ -306,6 +306,12 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 	revision, err := g.readRevision(ctx)
 	if err != nil {
 		return nil, nil, err
+	}
+	// Check before even pasting the pointer. The final guard still runs
+	// immediately before Enter or the socket write.
+	if rejection != nil && (revision.draftEvent != rejection.draftEvent ||
+		g.verifyRevision(revision, prDraft, rejection.draftReadyCandidate) != nil) {
+		return nil, nil, errDraftRepairSuperseded
 	}
 	if revision.phase != prDraft {
 		return nil, nil, fmt.Errorf("PR #%d changed phase before the Draft task could be saved", g.number)

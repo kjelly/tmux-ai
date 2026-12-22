@@ -340,7 +340,7 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
-	for _, mode := range []string{"native", "native-superseded-ci", "generic", "blocked", "repair", "draft-review-repair", "draft-review-repeat", "draft-review-limit", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery", "superseded-ci-head", "superseded-ci-base"} {
+	for _, mode := range []string{"native", "native-superseded-ci", "generic", "blocked", "repair", "draft-review-moved", "draft-review-moved-issue", "draft-review-moved-stale", "draft-review-repair", "draft-review-repeat", "draft-review-limit", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery", "superseded-ci-head", "superseded-ci-base"} {
 		t.Run(mode, func(t *testing.T) { testLivePRLoopManagedAgents(t, mode) })
 	}
 }
@@ -393,7 +393,26 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const checksAndMergeTrain = `if [ "$TMUXAI_TEST_PR_LOOP_MODE" = recommend-close ] || [ "$TMUXAI_TEST_PR_LOOP_MODE" = manual-merge ]; then
+	const checksAndMergeTrain = `case "$*" in
+  *issues/12/dependencies/blocked_by*) echo "[]"; exit 0 ;;
+esac
+if [ "$1 $2" = "api graphql" ] && [ "$TMUXAI_TEST_PR_LOOP_MODE" = draft-review-moved-issue ]; then
+  exec python3 - <<'PY'
+import json, os, pathlib
+repo = dict(id="repo-id")
+state = json.loads(pathlib.Path(os.environ["TMUXAI_TEST_PR_STATE"]).read_text())
+pr = dict(state, url="https://github.com/owner/repo/pull/333", baseRefName="main", headRefName="pr-333",
+          baseRepository=repo, headRepository=repo,
+          closingIssuesReferences=dict(totalCount=1, nodes=[dict(number=12, repository=repo)]))
+issue = dict(number=12, url="https://github.com/owner/repo/issues/12", state="OPEN")
+if state["state"] == "MERGED":
+    issue.update(state="CLOSED", timelineItems=dict(nodes=[dict(closer=pr)]))
+else:
+    issue.update(closedByPullRequestsReferences=dict(totalCount=1, nodes=[pr]))
+print(json.dumps(dict(data=dict(node=dict(issue=issue)))))
+PY
+fi
+if [ "$TMUXAI_TEST_PR_LOOP_MODE" = recommend-close ] || [ "$TMUXAI_TEST_PR_LOOP_MODE" = manual-merge ]; then
   if [ "$*" = 'pr view 334 --repo owner/repo --json number,state,isDraft,labels' ]; then
     exec cat "$TMUXAI_TEST_PR_STATE_NEXT"
   fi
@@ -502,6 +521,24 @@ view.update(isInMergeQueue=False, headRefOid=os.environ["TMUXAI_TEST_PR_HEAD"],
             baseRef={"target": {"oid": "b" * 40}}, labels={"nodes": view.get("labels", [])},
             draftTransitions={"nodes": [{"id": "draft-assignment"}] if view.get("enteredDraft") else []},
             timelineItems={"nodes": [], "pageInfo": {"hasPreviousPage": False}})
+# Publish a replacement after the rejection is durable, before repair delivery.
+if os.environ["TMUXAI_TEST_PR_LOOP_MODE"].startswith("draft-review-moved"):
+    root = pathlib.Path(os.environ["XDG_STATE_HOME"])
+    moved = bool(list(root.rglob("review-rounds.json")))
+    if os.environ["TMUXAI_TEST_PR_LOOP_MODE"] == "draft-review-moved-issue":
+        if not moved:
+            view["headRefOid"] = "a" * 40
+    elif moved:
+        view["baseRef"]["target"]["oid"] = "e" * 40
+    if moved:
+        marker = path.with_suffix(".candidate")
+        if marker.exists():
+            report = pathlib.Path(marker.read_text())
+            data = json.loads(report.read_text())
+            data["base_sha"] = view["baseRef"]["target"]["oid"]
+            data["head_sha"] = view["headRefOid"]
+            report.write_text(json.dumps(data))
+            marker.unlink()
 ci_head = path.with_suffix(".ci-result-head")
 if ci_head.exists():
     view["headRefOid"] = ci_head.read_text()
@@ -538,6 +575,10 @@ if [ "$*" = 'pr view 334 --repo owner/repo --json number,state,isDraft,labels' ]
 fi
 `
 	script := strings.Replace(string(gh), "case \"$*\" in", checksAndMergeTrain+"case \"$*\" in", 1)
+	if mode == "draft-review-moved-issue" {
+		script = strings.ReplaceAll(script, "--repo owner/repo", "--repo github.com/owner/repo")
+		t.Setenv("TMUXAI_TEST_GH_ARGS", strings.ReplaceAll(os.Getenv("TMUXAI_TEST_GH_ARGS"), "--repo owner/repo", "--repo github.com/owner/repo"))
+	}
 	if err := os.WriteFile(ghPath, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -681,12 +722,16 @@ while True:
                 log_line(f"/repair {number} turn {round_number + 1}")
         if not native:
             report = task.with_name("ready.json")
+            if mode in ("draft-review-moved", "draft-review-moved-issue"):
+                pathlib.Path(first + ".candidate").write_text(str(report))
             if mode == "draft-review-repair":
                 assert "ready.json only beside this prompt.txt" in pointer
                 assert "read back " + json.dumps(str(report)) in prompt
                 assert receipt.parent == report.parent
             temp = report.with_suffix(".tmp")
-            temp.write_text(json.dumps({"pr": number, "head_sha": published_head, "base_sha": "b" * 40}))
+            head = "a" * 40 if mode == "draft-review-moved-issue" else published_head
+            base = "e" * 40 if mode == "draft-review-moved-stale" and count == 2 else "b" * 40
+            temp.write_text(json.dumps({"pr": number, "head_sha": head, "base_sha": base}))
             temp.replace(report)
             continue
     else:
@@ -771,6 +816,10 @@ while True:
 	var out bytes.Buffer
 	run := func(args []string) error {
 		command := newPRLoopCommand()
+		if mode == "draft-review-moved-issue" {
+			command = newIssueLoopCommand()
+			args[0] = "12"
+		}
 		command.SetContext(ctx)
 		command.SetArgs(args)
 		command.SetOut(&out)
@@ -780,6 +829,13 @@ while True:
 		args = append(args[:1], args[2:]...)
 		if mode == "draft-review-limit" {
 			args = append(args, "--max-actions", "1")
+		} else if strings.HasPrefix(mode, "draft-review-moved") {
+			// The unsent repair must not consume an action.
+			limit := "2"
+			if mode == "draft-review-moved-stale" {
+				limit = "3"
+			}
+			args = append(args, "--max-actions", limit)
 		}
 		err := run(args)
 		// Issue #106: independent reviews open in the PR's session.
@@ -787,11 +843,13 @@ while True:
 			t.Fatalf("independent review opened its own tmux session:\n%s", &out)
 		}
 		want := []string{"draft:start:pr-333", "draft:/repair 333 turn 1", "ready:draft-review"}
-		if mode != "draft-review-limit" {
+		if mode == "draft-review-moved" || mode == "draft-review-moved-issue" {
+			want = append(want, "ready:draft-review")
+		} else if mode != "draft-review-limit" {
 			want = append(want, "draft:/repair 333 turn 2", "ready:draft-review")
 		}
 		switch mode {
-		case "draft-review-repair":
+		case "draft-review-repair", "draft-review-moved", "draft-review-moved-issue", "draft-review-moved-stale":
 			want = append(want, "ready:start:pr-333", "ready:$review 333")
 			if err != nil || !strings.Contains(out.String(), "merged; stopped") {
 				t.Fatalf("repaired Draft did not merge: %v\n%s", err, &out)
