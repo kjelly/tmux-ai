@@ -242,7 +242,11 @@ func reportArchivedSessions(out io.Writer, rec *agentsession.Record) {
 		}
 	}
 	fmt.Fprintf(out, "  View: tmux-ai agent-sessions show %s --last-turn\n", rec.ID)
-	fmt.Fprintf(out, "  Resume: tmux-ai agent-sessions resume %s\n", rec.ID)
+	if len(rec.Sessions) > 1 {
+		fmt.Fprintf(out, "  Resume: tmux-ai agent-sessions resume %s --session SESSION_ID\n", rec.ID)
+	} else {
+		fmt.Fprintf(out, "  Resume: tmux-ai agent-sessions resume %s\n", rec.ID)
+	}
 }
 
 // archiveLaunch ends the agent in pane, when there is one, then archives the

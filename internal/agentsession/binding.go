@@ -54,6 +54,10 @@ func RecordEvent(path string, payload []byte) error {
 	if event.SessionID == "" {
 		return errors.New("session event has no session ID")
 	}
+	return appendEvent(path, event)
+}
+
+func appendEvent(path string, event Event) error {
 	line, err := json.Marshal(event)
 	if err != nil {
 		return err

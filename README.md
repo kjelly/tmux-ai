@@ -428,7 +428,7 @@ PID 都已不存在。新 session 從各 pane 的 `@tmux-ai-runner-pid` 讀取 r
 ```bash
 tmux-ai agent-sessions                         # 列出啟動紀錄，最新的在前
 tmux-ai agent-sessions show LAUNCH --last-turn # 封存位置、恢復指令與最後一輪對話
-tmux-ai agent-sessions resume LAUNCH [--cd DIR]
+tmux-ai agent-sessions resume LAUNCH [--session SESSION_ID] [--cd DIR]
 tmux-ai agent-sessions archive LAUNCH          # 重試失敗的封存
 tmux-ai agent-sessions checkouts               # 唯讀列出專用 clone（此指令不刪除任何東西）
 ```
@@ -446,7 +446,7 @@ agent 類型與版本、原生 session ID、工作目錄、tmux pane、任務名
 | Claude Code | 以 `--session-id` 指定新 UUID，並由 `--settings` 加入的 SessionStart hook 回報 `transcript_path` | 匯出備份：核對 session ID 後複製原生 JSONL | `claude --resume <封存檔>`，可在任何目錄開啟 |
 | Codex | 以 `-c notify=[...]` 讓本次啟動回報 thread 與 turn ID；只接受本次啟動後、在同一工作目錄建立，且第一個 turn 由本次啟動回報的 rollout | 原生封存：`codex archive <id>` | `codex unarchive <id>` 後 `codex resume <id> -C <目錄>` |
 | OpenCode | 以 `--session ses_…` 指定本次啟動自選的 session ID（OpenCode 會以該 ID 建立 session），只封存這個 ID，不用「最新 session」推測 | 匯出備份：`opencode session export <id>` 的原生 JSON，核對 `info.id` 後存在啟動紀錄目錄 | `opencode session import --directory <目錄> <封存檔>`（session 仍在時為無動作）後 `opencode --session <id>` |
-| Pi | 以 `--session-dir` 指定本次啟動專用的 session 目錄、`--session-id` 指定自選的 UUID，只封存目錄內檔名與標頭 `id` 都符合該 ID 的 JSONL，不用「最新 session」推測 | 匯出備份：核對標頭 `id` 後複製原生 JSONL 到啟動紀錄目錄 | `pi --session <封存檔>`。原工作目錄已移除時，Pi 會問是否改在目前目錄繼續：選 `Continue` 沿用同一個 session（下次仍會再問），選 `Fork` 則另開新 session ID |
+| Pi | 以 `--session-dir` 指定本次啟動專用的 session 目錄，以 `--session-id` 指定每份非互動任務的 UUID。只封存檔名與標頭 `id` 都符合 runner 紀錄的 JSONL | 匯出備份：核對標頭 `id` 後複製原生 JSONL 到啟動紀錄目錄 | `pi --session <封存檔>`。原工作目錄已移除時，Pi 會問是否改在目前目錄繼續：選 `Continue` 沿用同一個 session（下次仍會再問），選 `Fork` 則另開新 session ID |
 
 **AGY 不支援封存**。以 agy 1.5.32 查證，`agy conversations` 提供 `list`、`clean` 和 `compact`，
 沒有原生匯出指令。非互動派工可用 CLI 回傳的對話 ID 在同一個 pane 續接。
@@ -455,7 +455,7 @@ agent 類型與版本、原生 session ID、工作目錄、tmux pane、任務名
 Runner 從啟動指令的執行檔名稱選擇轉接器，例如 `claude --dangerously-skip-permissions`
 或 Codex 執行檔的完整路徑。使用 shell 語法（引號、管線、`$VAR` 等）的啟動指令無法安全
 附加參數，會視為沒有轉接器。Codex 轉接器會取代該次啟動的 `notify` 設定。
-Agent 在同一 pane 內用 `/clear` 開新對話時會一併封存（OpenCode 與 Pi 只封存啟動時指定的那一個 session，pane 內用 `/new` 另開的對話不在封存範圍）；改用 `/resume` 開啟其他對話，
+Agent 在同一 pane 內用 `/clear` 開新對話時會一併封存（OpenCode 與 Pi 只封存 runner 指定的 session，pane 內用 `/new` 另開的對話不在封存範圍）；改用 `/resume` 開啟其他對話，
 或 Codex 回報了本次啟動之前、其他目錄建立，或第一個 turn 不是由本次啟動執行的 thread（例如在 pane 內恢復使用者稍後在同一目錄開啟的 session）時，runner 會拒絕封存並保留 pane。
 
 Codex 的 sub-agent 或 fork thread 的第一個 turn 不是本次啟動執行的，仍視為本次啟動擁有，條件是：
@@ -832,7 +832,7 @@ tmux-ai pr-loop 333 --draft-agent 'omp --print' --ready-agent codex
 ```
 
 `auto` 會辨識 `omp -p` 和 `omp --print`。省略 `{prompt}` 時，runner 會將提示詞放在最後。
-未指定 `--mode` 時，runner 會自動加上 `--mode json`，與 Pi 共用即時進度顯示。同一 pane 的後續任務會用相同的 `--session-id` 續接對話。
+未指定 `--mode` 時，runner 會自動加上 `--mode json`，與 Pi 共用即時進度顯示。每份新任務都會使用新的 `--session-id`。
 tmux-ai 僅支援 omp 非互動派工，會略過封存，對話由 omp 自行保存。
 
 **Antigravity CLI（AGY）**
@@ -890,8 +890,11 @@ runner 附加的 session 參數和提示詞參數。Codex wrapper 也要轉交�
 
 非互動指令以空白分隔參數，不解析內層 shell 引號或變數。請先設定登入與工具權限，
 runner 不會自動開啟免確認模式。請讓 runner 指定 session 和工作目錄。
-同一 pane 的後續修正沿用該角色的 session，每次獨立審查會建立新 session。
-停用封存仍會指定 session ID。
+每次獨立審查會建立新 session。Pi 和 OMP 收到不同的 `prompt.txt` 路徑時會自動開新對話，
+包括同一支 PR 的下一輪修正。pane 和工作目錄保持不變，同一份任務的提醒沿用原對話。
+`--observe` 只恢復監看時不會另開對話。其他 agent 仍沿用同一 pane 內該角色的 session。
+停用封存仍會指定 session ID。啟用封存時，同一次 Pi 啟動可能保存多份對話，
+可用 `tmux-ai agent-sessions resume LAUNCH --session SESSION_ID` 選擇要恢復的對話。
 透過非互動指令派送檔案任務時，runner 會在每輪子程序的環境變數 `TMUX_AI_TASK_FILE` 提供當輪
 `prompt.txt` 的絕對路徑。對話壓縮後若摘要中有多個舊目錄，交接前可用
 `cat "$TMUX_AI_TASK_FILE"` 重讀本輪指示，確認回報檔案的位置。

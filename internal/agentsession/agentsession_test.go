@@ -1249,3 +1249,50 @@ func TestCodexTurnCompleteRequiresCurrentRoot(t *testing.T) {
 	f.appendTurn(t, "root", "pending", time.Now())
 	check(false)
 }
+
+func TestPiTaskArchiveRetry(t *testing.T) {
+	setupState(t)
+	fakePi(t)
+	rec, err := Create("pi -p", "/work", "Draft")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Prepare(t.Context(), rec, piAdapter{}, "pi", nil); err != nil {
+		t.Fatal(err)
+	}
+	dir := piSessionDir(rec)
+	first := writePiSession(t, dir, rec.ExpectedID, "first", "done")
+	next, err := NextPiSession(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writePiSession(t, dir, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "unrelated", "ignore")
+	if err := ArchiveAll(t.Context(), rec); err == nil || !strings.Contains(err.Error(), next) {
+		t.Fatalf("missing second session: %v", err)
+	}
+	if len(rec.Sessions) != 1 || rec.Sessions[0].Archive == nil || rec.SessionsComplete {
+		t.Fatalf("partial archive: %+v", rec)
+	}
+	if err := os.Remove(first); err != nil {
+		t.Fatal(err)
+	}
+	// Retry from disk with only the second native session available.
+	rec, err = Load(rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := writePiSession(t, dir, next, "second", "done")
+	if err := os.WriteFile(path, []byte(`{"type":"session","id":"wrong"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ArchiveAll(t.Context(), rec); err == nil || !strings.Contains(err.Error(), "expected "+next) {
+		t.Fatalf("mismatched second header: %v", err)
+	}
+	writePiSession(t, dir, next, "second", "done")
+	if err := ArchiveAll(t.Context(), rec); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Sessions) != 2 || rec.Sessions[1].ID != next || rec.Sessions[1].Archive == nil {
+		t.Fatalf("retry: %+v", rec)
+	}
+}

@@ -178,7 +178,7 @@ case "$4" in
  wait) sleep 30;;
  Read*) path=$(printf '%s' "$4" | cut -d '"' -f 2)
         mkdir "$(dirname "$path")/received"
-        if [ "${0##*/}" = omp ]; then
+        if [ "${0##*/}" = omp ] || [ "${0##*/}" = pi ]; then
           if [ -f previous ]; then
             # Simulate resuming with only the obsolete path in memory.
             file=${TMUX_AI_TASK_FILE:-$(cat previous)}
@@ -340,12 +340,12 @@ exec "$(dirname "$0")/opencode" "$@"
 			if err := watch.poll(ctx, prDraft, pane, time.Now()); err == nil {
 				t.Fatal("accepted exit without a handoff")
 			}
-			if name == "omp" {
+			if name == "omp" || name == "pi" {
 				if err := os.RemoveAll(taskDir); err != nil {
 					t.Fatal(err)
 				}
 				const candidate = `{"pr":1,"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","base_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}`
-				for _, kind := range []string{"generic PR", "issue"} {
+				for i, kind := range []string{"generic PR", "issue"} {
 					next := filepath.Join(t.TempDir(), "next task")
 					if err := os.Mkdir(next, 0700); err != nil {
 						t.Fatal(err)
@@ -361,6 +361,10 @@ exec "$(dirname "$0")/opencode" "$@"
 					}
 					if err := a.waitForActiveAgent(ctx); err != nil {
 						t.Fatal(err)
+					}
+					data, err := os.ReadFile(filepath.Join(cwd, "sessions"))
+					if ids := strings.Fields(string(data)); err != nil || len(ids) != i+3 || slices.Contains(ids[:i+2], ids[i+2]) {
+						t.Fatalf("%s reused a previous session: %s %v", kind, data, err)
 					}
 					if data, err := os.ReadFile(filepath.Join(next, report)); err != nil || strings.TrimSpace(string(data)) != content {
 						t.Fatalf("%s missing current handoff: %q, %v", kind, data, err)
@@ -628,5 +632,100 @@ func TestCodexTurn(t *testing.T) {
 	id, err := runCodexTurn(exec.Command("printf", "%s", result), "", &out)
 	if err != nil || id != "expected" || out.String() != "你好\n" {
 		t.Fatalf("thread %q output %q: %v", id, out.String(), err)
+	}
+}
+
+// Replay a Draft and four review repairs in one pane. A resumed session can
+// remember an obsolete path even after the previous directory has gone away.
+func TestPiTaskSessions(t *testing.T) {
+	for _, tc := range []struct {
+		program string
+		archive bool
+	}{
+		{"pi --print", true},
+		{"pi -p --mode text {prompt}", false},
+		{"ollama launch omp --model demo -- -p {prompt}", false},
+		{"omp --print {prompt} --mode=text", false},
+	} {
+		t.Run(strings.ReplaceAll(tc.program, "{prompt}", "prompt"), func(t *testing.T) {
+			dir, _ := setupLoopRunTest(t)
+			ex := useIsolatedPRTestTmux(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			const script = `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo test; exit; fi
+if [ "$1" = launch ]; then
+  [ "$2 $3 $4 $5" = "omp --model demo --" ] || exit 11
+  shift 5
+fi
+sessions=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --session-dir) sessions=$2; shift;;
+    --session-id) id=$2; shift;;
+    Read*) [ "$(printf '%s' "$1" | cut -d '"' -f 2)" = "$TMUX_AI_TASK_FILE" ] || exit 12
+           mkdir "$(dirname "$TMUX_AI_TASK_FILE")/received";;
+  esac
+  shift
+done
+echo "$id" >> ids
+if [ -n "$sessions" ]; then
+  printf '{"type":"session","id":"%s"}\n' "$id" > "$sessions/test_$id.jsonl"
+fi
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}'
+`
+			name, _, _ := strings.Cut(tc.program, " ")
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			a := managedPRAgents{executor: ex, checkout: t.TempDir(), out: io.Discard,
+				options: prLoopOptions{ArchiveSessions: tc.archive, PollInterval: 20 * time.Millisecond, AgentStartTimeout: 3 * time.Second, TaskReceiptTimeout: 3 * time.Second}}
+			pane, err := a.launchAgent(ctx, 283, prDraft, dir+"/"+tc.program)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer killPRPane(ctx, ex, pane)
+			state := a.runPanes[pane]
+			var ids []string
+			for i := range 5 {
+				task := t.TempDir()
+				if err := sendAgentTask(ctx, ex, pane, task, "generic PR", "review repair", "", a.options, io.Discard, func() error { return nil }, true); err != nil {
+					t.Fatal(err)
+				}
+				if err := a.waitRunExit(ctx, pane); err != nil {
+					t.Fatal(err)
+				}
+				// Status polling and follow-ups must leave this conversation intact.
+				for _, path := range []string{filepath.Join(task, "prompt.txt"), ""} {
+					if _, err := state.runRequest(ctx, loopRunRequest{Prompt: "reminder", TaskFile: path}); err != nil {
+						t.Fatal(err)
+					}
+					if err := a.waitRunExit(ctx, pane); err != nil {
+						t.Fatal(err)
+					}
+				}
+				data, err := os.ReadFile(filepath.Join(a.checkout, "ids"))
+				got := strings.Fields(string(data))
+				if err != nil || len(got) != (i+1)*3 || got[3*i] != got[3*i+1] || got[3*i] != got[3*i+2] || slices.Contains(ids, got[3*i]) {
+					t.Fatalf("task %d, want one fresh ID shared by its three turns, got %v (%v)", i+1, got, err)
+				}
+				ids = append(ids, got[3*i])
+			}
+			if tc.archive {
+				rec := a.launches[pane]
+				if err := archiveLaunch(ctx, ex, rec, pane); err != nil {
+					t.Fatal(err)
+				}
+				if len(rec.Sessions) != len(ids) {
+					t.Fatalf("archived %d sessions for %d tasks", len(rec.Sessions), len(ids))
+				}
+				for _, id := range ids {
+					if s := rec.Session(id); s == nil || s.Archive == nil {
+						t.Fatalf("missing archive for %s", id)
+					}
+				}
+			}
+		})
 	}
 }

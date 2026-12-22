@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -70,14 +71,33 @@ func verifyPiSession(data []byte, id string) error {
 	return nil
 }
 
-// findPiSession returns the session file of the launch's own session ID.
-func findPiSession(rec *Record) (string, error) {
-	matches, _ := filepath.Glob(filepath.Join(piSessionDir(rec), "*_"+rec.ExpectedID+".jsonl"))
+// NextPiSession creates a fresh Pi or OMP conversation. Only archived Pi
+// launches have a private --session-dir. Record each additional ID before
+// dispatch so archive retries can identify it even after the helper exits.
+func NextPiSession(sessionDir string) (string, error) {
+	id, err := newUUID()
+	if err != nil || sessionDir == "" {
+		return id, err
+	}
+	rec := &Record{dir: filepath.Dir(sessionDir)}
+	if piSessionDir(rec) != sessionDir {
+		return "", fmt.Errorf("unexpected Pi session directory %q", sessionDir)
+	}
+	return id, appendEvent(rec.BindingPath(), Event{Time: time.Now().UTC(), Event: "pi-task", SessionID: id})
+}
+
+var piSessionID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+func findPiSession(rec *Record, id string) (string, error) {
+	if !piSessionID.MatchString(id) {
+		return "", fmt.Errorf("invalid Pi session ID %q", id)
+	}
+	matches, _ := filepath.Glob(filepath.Join(piSessionDir(rec), "*_"+id+".jsonl"))
 	if len(matches) == 0 {
-		return "", fmt.Errorf("Pi saved no session %s for this launch", rec.ExpectedID)
+		return "", fmt.Errorf("Pi saved no session %s for this launch", id)
 	}
 	if len(matches) > 1 {
-		return "", fmt.Errorf("found %d Pi session files for %s", len(matches), rec.ExpectedID)
+		return "", fmt.Errorf("found %d Pi session files for %s", len(matches), id)
 	}
 	return matches[0], nil
 }
@@ -86,24 +106,39 @@ func (piAdapter) Sessions(_ context.Context, rec *Record) ([]Session, error) {
 	if rec.ExpectedID == "" {
 		return nil, errors.New("the launch did not record a Pi session ID")
 	}
-	// An earlier attempt may have archived it before the session file left.
-	if s := rec.Session(rec.ExpectedID); s != nil && s.Archive != nil {
-		if _, err := os.Stat(s.Archive.Location); err == nil {
-			return []Session{*s}, nil
-		}
-		// The recorded archive file is gone: archive again from the session.
-		s.Archive = nil
-	}
-	path, err := findPiSession(rec)
+	events, err := ReadEvents(rec.BindingPath())
 	if err != nil {
 		return nil, err
 	}
-	return []Session{{ID: rec.ExpectedID, Source: path}}, nil
+	ids := []string{rec.ExpectedID}
+	for _, event := range events {
+		if event.Event == "pi-task" {
+			ids = append(ids, event.SessionID)
+		}
+	}
+	var sessions []Session
+	var incomplete error
+	for _, id := range ids {
+		if s := rec.Session(id); s != nil && s.Archive != nil {
+			if _, err := os.Stat(s.Archive.Location); err == nil {
+				sessions = append(sessions, *s)
+				continue
+			}
+			s.Archive = nil
+		}
+		path, err := findPiSession(rec, id)
+		if err != nil {
+			incomplete = errors.Join(incomplete, err)
+			continue
+		}
+		sessions = append(sessions, Session{ID: id, Source: path})
+	}
+	return sessions, incomplete
 }
 
 func (piAdapter) Archive(_ context.Context, rec *Record, s Session) (Archive, error) {
 	// Find the file again: the path recorded by an earlier attempt may be stale.
-	source, err := findPiSession(rec)
+	source, err := findPiSession(rec, s.ID)
 	if err != nil {
 		return Archive{}, err
 	}
