@@ -248,7 +248,8 @@ func networkExitError(stderr string) error {
 func setupAcceptanceAgent(t *testing.T) (dir, agentCmd string, writeDecision func(issue int, body string)) {
 	t.Helper()
 	dir = t.TempDir()
-	socket := filepath.Join(dir, "tmux.sock")
+	// Go 1.27 includes GOTMPDIR and the test name in the Unix socket path.
+	socket := filepath.Join(dir, "s")
 	t.Setenv("TMUX", socket+",1,0")
 	t.Setenv("TMUX_PANE", "")
 	// Ensure no inherited TMUX interferes and clean up our socket after test.
@@ -1222,6 +1223,10 @@ func TestParentIntentRecheck(t *testing.T) {
 	reviewed, err := l.queryWithRetry(ctx, 206)
 	if err != nil {
 		t.Fatal(err)
+	}
+	var missingAgent deferredTrackingIssue
+	if _, err := l.resolve(ctx, 206, nil, false, &reviewed); !errors.As(err, &missingAgent) || !strings.Contains(err.Error(), "managed issue agent") {
+		t.Fatalf("expected deferral without a managed agent, got %v", err)
 	}
 	for _, change := range []string{"body", "blocker", "child", "label"} {
 		t.Run(change, func(t *testing.T) {

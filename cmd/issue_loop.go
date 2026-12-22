@@ -449,6 +449,9 @@ func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRA
 		}
 		return 0, nil
 	}
+	if managed == nil {
+		return 0, deferredTrackingIssue{reason: "implementation needs a managed issue agent", plain: true}
+	}
 	pr, err = l.implement(ctx, number, status.Issue.URL, managed, parent)
 	if err != nil {
 		if pr.URL != "" {
