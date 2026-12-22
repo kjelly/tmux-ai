@@ -76,19 +76,19 @@ func TestResolveAgentsRecordsConfigSources(t *testing.T) {
 	t.Run("CLI flags override config keys", func(t *testing.T) {
 		opts := prLoopOptions{DraftAgent: "custom-draft", SAPlan: "auto"}
 		changed := func(name string) bool {
-			return name == "draft-agent" || name == "agent"
+			return name == "draft" || name == "agent"
 		}
 		if _, err := opts.resolveAgents(cfg, "omp-glm", "", true, changed); err != nil {
 			t.Fatalf("resolveAgents error = %v", err)
 		}
-		if got := opts.agentSource(prDraft); got != "--draft-agent" {
-			t.Fatalf("draft source = %q, want --draft-agent", got)
+		if got := opts.agentSource(prDraft); got != "--draft" {
+			t.Fatalf("draft source = %q, want --draft", got)
 		}
 		if got := opts.agentSource(prReady); got != "agents.omp-glm.command (from --agent)" {
 			t.Fatalf("ready source = %q", got)
 		}
-		if got := opts.agentSource(issueImplementation); got != "--draft-agent" {
-			t.Fatalf("issue source = %q, want --draft-agent", got)
+		if got := opts.agentSource(issueImplementation); got != "--draft" {
+			t.Fatalf("issue source = %q, want --draft", got)
 		}
 	})
 }

@@ -79,7 +79,7 @@ func (o *prLoopOptions) resolveAgents(cfg userConfig, shared, issue string, issu
 		if command == "" {
 			return "", "", fmt.Errorf("agent preset %q requires a command", program)
 		}
-		if preset.Mode != "" && !changed(role+"-agent-mode") {
+		if preset.Mode != "" && !changed(role+"-mode") {
 			*mode = preset.Mode
 		}
 		resolvedSource := fmt.Sprintf("agents.%s.command", program)
@@ -97,8 +97,8 @@ func (o *prLoopOptions) resolveAgents(cfg userConfig, shared, issue string, issu
 		{"ready", "loop.ready_agent", defaults.Ready, prReady, &o.ReadyAgent, &o.ReadyAgentMode},
 	} {
 		var source string
-		if changed(r.role + "-agent") {
-			source = "--" + r.role + "-agent"
+		if changed(r.role) {
+			source = "--" + r.role
 		} else {
 			switch {
 			case changed("agent"):
@@ -133,22 +133,22 @@ func (o *prLoopOptions) resolveAgents(cfg userConfig, shared, issue string, issu
 			continue
 		}
 		a := r.agent
-		if !changed(r.role+"-agent") && !changed("agent") {
+		if !changed(r.role) && !changed("agent") {
 			a.Program = r.configured
 		}
-		if a.Program == "" && !changed(r.role+"-agent") {
+		if a.Program == "" && !changed(r.role) {
 			fallback := reviewAgent{Program: o.ReadyAgent, Mode: o.ReadyAgentMode}
 			if r.role == "sa" {
 				fallback = o.Scope
 			}
 			a.Program = fallback.Program
-			if !changed(r.role + "-agent-mode") {
+			if !changed(r.role + "-mode") {
 				a.Mode = fallback.Mode
 			}
 			continue
 		}
 		if strings.TrimSpace(a.Program) == "" || strings.ContainsRune(a.Program, 0) {
-			return "", fmt.Errorf("--%s-agent requires a nonempty command or preset name without NUL characters", r.role)
+			return "", fmt.Errorf("--%s requires a nonempty command or preset name without NUL characters", r.role)
 		}
 		command, _, err := resolve(r.role, a.Program, &a.Mode, "")
 		if err != nil {
@@ -166,13 +166,13 @@ func (o *prLoopOptions) resolveAgents(cfg userConfig, shared, issue string, issu
 			return "", fmt.Errorf("--sa-plan must be off, auto or always")
 		}
 		var issueSource string
-		if changed("issue-agent") {
-			issueSource = "--issue-agent"
+		if changed("issue") {
+			issueSource = "--issue"
 		} else if !changed("agent") && defaults.Issue != "" {
 			issue = defaults.Issue
 			issueSource = "loop.issue_agent"
 		}
-		if issue == "" && !changed("issue-agent-mode") {
+		if issue == "" && !changed("issue-mode") {
 			o.IssueAgentMode = o.DraftAgentMode
 		}
 		if issue == "" {
@@ -189,7 +189,7 @@ func (o *prLoopOptions) resolveAgents(cfg userConfig, shared, issue string, issu
 	o.ReviewAgents = slices.Clone(o.ReviewAgents)
 	for i, program := range o.ReviewAgents {
 		mode := o.ReviewAgentMode
-		command, _, err := resolve("review", program, &mode, "")
+		command, _, err := resolve("extra-review", program, &mode, "")
 		if err != nil {
 			return "", err
 		}

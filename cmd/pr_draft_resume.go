@@ -327,7 +327,7 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 	if managed != nil && managed.draftCI != nil {
 		process, err := draftPaneProcess(ctx, identity)
 		if err != nil {
-			return nil, nil, fmt.Errorf("could not identify the agent in Draft pane %s for CI delivery (needs readable /proc on Linux; run without --wait-draft-ci elsewhere): %w", task.pane, err)
+			return nil, nil, fmt.Errorf("could not identify the agent in Draft pane %s for CI delivery (needs readable /proc on Linux; run without --wait-ci elsewhere): %w", task.pane, err)
 		}
 		receipt.Process = process
 	}

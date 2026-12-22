@@ -545,7 +545,7 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 		// No open sub-issues and no open blockers: proceed to parent acceptance verification.
 		reviewer := l.options.Reviewer.withReady(l.options)
 		if reviewer.Program == "" {
-			return deferredTrackingIssue{reason: "acceptance verification needs a reviewer agent; set --reviewer-agent or --ready-agent"}
+			return deferredTrackingIssue{reason: "acceptance verification needs a reviewer agent; set --reviewer or --ready"}
 		}
 		if l.options.DryRun {
 			fmt.Fprintf(l.out, "Would verify acceptance criteria for tracking issue #%d with %s and close it if all criteria are met.\n",

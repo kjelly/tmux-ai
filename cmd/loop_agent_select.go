@@ -39,7 +39,7 @@ func (o prLoopOptions) agentMenuRoles(cmd *cobra.Command, cfg userConfig, shared
 	flags := cmd.Flags()
 	var issue string
 	if issues {
-		issue, _ = flags.GetString("issue-agent")
+		issue, _ = flags.GetString("issue")
 	}
 	cfg.Agents = nil
 	o.agentSources = nil
@@ -48,23 +48,23 @@ func (o prLoopOptions) agentMenuRoles(cmd *cobra.Command, cfg userConfig, shared
 		return nil, err
 	}
 	roles := []agentMenuRole{
-		{"draft-agent", "Draft", o.DraftAgent},
-		{"ready-agent", "Ready", o.ReadyAgent},
+		{"draft", "Draft", o.DraftAgent},
+		{"ready", "Ready", o.ReadyAgent},
 	}
 	if issues {
-		roles = append(roles, agentMenuRole{"issue-agent", "Issue implementation", cmp.Or(issue, o.DraftAgent)})
+		roles = append(roles, agentMenuRole{"issue", "Issue implementation", cmp.Or(issue, o.DraftAgent)})
 	}
 	if local || !flags.Changed("draft-command") {
-		roles = append(roles, agentMenuRole{"reviewer-agent", "Draft reviewer", o.Reviewer.Program})
+		roles = append(roles, agentMenuRole{"reviewer", "Draft reviewer", o.Reviewer.Program})
 	}
 	if !local {
 		if !flags.Changed("draft-command") {
-			roles = append(roles, agentMenuRole{"scope-agent", "Scope reviewer", o.Scope.Program})
+			roles = append(roles, agentMenuRole{"scope", "Scope reviewer", o.Scope.Program})
 		}
 		if issues && o.SAPlan != "off" {
-			roles = append(roles, agentMenuRole{"sa-agent", "SA planning", o.SA.Program})
+			roles = append(roles, agentMenuRole{"sa", "SA planning", o.SA.Program})
 		}
-		roles = append(roles, agentMenuRole{"review-agent", "Add supplemental review", ""})
+		roles = append(roles, agentMenuRole{"extra-review", "Add supplemental review", ""})
 	}
 	if o.DraftAgent != "" && o.ReadyAgent != "" {
 		roles = append([]agentMenuRole{{label: "Continue with these agents"}}, roles...)
@@ -107,7 +107,7 @@ func (o *prLoopOptions) selectLoopAgents(cmd *cobra.Command, cfg userConfig, sha
 				continue
 			}
 			value := display(r.value)
-			if r.flag == "review-agent" {
+			if r.flag == "extra-review" {
 				reviews := make([]string, len(o.ReviewAgents))
 				for j, name := range o.ReviewAgents {
 					reviews[j] = display(name)

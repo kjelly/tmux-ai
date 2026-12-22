@@ -4,7 +4,7 @@
 
 ```sh
 tmux-ai pr-loop 1 --forge local --dry-run
-tmux-ai pr-loop 1 --forge local --agent codex --reviewer-agent claude
+tmux-ai pr-loop 1 --forge local --agent codex --reviewer claude
 ```
 
 - 每個階段用獨立 tmux session 和固定 OID 的 detached worktree。預設由 Ready 程式另開工作階段獨立審查。程式以互動式模式啟動，需要能在工作目錄呼叫 tmux-ai。此入口不接管預先啟動的 pane。

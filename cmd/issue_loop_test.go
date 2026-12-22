@@ -130,7 +130,7 @@ esac
 		{name: "explicit planner", args: []string{"12", "--sa-plan", "always", "--sa-agent", "codex", "--sa-agent-mode", "codex"},
 			want: []string{"Would plan issue #12 with codex exec"}},
 		{name: "invalid planning mode", args: []string{"12", "--sa-plan", "sometimes"}, wantError: "--sa-plan must be"},
-		{name: "invalid planner mode", args: []string{"12", "--sa-agent-mode", "broken"}, wantError: "--sa-agent-mode"},
+		{name: "invalid planner mode", args: []string{"12", "--sa-agent-mode", "broken"}, wantError: "--sa-mode"},
 		{
 			name: "role modes and inherited issue agent",
 			args: []string{"12", "15", "19", "--draft-agent", "direnv exec . pi", "--draft-agent-mode", "pi", "--ready-agent", "ollama launch opencode --model demo", "--ready-agent-mode", "opencode", "--review-agent", "pi", "--review-agent-mode", "pi"},
@@ -144,7 +144,7 @@ esac
 		{
 			name:      "invalid mode before dispatch",
 			args:      []string{"12", "--ready-agent-mode", "invalid"},
-			wantError: "--ready-agent-mode: unknown agent mode",
+			wantError: "--ready-mode: unknown agent mode",
 		},
 		{
 			name: "observe first issue and plan reviewers for the next",
