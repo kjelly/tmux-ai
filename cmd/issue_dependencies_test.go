@@ -160,6 +160,26 @@ func TestIssueDependenciesChildFailureKeepsSiblingWait(t *testing.T) {
 	}
 }
 
+// A wait recorded under a nested tracking issue must reach the batch item even
+// when a sibling fails; otherwise the runnable sub-issue never returns after
+// its prerequisite completes.
+func TestIssueDependenciesNestedChildFailureKeepsWait(t *testing.T) {
+	f := hufuDependencies()
+	u := func(n int) string { return fmt.Sprintf("%s/issues/%d", f.repo.URL, n) }
+	f.issues[200] = &trackingTestIssue{state: "OPEN", subURLs: []string{u(207)}}
+	f.issues[207].subURLs = append(f.issues[207].subURLs, u(260))
+	f.issues[260] = &trackingTestIssue{state: "OPEN", body: "- Blocked by #201"}
+	out, err := previewDependencies(t, f, "200", "205")
+	var deferred deferredIssueBatch
+	if !errors.As(err, &deferred) || !slices.Equal(deferred, []int{200}) {
+		t.Fatalf("err = %v, want #200 deferred\n%s", err, out)
+	}
+	if !strings.Contains(out, "sub-issue #260 failed: prerequisite #201") ||
+		strings.Count(out, "implement issue #250 ") != 1 || strings.Contains(out, "implement issue #260 ") {
+		t.Fatalf("nested sibling wait lost after child failure: %v\n%s", err, out)
+	}
+}
+
 func TestIssueDependenciesCycleAndScope(t *testing.T) {
 	f := hufuDependencies()
 	f.issues[1] = &trackingTestIssue{state: "OPEN", body: "Blocked by #2"}

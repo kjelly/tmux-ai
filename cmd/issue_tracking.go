@@ -15,9 +15,10 @@ import (
 	"time"
 )
 
-// deferredTrackingIssue reports a batch item that needs another run. retryable
-// means open blockers alone caused the deferral, so other sub-issues in the
-// same run may clear them.
+// deferredTrackingIssue reports a batch item that needs another run. deps
+// records same-repository prerequisites, so the batch wakes the item once they
+// close. retryable additionally says that this pass hit only those waits, with
+// no sibling failure.
 type deferredTrackingIssue struct {
 	reason    string
 	plain     bool
@@ -306,9 +307,10 @@ func filterSimulatedIssues(urls []string, repo issueLoopRepository, done map[int
 func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors []int, managed *managedPRAgents, tr *trackingRunner) error {
 	failedChildren := make(map[int]string)
 	processedChildren := make(map[int]bool)
-	// blockedChildren holds sub-issues deferred only by open blockers. Retry
+	// blockedChildren holds sub-issues deferred with recorded wait deps. Retry
 	// them once another sub-issue makes progress, because finishing it may
-	// clear the blocker.
+	// clear the blocker. A failure inside such a child does not make it final:
+	// its waits must still reach the parent.
 	blockedChildren := make(map[int]deferredTrackingIssue)
 	progressed := false
 
@@ -369,6 +371,15 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 			for _, sub := range sameRepo {
 				if processedChildren[sub] && failedChildren[sub] == "" && blockedChildren[sub].reason == "" {
 					failedChildren[sub] = fmt.Sprintf("sub-issue #%d is still open after processing", sub)
+				}
+			}
+			// A failure recorded on an earlier visit stays final for this batch:
+			// a dependency wake-up retries the waiting sub-issues, not the ones
+			// that already failed. Waiting children clear their own record.
+			for _, sub := range sameRepo {
+				if msg := tr.attempted[sub]; msg != "" && msg != "planned" &&
+					failedChildren[sub] == "" && blockedChildren[sub].reason == "" {
+					failedChildren[sub] = msg
 				}
 			}
 
@@ -453,9 +464,10 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 					}
 					processedChildren[nextChild] = true
 					var blocked deferredTrackingIssue
-					if err != nil && errors.As(err, &blocked) && blocked.retryable {
-						// The blocker may be another sub-issue in this batch;
-						// retry once that sub-issue makes progress.
+					if err != nil && errors.As(err, &blocked) && len(blocked.deps) > 0 {
+						// The waits may name another sub-issue in this batch;
+						// retry once that sub-issue makes progress, even when a
+						// sibling failure keeps the child itself from passing.
 						blockedChildren[nextChild] = blocked
 						tr.attempted[nextChild] = ""
 						fmt.Fprintf(l.out, "Tracking issue #%d: sub-issue #%d deferred for open blockers (%v); checking other sub-issues.\n", number, nextChild, err)
