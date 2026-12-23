@@ -1488,7 +1488,8 @@ tmux-ai issue-loop 12 15 19 -R owner/repo -i codex -d claude -r codex
 開啟中 PR，就直接接續其目前階段。否則，runner 預設會在目前工作目錄切到
 `tmux-ai/issue-<number>` 分支，再啟動實作 agent。實作階段要求工作樹乾淨，且
 `origin` 的 fetch 和 push URL 都指向目標 repository。若已有 Issue 分支，會保留本地提交、
-接續遠端分支，或在本地只落後時快轉。若兩邊已分歧，runner 會停止並保留既有分支。
+接續遠端分支，或在本地只落後時快轉。本機分支沒有自己的提交時，重新派工會快轉到最新的預設分支，
+所以前置項目合併後會直接從合併後的程式碼開始；已有提交的工作不會被移動。若兩邊已分歧，runner 會停止並保留既有分支。
 中斷後重跑時，runner 從 Git 與 GitHub 現況重新核對，不依賴上一個 agent 的回報：確認目前分支就是 `tmux-ai/issue-<number>`，並把 HEAD、預設分支 SHA、領先與尚未推送的提交數，以及下一步（推送、建立 Draft PR）顯示出來並附在實作提示詞。已有關聯 PR 時直接接續，不重複建立；重新派工的 agent 沒有先前 session 的記憶，只能依這份已核實的狀態接手。
 工作樹有未提交的變更時，runner 在錯誤訊息列出變更的路徑並保持原樣，明確回報這些尚未存成提交的內容。
 使用 `--isolated` 重跑時會建立新的 clone；若先前保留的 `issue-loop-*` clone 內有 origin 沒有的該 Issue 分支提交或未提交變更，runner 會停止並列出該 clone 的位置，不會當成全新工作派工。
@@ -1598,7 +1599,8 @@ GitHub 的 `issue-loop` 會合併原生 `blocked by` 關係與 Issue 內文的�
 
 一般引用、引用區塊、程式碼範例及 `owner/repo#123` 不會當成本地依賴。只把仍開啟的 Issue 當作阻擋，
 沿用 GitHub Issue 的開關狀態，沒有額外驗證每張前置單的結案 PR。父單的依賴會擋住整棵子樹，
-只有子項需要等待時，請把依賴寫在該子項。
+只有子項需要等待時，請把依賴寫在該子項。宣告的編號若在 GitHub 上不是 Issue（例如誤填 PR 或
+不存在的編號），只延後宣告它的項目並提示修正引用，同批其他獨立項目照常處理。
 
 實作 agent 若發現其他明確的前置要求，可在原本的 `blocked.txt` 回報
 `{"status":"blocked","reason":"dependency","blocked_by":[205],"evidence":"Requires #205."}`。

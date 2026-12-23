@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -134,6 +135,16 @@ func (l *issueLoop) openReferences(ctx context.Context, number int, refs []int, 
 		}
 		s, err := l.queryWithRetry(ctx, n)
 		if err != nil {
+			// A declared prerequisite that GitHub does not return as an Issue,
+			// such as a pull request or a number that does not exist, can never
+			// close by itself. Wait only this item out and keep the batch's
+			// independent work.
+			if errors.Is(err, errIssueNotFound) {
+				return nil, deferredTrackingIssue{
+					reason: fmt.Sprintf("prerequisite #%d is not an issue in %s; correct the blocking reference before running it again", n, l.repo.path),
+					plain:  true,
+				}
+			}
 			return nil, fmt.Errorf("check prerequisite #%d of #%d: %w", n, number, err)
 		}
 		switch s.Issue.State {

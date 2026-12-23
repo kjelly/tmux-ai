@@ -214,6 +214,9 @@ func (githubForge) issue(ctx context.Context, repo issueLoopRepository, number i
 		return issueLoopStatus{}, fmt.Errorf("query GitHub issue: %s", response.Errors[0].Message)
 	}
 	status := response.Data.Node
+	if status.Issue.Number == 0 {
+		return status, fmt.Errorf("query GitHub issue #%d: %w", number, errIssueNotFound)
+	}
 	if status.Issue.Number != number || status.Issue.URL != fmt.Sprintf("%s/issues/%d", repo.URL, number) {
 		return status, fmt.Errorf("GitHub did not return the expected issue #%d", number)
 	}
@@ -277,6 +280,11 @@ func (l *issueLoop) selectPR(status issueLoopStatus) (issueLoopPR, error) {
 }
 
 var errIssueClosureUnverified = errors.New("issue is closed without a verified merged PR")
+
+// errIssueNotFound reports a number GitHub does not return as an Issue in this
+// repository: a pull request number, another repository's number, or one that
+// does not exist.
+var errIssueNotFound = errors.New("no such GitHub issue")
 
 func (l *issueLoop) selectClosingPR(closer issueLoopCloser, issue int) (issueLoopPR, error) {
 	isMergedHere := func(pr issueLoopPR) bool {
@@ -889,8 +897,24 @@ func (l *issueLoop) prepareBranch(ctx context.Context, agent *managedPRAgents, n
 		}
 	}
 	if fastForward {
-		_, err = agent.runCheckoutCommand(ctx, "git", "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", remoteBranch)
+		if _, err := agent.runCheckoutCommand(ctx, "git", "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", remoteBranch); err != nil {
+			return err
+		}
 	}
+	// A branch with no commits of its own only records where the Issue was
+	// dispatched, so it follows the default branch. A redispatch after a
+	// prerequisite merged into the default branch then starts from that merged
+	// code instead of the base the earlier attempt saw. Committed work is never
+	// moved.
+	base := "refs/remotes/origin/" + l.repo.Default.Name
+	ahead, err := agent.runCheckoutCommand(ctx, "git", "rev-list", "--count", base+"..HEAD")
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(string(ahead)) != "0" {
+		return nil
+	}
+	_, err = agent.runCheckoutCommand(ctx, "git", "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", base)
 	return err
 }
 

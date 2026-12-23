@@ -168,7 +168,8 @@ func (f *trackingTestForge) issue(_ context.Context, _ issueLoopRepository, numb
 	f.issueCalls = append(f.issueCalls, number)
 	iss, ok := f.issues[number]
 	if !ok {
-		return issueLoopStatus{}, fmt.Errorf("missing issue #%d", number)
+		// GitHub answers an unknown or pull request number with a null node.
+		return issueLoopStatus{}, fmt.Errorf("query GitHub issue #%d: %w", number, errIssueNotFound)
 	}
 	var st issueLoopStatus
 	st.Issue.Number = number

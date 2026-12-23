@@ -70,6 +70,22 @@ func TestIssueDependenciesPreview(t *testing.T) {
 	}
 }
 
+// A blocking reference GitHub does not return as an Issue, such as a pull
+// request or a number that does not exist, defers only the issue that
+// declares it and keeps the batch's independent work.
+func TestIssueDependenciesMissingPrerequisiteDefersOnlyThatIssue(t *testing.T) {
+	f := hufuDependencies()
+	f.issues[260] = &trackingTestIssue{state: "OPEN", body: "- Blocked by #201"}
+	out, err := previewDependencies(t, f, "260", "245")
+	var deferred deferredIssueBatch
+	if !errors.As(err, &deferred) || !slices.Equal(deferred, []int{260}) {
+		t.Fatalf("err = %v, want #260 deferred\n%s", err, out)
+	}
+	if strings.Count(out, "implement issue #245 ") != 1 || !strings.Contains(out, "Issue #260 deferred: prerequisite #201") {
+		t.Fatalf("independent work must continue: %v\n%s", err, out)
+	}
+}
+
 func TestIssueDependenciesCycleAndScope(t *testing.T) {
 	f := hufuDependencies()
 	f.issues[1] = &trackingTestIssue{state: "OPEN", body: "Blocked by #2"}

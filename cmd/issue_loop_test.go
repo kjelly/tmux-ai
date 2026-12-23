@@ -434,7 +434,8 @@ func TestIssueLoopPrepareExistingBranch(t *testing.T) {
 				remote = commit("remote work")
 			}
 			checkoutGit(t, dir, "update-ref", "refs/remotes/origin/"+branch, remote)
-			loop := issueLoop{}
+			checkoutGit(t, dir, "update-ref", "refs/remotes/origin/main", base)
+			loop := issueLoop{repo: issueLoopRepository{Default: struct{ Name string }{"main"}}}
 			err := loop.prepareBranch(context.Background(), &managedPRAgents{checkout: dir}, 12)
 			wantBranch, wantHead := branch, local
 			switch mode {
@@ -459,6 +460,76 @@ func TestIssueLoopPrepareExistingBranch(t *testing.T) {
 	}
 }
 
+// A redispatch of a branch that holds no work of its own follows the default
+// branch, so a prerequisite merged after the first attempt is present. Work
+// already committed stays where it is.
+func TestIssueLoopPrepareBranchFollowsMergedPrerequisite(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		commit, push bool
+	}{
+		{name: "no work"},
+		{name: "pushed without work", push: true},
+		{name: "unique work", commit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			origin := filepath.Join(root, "origin.git")
+			checkoutGit(t, root, "init", "--bare", "-q", "-b", "main", origin)
+			dir := initPRCheckoutRepository(t, filepath.Join(root, "repo"))
+			git := func(args ...string) string {
+				return checkoutGit(t, dir, append([]string{"-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"}, args...)...)
+			}
+			git("remote", "add", "origin", origin)
+			git("push", "-q", "origin", "main")
+			git("fetch", "-q", "origin")
+			loop := issueLoop{repo: issueLoopRepository{Default: struct{ Name string }{"main"}}}
+			agent := &managedPRAgents{checkout: dir}
+			if err := loop.prepareBranch(context.Background(), agent, 12); err != nil {
+				t.Fatal(err)
+			}
+			if tc.commit {
+				git("commit", "--allow-empty", "-qm", "issue work")
+			}
+			if tc.push {
+				git("push", "-q", "origin", "HEAD:refs/heads/"+issueLoopBranch(12))
+				git("fetch", "-q", "origin")
+			}
+			work := git("rev-parse", "HEAD")
+			// A prerequisite merges into the default branch while the Issue waits.
+			git("switch", "-q", "main")
+			if err := os.WriteFile(filepath.Join(dir, "prerequisite.txt"), []byte("merged\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			git("add", "prerequisite.txt")
+			git("commit", "-qm", "prerequisite work")
+			merged := git("rev-parse", "HEAD")
+			git("push", "-q", "origin", "main")
+			git("fetch", "-q", "origin")
+			if err := loop.prepareBranch(context.Background(), agent, 12); err != nil {
+				t.Fatal(err)
+			}
+			if got := git("branch", "--show-current"); got != issueLoopBranch(12) {
+				t.Errorf("branch = %q, want %q", got, issueLoopBranch(12))
+			}
+			want := merged
+			if tc.commit {
+				want = work
+			}
+			if got := git("rev-parse", "HEAD"); got != want {
+				t.Errorf("HEAD = %s, want %s", got, want)
+			}
+			_, err := os.Stat(filepath.Join(dir, "prerequisite.txt"))
+			if tc.commit && err == nil {
+				t.Error("redispatch moved a branch that holds committed work")
+			}
+			if !tc.commit && err != nil {
+				t.Errorf("redispatch lacks the merged prerequisite: %v", err)
+			}
+		})
+	}
+}
+
 func TestIssueLoopPrepareRemoteBranchInSingleBranchClone(t *testing.T) {
 	root := t.TempDir()
 	upstream := initPRCheckoutRepository(t, filepath.Join(root, "upstream"))
@@ -476,7 +547,7 @@ func TestIssueLoopPrepareRemoteBranchInSingleBranchClone(t *testing.T) {
 	if fetch := checkoutGit(t, dir, "config", "--get-all", "remote.origin.fetch"); strings.Contains(fetch, branch) || strings.Contains(fetch, "*") {
 		t.Fatalf("origin.fetch unexpectedly maps the issue branch: %q", fetch)
 	}
-	loop := issueLoop{}
+	loop := issueLoop{repo: issueLoopRepository{Default: struct{ Name string }{"main"}}}
 	if err := loop.prepareBranch(context.Background(), &managedPRAgents{checkout: dir}, 12); err != nil {
 		t.Fatal(err)
 	}
