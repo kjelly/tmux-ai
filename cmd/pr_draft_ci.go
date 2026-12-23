@@ -39,6 +39,15 @@ type prDraftCIFollowup struct {
 	result *prDraftCIHandoff
 }
 
+// draftCIExpired is the one answer for a handoff whose pinned version no
+// longer attests the request: no verdict, and one instruction to revalidate.
+// Both observations of that expiry, the CI query and the check right before
+// publication, answer through it, so a task that waits for its result is
+// always released before the loop replaces it.
+func draftCIExpired() prDraftCIFollowup {
+	return prDraftCIFollowup{prompt: "CI handoff expired because the PR head, live base or Draft version changed. Recheck the current revision and revalidate the affected checks before handing off CI again."}
+}
+
 type prDraftCIHandoff struct {
 	// Set only by the runner. Check each CI page, including intermediate
 	// pages, so a subsequent force-push back cannot restore the pin.
@@ -210,7 +219,13 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 	}
 	if verifyResult != nil {
 		if err := verifyResult(ctx, response.result); err != nil {
-			return true, err
+			if response.result == nil || !(errors.Is(err, errDraftCIRevisionChanged) || errors.As(err, new(*draftRevisionChangedError))) {
+				return true, err
+			}
+			// The verdict no longer attests this version, so it is not
+			// published. The request is still answered, with the same expiry
+			// the CI query publishes when it observes the change itself.
+			response = draftCIExpired()
 		}
 	}
 	if ci.draftEvent != nil {
@@ -222,7 +237,7 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 			return true, err
 		}
 		if result := response.result; result != nil && (revision.head != result.Head || revision.base != result.Base) {
-			return true, fmt.Errorf("PR #%d %w; send a new Draft task to refresh CI", number, errDraftCIRevisionChanged)
+			response = draftCIExpired()
 		}
 	}
 	current, err := ci.readHandoff(handoffPath)
@@ -240,7 +255,17 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 		beforeLink = func() error { return ci.verifyPublish(ctx, response.result) }
 	}
 	if err := publishTaskResult(resultPath, response.prompt+"\n", beforeLink); err != nil {
-		return true, fmt.Errorf("publish PR #%d CI result: %w", number, err)
+		var changed *draftRevisionChangedError
+		if !errors.Is(err, errDraftCIRevisionChanged) && !errors.As(err, &changed) {
+			return true, fmt.Errorf("publish PR #%d CI result: %w", number, err)
+		}
+		// The verdict no longer attests this version, so it is not published.
+		// The request is still answered with the expiry the query path
+		// publishes for the same observation, and the loop replaces the task.
+		if err := publishTaskResult(resultPath, draftCIExpired().prompt+"\n", nil); err != nil {
+			return true, fmt.Errorf("publish PR #%d CI expiry: %w", number, err)
+		}
+		response = draftCIExpired()
 	}
 	ci.handoff = nil
 	fmt.Fprintf(a.out, "PR #%d: recorded Draft CI result. %s\n", number, response.prompt)
@@ -377,11 +402,7 @@ func draftCIFollowup(data []byte, number int, handoff *prDraftCIHandoff, draftEv
 			if err := handoff.checkPin(rev); err != nil {
 				var changed *draftRevisionChangedError
 				if errors.As(err, &changed) {
-					// The pinned version was invalidated after the handoff:
-					// the recorded checks no longer attest the candidate. Tell
-					// the task to revalidate so the loop can replace it instead
-					// of stopping for a person.
-					return prDraftCIFollowup{prompt: "CI handoff expired because the pinned version was invalidated. Recheck the current revision and revalidate before proceeding."}, nil
+					return draftCIExpired(), nil
 				}
 				return prDraftCIFollowup{}, err
 			}
@@ -409,7 +430,7 @@ func draftCIFollowup(data []byte, number int, handoff *prDraftCIHandoff, draftEv
 		checks = append(checks, contexts.Nodes...)
 	}
 	if stale {
-		return prDraftCIFollowup{prompt: "CI handoff expired because the PR head or base changed. Refresh both revisions and revalidate before proceeding."}, nil
+		return draftCIExpired(), nil
 	}
 
 	status := make(map[string]string, len(checks))

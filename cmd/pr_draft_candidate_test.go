@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
@@ -711,4 +712,177 @@ func TestDraftCandidateRestartAfterReview(t *testing.T) {
 	if rounds, err := g.reviewRounds(); err != nil || len(rounds) != 1 || reviews != 1 || f.ready != 1 || f.checksRead != 4 {
 		t.Fatalf("review=%d rounds=%d ready=%d checks=%d err=%v", reviews, len(rounds), f.ready, f.checksRead, err)
 	}
+}
+
+// A task that asked for a CI result cannot read anything else until the runner
+// answers that request. When the pinned version expires while the request is
+// outstanding, the notice must still be published: the loop replaces a
+// superseded task, so a task blocked on its CI result would never read the
+// replacement prompt.
+type draftCICandidateFixture struct {
+	gate   *draftReadyGate
+	task   *genericPRTask
+	ex     *tmux.FakeExecutor
+	ci     *prDraftCI
+	agents *managedPRAgents
+	ciDir  string
+}
+
+const draftCITestRequest = "0123456789abcdef0123456789abcdef"
+
+// draftCICandidateFixture prepares a verified Draft task whose only remaining
+// pre-Ready work is one --wait-ci request, with mocked GitHub and pane identity.
+func newDraftCICandidateFixture(t *testing.T) *draftCICandidateFixture {
+	t.Helper()
+	root := t.TempDir()
+	t.Setenv("TMPDIR", root)
+	t.Setenv("XDG_STATE_HOME", root)
+	t.Setenv("TEST_HEAD", pushedHead)
+	t.Setenv("TEST_BASE", liveTip)
+	t.Setenv("TEST_CACHED", cachedTip)
+	const gh = `#!/bin/sh
+case "$*" in
+*"owner=example -f name=project"*)
+	printf '{"data":{"repository":{"pullRequest":{"number":17,"state":"OPEN","isDraft":true,"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"draftTransitions":{"nodes":[{"id":"first"}]},"commits":{"nodes":[{"commit":{"oid":"%s","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"StatusContext","context":"build","state":"SUCCESS"}]}}}}]}}}}}' "$TEST_HEAD" "$TEST_BASE" "$TEST_HEAD" ;;
+*)
+	printf '{"data":{"resource":{"number":17,"state":"OPEN","isDraft":true,"isInMergeQueue":false,"headRefOid":"%s","baseRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"draftTransitions":{"nodes":[{"id":"first"}]},"timelineItems":{"nodes":[],"pageInfo":{"hasPreviousPage":false}}}}}' "$TEST_HEAD" "$TEST_CACHED" "$TEST_BASE" ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(root, "gh"), []byte(gh), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The pane PID is 401. A fake ps reports the foreground group and the
+	// process identity the saved receipt records.
+	psDir := t.TempDir()
+	groupFile, processFile := filepath.Join(psDir, "group"), filepath.Join(psDir, "process")
+	if err := os.WriteFile(groupFile, []byte("401"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(processFile, []byte("Mon Dec 9 10:00:00 2026 claude --resume"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakePS := "#!/bin/sh\ncase \"$*\" in *tpgid*) cat \"" + groupFile + "\" || exit 1;; *) cat \"" + processFile + "\" || exit 1;; esac\n"
+	if err := os.WriteFile(filepath.Join(psDir, "ps"), []byte(fakePS), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", root+string(os.PathListSeparator)+psDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// Pane PID 401 is a fixture: its exec image lives under a private proc root.
+	procRoot := t.TempDir()
+	image := filepath.Join(procRoot, "401")
+	if err := os.Mkdir(image, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fields := make([]string, 50)
+	for i := range fields {
+		fields[i] = "0"
+	}
+	fields[25] = "1000"
+	for name, content := range map[string]string{"auxv": "auxv-1000", "stat": "401 (claude) S " + strings.Join(fields, " ")} {
+		if err := os.WriteFile(filepath.Join(image, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	previousProcRoot := draftProcRoot
+	draftProcRoot = procRoot
+	t.Cleanup(func() { draftProcRoot = previousProcRoot })
+
+	ctx := t.Context()
+	gate, err := newDraftReadyGate(candidateURL, 17)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.beginDraft(); err != nil {
+		t.Fatal(err)
+	}
+	task, err := newGenericPRTask(17, prDraft, candidateURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { task.cleanup(io.Discard) })
+	task.pane = "%33"
+	ex := tmux.NewFakeExecutor()
+	ex.ExecResult["display-message -p -t %33 "+paneStateFormat] = "0|0||claude"
+	ex.ExecResult["display-message -p -t %33 #{socket_path}\n#{pane_id}\n#{pane_pid}"] = "/tmp/tmux/socket\n%33\n401"
+	ciDir := filepath.Join(root, "tmux-ai-pr-ci-candidate")
+	if err := os.Mkdir(ciDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ci := &prDraftCI{dir: ciDir}
+	agents := &managedPRAgents{executor: ex, out: io.Discard, options: testPRLoopOptions(), draftCI: ci}
+	save, _, err := gate.prepareDraftTaskReceipt(ctx, ex, task, agents, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(task.dir, "received"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.draftCandidate(ctx, task.dir, "begin", "verified", "", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	handoffPath := filepath.Join(ciDir, "handoff.json")
+	if err := os.WriteFile(handoffPath, fmt.Appendf(nil, `{"request":%q,"checks":["build"]}`, draftCITestRequest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ci.task = task
+	return &draftCICandidateFixture{gate: gate, task: task, ex: ex, ci: ci, agents: agents, ciDir: ciDir}
+}
+
+func (f *draftCICandidateFixture) verify(ctx context.Context, result *prDraftCIHandoff) error {
+	return f.gate.verifyDraftCIResult(ctx, f.ex, f.task, f.ciDir, result, time.Second)
+}
+
+func (f *draftCICandidateFixture) result(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(f.ciDir, "result-"+draftCITestRequest+".txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestDraftCIExpiryAnswersTheWaitingTask(t *testing.T) {
+	movedTip := strings.Repeat("d", 40)
+	t.Run("a pending request is told its handoff expired", func(t *testing.T) {
+		f := newDraftCICandidateFixture(t)
+		f.ci.verifyPublish = f.verify
+		// The target branch advances while the task waits for its CI result.
+		t.Setenv("TEST_BASE", movedTip)
+		waiting, err := f.agents.pollDraftCI(t.Context(), 17, &f.task.resumeDraftEvent, f.verify)
+		if err != nil || !waiting {
+			t.Fatalf("waiting=%v err=%v", waiting, err)
+		}
+		if got := f.result(t); !strings.Contains(got, "CI handoff expired") {
+			t.Fatalf("waiting task was not told its handoff expired: %q", got)
+		}
+		if f.ci.handoff != nil {
+			t.Fatal("kept the handoff after answering its request")
+		}
+		// A result that reports checks must not reach a version that no longer
+		// attests it.
+		verdict := &prDraftCIHandoff{Request: draftCITestRequest, Head: pushedHead, Base: liveTip, Checks: []string{"build"}}
+		if err := f.verify(t.Context(), verdict); !errors.Is(err, errDraftCIRevisionChanged) {
+			t.Fatalf("published a verdict for an expired pin: %v", err)
+		}
+	})
+	t.Run("a verdict that expires before publication answers with the expiry", func(t *testing.T) {
+		f := newDraftCICandidateFixture(t)
+		f.ci.verifyPublish = func(ctx context.Context, result *prDraftCIHandoff) error {
+			if result != nil {
+				// The live base advances after the CI query, before the last
+				// check that separates verification from publication.
+				t.Setenv("TEST_BASE", movedTip)
+			}
+			return f.verify(ctx, result)
+		}
+		waiting, err := f.agents.pollDraftCI(t.Context(), 17, &f.task.resumeDraftEvent, f.verify)
+		if err != nil || !waiting {
+			t.Fatalf("waiting=%v err=%v", waiting, err)
+		}
+		if got := f.result(t); !strings.Contains(got, "CI handoff expired") || strings.Contains(got, "checks passed") {
+			t.Fatalf("published a verdict for an expired pin: %q", got)
+		}
+	})
 }

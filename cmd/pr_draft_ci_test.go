@@ -33,8 +33,8 @@ func TestDraftCIFollowup(t *testing.T) {
 		{"requeued", head, base, strings.Replace(build, "COMPLETED", "QUEUED", 1) + "," + external, "", true},
 		{"cancelled", head, base, strings.Replace(build, "SUCCESS", "CANCELLED", 1), `"CI / build" (CANCELLED)`, true},
 		{"ambiguous", head, base, build + "," + build + "," + external, "", true},
-		{"changed head", changed, base, build + "," + external, "head or base changed", true},
-		{"changed base", head, changed, build + "," + external, "head or base changed", true},
+		{"changed head", changed, base, build + "," + external, "CI handoff expired", true},
+		{"changed base", head, changed, build + "," + external, "CI handoff expired", true},
 		{"already ready", head, base, build + "," + external, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -70,7 +70,7 @@ func TestDraftCIFollowupReadsAllPages(t *testing.T) {
 		draft            bool
 	}{
 		{"check on next page", head, "CI checks passed", true},
-		{"head changed between pages", moved, "head or base changed", true},
+		{"head changed between pages", moved, "CI handoff expired", true},
 		{"no longer draft", head, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

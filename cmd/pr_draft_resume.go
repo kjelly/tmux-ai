@@ -286,6 +286,12 @@ func (g *draftReadyGate) verifyDraftCIResult(ctx context.Context, ex tmux.Execut
 	if err := g.verifyDraftAgentIdentity(ctx, ex, task, ciDir, timeout); err != nil {
 		return err
 	}
+	// An expiry notice names no verdict: it must reach the task that is waiting
+	// for it even though the pinned version it asked under no longer attests
+	// the candidate. Only a result that reports checks needs a valid pin.
+	if result == nil {
+		return nil
+	}
 	revision, err := g.savedDraftRevision(ctx, task.receiptDigest, task.resumeDraftEvent)
 	if errors.As(err, new(*draftRevisionChangedError)) {
 		return errors.Join(errDraftCIRevisionChanged, err)

@@ -905,15 +905,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			if phase == prDraft && draftGate != nil && genericTask.draftApprovalSuperseded(draftGate.lastDraftEvent) {
 				return "GitHub reports a new return to Draft after the previous Ready approval. Verify the new Draft assignment and submit a fresh Ready candidate.", nil
 			}
-			if draftGate != nil && phase == prDraft && genericTask != nil {
-				superseded, err := draftGate.supersededDraftTask(genericTask)
-				if err != nil {
-					return "", err
-				}
-				if superseded {
-					return supersededDraftFollowup, nil
-				}
-			}
 			if err := genericTask.checkBlocker(ctx, number, phase, out); err != nil {
 				return "", err
 			}
@@ -966,6 +957,18 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if waiting || err != nil {
 					watch.resetSystemOne()
 					return "", err
+				}
+			}
+			// A task waiting for a CI result cannot read a replacement prompt, so
+			// answer its request before a superseded task is replaced: the expiry
+			// notice is the poll's answer, never a reason to skip it.
+			if draftGate != nil && phase == prDraft && genericTask != nil {
+				superseded, err := draftGate.supersededDraftTask(genericTask)
+				if err != nil {
+					return "", err
+				}
+				if superseded {
+					return supersededDraftFollowup, nil
 				}
 			}
 			if draftGate != nil && phase == prDraft && genericTask != nil && genericTask.phase == prDraft {

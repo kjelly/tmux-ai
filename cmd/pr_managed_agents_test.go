@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -499,6 +500,7 @@ if [ "$1 $2 $3 $4 $5" = 'api --hostname github.com graphql --paginate' ]; then
   count=$((count + 1))
   printf '%s' "$count" > "$counter"
   head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  base=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
   conclusion=
   case "$count" in
     2) conclusion=FAILURE ;;
@@ -506,6 +508,23 @@ if [ "$1 $2 $3 $4 $5" = 'api --hostname github.com graphql --paginate' ]; then
     5) head=dddddddddddddddddddddddddddddddddddddddd; conclusion=SKIPPED ;;
   esac
   case "$TMUXAI_TEST_PR_LOOP_MODE" in
+    superseded-ci-head|superseded-ci-base)
+      # The first query still reports the pinned revision while GitHub's own
+      # revision moves. One expiry answers that request; the replacement task
+      # then polls fresh CI and reviews the moved revision.
+      head="$TMUXAI_TEST_PR_HEAD"
+      conclusion=
+      case "$count" in
+        3|4) conclusion=FAILURE ;;
+        6) conclusion=SKIPPED ;;
+      esac
+      if [ -f "$TMUXAI_TEST_PR_STATE.ci-followup" ]; then
+        if [ "$TMUXAI_TEST_PR_LOOP_MODE" = superseded-ci-head ]; then
+          head=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+        else
+          base=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+        fi
+      fi ;;
     native*) ;;
     *)
       head="$TMUXAI_TEST_PR_HEAD"
@@ -525,7 +544,7 @@ if [ "$1 $2 $3 $4 $5" = 'api --hostname github.com graphql --paginate' ]; then
   elif grep -Eq '"enteredDraft"[[:space:]]*:[[:space:]]*true' "$TMUXAI_TEST_PR_STATE"; then
     draft_events='[{"id":"draft-assignment"}]'
   fi
-  if [ "$TMUXAI_TEST_CI_CHANGES_DURING_DELIVERY" = true ]; then
+  if [ "$TMUXAI_TEST_CI_CHANGES_DURING_DELIVERY" = true ] && [ ! -f "$TMUXAI_TEST_PR_STATE.ci-followup" ]; then
     : > "$TMUXAI_TEST_PR_STATE.ci-followup"
     conclusion=FAILURE
     status=COMPLETED
@@ -533,7 +552,7 @@ if [ "$1 $2 $3 $4 $5" = 'api --hostname github.com graphql --paginate' ]; then
   if [ "$status" = COMPLETED ]; then
     printf '%s' "$head" > "$TMUXAI_TEST_PR_STATE.ci-result-head"
   fi
-  printf '{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":"%s","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"draftTransitions":{"nodes":%s},"commits":{"nodes":[{"commit":{"oid":"%s","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","checkSuite":{"workflowRun":{"workflow":{"name":"CI"}}},"name":"ci-success","status":"%s","conclusion":"%s"}]}}}}]}}}}}' "$head" "$draft_events" "$head" "$status" "$conclusion"
+  printf '{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"draftTransitions":{"nodes":%s},"commits":{"nodes":[{"commit":{"oid":"%s","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","checkSuite":{"workflowRun":{"workflow":{"name":"CI"}}},"name":"ci-success","status":"%s","conclusion":"%s"}]}}}}]}}}}}' "$head" "$base" "$draft_events" "$head" "$status" "$conclusion"
   exit 0
 fi
 if [ "$1 $2 $3 $4 $5 $7 $8" = 'api --hostname github.com graphql -f -f url=https://github.com/owner/repo/pull/333' ]; then
@@ -730,7 +749,7 @@ while True:
                 heads = ("a",) if count == 1 else ("d",)
             else:
                 heads = ("a", "c", "d")
-            repaired = False
+            repaired = expired = False
             for round_number, head in enumerate(heads, 1):
                 request = f"{count if mode == 'generic' else round_number:032x}"
                 tmp_handoff = handoff.with_suffix(".tmp")
@@ -747,6 +766,14 @@ while True:
                     time.sleep(0.02)
                 assert result.exists()
                 message = result.read_text()
+                if not native and "CI handoff expired" in message:
+                    # The runner answered the waiting request instead of
+                    # replacing the task under it: return to the prompt and
+                    # let the replacement task revalidate the moved revision.
+                    assert round_number == 1
+                    log_line("expired")
+                    expired = True
+                    break
                 if mode == "generic":
                     if count == 1:
                         assert '"CI / ci-success" (FAILURE)' in message
@@ -762,15 +789,16 @@ while True:
                         assert '"CI / ci-success" (FAILURE)' in message
                     if round_number == 2:
                         assert ("CI handoff expired" if native else "CI did not pass") in message
+                    moved_head = "e" * 40 if mode == "superseded-ci-head" and count > 1 else published_head
                     if round_number == 3:
-                        assert "CI checks passed at HEAD " + ("d" * 40 if native else published_head) in message
+                        assert "CI checks passed at HEAD " + ("d" * 40 if native else moved_head) in message
                         assert "all repository Ready requirements" in message
                 pathlib.Path(first + ".ci-result-head").unlink(missing_ok=True)
                 if mode != "generic":
                     log_line(f"/repair {number} turn {round_number + 1}")
                 if repaired:
                     break
-            if repaired:
+            if repaired or expired:
                 continue
         if not native:
             report = task.with_name("ready.json")
@@ -839,6 +867,11 @@ while True:
 	}
 	if mode == "manual-merge" {
 		promptArgs = []string{"--ready-to-merge-label", "ready-to-merge"}
+	}
+	if mode == "superseded-ci-head" || mode == "superseded-ci-base" {
+		// Stop the run where the finding ends: the initial Draft task and its
+		// revalidation are both dispatched, so the review exceeds the limit.
+		promptArgs = append(promptArgs, "--max-actions", "2")
 	}
 	agentArgs := " " + shellQuote(state) + " " + shellQuote(logPath) + " " + shellQuote(repo) + " " + mode
 	draftAgent := "TMUXAI_TEST_AGENT_MODE='draft mode' " + agentCommand + "draft" + agentArgs
@@ -970,13 +1003,50 @@ while True:
 			} else {
 				t.Setenv("TMUXAI_TEST_CI_CHANGES_DURING_DELIVERY", "true")
 			}
-			expected := errDraftAssignmentChanged
-			if mode == "superseded-ci-head" || mode == "superseded-ci-base" {
-				expected = errDraftCIRevisionChanged
-			}
 			start := out.Len()
 			err := run(append(args, "--observe"))
-			if !errors.Is(err, expected) {
+			if mode == "superseded-ci-head" || mode == "superseded-ci-base" {
+				// The pending request is answered with one expiry, so the
+				// replacement task can revalidate and poll fresh CI on the moved
+				// revision instead of leaving the waiting task to time out.
+				if err == nil || !strings.Contains(err.Error(), "--max-actions=2") {
+					t.Fatalf("expired handoff did not continue to the review limit: %v\n%s", err, &out)
+				}
+				if n := strings.Count(out.String()[start:], "recorded Draft CI result. CI handoff expired"); n != 1 {
+					t.Fatalf("expiry notices = %d, want 1:\n%s", n, &out)
+				}
+				notice := "recorded Draft CI result. CI handoff expired"
+				before, after, _ := strings.Cut(out.String()[start:], notice)
+				// The stale request was answered by the notice alone, and only the
+				// replacement task's handoff was answered with checks.
+				if strings.Contains(before, "recorded Draft CI result.") || !strings.Contains(after, "CI checks passed") {
+					t.Fatalf("the first request did not get the expiry alone:\n%s", &out)
+				}
+				log, err := os.ReadFile(logPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				lines := strings.Split(strings.TrimSpace(string(log)), "\n")
+				if lines[0] != "draft:start:pr-333" || strings.Count(string(log), "draft:start:pr-333") != 1 {
+					t.Fatalf("Draft lifecycle = %v\n%s", lines, &out)
+				}
+				expiry := slices.Index(lines, "draft:expired")
+				if expiry <= slices.Index(lines, "draft:/repair 333 turn 1") || expiry > slices.Index(lines, "draft:/repair 333 turn 2") {
+					t.Fatalf("expiry did not answer the waiting request first: %v\n%s", lines, &out)
+				}
+				if count, err := os.ReadFile(state + ".ci-count"); err != nil || string(count) != "6" {
+					t.Fatalf("CI polls = %q, err = %v\n%s", count, err, &out)
+				}
+				moved := "CI checks passed at HEAD " + strings.Repeat("e", 40)
+				if mode == "superseded-ci-base" {
+					moved = "at base " + strings.Repeat("e", 40)
+				}
+				if !strings.Contains(out.String(), moved) {
+					t.Fatalf("fresh CI was not evaluated on the moved revision %q:\n%s", moved, &out)
+				}
+				return
+			}
+			if !errors.Is(err, errDraftAssignmentChanged) {
 				t.Fatalf("--observe did not reject the stale CI result: %v\n%s", err, &out)
 			}
 			if preserved := strings.Contains(out.String()[start:], "saved Draft handoff; rerun with --observe"); preserved {
