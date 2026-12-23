@@ -545,9 +545,8 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 				reasons = append(reasons, "no runnable sub-issues remain")
 				retryable = false
 			}
-			if len(failedChildren) > 0 {
-				depsToWait = nil
-			}
+			// A failed sub-issue keeps its own failure; the waits of the other
+			// sub-issues still wake this parent once their blockers complete.
 			return deferredTrackingIssue{reason: strings.Join(reasons, "; "), retryable: retryable, deps: depsToWait}
 		}
 

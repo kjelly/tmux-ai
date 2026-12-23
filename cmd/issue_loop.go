@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -201,6 +202,12 @@ func (githubForge) issue(ctx context.Context, repo issueLoopRepository, number i
 		if errors.Is(err, context.DeadlineExceeded) && parent.Err() == nil {
 			return issueLoopStatus{}, &issueQueryTimeout{number: number, timeout: timeout, err: err}
 		}
+		// gh exits non-zero with GitHub's NOT_FOUND on stderr when the number
+		// is a pull request or does not exist. That is the same answer as a
+		// null node below, so one bad declaration cannot abort the batch.
+		if exitNotFoundIssue(err, number) {
+			return issueLoopStatus{}, fmt.Errorf("query GitHub issue #%d: %w", number, errIssueNotFound)
+		}
 		return issueLoopStatus{}, fmt.Errorf("query GitHub issue #%d: %w", number, err)
 	}
 	var response struct {
@@ -221,6 +228,17 @@ func (githubForge) issue(ctx context.Context, repo issueLoopRepository, number i
 		return status, fmt.Errorf("GitHub did not return the expected issue #%d", number)
 	}
 	return status, nil
+}
+
+// exitNotFoundIssue reports GitHub's NOT_FOUND answer for the queried issue on
+// the stderr of a failed gh call.
+func exitNotFoundIssue(err error, number int) bool {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return false
+	}
+	msg := strings.ToLower(string(exit.Stderr))
+	return strings.Contains(msg, "could not resolve to an issue") && strings.Contains(msg, "number of "+strconv.Itoa(number))
 }
 
 // issueQueryTimeout marks a single GitHub issue query that exceeded its own

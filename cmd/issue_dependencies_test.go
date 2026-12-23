@@ -86,6 +86,80 @@ func TestIssueDependenciesMissingPrerequisiteDefersOnlyThatIssue(t *testing.T) {
 	}
 }
 
+// gh exits non-zero when GitHub reports NOT_FOUND for the issue field, which is
+// how a pull request number or an unknown number answers. That answer must
+// defer only the issue that declares it and continue the batch.
+func TestIssueDependenciesMissingPrerequisiteFromGhNotFound(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	const gh = `#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+repo = "https://github.com/kjelly/hufu"
+def issue(n, body=""):
+    return {"data": {"node": {
+        "issue": {"number": n, "url": f"{repo}/issues/{n}", "state": "OPEN", "body": body,
+                  "labels": {"totalCount": 0, "nodes": []}, "subIssues": {"totalCount": 0},
+                  "closedByPullRequestsReferences": {"totalCount": 0, "nodes": []},
+                  "timelineItems": {"nodes": []}},
+        "pullRequests": {"totalCount": 0, "nodes": []}}}}
+if args[:2] == ["repo", "view"]:
+    print(json.dumps({"id": "repo-id", "url": repo, "defaultBranchRef": {"name": "main"}}))
+elif args[:2] == ["api", "graphql"]:
+    n = int(next(a.split("=", 1)[1] for a in args if a.startswith("issue=")))
+    if n == 250:
+        print(json.dumps(issue(250, "- Blocked by #201")))
+    elif n == 245:
+        print(json.dumps(issue(245)))
+    elif n == 201:
+        print(json.dumps({"data": {"node": {"issue": None}},
+            "errors": [{"type": "NOT_FOUND", "path": ["node", "issue"],
+                        "message": "Could not resolve to an Issue with the number of 201."}]}))
+        print("gh: Could not resolve to an Issue with the number of 201.", file=sys.stderr)
+        sys.exit(1)
+    else:
+        sys.exit(2)
+elif args[:2] == ["api", "--hostname"]:
+    print("[]")
+else:
+    sys.exit(2)
+`
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(gh), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := newLoopCommand(true)
+	cmd.SetArgs([]string{"--dry-run", "--agent", "codex", "--repo", "kjelly/hufu", "250", "245"})
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	err := cmd.ExecuteContext(t.Context())
+	var deferred deferredIssueBatch
+	if !errors.As(err, &deferred) || !slices.Equal(deferred, []int{250}) {
+		t.Fatalf("err = %v, want #250 deferred\n%s", err, &out)
+	}
+	if strings.Count(out.String(), "implement issue #245 ") != 1 || !strings.Contains(out.String(), "Issue #250 deferred: prerequisite #201") ||
+		strings.Contains(out.String(), "implement issue #250 ") {
+		t.Fatalf("independent work must continue: %v\n%s", err, &out)
+	}
+}
+
+// One failed child must not discard a sibling's wait, or the sibling is never
+// planned after its prerequisite completes in the same batch.
+func TestIssueDependenciesChildFailureKeepsSiblingWait(t *testing.T) {
+	f := hufuDependencies()
+	f.issues[207].subURLs = append(f.issues[207].subURLs, f.repo.URL+"/issues/260")
+	f.issues[260] = &trackingTestIssue{state: "OPEN", body: "- Blocked by #201"}
+	out, err := previewDependencies(t, f, "207", "205")
+	var deferred deferredIssueBatch
+	if !errors.As(err, &deferred) || !slices.Equal(deferred, []int{207}) {
+		t.Fatalf("err = %v, want #207 deferred\n%s", err, out)
+	}
+	if !strings.Contains(out, "sub-issue #260 failed: prerequisite #201") ||
+		strings.Count(out, "implement issue #250 ") != 1 || strings.Contains(out, "implement issue #260 ") {
+		t.Fatalf("sibling wait lost after child failure: %v\n%s", err, out)
+	}
+}
+
 func TestIssueDependenciesCycleAndScope(t *testing.T) {
 	f := hufuDependencies()
 	f.issues[1] = &trackingTestIssue{state: "OPEN", body: "Blocked by #2"}
