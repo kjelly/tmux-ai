@@ -195,8 +195,16 @@ func TestDraftCandidateGuards(t *testing.T) {
 				if err := run("submit"); err == nil {
 					t.Fatal("expired verification revived after base returned")
 				}
-				if _, err := gate.accept(t.Context(), task, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "live base mismatch") {
-					t.Fatalf("runner missed expired verification: %v", err)
+				// The recorded expiry reaches the loop through the poll that
+				// read the live revision, so it replaces the task instead of
+				// stopping the Draft flow for a person.
+				phase, err := gate.pollDraftState(t.Context(), false, true)
+				var changed *draftRevisionChangedError
+				if phase != prDraft || !errors.As(err, &changed) {
+					t.Fatalf("poll missed the recorded expiry: %s, %v", phase, err)
+				}
+				if superseded, err := gate.supersededDraftTask(task); err != nil || !superseded {
+					t.Fatalf("expired task was not replaced: %v", err)
 				}
 			}
 			if _, err := os.Stat(filepath.Join(task.dir, draftVerifiedFile)); !os.IsNotExist(err) {
@@ -481,6 +489,32 @@ func TestDraftCandidateResumeInvalidatesPin(t *testing.T) {
 	}
 }
 
+// A repair push is expired by the task's own begin before the runner polls.
+// The recorded expiry must still reach the loop as a Draft revision change.
+func TestDraftCandidateExpiryBeforePoll(t *testing.T) {
+	g, task, _ := candidateFixture(t)
+	if err := g.draftCandidate(t.Context(), task.dir, "begin", "", "", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.draftCandidate(t.Context(), task.dir, "submit", "passed", "", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	// The pinned HEAD is replaced by the repair commit and re-pinned before
+	// the runner observes either change.
+	t.Setenv("TEST_HEAD", cachedTip)
+	if err := g.draftCandidate(t.Context(), task.dir, "begin", "", "", io.Discard); err == nil {
+		t.Fatal("re-pinned an invalidated version")
+	}
+	phase, err := g.pollDraftState(t.Context(), false, true)
+	var changed *draftRevisionChangedError
+	if phase != prDraft || !errors.As(err, &changed) || !strings.Contains(err.Error(), "recorded an invalidated Draft version") {
+		t.Fatalf("poll did not keep the Draft phase with the recorded expiry: %s, %v", phase, err)
+	}
+	if superseded, err := g.supersededDraftTask(task); err != nil || !superseded {
+		t.Fatalf("expired task was not replaced: %v", err)
+	}
+}
+
 func TestDraftCandidateCIPrompt(t *testing.T) {
 	prompt := (&prDraftCI{dir: t.TempDir()}).prompt()
 	if strings.Contains(prompt, "head_sha") || strings.Contains(prompt, "base_sha") || !strings.Contains(prompt, "draft-candidate begin") {
@@ -541,8 +575,8 @@ func TestDraftCandidateCIBinding(t *testing.T) {
 		t.Fatalf("old receipt: %v", err)
 	}
 	page := bytes.ReplaceAll(draftCIPageJSON(pushedHead, cachedTip, "", true, false), []byte(`"number":333`), []byte(`"number":17,"draftTransitions":{"nodes":[{"id":"first"}]}`))
-	if _, err := draftCIFollowup(page, 17, got, &task.resumeDraftEvent); !errors.As(err, new(*draftRevisionChangedError)) {
-		t.Fatalf("CI missed the base change: %v", err)
+	if response, err := draftCIFollowup(page, 17, got, &task.resumeDraftEvent); err != nil || !strings.Contains(response.prompt, "CI handoff expired") || response.result != nil {
+		t.Fatalf("CI kept checks for an invalidated pin: %+v, %v", response, err)
 	}
 	if err := g.draftCandidate(t.Context(), task.dir, "submit", "old result", "", io.Discard); err == nil {
 		t.Fatal("revived old CI after the base returned")

@@ -122,7 +122,8 @@ func publishDraftRecord(path string, v any) error {
 
 // The task directory is an inbox. Only the runner's write-once state for this
 // receipt can attest which revision was pinned or submitted. Keep that state
-// when the task and its read-back copies are cleaned up.
+// when the task and its read-back copies are cleaned up. A recorded expiry is
+// not an error here: checkPin holds the live revision needed to report it.
 func (g *draftReadyGate) recordPath(id, name string) string {
 	return filepath.Join(g.dir, id+"-"+name)
 }
@@ -131,13 +132,6 @@ func (g *draftReadyGate) pinnedVersion(id, event string) (draftVersion, []byte, 
 	var v draftVersion
 	if id == "" {
 		return v, nil, nil
-	}
-	expired, err := readGenericPRReport(g.recordPath(id, draftExpiredFile))
-	if err != nil {
-		return v, nil, err
-	}
-	if expired != nil {
-		return v, nil, fmt.Errorf("expired Draft verification: %s", singleLine(string(expired)))
 	}
 	data, err := readGenericPRReport(g.recordPath(id, draftVersionFile))
 	if err != nil || data == nil {
@@ -165,6 +159,17 @@ func (g *draftReadyGate) checkPin(v draftVersion, rev genericPRRevision, queryEr
 	if queryErr != nil {
 		return fmt.Errorf("category=query repair=false expected phase=draft HEAD=%s live base=%s; actual phase=%s HEAD=%s live base=%s. Retry the failed command once the query succeeds or resume with %s: %w",
 			knownRevisionField(v.Head), knownRevisionField(v.Base), knownRevisionField(string(rev.phase)), knownRevisionField(rev.head), knownRevisionField(rev.base), g.recoveryCommand(true), queryErr)
+	}
+	// A recorded invalidation is final: the version stays unusable even when a
+	// force-push back makes the live revision match it again.
+	if v.Receipt != "" {
+		expired, err := readGenericPRReport(g.recordPath(v.Receipt, draftExpiredFile))
+		if err != nil {
+			return err
+		}
+		if expired != nil {
+			return &draftRevisionChangedError{number: g.number, want: prDraft, head: v.Head, base: v.Base, actual: rev, recorded: singleLine(string(expired))}
+		}
 	}
 	err := g.verifyRevision(rev, prDraft, v.draftReadyCandidate)
 	if err == nil && rev.draftEvent != v.Event {

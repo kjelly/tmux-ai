@@ -375,6 +375,14 @@ func draftCIFollowup(data []byte, number int, handoff *prDraftCIHandoff, draftEv
 				rev.phase = prReady
 			}
 			if err := handoff.checkPin(rev); err != nil {
+				var changed *draftRevisionChangedError
+				if errors.As(err, &changed) {
+					// The pinned version was invalidated after the handoff:
+					// the recorded checks no longer attest the candidate. Tell
+					// the task to revalidate so the loop can replace it instead
+					// of stopping for a person.
+					return prDraftCIFollowup{prompt: "CI handoff expired because the pinned version was invalidated. Recheck the current revision and revalidate before proceeding."}, nil
+				}
 				return prDraftCIFollowup{}, err
 			}
 		}

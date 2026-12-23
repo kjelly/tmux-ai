@@ -344,9 +344,17 @@ type draftRevisionChangedError struct {
 	head, base string
 	actual     genericPRRevision
 	readyBase  string // Set only for a base-only change on an open Ready PR.
+	recorded   string // Set when an earlier observation already recorded the change.
 }
 
 func (e *draftRevisionChangedError) Error() string {
+	phase := e.actual.phase
+	if phase == "" {
+		phase = "closed"
+	}
+	if e.recorded != "" {
+		return fmt.Sprintf("PR #%d recorded an invalidated Draft version: %s Live phase=%s HEAD=%s live base=%s. The pin stays invalid even if it matches again; recheck affected checks and obtain fresh independent review before Ready or merge.", e.number, e.recorded, phase, e.actual.head, e.actual.base)
+	}
 	var differences []string
 	if e.want != e.actual.phase {
 		differences = append(differences, "phase")
@@ -356,10 +364,6 @@ func (e *draftRevisionChangedError) Error() string {
 	}
 	if e.base != e.actual.base {
 		differences = append(differences, "live base")
-	}
-	phase := e.actual.phase
-	if phase == "" {
-		phase = "closed"
 	}
 	category := strings.NewReplacer("HEAD", "head", "live base", "live_base").Replace(strings.Join(differences, ","))
 	return fmt.Sprintf("PR #%d changed phase, HEAD or live base (%s mismatch); category=%s repair=false expected phase=%s HEAD=%s live base=%s; actual phase=%s HEAD=%s live base=%s. Do not reuse evidence across versions. Recheck affected checks and obtain fresh independent review before Ready or merge.", e.number, strings.Join(differences, ", "), category, e.want, e.head, e.base, phase, e.actual.head, e.actual.base)
