@@ -354,7 +354,7 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
-	for _, mode := range []string{"native", "native-superseded-ci", "generic", "blocked", "repair", "draft-review-moved", "draft-review-moved-issue", "draft-review-moved-stale", "draft-review-repair", "draft-review-repeat", "draft-review-limit", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery", "superseded-ci-head", "superseded-ci-base"} {
+	for _, mode := range []string{"native", "native-superseded-ci", "generic", "blocked", "repair", "draft-review-base", "draft-review-base-issue", "draft-review-moved", "draft-review-moved-issue", "draft-review-moved-stale", "draft-review-repair", "draft-review-repeat", "draft-review-limit", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery", "superseded-ci-head", "superseded-ci-base"} {
 		t.Run(mode, func(t *testing.T) { testLivePRLoopManagedAgents(t, mode) })
 	}
 }
@@ -410,7 +410,7 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	const checksAndMergeTrain = `case "$*" in
   *issues/12/dependencies/blocked_by*) echo "[]"; exit 0 ;;
 esac
-if [ "$1 $2" = "api graphql" ] && [ "$TMUXAI_TEST_PR_LOOP_MODE" = draft-review-moved-issue ]; then
+if [ "$1 $2" = "api graphql" ] && [ "${TMUXAI_TEST_PR_LOOP_MODE##*-}" = issue ]; then
   exec python3 - <<'PY'
 import json, os, pathlib
 repo = dict(id="repo-id")
@@ -480,6 +480,8 @@ PY
 import json, os, pathlib
 path = pathlib.Path(os.environ["TMUXAI_TEST_PR_STATE"])
 state = json.loads(path.read_text())
+if os.environ["TMUXAI_TEST_PR_LOOP_MODE"].startswith("draft-review-base"):
+    assert state["isDraft"] and path.with_suffix(".draft-reviews").read_text() == "2"
 state["isDraft"] = False
 path.write_text(json.dumps(state))
 PY
@@ -571,6 +573,9 @@ view.update(isInMergeQueue=False, headRefOid=os.environ["TMUXAI_TEST_PR_HEAD"],
 pushed = path.with_suffix(".pushed-head")
 if pushed.exists():
     view["headRefOid"] = pushed.read_text().strip()
+# A different PR merges while the first reviewer is preparing its verdict.
+if os.environ["TMUXAI_TEST_PR_LOOP_MODE"].startswith("draft-review-base") and path.with_suffix(".draft-reviews").exists():
+    view["baseRef"]["target"]["oid"] = "e" * 40
 # Publish a replacement after the rejection is durable, before repair delivery.
 if os.environ["TMUXAI_TEST_PR_LOOP_MODE"].startswith("draft-review-moved"):
     root = pathlib.Path(os.environ["XDG_STATE_HOME"])
@@ -616,7 +621,7 @@ if [ "$*" = 'pr view 334 --repo owner/repo --json number,state,isDraft,labels' ]
 fi
 `
 	script := strings.Replace(string(gh), "case \"$*\" in", checksAndMergeTrain+"case \"$*\" in", 1)
-	if mode == "draft-review-moved-issue" {
+	if strings.HasSuffix(mode, "-issue") {
 		script = strings.ReplaceAll(script, "--repo owner/repo", "--repo github.com/owner/repo")
 		t.Setenv("TMUXAI_TEST_GH_ARGS", strings.ReplaceAll(os.Getenv("TMUXAI_TEST_GH_ARGS"), "--repo owner/repo", "--repo github.com/owner/repo"))
 	}
@@ -674,9 +679,12 @@ while True:
                 attempts = pathlib.Path(first + ".draft-reviews")
                 previous = int(attempts.read_text()) if attempts.exists() else 0
                 attempts.write_text(str(previous + 1))
-                if previous > 0:
-                    assert "a missing regression test" in prompt
-                approved = previous > 0 and mode != "draft-review-repeat"
+                if mode.startswith("draft-review-base"):
+                    assert base == ("b" if previous == 0 else "e") * 40
+                else:
+                    if previous > 0:
+                        assert "a missing regression test" in prompt
+                    approved = previous > 0 and mode != "draft-review-repeat"
                 if not approved:
                     reason = "a missing regression test"
                 log_line("draft-review")
@@ -731,7 +739,10 @@ while True:
             assert count == 1
             assert "for repair at HEAD " + published_head + " with this finding: invalid probabilities stop the collector." in prompt
         if mode.startswith("draft-review-") and count == 2:
-            assert "a missing regression test" in prompt
+            if mode.startswith("draft-review-base"):
+                assert "Revalidate the current revision" in prompt
+            else:
+                assert "a missing regression test" in prompt
         log_line(f"/repair {number} turn {count}")
         if not native:
             def candidate(action):
@@ -898,7 +909,7 @@ while True:
 	var out bytes.Buffer
 	run := func(args []string) error {
 		command := newPRLoopCommand()
-		if mode == "draft-review-moved-issue" {
+		if strings.HasSuffix(mode, "-issue") {
 			command = newIssueLoopCommand()
 			args[0] = "12"
 		}
@@ -925,6 +936,22 @@ while True:
 			want = append(want, "draft:/repair 333 turn 2", "ready:draft-review")
 		}
 		switch mode {
+		case "draft-review-base", "draft-review-base-issue":
+			if err != nil || !strings.Contains(out.String(), "merged; stopped") {
+				t.Fatalf("Draft did not recover after base moved during review: %v\n%s", err, &out)
+			}
+			gate, err := newDraftReadyGate("https://github.com/owner/repo/pull/333", 333)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rounds, err := gate.reviewRounds()
+			if err != nil || len(rounds) != 2 || blockingCount(rounds) != 0 ||
+				rounds[0].Outcome != reviewRevisionChanged || rounds[0].Base != strings.Repeat("b", 40) ||
+				rounds[1].Outcome != reviewPassed || rounds[1].Base != strings.Repeat("e", 40) ||
+				rounds[0].Head != rounds[1].Head || rounds[0].Submission == rounds[1].Submission {
+				t.Fatalf("unexpected reviews after base change: %+v, err %v", rounds, err)
+			}
+			want = append(want, "ready:start:pr-333", "ready:$review 333")
 		case "draft-review-repair", "draft-review-moved", "draft-review-moved-issue", "draft-review-moved-stale":
 			want = append(want, "ready:start:pr-333", "ready:$review 333")
 			if err != nil || !strings.Contains(out.String(), "merged; stopped") {
