@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -336,6 +337,19 @@ func TestPRLoopIsolatedCheckoutKeepsUnpublishedCommit(t *testing.T) {
 	}
 }
 
+// The prompt names the running executable, which is the test binary here.
+// Execute the same Cobra command in a new process with the pane's environment.
+func TestManagedDraftSubmission(t *testing.T) {
+	if os.Getenv("TMUXAI_TEST_DRAFT_SUBMISSION") == "" {
+		return
+	}
+	command := newDraftCandidateCommand()
+	command.SetArgs(os.Args[3:])
+	if err := command.ExecuteContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
@@ -348,6 +362,7 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	t.Helper()
 	ex := useIsolatedPRTestTmux(t)
+	t.Setenv("TMPDIR", t.TempDir())
 	dir := fakePRGH(t)
 	repo := initPRCheckoutRepository(t, filepath.Join(dir, "repo"))
 	checkoutGit(t, repo, "branch", "pr-334")
@@ -375,7 +390,6 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	}
 	if draftReviewRetry {
 		firstState = `{"number":333,"state":"OPEN","isDraft":true,"enteredDraft":true}`
-		t.Setenv("TMPDIR", t.TempDir())
 	}
 	if lateReceipt {
 		firstState = `{"number":333,"state":"OPEN","isDraft":true,"enteredDraft":true}`
@@ -452,6 +466,10 @@ number = int(sys.argv[1])
 path = pathlib.Path(os.environ["TMUXAI_TEST_PR_STATE"] + ("" if number == 333 else "-next"))
 view = json.loads(path.read_text())
 view.update(headRefOid=os.environ["TMUXAI_TEST_PR_HEAD"], url=f"https://github.com/owner/repo/pull/{number}")
+# The agent pushes a repair commit during the Draft task.
+pushed = pathlib.Path(str(path) + ".pushed-head")
+if pushed.exists():
+    view["headRefOid"] = pushed.read_text().strip()
 print(json.dumps(view))
 if number == 334 and view.get("labels"):
     path.write_text(json.dumps({"number": number, "state": "MERGED"}))
@@ -482,11 +500,39 @@ if [ "$1 $2 $3 $4 $5" = 'api --hostname github.com graphql --paginate' ]; then
   count=$((count + 1))
   printf '%s' "$count" > "$counter"
   head=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  base=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
   conclusion=
   case "$count" in
     2) conclusion=FAILURE ;;
     3|4) head=dddddddddddddddddddddddddddddddddddddddd ;;
     5) head=dddddddddddddddddddddddddddddddddddddddd; conclusion=SKIPPED ;;
+  esac
+  case "$TMUXAI_TEST_PR_LOOP_MODE" in
+    superseded-ci-head|superseded-ci-base)
+      # The first query still reports the pinned revision while GitHub's own
+      # revision moves. One expiry answers that request; the replacement task
+      # then polls fresh CI and reviews the moved revision.
+      head="$TMUXAI_TEST_PR_HEAD"
+      conclusion=
+      case "$count" in
+        3|4) conclusion=FAILURE ;;
+        6) conclusion=SKIPPED ;;
+      esac
+      if [ -f "$TMUXAI_TEST_PR_STATE.ci-followup" ]; then
+        if [ "$TMUXAI_TEST_PR_LOOP_MODE" = superseded-ci-head ]; then
+          head=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+        else
+          base=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+        fi
+      fi ;;
+    native*) ;;
+    *)
+      head="$TMUXAI_TEST_PR_HEAD"
+      if [ -f "$TMUXAI_TEST_PR_STATE.pushed-head" ]; then
+        head=$(cat "$TMUXAI_TEST_PR_STATE.pushed-head")
+      elif [ "$count" = 3 ]; then
+        conclusion=FAILURE
+      fi ;;
   esac
   status=COMPLETED
   if [ -z "$conclusion" ]; then status=IN_PROGRESS; fi
@@ -498,7 +544,7 @@ if [ "$1 $2 $3 $4 $5" = 'api --hostname github.com graphql --paginate' ]; then
   elif grep -Eq '"enteredDraft"[[:space:]]*:[[:space:]]*true' "$TMUXAI_TEST_PR_STATE"; then
     draft_events='[{"id":"draft-assignment"}]'
   fi
-  if [ "$TMUXAI_TEST_CI_CHANGES_DURING_DELIVERY" = true ]; then
+  if [ "$TMUXAI_TEST_CI_CHANGES_DURING_DELIVERY" = true ] && [ ! -f "$TMUXAI_TEST_PR_STATE.ci-followup" ]; then
     : > "$TMUXAI_TEST_PR_STATE.ci-followup"
     conclusion=FAILURE
     status=COMPLETED
@@ -506,7 +552,7 @@ if [ "$1 $2 $3 $4 $5" = 'api --hostname github.com graphql --paginate' ]; then
   if [ "$status" = COMPLETED ]; then
     printf '%s' "$head" > "$TMUXAI_TEST_PR_STATE.ci-result-head"
   fi
-  printf '{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":"%s","baseRef":{"target":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},"draftTransitions":{"nodes":%s},"commits":{"nodes":[{"commit":{"oid":"%s","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","checkSuite":{"workflowRun":{"workflow":{"name":"CI"}}},"name":"ci-success","status":"%s","conclusion":"%s"}]}}}}]}}}}}' "$head" "$draft_events" "$head" "$status" "$conclusion"
+  printf '{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":"%s","baseRef":{"target":{"oid":"%s"}},"draftTransitions":{"nodes":%s},"commits":{"nodes":[{"commit":{"oid":"%s","statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","checkSuite":{"workflowRun":{"workflow":{"name":"CI"}}},"name":"ci-success","status":"%s","conclusion":"%s"}]}}}}]}}}}}' "$head" "$base" "$draft_events" "$head" "$status" "$conclusion"
   exit 0
 fi
 if [ "$1 $2 $3 $4 $5 $7 $8" = 'api --hostname github.com graphql -f -f url=https://github.com/owner/repo/pull/333' ]; then
@@ -521,6 +567,10 @@ view.update(isInMergeQueue=False, headRefOid=os.environ["TMUXAI_TEST_PR_HEAD"],
             baseRef={"target": {"oid": "b" * 40}}, labels={"nodes": view.get("labels", [])},
             draftTransitions={"nodes": [{"id": "draft-assignment"}] if view.get("enteredDraft") else []},
             timelineItems={"nodes": [], "pageInfo": {"hasPreviousPage": False}})
+# A repair push during the Draft task moves the PR HEAD.
+pushed = path.with_suffix(".pushed-head")
+if pushed.exists():
+    view["headRefOid"] = pushed.read_text().strip()
 # Publish a replacement after the rejection is durable, before repair delivery.
 if os.environ["TMUXAI_TEST_PR_LOOP_MODE"].startswith("draft-review-moved"):
     root = pathlib.Path(os.environ["XDG_STATE_HOME"])
@@ -530,15 +580,6 @@ if os.environ["TMUXAI_TEST_PR_LOOP_MODE"].startswith("draft-review-moved"):
             view["headRefOid"] = "a" * 40
     elif moved:
         view["baseRef"]["target"]["oid"] = "e" * 40
-    if moved:
-        marker = path.with_suffix(".candidate")
-        if marker.exists():
-            report = pathlib.Path(marker.read_text())
-            data = json.loads(report.read_text())
-            data["base_sha"] = view["baseRef"]["target"]["oid"]
-            data["head_sha"] = view["headRefOid"]
-            report.write_text(json.dumps(data))
-            marker.unlink()
 ci_head = path.with_suffix(".ci-result-head")
 if ci_head.exists():
     view["headRefOid"] = ci_head.read_text()
@@ -583,7 +624,7 @@ fi
 		t.Fatal(err)
 	}
 	agentPath := filepath.Join(dir, "fake agent.py")
-	const agent = `import json, os, pathlib, re, subprocess, sys, time
+	const agent = `import json, os, pathlib, re, shlex, subprocess, sys, time
 flag, role, first, log, repo, mode = sys.argv[1:]
 native = mode.startswith("native")
 assert flag == "--dangerously-skip-permissions"
@@ -692,15 +733,29 @@ while True:
         if mode.startswith("draft-review-") and count == 2:
             assert "a missing regression test" in prompt
         log_line(f"/repair {number} turn {count}")
+        if not native:
+            def candidate(action):
+                line = next(s for s in prompt.splitlines() if s.startswith("env ") and " draft-candidate " + action + " " in s)
+                argv = shlex.split(line)
+                i = argv.index("draft-candidate")
+                argv[i:i+1] = ["-test.run=^TestManagedDraftSubmission$", "--"]
+                subprocess.run(argv, check=True, env=dict(os.environ, TMUXAI_TEST_DRAFT_SUBMISSION="1"))
+            candidate("begin")
         if mode != "repair" and not mode.startswith("draft-review-"):
             handoff = pathlib.Path(json.loads(prompt.split("atomically write ", 1)[1].split(" as ", 1)[0]))
-            for round_number, head in enumerate(("a", "c", "d"), 1):
-                request = f"{round_number:032x}"
+            if mode == "generic":
+                # One handoff per task: the failed run is repaired by pushing a
+                # new HEAD, which the runner must revalidate in a fresh task.
+                heads = ("a",) if count == 1 else ("d",)
+            else:
+                heads = ("a", "c", "d")
+            repaired = expired = False
+            for round_number, head in enumerate(heads, 1):
+                request = f"{count if mode == 'generic' else round_number:032x}"
                 tmp_handoff = handoff.with_suffix(".tmp")
                 tmp_handoff.write_text(json.dumps({
                     "request": request,
-                    "head_sha": head * 40,
-                    "base_sha": "b" * 40,
+                    **({"head_sha": head * 40, "base_sha": "b" * 40} if native else {}),
                     "checks": ["CI / ci-success"],
                 }))
                 os.replace(tmp_handoff, handoff)
@@ -711,28 +766,50 @@ while True:
                     time.sleep(0.02)
                 assert result.exists()
                 message = result.read_text()
-                if round_number == 1:
-                    assert '"CI / ci-success" (FAILURE)' in message
-                if round_number == 2:
-                    assert "CI handoff expired" in message
-                if round_number == 3:
-                    assert "CI checks passed at HEAD " + "d" * 40 in message
-                    assert "all repository Ready requirements" in message
+                if not native and "CI handoff expired" in message:
+                    # The runner answered the waiting request instead of
+                    # replacing the task under it: return to the prompt and
+                    # let the replacement task revalidate the moved revision.
+                    assert round_number == 1
+                    log_line("expired")
+                    expired = True
+                    break
+                if mode == "generic":
+                    if count == 1:
+                        assert '"CI / ci-success" (FAILURE)' in message
+                        assert "Investigate and repair" in message
+                        pathlib.Path(first + ".ci-result-head").unlink(missing_ok=True)
+                        pathlib.Path(first + ".pushed-head").write_text("d" * 40 + "\n")
+                        repaired = True
+                    else:
+                        assert "CI checks passed at HEAD " + "d" * 40 in message
+                        assert "all repository Ready requirements" in message
+                else:
+                    if round_number == 1:
+                        assert '"CI / ci-success" (FAILURE)' in message
+                    if round_number == 2:
+                        assert ("CI handoff expired" if native else "CI did not pass") in message
+                    moved_head = "e" * 40 if mode == "superseded-ci-head" and count > 1 else published_head
+                    if round_number == 3:
+                        assert "CI checks passed at HEAD " + ("d" * 40 if native else moved_head) in message
+                        assert "all repository Ready requirements" in message
                 pathlib.Path(first + ".ci-result-head").unlink(missing_ok=True)
-                log_line(f"/repair {number} turn {round_number + 1}")
+                if mode != "generic":
+                    log_line(f"/repair {number} turn {round_number + 1}")
+                if repaired:
+                    break
+            if repaired or expired:
+                continue
         if not native:
             report = task.with_name("ready.json")
-            if mode in ("draft-review-moved", "draft-review-moved-issue"):
-                pathlib.Path(first + ".candidate").write_text(str(report))
             if mode == "draft-review-repair":
-                assert "ready.json only beside this prompt.txt" in pointer
-                assert "read back " + json.dumps(str(report)) in prompt
+                assert "draft-candidate begin and submit for this prompt.txt only" in pointer
+                assert "read back " + json.dumps(str(task.with_name("verified.json"))) in prompt
                 assert receipt.parent == report.parent
-            temp = report.with_suffix(".tmp")
-            head = "a" * 40 if mode == "draft-review-moved-issue" else published_head
-            base = "e" * 40 if mode == "draft-review-moved-stale" and count == 2 else "b" * 40
-            temp.write_text(json.dumps({"pr": number, "head_sha": head, "base_sha": base}))
-            temp.replace(report)
+            if mode == "draft-review-moved-stale" and count == 2:
+                # The agent cannot change its new verification revision by editing the copy.
+                task.with_name("draft-version.json").write_text("{}")
+            candidate("submit")
             continue
     else:
         if not native:
@@ -791,6 +868,11 @@ while True:
 	if mode == "manual-merge" {
 		promptArgs = []string{"--ready-to-merge-label", "ready-to-merge"}
 	}
+	if mode == "superseded-ci-head" || mode == "superseded-ci-base" {
+		// Stop the run where the finding ends: the initial Draft task and its
+		// revalidation are both dispatched, so the review exceeds the limit.
+		promptArgs = append(promptArgs, "--max-actions", "2")
+	}
 	agentArgs := " " + shellQuote(state) + " " + shellQuote(logPath) + " " + shellQuote(repo) + " " + mode
 	draftAgent := "TMUXAI_TEST_AGENT_MODE='draft mode' " + agentCommand + "draft" + agentArgs
 	readyAgent := agentCommand + "ready" + agentArgs
@@ -830,12 +912,8 @@ while True:
 		if mode == "draft-review-limit" {
 			args = append(args, "--max-actions", "1")
 		} else if strings.HasPrefix(mode, "draft-review-moved") {
-			// The unsent repair must not consume an action.
-			limit := "2"
-			if mode == "draft-review-moved-stale" {
-				limit = "3"
-			}
-			args = append(args, "--max-actions", limit)
+			// All three cases need a fresh verification task for the moved version.
+			args = append(args, "--max-actions", "3")
 		}
 		err := run(args)
 		// Issue #106: independent reviews open in the PR's session.
@@ -843,9 +921,7 @@ while True:
 			t.Fatalf("independent review opened its own tmux session:\n%s", &out)
 		}
 		want := []string{"draft:start:pr-333", "draft:/repair 333 turn 1", "ready:draft-review"}
-		if mode == "draft-review-moved" || mode == "draft-review-moved-issue" {
-			want = append(want, "ready:draft-review")
-		} else if mode != "draft-review-limit" {
+		if mode != "draft-review-limit" {
 			want = append(want, "draft:/repair 333 turn 2", "ready:draft-review")
 		}
 		switch mode {
@@ -927,16 +1003,53 @@ while True:
 			} else {
 				t.Setenv("TMUXAI_TEST_CI_CHANGES_DURING_DELIVERY", "true")
 			}
-			expected := errDraftAssignmentChanged
-			if mode == "superseded-ci-head" || mode == "superseded-ci-base" {
-				expected = errDraftCIRevisionChanged
-			}
 			start := out.Len()
 			err := run(append(args, "--observe"))
-			if !errors.Is(err, expected) {
+			if mode == "superseded-ci-head" || mode == "superseded-ci-base" {
+				// The pending request is answered with one expiry, so the
+				// replacement task can revalidate and poll fresh CI on the moved
+				// revision instead of leaving the waiting task to time out.
+				if err == nil || !strings.Contains(err.Error(), "--max-actions=2") {
+					t.Fatalf("expired handoff did not continue to the review limit: %v\n%s", err, &out)
+				}
+				if n := strings.Count(out.String()[start:], "recorded Draft CI result. CI handoff expired"); n != 1 {
+					t.Fatalf("expiry notices = %d, want 1:\n%s", n, &out)
+				}
+				notice := "recorded Draft CI result. CI handoff expired"
+				before, after, _ := strings.Cut(out.String()[start:], notice)
+				// The stale request was answered by the notice alone, and only the
+				// replacement task's handoff was answered with checks.
+				if strings.Contains(before, "recorded Draft CI result.") || !strings.Contains(after, "CI checks passed") {
+					t.Fatalf("the first request did not get the expiry alone:\n%s", &out)
+				}
+				log, err := os.ReadFile(logPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				lines := strings.Split(strings.TrimSpace(string(log)), "\n")
+				if lines[0] != "draft:start:pr-333" || strings.Count(string(log), "draft:start:pr-333") != 1 {
+					t.Fatalf("Draft lifecycle = %v\n%s", lines, &out)
+				}
+				expiry := slices.Index(lines, "draft:expired")
+				if expiry <= slices.Index(lines, "draft:/repair 333 turn 1") || expiry > slices.Index(lines, "draft:/repair 333 turn 2") {
+					t.Fatalf("expiry did not answer the waiting request first: %v\n%s", lines, &out)
+				}
+				if count, err := os.ReadFile(state + ".ci-count"); err != nil || string(count) != "6" {
+					t.Fatalf("CI polls = %q, err = %v\n%s", count, err, &out)
+				}
+				moved := "CI checks passed at HEAD " + strings.Repeat("e", 40)
+				if mode == "superseded-ci-base" {
+					moved = "at base " + strings.Repeat("e", 40)
+				}
+				if !strings.Contains(out.String(), moved) {
+					t.Fatalf("fresh CI was not evaluated on the moved revision %q:\n%s", moved, &out)
+				}
+				return
+			}
+			if !errors.Is(err, errDraftAssignmentChanged) {
 				t.Fatalf("--observe did not reject the stale CI result: %v\n%s", err, &out)
 			}
-			if preserved := strings.Contains(out.String()[start:], "saved Draft handoff; rerun with --observe"); preserved != (expected == errDraftCIRevisionChanged) {
+			if preserved := strings.Contains(out.String()[start:], "saved Draft handoff; rerun with --observe"); preserved {
 				t.Fatalf("saved handoff preservation = %t after %v\n%s", preserved, err, &out)
 			}
 			log, err := os.ReadFile(logPath)
@@ -1035,9 +1148,16 @@ while True:
 		}
 		return
 	}
+	// A built-in Draft task hands off twice; a failed run is repaired by a push
+	// that expires the pinned version, so the runner revalidates the new HEAD in
+	// a fresh task instead of stopping for a manual restart.
 	want := []string{"ready:start:pr-333", "ready:$review 333", "draft:start:pr-333", "draft:/repair 333 turn 1",
-		"draft:/repair 333 turn 2", "draft:/repair 333 turn 3", "draft:/repair 333 turn 4",
-		"ready:$review 333", "ready:start:pr-334", "ready:$review 334"}
+		"draft:/repair 333 turn 2", "ready:$review 333", "ready:start:pr-334", "ready:$review 334"}
+	if mode != "generic" {
+		want = []string{"ready:start:pr-333", "ready:$review 333", "draft:start:pr-333", "draft:/repair 333 turn 1",
+			"draft:/repair 333 turn 2", "draft:/repair 333 turn 3", "draft:/repair 333 turn 4",
+			"ready:$review 333", "ready:start:pr-334", "ready:$review 334"}
+	}
 	if got := strings.Split(strings.TrimSpace(string(data)), "\n"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("managed agent lifecycle = %v, want %v\n%s", got, want, out.String())
 	}

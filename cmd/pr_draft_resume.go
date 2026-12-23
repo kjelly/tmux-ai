@@ -18,6 +18,7 @@ import (
 )
 
 type draftTaskReceipt struct {
+	BoundCandidate                                bool           `json:"bound_candidate,omitempty"`
 	Dispatch                                      *draftDispatch `json:"dispatch,omitempty"`
 	Dir, Pane, Identity, Session, Checkout, CIDir string
 	// Process is the pane process's start time and command line when the task
@@ -45,7 +46,7 @@ func (t *genericPRTask) canResumeDraftAfter(ctx context.Context, err error) bool
 		return false
 	}
 	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.As(err, &queryErr) || errors.Is(err, errDraftReadyUpdate) || errors.Is(err, errPRPromptDelivery) || errors.Is(err, errDraftPaneUnverified)
+		errors.Is(err, errDraftHandoff) || errors.As(err, &queryErr) || errors.Is(err, errDraftReadyUpdate) || errors.Is(err, errPRPromptDelivery) || errors.Is(err, errDraftPaneUnverified)
 }
 
 func draftPaneIdentity(ctx context.Context, ex tmux.Executor, pane string) (string, error) {
@@ -81,7 +82,7 @@ func (g *draftReadyGate) checkDraftTaskPane(ctx context.Context, ex tmux.Executo
 		return draftTaskDelivery{}, err
 	}
 	var receipt draftTaskReceipt
-	if json.Unmarshal(data, &receipt) != nil || receipt.Dir != task.dir || receipt.Pane != pane || receipt.DraftEvent != task.resumeDraftEvent {
+	if task.receiptDigest != "" && draftReceiptDigest(data) != task.receiptDigest || json.Unmarshal(data, &receipt) != nil || receipt.Dir != task.dir || receipt.Pane != pane || receipt.DraftEvent != task.resumeDraftEvent {
 		return draftTaskDelivery{}, fmt.Errorf("PR #%d saved Draft handoff changed before the %s; rerun with --observe to check the current task", g.number, action)
 	}
 	identity := strings.Split(strings.TrimRight(receipt.Identity, "\n"), "\n")
@@ -224,7 +225,7 @@ func (g *draftReadyGate) verifyDraftTaskDelivery(ctx context.Context, ex tmux.Ex
 	}
 	// Keep the GitHub check last. The agent owns the pane process, which tmux
 	// can verify in the same command that sends Enter.
-	revision, err := g.readDraftTaskAssignment(ctx, task.resumeDraftEvent)
+	revision, err := g.savedDraftRevision(ctx, task.receiptDigest, task.resumeDraftEvent)
 	if err != nil {
 		return prPaneGuard{}, err
 	}
@@ -250,7 +251,7 @@ func (g *draftReadyGate) verifyDraftAgentIdentity(ctx context.Context, ex tmux.E
 		return err
 	}
 	var receipt draftTaskReceipt
-	if json.Unmarshal(data, &receipt) != nil || receipt.Dir != task.dir || receipt.Pane != task.pane ||
+	if task.receiptDigest != "" && draftReceiptDigest(data) != task.receiptDigest || json.Unmarshal(data, &receipt) != nil || receipt.Dir != task.dir || receipt.Pane != task.pane ||
 		receipt.DraftEvent != task.resumeDraftEvent || receipt.CIDir != ciDir {
 		return fmt.Errorf("PR #%d saved Draft handoff changed before publishing the CI result", g.number)
 	}
@@ -285,7 +286,16 @@ func (g *draftReadyGate) verifyDraftCIResult(ctx context.Context, ex tmux.Execut
 	if err := g.verifyDraftAgentIdentity(ctx, ex, task, ciDir, timeout); err != nil {
 		return err
 	}
-	revision, err := g.readDraftTaskAssignment(ctx, task.resumeDraftEvent)
+	// An expiry notice names no verdict: it must reach the task that is waiting
+	// for it even though the pinned version it asked under no longer attests
+	// the candidate. Only a result that reports checks needs a valid pin.
+	if result == nil {
+		return nil
+	}
+	revision, err := g.savedDraftRevision(ctx, task.receiptDigest, task.resumeDraftEvent)
+	if errors.As(err, new(*draftRevisionChangedError)) {
+		return errors.Join(errDraftCIRevisionChanged, err)
+	}
 	if err != nil {
 		return err
 	}
@@ -320,7 +330,8 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 	if managed != nil {
 		dispatch.Model, dispatch.Issue = managed.draftModel, managed.issueDispatch
 	}
-	receipt := draftTaskReceipt{Dispatch: dispatch, Dir: task.dir, Pane: task.pane, Identity: identity, DraftEvent: revision.draftEvent}
+	task.boundCandidate = task.boundCandidate && forgeFor(ctx).name() == "github"
+	receipt := draftTaskReceipt{BoundCandidate: task.boundCandidate, Dispatch: dispatch, Dir: task.dir, Pane: task.pane, Identity: identity, DraftEvent: revision.draftEvent}
 	// Only automatic CI delivery relies on the agent's process identity, which
 	// needs Linux procfs. A Draft task without a CI handoff must keep working on
 	// platforms that lack it.
@@ -374,6 +385,7 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 		}
 		task.dispatch = dispatch
 		task.resumeReceipt = path
+		task.receiptDigest = draftReceiptDigest(data)
 		task.resumeDraftEvent = receipt.DraftEvent
 		return nil
 	}
@@ -446,7 +458,7 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 	if err := g.verifyDraftPane(ctx, ex, receipt, options.receiptTimeout(), !pending); err != nil {
 		return nil, err
 	}
-	if err := g.verifyDraftTaskAssignment(ctx, receipt.DraftEvent); err != nil {
+	if _, err := g.savedDraftRevision(ctx, draftReceiptDigest(data), receipt.DraftEvent); err != nil {
 		return nil, err
 	}
 	if managed != nil {
@@ -487,7 +499,7 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 		if err := g.verifyDraftPane(ctx, ex, receipt, options.receiptTimeout(), false); err != nil {
 			return nil, err
 		}
-		if err := g.verifyDraftTaskAssignment(ctx, receipt.DraftEvent); err != nil {
+		if _, err := g.savedDraftRevision(ctx, draftReceiptDigest(data), receipt.DraftEvent); err != nil {
 			return nil, err
 		}
 	}
@@ -526,7 +538,7 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 	}
 	fmt.Fprintf(out, "PR #%d: resumed Draft handoff from pane %s.\n", g.number, receipt.Pane)
 	return &genericPRTask{dispatch: receipt.Dispatch, dir: receipt.Dir, pane: receipt.Pane, number: g.number, phase: prDraft, url: g.url,
-		resumeReceipt: path, resumeDraftEvent: receipt.DraftEvent, recordFinding: g.recordFinding}, nil
+		boundCandidate: receipt.BoundCandidate, resumeReceipt: path, receiptDigest: draftReceiptDigest(data), resumeDraftEvent: receipt.DraftEvent, recordFinding: g.recordFinding}, nil
 }
 
 func (g *draftReadyGate) verifyDraftPane(ctx context.Context, ex tmux.Executor, receipt draftTaskReceipt, timeout time.Duration, requireForeground bool) error {
@@ -575,9 +587,16 @@ func (g *draftReadyGate) retireDraftTask(path string, saved []byte, receipt draf
 	return nil
 }
 
-func (g *draftReadyGate) verifyDraftTaskAssignment(ctx context.Context, draftEvent string) error {
-	_, err := g.readDraftTaskAssignment(ctx, draftEvent)
-	return err
+func (g *draftReadyGate) savedDraftRevision(ctx context.Context, id, event string) (genericPRRevision, error) {
+	v, _, err := g.pinnedVersion(id, event)
+	if err != nil {
+		return genericPRRevision{}, err
+	}
+	if v.Head == "" {
+		return g.readDraftTaskAssignment(ctx, event)
+	}
+	rev, err := g.readRevision(ctx)
+	return rev, g.checkPin(v, rev, err)
 }
 
 func (g *draftReadyGate) readDraftTaskAssignment(ctx context.Context, draftEvent string) (genericPRRevision, error) {

@@ -95,9 +95,8 @@ type reviewRound struct {
 	// such as a newer finding seen after an approval, are not rejections of
 	// the submission and are never reused for it.
 	ReviewerRejected bool `json:"reviewer_rejected,omitempty"`
-	// FindingsDigest snapshots the saved findings when a reviewer rejection is
-	// recorded. A restored submission reuses the rejection only while the
-	// saved findings still match it; a newer finding needs a fresh review.
+	// FindingsDigest binds a completed review to its saved findings.
+	// A newer finding needs a fresh review.
 	FindingsDigest string `json:"findings_digest,omitempty"`
 	// Repeated marks a failed round whose failure class matches the round
 	// before it. Two in a row point at the shared handoff flow first; for
@@ -367,32 +366,27 @@ func candidateSubmission(dir string, report []byte) string {
 	return fmt.Sprintf("%x", sum.Sum(nil))
 }
 
-type rejectedSubmission struct {
-	round     int
-	rejection *draftReadyRejection
-}
-
 // findingsDigest is the saved form of a findings digest.
 func findingsDigest(sum [32]byte) string {
 	return fmt.Sprintf("%x", sum)
 }
 
-// rejectedSubmission returns the rejection of the latest round when its
-// independent reviewer rejected this same submission for this HEAD, live base
-// and Draft assignment, and the saved findings are those recorded with that
-// rejection. The round must say so itself: needs_fix alone also covers rounds
-// the reviewer approved.
-func (g *draftReadyGate) rejectedSubmission(candidate draftReadyCandidate, draftEvent, submission string, findings [32]byte) (*rejectedSubmission, error) {
+// reviewedSubmission only recognizes the last completed verdict for this
+// exact task, version and findings. Earlier rounds are history, never authority.
+func (g *draftReadyGate) reviewedSubmission(candidate draftReadyCandidate, draftEvent, submission string, findings [32]byte) (*reviewRound, error) {
 	rounds, err := g.reviewRounds()
 	if err != nil || len(rounds) == 0 {
 		return nil, err
 	}
 	last := rounds[len(rounds)-1]
-	if last.Outcome != reviewNeedsFix || !last.ReviewerRejected || last.Submission == "" || last.Submission != submission ||
+	if last.Submission == "" || last.Submission != submission || last.PR != g.number ||
 		last.Head != candidate.Head || last.Base != candidate.Base || last.DraftEvent != draftEvent ||
-		last.FindingsDigest == "" || last.FindingsDigest != findingsDigest(findings) {
+		last.FindingsDigest != findingsDigest(findings) {
 		return nil, nil
 	}
-	return &rejectedSubmission{round: last.Round,
-		rejection: &draftReadyRejection{draftReadyCandidate: candidate, draftEvent: draftEvent, reason: last.Reason}}, nil
+	if last.Outcome == reviewPassed && last.PRURL == g.url && !last.ReviewerRejected ||
+		last.Outcome == reviewNeedsFix && last.ReviewerRejected {
+		return &last, nil
+	}
+	return nil, nil
 }

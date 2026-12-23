@@ -303,7 +303,8 @@ func (githubForge) revision(ctx context.Context, prURL string, number int) (gene
 
 func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) {
 	var response struct {
-		Data struct {
+		Errors []json.RawMessage
+		Data   struct {
 			Resource struct {
 				Number          int
 				State           string
@@ -328,6 +329,9 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 	}
 	if err := json.Unmarshal(data, &response); err != nil {
 		return genericPRRevision{}, &prQueryError{fmt.Errorf("decode PR #%d state: %w", number, err)}
+	}
+	if len(response.Errors) != 0 {
+		return genericPRRevision{}, &prQueryError{fmt.Errorf("GitHub returned GraphQL errors for PR #%d", number)}
 	}
 	pr := response.Data.Resource
 	if pr.Number == 0 || pr.State == "" {

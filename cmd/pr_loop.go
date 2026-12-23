@@ -26,6 +26,11 @@ import (
 	"github.com/spf13/pflag"
 )
 
+// A repair push moves the PR HEAD while the Draft task is still running. The
+// runner invalidates the pinned version, then asks the same agent to
+// revalidate the superseded revision in a fresh task.
+const supersededDraftFollowup = "The pinned Draft version expired because the PR HEAD or live base changed. Revalidate the current revision and the affected checks in this task before handing off CI or Ready again."
+
 type prPhase string
 
 const (
@@ -297,6 +302,11 @@ Repeat --review-command and --extra-review to add reviewers before the Ready pro
 Use --dry-run to query GitHub and show the plan without launching agents.`
 		command.Example = "  tmux-ai issue-loop 12 15 -R owner/repo -A codex -i pi -n"
 	}
+	command.Long += `
+For built-in GitHub Draft tasks, draft-candidate begin pins the pushed HEAD and live base
+before verification. Submit results with draft-candidate submit. Use --observe to resume
+the same handoff without dispatching again. Task files are read-back copies. Never
+edit ready.json. A changed version requires fresh verification and independent review.`
 	command.Long += "\nOmit numbers in a terminal to select up to 100 listed open items with built-in fzf (Tab to mark, Enter to confirm, Esc to cancel)."
 	command.Long += "\nUse --agent for a shared command or preset. Role flags override --agent, then loop defaults apply.\nUse 'codex app-server', 'codex exec {prompt}', 'agy -p {prompt}', 'omp -p {prompt}', 'pi -p {prompt}' or 'opencode run {prompt}' for non-interactive turns. Legacy 'pi -p', 'pi --print' and 'opencode run' still work.\nThe auto mode recognizes 'direnv exec DIR' and 'ollama launch AGENT --model MODEL --' prefixes."
 	flags := command.Flags()
@@ -333,7 +343,7 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	flags.StringVar(&options.Reviewer.Mode, "reviewer-mode", "auto", agentModeHelp+" (independent Draft review)")
 	flags.StringVar(&options.Scope.Mode, "scope-mode", "auto", agentModeHelp+" (scope review)")
 	flags.StringVarP(&options.ReadyAgent, "ready", "r", "", "Command or preset for ready PRs")
-	flags.BoolVarP(&options.WaitDraftCI, "wait-ci", "c", false, "Poll CI after the managed draft agent hands off a verified revision")
+	flags.BoolVarP(&options.WaitDraftCI, "wait-ci", "c", false, "Poll CI for the pinned Draft version (built-in prompts submit only check names and a request ID)")
 	checkoutHelp := "Use a dedicated clone for managed PR agents"
 	if issues {
 		checkoutHelp = "Use dedicated clones for Issue implementation and PR stages"
@@ -925,6 +935,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				var verifyResult func(context.Context, *prDraftCIHandoff) error
 				if draftGate != nil && genericTask != nil && genericTask.resumeReceipt != "" {
 					draftEvent = &genericTask.resumeDraftEvent
+					managed.draftCI.task = genericTask
 					verifyResult = func(ctx context.Context, result *prDraftCIHandoff) error {
 						return draftGate.verifyDraftCIResult(ctx, ex, genericTask, managed.draftCI.dir, result, runOptions.receiptTimeout())
 					}
@@ -946,6 +957,18 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if waiting || err != nil {
 					watch.resetSystemOne()
 					return "", err
+				}
+			}
+			// A task waiting for a CI result cannot read a replacement prompt, so
+			// answer its request before a superseded task is replaced: the expiry
+			// notice is the poll's answer, never a reason to skip it.
+			if draftGate != nil && phase == prDraft && genericTask != nil {
+				superseded, err := draftGate.supersededDraftTask(genericTask)
+				if err != nil {
+					return "", err
+				}
+				if superseded {
+					return supersededDraftFollowup, nil
 				}
 			}
 			if draftGate != nil && phase == prDraft && genericTask != nil && genericTask.phase == prDraft {
@@ -1035,6 +1058,23 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				}
 				return phase, err
 			}
+			if genericTask != nil && genericTask.phase == prDraft && !genericTask.readyAccepted && !genericTask.refreshCandidate {
+				phase, err := draftGate.pollDraftState(ctx, false, true)
+				var changed *draftRevisionChangedError
+				if err != nil && phase == prDraft && errors.As(err, &changed) {
+					// A repair push expired the pinned version. Keep polling so
+					// checkPane replaces the task instead of stopping for a person.
+					superseded, supErr := draftGate.supersededDraftTask(genericTask)
+					if supErr != nil {
+						return "", errors.Join(err, supErr)
+					}
+					if superseded {
+						fmt.Fprintf(out, "PR #%d: pinned Draft verification expired; revalidating the current revision with a fresh task.\n", genericTask.number)
+						return prDraft, nil
+					}
+				}
+				return phase, err
+			}
 			return draftGate.pollForDispatch(ctx, readyDispatched, runOptions.Observe && genericTask == nil)
 		})
 		if p := options.jobProgress; p != nil {
@@ -1111,7 +1151,15 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		}
 		if err != nil {
 			if inTracking {
-				genericTask.cleanup(out)
+				// The tracker can continue with another child. Detach this
+				// handoff so the next child cannot adopt or clean it up.
+				if errors.Is(err, errDraftHandoff) {
+					if managed != nil {
+						managed.draftCI = nil
+					}
+				} else {
+					genericTask.cleanup(out)
+				}
 				genericTask = nil
 				return false, err
 			}

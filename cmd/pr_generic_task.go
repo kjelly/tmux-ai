@@ -39,6 +39,8 @@ type genericPRTask struct {
 	baseRefreshOnly  bool
 	readyDraftEvent  string
 	resumeReceipt    string
+	receiptDigest    string
+	boundCandidate   bool
 	resumeDraftEvent string
 	// Repair handoff state; see pr_generic_repair.go.
 	repair, pendingRepair, staleRepair *genericPRBlocker
@@ -78,12 +80,36 @@ func readGenericPRReport(path string) ([]byte, error) {
 	return data, nil
 }
 
+func publishTaskResult(path, message string, beforeLink func() error) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".result-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(file.Name()) }()
+	_, writeErr := file.WriteString(message)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return err
+	}
+	// The staged file is not the result a reader polls for. Run the final
+	// verification only now, so nothing but the link follows it.
+	if beforeLink != nil {
+		if err := beforeLink(); err != nil {
+			return err
+		}
+	}
+	// Publish the complete result once, including across concurrent observers.
+	if err := os.Link(file.Name(), path); !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return nil
+}
+
 func newGenericPRTask(number int, phase prPhase, url string) (*genericPRTask, error) {
 	dir, err := newAgentTaskDir("tmux-ai-pr-task-")
 	if err != nil {
 		return nil, err
 	}
-	return &genericPRTask{dir: dir, number: number, phase: phase, url: url}, nil
+	return &genericPRTask{dir: dir, boundCandidate: phase == prDraft, number: number, phase: phase, url: url}, nil
 }
 
 func newAgentTaskDir(prefix string) (string, error) {
@@ -121,7 +147,7 @@ func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt
 	note := t.mergeAuthorization(options)
 	if t.phase == prDraft {
 		prompt += t.readyCandidateInstructions()
-		note = " Write " + readyCandidateFile + " only beside this prompt.txt if submitting a candidate."
+		note = " Use draft-candidate begin and submit for this prompt.txt only."
 	}
 	if t.phase == prReady && !t.baseRefreshOnly && options.ReadyToMergeLabel != "" {
 		prompt += t.readyToMergeInstructions()

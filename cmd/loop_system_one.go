@@ -199,11 +199,12 @@ func loopLivePRRevision(ctx context.Context, prURL string, number int) (loopPRRe
 		return loopPRRevision{}, false
 	}
 	var response struct {
-		Data struct {
+		Errors []json.RawMessage
+		Data   struct {
 			Resource *struct {
 				Number     int
 				State      string
-				IsDraft    bool
+				IsDraft    *bool
 				HeadRefOid string
 				BaseRef    *struct{ Target *struct{ OID string } }
 			}
@@ -213,11 +214,11 @@ func loopLivePRRevision(ctx context.Context, prURL string, number int) (loopPRRe
 		return loopPRRevision{}, false
 	}
 	pr := response.Data.Resource
-	if pr == nil || pr.Number != number || pr.BaseRef == nil || pr.BaseRef.Target == nil ||
+	if len(response.Errors) != 0 || pr == nil || pr.IsDraft == nil || pr.Number != number || pr.BaseRef == nil || pr.BaseRef.Target == nil ||
 		!prHeadSHA.MatchString(pr.HeadRefOid) || !prHeadSHA.MatchString(pr.BaseRef.Target.OID) {
 		return loopPRRevision{}, false
 	}
-	return loopPRRevision{pr.HeadRefOid, pr.BaseRef.Target.OID, pr.State, pr.IsDraft}, true
+	return loopPRRevision{pr.HeadRefOid, pr.BaseRef.Target.OID, pr.State, *pr.IsDraft}, true
 }
 
 type loopReviewFinding struct {

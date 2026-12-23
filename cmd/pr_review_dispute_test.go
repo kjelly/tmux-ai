@@ -27,7 +27,9 @@ func TestDraftDispute(t *testing.T) {
 
 func TestReadyCandidateInstructionsOfferDispute(t *testing.T) {
 	text := (&genericPRTask{dir: "/tmp/task", number: 7}).readyCandidateInstructions()
-	if !strings.Contains(text, `"disputed":"<single-line rebuttal`) {
+	if !strings.Contains(text, "--disputed '<single-line rebuttal") ||
+		!strings.Contains(text, "draft-candidate begin") || !strings.Contains(text, "draft-candidate submit") ||
+		!strings.Contains(text, "baseRef.target.oid") || strings.Contains(text, "head_sha") {
 		t.Fatalf("instructions = %q", text)
 	}
 }

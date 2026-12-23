@@ -33,8 +33,8 @@ func TestDraftCIFollowup(t *testing.T) {
 		{"requeued", head, base, strings.Replace(build, "COMPLETED", "QUEUED", 1) + "," + external, "", true},
 		{"cancelled", head, base, strings.Replace(build, "SUCCESS", "CANCELLED", 1), `"CI / build" (CANCELLED)`, true},
 		{"ambiguous", head, base, build + "," + build + "," + external, "", true},
-		{"changed head", changed, base, build + "," + external, "head or base changed", true},
-		{"changed base", head, changed, build + "," + external, "head or base changed", true},
+		{"changed head", changed, base, build + "," + external, "CI handoff expired", true},
+		{"changed base", head, changed, build + "," + external, "CI handoff expired", true},
 		{"already ready", head, base, build + "," + external, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -70,7 +70,7 @@ func TestDraftCIFollowupReadsAllPages(t *testing.T) {
 		draft            bool
 	}{
 		{"check on next page", head, "CI checks passed", true},
-		{"head changed between pages", moved, "head or base changed", true},
+		{"head changed between pages", moved, "CI handoff expired", true},
 		{"no longer draft", head, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -226,7 +226,7 @@ func TestPRLoopKeepsDraftCIHandoffDuringPhaseQueryFailures(t *testing.T) {
 
 func TestReadPRDraftCIHandoff(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "handoff.json")
-	if got, err := readPRDraftCIHandoff(path); got != nil || err != nil {
+	if got, err := (&prDraftCI{}).readHandoff(path); got != nil || err != nil {
 		t.Fatalf("missing handoff = %v, %v", got, err)
 	}
 	for _, tc := range []struct {
@@ -242,7 +242,7 @@ func TestReadPRDraftCIHandoff(t *testing.T) {
 		if err := os.WriteFile(path, data, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		got, err := readPRDraftCIHandoff(path)
+		got, err := (&prDraftCI{}).readHandoff(path)
 		if tc.valid && (got == nil || err != nil) || !tc.valid && (got != nil || err == nil) {
 			t.Fatalf("handoff for %s = %v, %v", tc.checks, got, err)
 		}
@@ -292,7 +292,7 @@ func TestPollDraftCIResultUsesCurrentTaskFile(t *testing.T) {
 		t.Fatalf("current request: waiting = %t, err = %v", waiting, err)
 	}
 	result := filepath.Join(dir, "result-"+replacement+".txt")
-	if err := publishDraftCIResult(result, "duplicate observer", nil); err != nil {
+	if err := publishTaskResult(result, "duplicate observer", nil); err != nil {
 		t.Fatal(err)
 	}
 	content, err := os.ReadFile(result)
