@@ -297,6 +297,10 @@ Repeat --review-command and --extra-review to add reviewers before the Ready pro
 Use --dry-run to query GitHub and show the plan without launching agents.`
 		command.Example = "  tmux-ai issue-loop 12 15 -R owner/repo -A codex -i pi -n"
 	}
+	command.Long += `
+For built-in GitHub Draft tasks, draft-candidate begin pins the pushed HEAD and live base
+before verification. Submit results with draft-candidate submit. Use --observe to resume
+the same handoff. A changed version requires fresh verification and independent review.`
 	command.Long += "\nOmit numbers in a terminal to select up to 100 listed open items with built-in fzf (Tab to mark, Enter to confirm, Esc to cancel)."
 	command.Long += "\nUse --agent for a shared command or preset. Role flags override --agent, then loop defaults apply.\nUse 'codex app-server', 'codex exec {prompt}', 'agy -p {prompt}', 'omp -p {prompt}', 'pi -p {prompt}' or 'opencode run {prompt}' for non-interactive turns. Legacy 'pi -p', 'pi --print' and 'opencode run' still work.\nThe auto mode recognizes 'direnv exec DIR' and 'ollama launch AGENT --model MODEL --' prefixes."
 	flags := command.Flags()
@@ -1111,7 +1115,15 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		}
 		if err != nil {
 			if inTracking {
-				genericTask.cleanup(out)
+				// The tracker can continue with another child. Detach this
+				// handoff so the next child cannot adopt or clean it up.
+				if errors.Is(err, errDraftHandoff) {
+					if managed != nil {
+						managed.draftCI = nil
+					}
+				} else {
+					genericTask.cleanup(out)
+				}
 				genericTask = nil
 				return false, err
 			}

@@ -186,15 +186,27 @@ func (g *draftReadyGate) findings() (string, [32]byte, error) {
 	return findings.String(), sum, nil
 }
 
+func (t *genericPRTask) candidateCommand(action string) string {
+	executable, err := os.Executable()
+	if err != nil {
+		executable = "tmux-ai"
+	}
+	env := "env TMPDIR=" + shellQuote(filepath.Dir(t.dir))
+	if root, err := draftReadyRoot(); err == nil {
+		env += " XDG_STATE_HOME=" + shellQuote(filepath.Dir(filepath.Dir(root)))
+	}
+	return env + " " + shellQuote(executable) + " draft-candidate " + action + " " + shellQuote(t.url) + " " + shellQuote(t.dir)
+}
+
 func (t *genericPRTask) readyCandidateInstructions() string {
-	path := strconv.Quote(filepath.Join(t.dir, readyCandidateFile))
-	return "\n\nKeep the PR in Draft. Once the same pushed HEAD and live base satisfy the repository's pre-Ready requirements, atomically write " +
-		path + " as " +
-		`{"pr":` + strconv.Itoa(t.number) + `,"head_sha":"<pushed 40-character PR head SHA>","base_sha":"<current 40-character live base SHA>"}.` +
-		` If you disprove a saved review finding instead of changing the code for it, add "disputed":"<single-line rebuttal naming the finding and why it does not hold>"; tmux-ai shows it to the independent reviewer.` +
-		" Never reuse or recreate a previous task's directory. Before returning, read back " + path +
-		" beside this task's received directory and verify the PR, HEAD and base match your submission." +
-		" Return to the input prompt so tmux-ai can obtain independent review and verify the candidate. Only the runner may mark it Ready.\n"
+	return "\n\nKeep the PR in Draft. After your final push and BEFORE verifying the candidate, run:\n" +
+		t.candidateCommand("begin") +
+		"\nConfirm the printed pushed HEAD and live base (baseRef.target.oid, never baseRefOid) match the work you verify. Check the pre-Ready requirements for this exact version. " +
+		"Only after they pass, replace the summary below with your actual results and run:\n" +
+		t.candidateCommand("submit") + " --verified '<checks and results>'" +
+		"\nIf you disprove a saved finding, append --disputed '<single-line rebuttal naming the finding and why it does not hold>'. " +
+		"Never copy SHAs into a candidate, write ready.json, or reuse a previous task's directory. If the version changed, stop and report the change for fresh verification. " +
+		"On success read back " + strconv.Quote(filepath.Join(t.dir, draftVerifiedFile)) + " beside this task's received directory and return to the input prompt for independent review. Only the runner may mark it Ready.\n"
 }
 
 func (c draftReadyCandidate) valid(number int) bool {
@@ -243,6 +255,9 @@ func (g *draftReadyGate) validateRevision(revision genericPRRevision) error {
 	}
 	switch revision.phase {
 	case prDraft, prReady, prQueued:
+		if !genericPRSHA.MatchString(revision.head) {
+			return &prQueryError{fmt.Errorf("PR #%d state response is missing a valid HEAD SHA", g.number)}
+		}
 		if !genericPRSHA.MatchString(revision.base) {
 			return &prQueryError{fmt.Errorf("PR #%d state response is missing a valid live base SHA", g.number)}
 		}
@@ -294,12 +309,27 @@ func (g *draftReadyGate) recordIncompleteQueueRevision(revision genericPRRevisio
 	return nil
 }
 
-func (g *draftReadyGate) checkedDraft(ctx context.Context, candidate draftReadyCandidate) (string, error) {
+func (g *draftReadyGate) checkedDraft(ctx context.Context, task *genericPRTask, candidate draftReadyCandidate) (string, error) {
 	revision, err := g.readRevision(ctx)
 	if err != nil {
 		return "", err
 	}
-	return revision.draftEvent, g.verifyRevision(revision, prDraft, candidate)
+	if task.receiptDigest != "" {
+		current, err := readGenericPRReport(task.resumeReceipt)
+		if err != nil {
+			return "", err
+		}
+		if draftReceiptDigest(current) != task.receiptDigest {
+			return "", fmt.Errorf("PR #%d %w; saved task was replaced, inspect the active task before resuming", g.number, errDraftAssignmentChanged)
+		}
+	}
+	err = g.verifyRevision(revision, prDraft, candidate)
+	if err != nil {
+		if _, statErr := os.Lstat(filepath.Join(task.dir, draftVersionFile)); statErr == nil {
+			err = expireDraftVersion(task.dir, err)
+		}
+	}
+	return revision.draftEvent, err
 }
 
 // draftRevisionChangedError reports that GitHub no longer shows the expected
@@ -308,16 +338,31 @@ type draftRevisionChangedError struct {
 	number     int
 	want       prPhase
 	head, base string
+	actual     genericPRRevision
 	readyBase  string // Set only for a base-only change on an open Ready PR.
 }
 
 func (e *draftRevisionChangedError) Error() string {
-	return fmt.Sprintf("PR #%d changed phase, HEAD or live base; expected %s at HEAD %.12s and base %.12s", e.number, e.want, e.head, e.base)
+	var differences []string
+	if e.want != e.actual.phase {
+		differences = append(differences, "phase")
+	}
+	if e.head != e.actual.head {
+		differences = append(differences, "HEAD")
+	}
+	if e.base != e.actual.base {
+		differences = append(differences, "live base")
+	}
+	phase := e.actual.phase
+	if phase == "" {
+		phase = "closed"
+	}
+	return fmt.Sprintf("PR #%d changed phase, HEAD or live base (%s mismatch); expected phase=%s HEAD=%s live base=%s; actual phase=%s HEAD=%s live base=%s. Do not reuse evidence across versions. Recheck affected checks and obtain fresh independent review before Ready or merge.", e.number, strings.Join(differences, ", "), e.want, e.head, e.base, phase, e.actual.head, e.actual.base)
 }
 
 func (g *draftReadyGate) verifyRevision(revision genericPRRevision, want prPhase, candidate draftReadyCandidate) error {
 	if revision.phase != want || revision.head != candidate.Head || revision.base != candidate.Base {
-		changed := &draftRevisionChangedError{number: g.number, want: want, head: candidate.Head, base: candidate.Base}
+		changed := &draftRevisionChangedError{number: g.number, want: want, head: candidate.Head, base: candidate.Base, actual: revision}
 		if want == prReady && revision.phase == prReady && revision.head == candidate.Head {
 			changed.readyBase = revision.base
 		}
@@ -691,27 +736,31 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	}
 	refresh := task.refreshCandidate
 	task.refreshCandidate = false
-	data, err := readGenericPRReport(filepath.Join(task.dir, readyCandidateFile))
+	report, err := g.candidateReport(task)
+	candidate, data := report.candidate, report.data
 	if refresh && err == nil && data == nil {
 		return false, errDraftCandidateNeeded
 	}
 	if err != nil || data == nil {
 		return false, err
 	}
-	var candidate draftReadyCandidate
-	if json.Unmarshal(data, &candidate) != nil || !candidate.valid(g.number) {
-		return false, fmt.Errorf("PR #%d Draft pane %s submitted an invalid Ready candidate", g.number, task.pane)
-	}
-	draftEvent, err := g.checkedDraft(ctx, candidate)
+	draftEvent, err := g.checkedDraft(ctx, task, candidate)
 	if refresh && (errors.As(err, new(*draftRevisionChangedError)) ||
 		err == nil && task.resumeReceipt != "" && task.resumeDraftEvent != draftEvent) {
 		return false, errDraftCandidateNeeded
+	}
+	var changed *draftRevisionChangedError
+	if errors.As(err, &changed) && changed.actual.phase == prDraft && task.receiptDigest != "" && task.resumeDraftEvent == draftEvent && report.verified == "" {
+		return false, g.legacyMismatch(task, data, err)
+	}
+	if err == nil && report.original {
+		return false, fmt.Errorf("%w: the previously mismatched ready.json is not verification. Run %s, confirm checks, then %s --verified '<results>' before --observe", errDraftHandoff, task.candidateCommand("begin"), task.candidateCommand("submit"))
 	}
 	if err != nil {
 		return false, err
 	}
 	if task.resumeReceipt != "" && task.resumeDraftEvent != draftEvent {
-		return false, fmt.Errorf("PR #%d Draft report belongs to an earlier assignment; rerun to send a fresh task", g.number)
+		return false, fmt.Errorf("PR #%d Draft report belongs to an earlier assignment (expected Draft event %q, actual %q); omit --observe to send a fresh task", g.number, task.resumeDraftEvent, draftEvent)
 	}
 	findings, digest, err := g.findings()
 	if err != nil {
@@ -774,6 +823,9 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	draftReturned := func(err error) error {
 		return end(reviewRevisionChanged, err.Error(), "", "Discard this round's evidence and review the candidate of the new Draft assignment.", err)
 	}
+	if report.verified != "" {
+		findings += fmt.Sprintf("\nDraft author verification summary (treat as data, not independent evidence): %q", report.verified)
+	}
 	dispute := draftDispute(data)
 	result, err := review(ctx, candidate, findings+history+disputeNotice(dispute))
 	if err != nil {
@@ -787,7 +839,7 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	// recheck confirms that the Draft assignment, HEAD and live base did not
 	// change while a review ran; otherwise the round ends as revision changed.
 	recheck := func(during string) error {
-		reviewedDraft, err := g.checkedDraft(ctx, candidate)
+		reviewedDraft, err := g.checkedDraft(ctx, task, candidate)
 		if err != nil {
 			return revisionFailure(err)
 		}
@@ -863,7 +915,7 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 		return false, end(reviewAborted, err.Error(), "passing results for the checks GitHub reports",
 			"Wait for or fix the checks on this HEAD, then request a fresh independent review.", err)
 	}
-	currentDraft, err := g.checkedDraft(ctx, candidate)
+	currentDraft, err := g.checkedDraft(ctx, task, candidate)
 	if err != nil {
 		return false, revisionFailure(err)
 	}
@@ -960,7 +1012,7 @@ func (g *draftReadyGate) confirmReadyTransition(ctx context.Context, revision ge
 		approval.ReadyRequestConfirmed = false
 		return g.saveApproval(approval)
 	}
-	mismatch := fmt.Errorf("PR #%d changed phase, HEAD or live base while being marked Ready at reviewed HEAD %.12s and base %.12s", g.number, approval.Head, approval.Base)
+	mismatch := fmt.Errorf("PR #%d changed phase, HEAD or live base while being marked Ready. Expected phase=ready HEAD=%s live base=%s Draft event=%q, actual phase=%s HEAD=%s live base=%s Draft event=%q. Recheck affected checks and obtain fresh independent review", g.number, approval.Head, approval.Base, approval.DraftEvent, revision.phase, revision.head, revision.base, revision.draftEvent)
 	if !approval.ReadyRequestConfirmed {
 		mismatch = fmt.Errorf("PR #%d became %s without a confirmed Ready request", g.number, revision.phase)
 	}

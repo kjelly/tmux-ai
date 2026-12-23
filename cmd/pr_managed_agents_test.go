@@ -725,8 +725,8 @@ while True:
             if mode in ("draft-review-moved", "draft-review-moved-issue"):
                 pathlib.Path(first + ".candidate").write_text(str(report))
             if mode == "draft-review-repair":
-                assert "ready.json only beside this prompt.txt" in pointer
-                assert "read back " + json.dumps(str(report)) in prompt
+                assert "draft-candidate begin and submit for this prompt.txt only" in pointer
+                assert "read back " + json.dumps(str(task.with_name("verified.json"))) in prompt
                 assert receipt.parent == report.parent
             temp = report.with_suffix(".tmp")
             head = "a" * 40 if mode == "draft-review-moved-issue" else published_head

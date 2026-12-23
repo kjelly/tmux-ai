@@ -45,7 +45,7 @@ func (t *genericPRTask) canResumeDraftAfter(ctx context.Context, err error) bool
 		return false
 	}
 	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.As(err, &queryErr) || errors.Is(err, errDraftReadyUpdate) || errors.Is(err, errPRPromptDelivery) || errors.Is(err, errDraftPaneUnverified)
+		errors.Is(err, errDraftHandoff) || errors.As(err, &queryErr) || errors.Is(err, errDraftReadyUpdate) || errors.Is(err, errPRPromptDelivery) || errors.Is(err, errDraftPaneUnverified)
 }
 
 func draftPaneIdentity(ctx context.Context, ex tmux.Executor, pane string) (string, error) {
@@ -374,6 +374,7 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 		}
 		task.dispatch = dispatch
 		task.resumeReceipt = path
+		task.receiptDigest = draftReceiptDigest(data)
 		task.resumeDraftEvent = receipt.DraftEvent
 		return nil
 	}
@@ -526,7 +527,7 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 	}
 	fmt.Fprintf(out, "PR #%d: resumed Draft handoff from pane %s.\n", g.number, receipt.Pane)
 	return &genericPRTask{dispatch: receipt.Dispatch, dir: receipt.Dir, pane: receipt.Pane, number: g.number, phase: prDraft, url: g.url,
-		resumeReceipt: path, resumeDraftEvent: receipt.DraftEvent, recordFinding: g.recordFinding}, nil
+		resumeReceipt: path, receiptDigest: draftReceiptDigest(data), resumeDraftEvent: receipt.DraftEvent, recordFinding: g.recordFinding}, nil
 }
 
 func (g *draftReadyGate) verifyDraftPane(ctx context.Context, ex tmux.Executor, receipt draftTaskReceipt, timeout time.Duration, requireForeground bool) error {

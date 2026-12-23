@@ -292,7 +292,7 @@ func TestPollDraftCIResultUsesCurrentTaskFile(t *testing.T) {
 		t.Fatalf("current request: waiting = %t, err = %v", waiting, err)
 	}
 	result := filepath.Join(dir, "result-"+replacement+".txt")
-	if err := publishDraftCIResult(result, "duplicate observer", nil); err != nil {
+	if err := publishTaskResult(result, "duplicate observer", nil); err != nil {
 		t.Fatal(err)
 	}
 	content, err := os.ReadFile(result)

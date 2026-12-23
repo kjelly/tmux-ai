@@ -921,9 +921,9 @@ func TestDraftRepairNamesCurrentHandoff(t *testing.T) {
 			t.Fatal(err)
 		}
 		pointer := ex.SendLinesCalls[len(ex.SendLinesCalls)-1].Content
-		path := strconv.Quote(filepath.Join(task.dir, readyCandidateFile))
+		path := strconv.Quote(filepath.Join(task.dir, draftVerifiedFile))
 		if !strings.Contains(pointer, strconv.Quote(filepath.Join(task.dir, "prompt.txt"))) ||
-			!strings.Contains(pointer, "ready.json only beside this prompt.txt") || previous != "" && strings.Contains(pointer, previous) {
+			!strings.Contains(pointer, "draft-candidate begin and submit for this prompt.txt only") || previous != "" && strings.Contains(pointer, previous) {
 			t.Fatalf("Draft pointer must name only the current candidate path %s: %s", path, pointer)
 		}
 		data, err := os.ReadFile(filepath.Join(task.dir, "prompt.txt"))

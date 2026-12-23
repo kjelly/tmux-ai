@@ -1020,12 +1020,56 @@ SA 只讀取 PR 說明、關聯 issue、相對於 live base 的 diff 和這三�
 PR 說明已記錄你的範圍決定時，兩種 agent 都依該決定進行。每段連續輪次只在第三輪審查一次，之後恢復一般提醒，
 `--max-review-rounds` 仍是最後的上限。
 
-每輪 Draft 任務都有獨立的交接目錄，即使沿用同一個 pane 也會換目錄。派工訊息會提醒 agent 把
-`ready.json` 寫在本輪 `prompt.txt` 旁。agent 送審前要從本輪 `received` 旁的 `ready.json` 讀回並核對 PR 編號、HEAD 和 base。
-runner 只讀取本輪目錄，寫到舊目錄的候選回報不會觸發審查。
+#### Draft 候選版本與交接恢復
 
-Draft agent 認為某個保存發現不成立、不打算為它改程式時，可以在候選回報 `ready.json` 加上
-`"disputed":"<單行反駁，寫明是哪個發現、為何不成立>"`。runner 會把反駁帶進獨立審查的提示詞，要求 reviewer 回應反駁，
+GitHub 的 `pr-loop` 和 `issue-loop` 共用以下流程。每輪 Draft 任務都有獨立目錄。
+最後一次 push 後、開始確認送審條件前，Draft agent 執行本輪 `prompt.txt` 中的
+`draft-candidate begin`。命令核對 PR URL、編號、使用中的任務與 `received` 回執，
+記錄已推送的 `headRefOid`、目標分支即時 tip `baseRef.target.oid` 和最近一次轉回 Draft 的事件。
+查不到 live base、Draft 歷史不完整或 GitHub 查詢失敗時停止。不得用可能落後的 `baseRefOid` 補值。
+派工時的 HEAD 可能早於最後一次 push，不能當成送審證據。
+
+Agent 依輸出的版本核對工作樹、測試和 CI，通過後執行 `draft-candidate submit --verified`，
+提供單行驗證摘要。命令重新查詢同一個 PR，只接受與 `draft-version.json` 相符的版本，
+將結果綁定到本輪快照並寫入 `verified.json`。每個任務只接受一份快照和一份結果，
+相同命令可安全重跑，內容不同會拒絕覆寫。這兩個命令不派工、不轉 Ready。
+獨立 reviewer 會看到作者摘要，runner 仍會核對審查結果和 GitHub checks。
+本機 forge 繼續使用原本的交接流程。
+
+**同一任務的恢復方式**　使用原 runner 的工作目錄、`TMPDIR`、`XDG_STATE_HOME`、tmux server 與參數。
+確認沒有其他 runner 正在處理同一任務，原 pane 和 agent 仍相同。若已提交有效的
+`verified.json`，直接以原 loop 加 `--observe` 接回，無須重跑已確認的檢查。
+如果只完成 `begin`，可重跑它核對版本，補完未確認的檢查後再送出。
+舊版 `ready.json` 完全相符時仍可送審。若是同一個 Draft 任務且 SHA 不符，runner 在該 PR 的 state 目錄保存
+`original-ready-<任務摘要>.json` 並印出本輪命令。保留原檔，不要手改 SHA。
+沒有驗證前快照時，必須重新確認哪些檢查涵蓋這一版，缺少證據的部分要重驗。
+
+如果原任務已清除或被取代，請勿重建目錄。確認舊工作已停止後，省略 `--observe` 重新派工。
+
+以下範例的 `PR_URL` 和 `TASK` 請用診斷列出的值。兩個 loop 擇一恢復，沿用原本的角色與旗標。
+
+```bash
+PR_URL=https://github.com/owner/repo/pull/42
+TASK="${TMPDIR:-/tmp}/tmux-ai-pr-task-本輪目錄編號"
+tmux-ai draft-candidate begin "$PR_URL" "$TASK"
+# 在此核對輸出的 HEAD、live base，完成檢查後填入實際結果
+read -r -p '本版已通過的檢查與結果：' RESULTS
+tmux-ai draft-candidate submit "$PR_URL" "$TASK" --verified "$RESULTS"
+# 提交成功後，依原本入口選一行
+tmux-ai pr-loop 42 --repo owner/repo --draft-pane %1 --ready-pane %2 --observe
+# tmux-ai issue-loop 12 --repo owner/repo --agent codex --observe
+```
+
+**版本確實改變時**　比對錯誤中的預期與實際 phase、HEAD、live base。
+若已推送新 HEAD、目標分支前進或 PR 重新轉回 Draft，舊快照不能換標。
+版本命令或送審檢查發現快照過期時，會在任務目錄留下 `draft-expired.txt`。即使分支又回到原 SHA，也不可重用過期的驗證。
+先確認原工作已停止，
+檢查 PR 和 pane。仍為 Draft 時，以原命令省略 `--observe` 建立新任務，保留已推送的工作與審查發現，
+重新確認受影響的檢查並重新獨立審查。若已離開 Draft，先核對 Ready 或佇列狀態，不可用舊任務授權合併。
+單純查詢失敗時，排除原因後重試失敗的命令，或以 `--observe` 接回原任務。
+
+Draft agent 認為某個保存發現不成立、不打算為它改程式時，可在 `submit` 加上
+`--disputed '單行反駁，寫明是哪個發現、為何不成立'`。runner 會把反駁帶進獨立審查的提示詞，要求 reviewer 回應反駁，
 而不只是重述原本的發現。reviewer 若仍因那個被反駁的發現退回，要在 verdict 加上 `"upholds_disputed":true`；
 這代表兩個 agent 意見不一致，多跑幾輪也不會收斂，runner 會立刻停下，照上限或 System One 停止的流程在 PR 留言列出
 Draft agent 的反駁與 reviewer 的理由、加上 label，不等連續阻擋輪數達到上限，也不做範圍審查。
