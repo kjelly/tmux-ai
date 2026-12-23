@@ -50,8 +50,9 @@ func newDraftCandidateCommand() *cobra.Command {
 		Long: `Run begin after the final push and before verifying the candidate. Check the
 printed pushed HEAD and live base (baseRef.target.oid). After confirming the
 checks for that version, run submit with --verified and an optional --disputed.
-Use the runner's TMPDIR and state root. Both steps are repeatable for the same
-task and version. Neither marks the PR Ready. If the version changed, start
+The runner stores one immutable pin and result per receipt. Task files are
+read-back copies. Use the runner's TMPDIR and state root. Both steps are
+repeatable for the same task and version. Neither marks the PR Ready. If the version changed, start
 a fresh Draft task and recheck affected evidence.`}
 	for _, action := range []string{"begin", "submit"} {
 		var verified, disputed string
@@ -88,7 +89,7 @@ func (g *draftReadyGate) activeDraft(dir string) (draftTaskReceipt, string, erro
 	}
 	var r draftTaskReceipt
 	if json.Unmarshal(data, &r) != nil || r.Dir != dir || r.Pane == "" || r.Identity == "" || !validDraftTempDir(dir, "tmux-ai-pr-task-") {
-		return r, "", fmt.Errorf("PR #%d has no matching active Draft task in %q", g.number, dir)
+		return r, "", fmt.Errorf("PR #%d category=task repair=false has no matching active Draft task in %q. Check the PR URL and use the active prompt's command", g.number, dir)
 	}
 	if info, err := os.Lstat(filepath.Join(dir, "received")); err != nil || !info.IsDir() {
 		return r, "", fmt.Errorf("PR #%d Draft task has no valid receipt", g.number)
@@ -119,16 +120,87 @@ func publishDraftRecord(path string, v any) error {
 	return nil
 }
 
+// The task directory is an inbox. Only the runner's write-once state for this
+// receipt can attest which revision was pinned or submitted. Keep that state
+// when the task and its read-back copies are cleaned up.
+func (g *draftReadyGate) recordPath(id, name string) string {
+	return filepath.Join(g.dir, id+"-"+name)
+}
+
+func (g *draftReadyGate) pinnedVersion(id, event string) (draftVersion, []byte, error) {
+	var v draftVersion
+	if id == "" {
+		return v, nil, nil
+	}
+	expired, err := readGenericPRReport(g.recordPath(id, draftExpiredFile))
+	if err != nil {
+		return v, nil, err
+	}
+	if expired != nil {
+		return v, nil, fmt.Errorf("expired Draft verification: %s", singleLine(string(expired)))
+	}
+	data, err := readGenericPRReport(g.recordPath(id, draftVersionFile))
+	if err != nil || data == nil {
+		return v, nil, err
+	}
+	if json.Unmarshal(data, &v) != nil || !v.matches(g, id, event) {
+		return v, nil, errors.New("invalid or superseded Draft verification snapshot")
+	}
+	return v, data, nil
+}
+
+func (g *draftReadyGate) recoveryCommand(observe bool) string {
+	repo, err := reviewRepoFromPRURL(g.url, g.number)
+	if err != nil {
+		return "rerun the original loop with its original options"
+	}
+	cmd := fmt.Sprintf("tmux-ai pr-loop %d --repo %s", g.number, shellQuote(repo))
+	if observe {
+		cmd += " --observe"
+	}
+	return cmd + " (include the original agent or pane options)"
+}
+
+func (g *draftReadyGate) checkPin(v draftVersion, rev genericPRRevision, queryErr error) error {
+	if queryErr != nil {
+		return fmt.Errorf("category=query repair=false expected phase=draft HEAD=%s live base=%s; actual phase=%s HEAD=%s live base=%s. Retry the failed command once the query succeeds or resume with %s: %w",
+			knownRevisionField(v.Head), knownRevisionField(v.Base), knownRevisionField(string(rev.phase)), knownRevisionField(rev.head), knownRevisionField(rev.base), g.recoveryCommand(true), queryErr)
+	}
+	err := g.verifyRevision(rev, prDraft, v.draftReadyCandidate)
+	if err == nil && rev.draftEvent != v.Event {
+		err = fmt.Errorf("PR #%d %w (earlier assignment). category=assignment repair=false expected phase=draft HEAD=%s live base=%s event=%q; actual phase=%s HEAD=%s live base=%s event=%q",
+			g.number, errDraftAssignmentChanged, v.Head, v.Base, v.Event, rev.phase, rev.head, rev.base, rev.draftEvent)
+	}
+	if err == nil {
+		return nil
+	}
+	err = fmt.Errorf("%w If still Draft, stop the old task and revalidate with %s", err, g.recoveryCommand(false))
+	// Never revive a pin after an observed change, even after a force-push back.
+	return errors.Join(err, publishTaskResult(g.recordPath(v.Receipt, draftExpiredFile), err.Error(), nil))
+}
+
+func knownRevisionField(s string) string {
+	if s == "" {
+		return "unknown"
+	}
+	return s
+}
+
 func (g *draftReadyGate) draftCandidate(ctx context.Context, dir, action, verified, disputed string, out io.Writer) error {
 	receipt, id, err := g.activeDraft(dir)
 	if err != nil {
 		return err
 	}
-	if err := draftExpiry(dir); err != nil {
-		return err
+	if !receipt.BoundCandidate {
+		expired, err := readGenericPRReport(filepath.Join(dir, draftExpiredFile))
+		if err != nil {
+			return err
+		}
+		if expired != nil {
+			return errors.New("expired legacy Draft task. Start a fresh task without --observe")
+		}
 	}
-	path := filepath.Join(dir, draftVersionFile)
-	saved, err := readGenericPRReport(path)
+	version, saved, err := g.pinnedVersion(id, receipt.DraftEvent)
 	if err != nil {
 		return err
 	}
@@ -139,7 +211,10 @@ func (g *draftReadyGate) draftCandidate(ctx context.Context, dir, action, verifi
 	if err == nil {
 		err = g.validateRevision(rev)
 	}
-	if err != nil {
+	if saved == nil {
+		version = draftVersion{draftReadyCandidate{g.number, rev.head, rev.base}, g.url, receipt.DraftEvent, id}
+	}
+	if err := g.checkPin(version, rev, err); err != nil {
 		return err
 	}
 	if _, current, err := g.activeDraft(dir); err != nil {
@@ -147,51 +222,28 @@ func (g *draftReadyGate) draftCandidate(ctx context.Context, dir, action, verifi
 	} else if current != id {
 		return errDraftAssignmentChanged
 	}
-	var version draftVersion
-	if saved == nil {
-		version = draftVersion{draftReadyCandidate{g.number, rev.head, rev.base}, g.url, receipt.DraftEvent, id}
-	} else if json.Unmarshal(saved, &version) != nil || !version.matches(g, id, receipt.DraftEvent) {
-		return errors.New("invalid or superseded Draft verification snapshot")
-	}
-	if err := g.verifyRevision(rev, prDraft, version.draftReadyCandidate); err != nil {
-		return expireDraftVersion(dir, err)
-	}
-	if rev.draftEvent != receipt.DraftEvent {
-		return expireDraftVersion(dir, fmt.Errorf("PR #%d %w (expected event %q, actual %q)", g.number, errDraftAssignmentChanged, receipt.DraftEvent, rev.draftEvent))
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if action == "begin" {
-		if err := publishDraftRecord(path, version); err != nil {
-			return err
-		}
-	} else {
+	name, record := draftVersionFile, any(version)
+	if action == "submit" {
 		report := draftVerification{candidateSubmission(dir, saved), verified, disputed}
 		if !report.valid() {
 			return errors.New("supply --verified with a single-line verification summary and keep --disputed on one line")
 		}
-		if err := publishDraftRecord(filepath.Join(dir, draftVerifiedFile), report); err != nil {
-			return err
+		name, record = draftVerifiedFile, report
+	}
+	if err := publishDraftRecord(g.recordPath(id, name), record); err != nil {
+		return err
+	}
+	// A crash or task cleanup here cannot lose or change a committed result.
+	if err := publishDraftRecord(filepath.Join(dir, name), record); err != nil {
+		if _, writeErr := fmt.Fprintf(out, "Runner saved %s. Could not publish task copy: %v\n", name, err); writeErr != nil {
+			return writeErr
 		}
 	}
 	_, err = fmt.Fprintf(out, "%s %s phase=draft HEAD=%s live base=%s Draft event=%q\n", action, g.url, rev.head, rev.base, rev.draftEvent)
 	return err
-}
-
-// A failed submit must wake the runner even when the author has no
-// candidate to publish. A later force-push back cannot revive that evidence.
-func expireDraftVersion(dir string, cause error) error {
-	err := fmt.Errorf("%w Start a fresh task without --observe if still Draft", cause)
-	return errors.Join(err, publishTaskResult(filepath.Join(dir, draftExpiredFile), err.Error(), nil))
-}
-
-func draftExpiry(dir string) error {
-	data, err := readGenericPRReport(filepath.Join(dir, draftExpiredFile))
-	if err != nil || data == nil {
-		return err
-	}
-	return fmt.Errorf("expired Draft verification: %s", singleLine(string(data)))
 }
 
 func (v draftVersion) matches(g *draftReadyGate, id, event string) bool {
@@ -211,15 +263,13 @@ type draftCandidateReport struct {
 	data      []byte
 	verified  string
 	original  bool
+	conflict  draftReadyCandidate
 }
 
 // A verified submission is independent of the legacy, hand-written ready.json.
 // Never infer which revision was tested from a dispatch or a current query.
 func (g *draftReadyGate) candidateReport(task *genericPRTask) (draftCandidateReport, error) {
 	var result draftCandidateReport
-	if err := draftExpiry(task.dir); err != nil {
-		return result, err
-	}
 	legacy, err := readGenericPRReport(filepath.Join(task.dir, readyCandidateFile))
 	if err != nil {
 		return result, err
@@ -227,39 +277,30 @@ func (g *draftReadyGate) candidateReport(task *genericPRTask) (draftCandidateRep
 	if legacy != nil && (json.Unmarshal(legacy, &result.candidate) != nil || !result.candidate.valid(g.number)) {
 		return result, fmt.Errorf("PR #%d Draft pane %s submitted an invalid Ready candidate", g.number, task.pane)
 	}
-	data, err := readGenericPRReport(filepath.Join(task.dir, draftVerifiedFile))
-	if err != nil || data == nil && legacy == nil {
+	data, err := readGenericPRReport(g.recordPath(task.receiptDigest, draftVerifiedFile))
+	if err != nil {
 		return result, err
 	}
-	versionData, err := readGenericPRReport(filepath.Join(task.dir, draftVersionFile))
+	// A submit publishes its pin first. Read in reverse order to avoid
+	// seeing a complete result without its pin during concurrent publication.
+	version, versionData, err := g.pinnedVersion(task.receiptDigest, task.resumeDraftEvent)
 	if err != nil {
 		return result, err
 	}
 	if data == nil {
-		// Once verification starts, only its bound submission is eligible.
-		if versionData != nil {
-			return result, fmt.Errorf("%w: ready.json has no bound verification. Confirm checks for the pinned version and run %s --verified '<results>' before --observe", errDraftHandoff, task.candidateCommand("submit"))
+		if versionData == nil && !task.boundCandidate {
+			return g.legacyCandidate(task, result, legacy)
 		}
-		if task.receiptDigest != "" {
-			original, err := readGenericPRReport(g.originalCandidate(task))
-			if err != nil {
-				return result, err
-			}
-			if original != nil {
-				result.candidate = draftReadyCandidate{}
-				if json.Unmarshal(original, &result.candidate) != nil || !result.candidate.valid(g.number) {
-					return result, errors.New("invalid archived Draft candidate")
-				}
-				result.original = true
-				legacy = original
-			}
+		if legacy == nil {
+			return result, nil
 		}
-		result.data = legacy
-		return result, nil
+		if err := g.saveOriginalCandidate(task, legacy); err != nil {
+			return result, errors.Join(errDraftHandoff, err)
+		}
+		return result, fmt.Errorf("%w: category=unverified repair=false. ready.json has no bound verification. Run %s, confirm checks for the pinned version and run %s --verified '<results>' before --observe", errDraftHandoff, task.candidateCommand("begin"), task.candidateCommand("submit"))
 	}
-	var version draftVersion
 	var report draftVerification
-	if json.Unmarshal(versionData, &version) != nil || !version.matches(g, task.receiptDigest, task.resumeDraftEvent) ||
+	if versionData == nil ||
 		json.Unmarshal(data, &report) != nil || !report.valid() || report.Version != candidateSubmission(task.dir, versionData) {
 		return result, fmt.Errorf("PR #%d invalid or superseded Draft verification; inspect the active task before restarting", g.number)
 	}
@@ -267,13 +308,43 @@ func (g *draftReadyGate) candidateReport(task *genericPRTask) (draftCandidateRep
 		if err := g.saveOriginalCandidate(task, legacy); err != nil {
 			return result, err
 		}
-		if g.out != nil {
-			if _, err := fmt.Fprintf(g.out, "PR #%d: ignored conflicting ready.json (phase=draft HEAD=%s live base=%s). Using the separately verified submission (phase=draft HEAD=%s live base=%s). Original saved at %q.\n", g.number, result.candidate.Head, result.candidate.Base, version.Head, version.Base, g.originalCandidate(task)); err != nil {
-				return result, err
-			}
+		result.conflict = result.candidate
+	}
+	result.candidate, result.data, result.verified = version.draftReadyCandidate, data, report.Verified
+	return result, nil
+}
+
+func (g *draftReadyGate) legacyCandidate(task *genericPRTask, result draftCandidateReport, legacy []byte) (draftCandidateReport, error) {
+	// Legacy receipts may use a matching ready.json. Never downgrade a
+	// two-step submission from an older runner to a bare legacy report.
+	for _, name := range []string{draftVersionFile, draftVerifiedFile, draftExpiredFile} {
+		old, err := readGenericPRReport(filepath.Join(task.dir, name))
+		if err != nil {
+			return result, err
+		}
+		if old != nil {
+			return result, fmt.Errorf("%w: old %s needs fresh verification with %s and submit before --observe", errDraftHandoff, name, task.candidateCommand("begin"))
 		}
 	}
-	return draftCandidateReport{candidate: version.draftReadyCandidate, data: data, verified: report.Verified}, nil
+	if legacy == nil {
+		return result, nil
+	}
+	if task.receiptDigest != "" {
+		original, err := readGenericPRReport(g.originalCandidate(task))
+		if err != nil {
+			return result, err
+		}
+		if original != nil {
+			result.candidate = draftReadyCandidate{}
+			if json.Unmarshal(original, &result.candidate) != nil || !result.candidate.valid(g.number) {
+				return result, errors.New("invalid archived Draft candidate")
+			}
+			result.original = true
+			legacy = original
+		}
+	}
+	result.data = legacy
+	return result, nil
 }
 
 func (g *draftReadyGate) originalCandidate(task *genericPRTask) string {

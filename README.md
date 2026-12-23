@@ -1030,19 +1030,31 @@ GitHub 的 `pr-loop` 和 `issue-loop` 共用以下流程。每輪 Draft 任務�
 派工時的 HEAD 可能早於最後一次 push，不能當成送審證據。
 
 Agent 依輸出的版本核對工作樹、測試和 CI，通過後執行 `draft-candidate submit --verified`，
-提供單行驗證摘要。命令重新查詢同一個 PR，只接受與 `draft-version.json` 相符的版本，
-將結果綁定到本輪快照並寫入 `verified.json`。每個任務只接受一份快照和一份結果，
-相同命令可安全重跑，內容不同會拒絕覆寫。這兩個命令不派工、不轉 Ready。
+只提供單行驗證摘要和選填的反駁。命令重新查詢同一個 PR，核對版本、Draft 事件和任務回執。
+runner 在 `$XDG_STATE_HOME/tmux-ai/draft-ready/<PR URL 摘要>/`（預設以
+`~/.local/state` 為根目錄）用 `active-draft.json` 的摘要區分任務，保存
+`<摘要>-draft-version.json` 和 `<摘要>-verified.json`。這兩筆紀錄各寫入一次，
+同樣的命令可重跑，內容不同會拒絕覆寫。任務目錄中的同名短檔是供讀回的副本，
+修改或刪除副本不會改變送審版本或結果。兩個命令都不派工、不轉 Ready。
 獨立 reviewer 會看到作者摘要，runner 仍會核對審查結果和 GitHub checks。
 本機 forge 繼續使用原本的交接流程。
 
 **同一任務的恢復方式**　使用原 runner 的工作目錄、`TMPDIR`、`XDG_STATE_HOME`、tmux server 與參數。
-確認沒有其他 runner 正在處理同一任務，原 pane 和 agent 仍相同。若已提交有效的
-`verified.json`，直接以原 loop 加 `--observe` 接回，無須重跑已確認的檢查。
+確認沒有其他 runner 正在處理同一任務，原 pane 和 agent 仍相同。若 `submit` 已成功，
+直接以原 loop 加 `--observe` 接回。runner 會重查版本，無須重做作者已完成的工作。
+同一任務另有 SHA 填錯的 `ready.json` 時，runner 保存原檔，僅採用已綁定且仍有效的結果，
+顯示 `category=handoff repair=true`。這項修復不派工、不增加阻擋審查輪次，也不會跳過獨立審查。
+若中斷點在審查通過已落盤、尚未開始 Ready 請求之間，只有最後一輪的任務、結果、版本、
+Draft 事件和保存發現全部相符，才能沿用該次審查。runner 仍重查 CI 和版本。有未確認的 Ready
+請求時先核對 GitHub 狀態，避免重送。
 如果只完成 `begin`，可重跑它核對版本，補完未確認的檢查後再送出。
-舊版 `ready.json` 完全相符時仍可送審。若是同一個 Draft 任務且 SHA 不符，runner 在該 PR 的 state 目錄保存
+只有舊版任務回執可單獨使用完全相符的 `ready.json`。新任務缺少綁定結果或舊版任務 SHA 不符時，
+runner 在該 PR 的 state 目錄保存
 `original-ready-<任務摘要>.json` 並印出本輪命令。保留原檔，不要手改 SHA。
 沒有驗證前快照時，必須重新確認哪些檢查涵蓋這一版，缺少證據的部分要重驗。
+例如使用合併提交跑 CI 時，可核對該次實際 checkout 的提交與兩個父提交，看是否涵蓋
+`begin` 顯示的 HEAD 和 live base。只看到目前的兩個 SHA 或綠色狀態不足以推斷先前驗證的版本。
+升級前只存在任務目錄中的兩階段交接，請在原任務重新執行 `begin`、確認證據並 `submit`。
 
 如果原任務已清除或被取代，請勿重建目錄。確認舊工作已停止後，省略 `--observe` 重新派工。
 
@@ -1062,7 +1074,9 @@ tmux-ai pr-loop 42 --repo owner/repo --draft-pane %1 --ready-pane %2 --observe
 
 **版本確實改變時**　比對錯誤中的預期與實際 phase、HEAD、live base。
 若已推送新 HEAD、目標分支前進或 PR 重新轉回 Draft，舊快照不能換標。
-版本命令或送審檢查發現快照過期時，會在任務目錄留下 `draft-expired.txt`。即使分支又回到原 SHA，也不可重用過期的驗證。
+命令、輪詢、CI 或恢復過程偵測到變動時，會在 PR 的 state 目錄留下 `<摘要>-draft-expired.txt`。
+診斷包括 `category=head`、`live_base`、`phase` 或 `assignment` 和 `repair=false`。
+即使分支又回到原 SHA，也不可重用過期的驗證。
 先確認原工作已停止，
 檢查 PR 和 pane。仍為 Draft 時，以原命令省略 `--observe` 建立新任務，保留已推送的工作與審查發現，
 重新確認受影響的檢查並重新獨立審查。若已離開 Draft，先核對 Ready 或佇列狀態，不可用舊任務授權合併。
@@ -1263,8 +1277,9 @@ tmux 無法列出 pane（沒有 tmux server 除外），以及以 `--observe` �
 
 加上 `--wait-ci` 可讓 runner 接手等待 Draft PR 的 CI。派送 draft 指令時，runner
 會附上交接檔路徑和格式。draft agent 完成送審前的修正、push、審查和本機驗證後，
-會將本輪交接 ID、已驗證的 head SHA、base SHA 和需要等的 checks 寫進交接檔，
-並在同一任務等待 runner 發布結果檔。check 名稱使用 GitHub 顯示的 `workflow / check`、
+內建提示詞只要求寫入 `{"request":"本輪隨機的 32 位小寫十六進位 ID","checks":["CI / build"]}`，
+然後在同一任務等待結果。runner 從這個任務的 `draft-candidate begin` 紀錄取得 HEAD 和 live base。
+不要附上 SHA。自訂指令和舊版回執仍使用含 `head_sha`、`base_sha` 的原格式。check 名稱使用 GitHub 顯示的 `workflow / check`、
 單獨的 check 名稱或 status context。runner 會把同一 head 上重複出現的 check 名稱
 視為尚未完成。交接時只列預期在該 head 上回報一次的 checks。會因編輯 PR 說明或
 轉 Ready 而重跑的 checks，依 repo 規則由 agent 在適用的階段確認最新一輪。

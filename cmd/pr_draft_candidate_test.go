@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -82,6 +83,7 @@ func staleReady(t *testing.T, task *genericPRTask) []byte {
 
 func TestDraftCandidateLegacyMismatch(t *testing.T) {
 	gate, task, _ := candidateFixture(t)
+	task.boundCandidate = false // Legacy receipt.
 	staleReady(t, task)
 	ok, err := gate.accept(t.Context(), task, nil, io.Discard)
 	if ok || err == nil {
@@ -374,5 +376,305 @@ func TestDraftCandidateReadyAfterChecks(t *testing.T) {
 				t.Fatalf("Ready count %d", f.ready)
 			}
 		})
+	}
+}
+
+func TestDraftCandidateRunnerOwnership(t *testing.T) {
+	for _, attack := range []string{"replace pin", "erase pin", "replay legacy", "replace evidence", "lose mirror"} {
+		t.Run(attack, func(t *testing.T) {
+			g, task, ex := candidateFixture(t)
+			t.Setenv("TEST_CACHED", liveTip)
+			run := func(action string) error {
+				return g.draftCandidate(t.Context(), task.dir, action, "verified original", "", io.Discard)
+			}
+			if attack != "replay legacy" {
+				if err := run("begin"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			version := filepath.Join(task.dir, draftVersionFile)
+			report := filepath.Join(task.dir, draftVerifiedFile)
+			switch attack {
+			case "replace pin":
+				data, err := os.ReadFile(version)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("TEST_BASE", cachedTip)
+				if err := os.WriteFile(version, bytes.ReplaceAll(data, []byte(liveTip), []byte(cachedTip)), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := run("submit"); err == nil {
+					t.Fatal("relabelled old verification after modifying task snapshot")
+				}
+				return
+			case "erase pin", "replay legacy":
+				if attack == "erase pin" {
+					if err := os.Remove(version); err != nil {
+						t.Fatal(err)
+					}
+				}
+				t.Setenv("TEST_BASE", cachedTip)
+				staleReady(t, task)
+			default:
+				if err := run("submit"); err != nil {
+					t.Fatal(err)
+				}
+				if attack == "lose mirror" {
+					if err := os.Remove(report); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					data, err := os.ReadFile(report)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(report, bytes.ReplaceAll(data, []byte("verified original"), []byte("changed")), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			resumed, err := g.resumeDraftTask(t.Context(), ex, task.pane, nil, testPRLoopOptions(), io.Discard)
+			if attack == "erase pin" && err != nil && strings.Contains(err.Error(), "live base mismatch") {
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := g.candidateReport(resumed)
+			if attack == "erase pin" || attack == "replay legacy" {
+				if err == nil || result.data != nil {
+					t.Fatalf("accepted unbound legacy report: %v", err)
+				}
+			} else if err != nil || result.verified != "verified original" || result.candidate.Base != liveTip {
+				t.Fatalf("lost runner evidence on restart: %q %v", result.verified, err)
+			}
+		})
+	}
+}
+
+func TestDraftCandidateResumeInvalidatesPin(t *testing.T) {
+	for _, tc := range []struct{ key, value, category string }{
+		{"TEST_BASE", cachedTip, "live_base"}, {"TEST_HEAD", cachedTip, "head"},
+		{"TEST_EVENT", "second", "assignment"}, {"TEST_DRAFT", "false", "phase"},
+		{"TEST_FAIL", "yes", "query"}, {"TEST_BASE", "", "query"},
+	} {
+		t.Run(tc.category, func(t *testing.T) {
+			g, task, ex := candidateFixture(t)
+			if err := g.draftCandidate(t.Context(), task.dir, "begin", "", "", io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			restore := os.Getenv(tc.key)
+			t.Setenv(tc.key, tc.value)
+			_, err := g.resumeDraftTask(t.Context(), ex, task.pane, nil, testPRLoopOptions(), io.Discard)
+			for _, field := range []string{"category=" + tc.category, "repair=false", "expected phase=draft HEAD=" + pushedHead + " live base=" + liveTip, "actual phase=", "tmux-ai pr-loop"} {
+				if err == nil || !strings.Contains(err.Error(), field) {
+					t.Errorf("missing %q in %v", field, err)
+				}
+			}
+			t.Setenv(tc.key, restore)
+			err = g.draftCandidate(t.Context(), task.dir, "submit", "old results", "", io.Discard)
+			if (err == nil) != (tc.category == "query") {
+				t.Fatalf("unexpected validity after recovery: %v", err)
+			}
+		})
+	}
+}
+
+func TestDraftCandidateCIPrompt(t *testing.T) {
+	prompt := (&prDraftCI{dir: t.TempDir()}).prompt()
+	if strings.Contains(prompt, "head_sha") || strings.Contains(prompt, "base_sha") || !strings.Contains(prompt, "draft-candidate begin") {
+		t.Fatalf("built-in CI still asks the agent to select a revision: %s", prompt)
+	}
+}
+
+func TestDraftCandidateCIBinding(t *testing.T) {
+	g, task, ex := candidateFixture(t)
+	ci := &prDraftCI{dir: t.TempDir(), task: task}
+	receipt, _, err := g.activeDraft(task.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt.CIDir = ci.dir
+	data, err := json.Marshal(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicReplaceFile(task.resumeReceipt, data); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := g.resumeDraftTask(t.Context(), ex, task.pane, nil, testPRLoopOptions(), io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ci.task = resumed
+	path := filepath.Join(ci.dir, "handoff.json")
+	request := prDraftCIHandoff{Request: strings.Repeat("a", 32), Checks: []string{"CI / build"}}
+	write := func() {
+		t.Helper()
+		data, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := atomicReplaceFile(path, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write()
+	if _, err := ci.readHandoff(path); err == nil {
+		t.Fatal("unverified CI request")
+	}
+	if err := g.draftCandidate(t.Context(), task.dir, "begin", "", "", io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ci.readHandoff(path)
+	if err != nil || got.Head != pushedHead || got.Base != liveTip || ci.prURL != candidateURL {
+		t.Fatalf("bound CI: %+v, %v", got, err)
+	}
+	request.Head, request.Base = pushedHead, cachedTip
+	write()
+	if _, err := ci.readHandoff(path); err == nil {
+		t.Fatal("accepted agent-selected CI version")
+	}
+	ci.task = task
+	if _, err := ci.readHandoff(path); !errors.Is(err, errDraftAssignmentChanged) {
+		t.Fatalf("old receipt: %v", err)
+	}
+	page := bytes.ReplaceAll(draftCIPageJSON(pushedHead, cachedTip, "", true, false), []byte(`"number":333`), []byte(`"number":17,"draftTransitions":{"nodes":[{"id":"first"}]}`))
+	if _, err := draftCIFollowup(page, 17, got, &task.resumeDraftEvent); !errors.As(err, new(*draftRevisionChangedError)) {
+		t.Fatalf("CI missed the base change: %v", err)
+	}
+	if err := g.draftCandidate(t.Context(), task.dir, "submit", "old result", "", io.Discard); err == nil {
+		t.Fatal("revived old CI after the base returned")
+	}
+}
+
+func TestDraftCandidateRecheckBeforeMerge(t *testing.T) {
+	g, task, _ := candidateFixture(t)
+	f := &candidateLoopForge{}
+	ctx := context.WithValue(t.Context(), forgeContextKey{}, f)
+	for _, action := range []string{"begin", "submit"} {
+		if err := g.draftCandidate(ctx, task.dir, action, "verified", "", io.Discard); err != nil {
+			t.Fatal(err)
+		}
+	}
+	staleReady(t, task)
+	var out bytes.Buffer
+	reviews := 0
+	ok, err := g.accept(ctx, task, func(_ context.Context, c draftReadyCandidate, _ string) (draftReadyReview, error) {
+		reviews++
+		approved := true
+		return draftReadyReview{draftReadyCandidate: c, Approved: &approved, Reason: "approved"}, nil
+	}, &out)
+	if !ok || err != nil || reviews != 1 || f.ready != 1 || !strings.Contains(out.String(), "category=handoff repair=true") {
+		t.Fatalf("review=%d ready=%d err=%v %s", reviews, f.ready, err, &out)
+	}
+	if err := g.verifyManualMergeApproval(ctx, pushedHead, liveTip); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEST_BASE", cachedTip)
+	if err := g.verifyManualMergeApproval(ctx, pushedHead, liveTip); err == nil {
+		t.Fatal("manual merge with obsolete approval")
+	}
+	if _, err := g.verified(ctx, prReady); err == nil {
+		t.Fatal("direct merge prompt with obsolete approval")
+	}
+	if rounds, err := g.reviewRounds(); err != nil || len(rounds) != 1 || blockingCount(rounds) != 0 || rounds[0].Base != liveTip {
+		t.Fatalf("rounds=%+v err=%v", rounds, err)
+	}
+}
+
+func TestDraftCandidatePartialGraphQL(t *testing.T) {
+	data := fmt.Appendf(nil, `{"errors":[{"message":"incomplete"}],"data":{"resource":{"number":17,"state":"OPEN","isDraft":true,"isInMergeQueue":false,"headRefOid":%q,"baseRef":{"target":{"oid":%q}},"draftTransitions":{"nodes":[]}}}}`, pushedHead, liveTip)
+	if _, err := parseGenericPRRevision(data, 17); err == nil {
+		t.Fatal("accepted partial revision")
+	}
+}
+
+func TestDraftCandidateReplacement(t *testing.T) {
+	g, task, ex := candidateFixture(t)
+	for _, action := range []string{"begin", "submit"} {
+		if err := g.draftCandidate(t.Context(), task.dir, action, "results", "", io.Discard); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next, err := newGenericPRTask(17, prDraft, candidateURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.pane = task.pane
+	save, _, err := g.prepareDraftTaskReceipt(t.Context(), ex, next, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(next.dir, "received"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{draftVerifiedFile, draftVersionFile} {
+		data, err := os.ReadFile(filepath.Join(task.dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(next.dir, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := g.draftCandidate(t.Context(), task.dir, "submit", "results", "", io.Discard); err == nil {
+		t.Fatal("expired task resubmitted")
+	}
+	if err := g.draftCandidate(t.Context(), next.dir, "submit", "results", "", io.Discard); err == nil {
+		t.Fatal("reused old pin")
+	}
+	if report, err := g.candidateReport(next); err != nil || report.data != nil {
+		t.Fatalf("replayed result: %+v %v", report, err)
+	}
+	other, err := newDraftReadyGate("https://github.com/example/another/pull/17", 17)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.draftCandidate(t.Context(), next.dir, "begin", "", "", io.Discard); err == nil {
+		t.Fatal("accepted a different repository")
+	}
+}
+
+func TestDraftCandidateRestartAfterReview(t *testing.T) {
+	g, task, ex := candidateFixture(t)
+	f := &candidateLoopForge{}
+	ctx := context.WithValue(t.Context(), forgeContextKey{}, f)
+	for _, action := range []string{"begin", "submit"} {
+		if err := g.draftCandidate(ctx, task.dir, action, "verified", "", io.Discard); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reviews := 0
+	review := func(_ context.Context, c draftReadyCandidate, _ string) (draftReadyReview, error) {
+		reviews++
+		approved := true
+		return draftReadyReview{draftReadyCandidate: c, Approved: &approved, Reason: "approved"}, nil
+	}
+	// Interrupt the write immediately after the review is durable but
+	// before recording or sending the Ready request.
+	path := filepath.Join(g.dir, "approved.json")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := g.accept(ctx, task, review, io.Discard); ok || err == nil || reviews != 1 || f.ready != 0 {
+		t.Fatalf("review=%d ready=%d error=%v", reviews, f.ready, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := g.resumeDraftTask(ctx, ex, task.pane, nil, testPRLoopOptions(), io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := g.accept(ctx, resumed, review, io.Discard); !ok || err != nil {
+		t.Fatalf("resume=%v %v", ok, err)
+	}
+	if rounds, err := g.reviewRounds(); err != nil || len(rounds) != 1 || reviews != 1 || f.ready != 1 || f.checksRead != 4 {
+		t.Fatalf("review=%d rounds=%d ready=%d checks=%d err=%v", reviews, len(rounds), f.ready, f.checksRead, err)
 	}
 }

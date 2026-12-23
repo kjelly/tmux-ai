@@ -321,7 +321,7 @@ func TestFindingsChangedIsNotABlockingReview(t *testing.T) {
 				if status := last.evidenceStatus(head, base); !strings.Contains(status, "review this HEAD again") {
 					t.Errorf("status = %q", status)
 				}
-				submission, err := gate.rejectedSubmission(draftReadyCandidate{PR: 104, Head: head, Base: base}, "", last.Submission, [32]byte{})
+				submission, err := gate.reviewedSubmission(draftReadyCandidate{PR: 104, Head: head, Base: base}, "", last.Submission, [32]byte{})
 				if err != nil || submission != nil {
 					t.Errorf("a changed finding was reused as a rejection: %+v, %v", submission, err)
 				}

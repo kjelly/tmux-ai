@@ -226,7 +226,7 @@ func TestPRLoopKeepsDraftCIHandoffDuringPhaseQueryFailures(t *testing.T) {
 
 func TestReadPRDraftCIHandoff(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "handoff.json")
-	if got, err := readPRDraftCIHandoff(path); got != nil || err != nil {
+	if got, err := (&prDraftCI{}).readHandoff(path); got != nil || err != nil {
 		t.Fatalf("missing handoff = %v, %v", got, err)
 	}
 	for _, tc := range []struct {
@@ -242,7 +242,7 @@ func TestReadPRDraftCIHandoff(t *testing.T) {
 		if err := os.WriteFile(path, data, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		got, err := readPRDraftCIHandoff(path)
+		got, err := (&prDraftCI{}).readHandoff(path)
 		if tc.valid && (got == nil || err != nil) || !tc.valid && (got != nil || err == nil) {
 			t.Fatalf("handoff for %s = %v, %v", tc.checks, got, err)
 		}

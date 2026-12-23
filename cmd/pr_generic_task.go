@@ -40,6 +40,7 @@ type genericPRTask struct {
 	readyDraftEvent  string
 	resumeReceipt    string
 	receiptDigest    string
+	boundCandidate   bool
 	resumeDraftEvent string
 	// Repair handoff state; see pr_generic_repair.go.
 	repair, pendingRepair, staleRepair *genericPRBlocker
@@ -108,7 +109,7 @@ func newGenericPRTask(number int, phase prPhase, url string) (*genericPRTask, er
 	if err != nil {
 		return nil, err
 	}
-	return &genericPRTask{dir: dir, number: number, phase: phase, url: url}, nil
+	return &genericPRTask{dir: dir, boundCandidate: phase == prDraft, number: number, phase: phase, url: url}, nil
 }
 
 func newAgentTaskDir(prefix string) (string, error) {

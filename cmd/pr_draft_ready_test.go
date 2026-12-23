@@ -660,6 +660,8 @@ esac
 		}
 		t.Cleanup(func() { task.cleanup(io.Discard) })
 		task.pane = "%33"
+		// Recreate a receipt issued before runner-owned candidates.
+		task.boundCandidate = false
 		data, err := os.ReadFile(filepath.Join(source.dir, readyCandidateFile))
 		if err != nil {
 			t.Fatal(err)

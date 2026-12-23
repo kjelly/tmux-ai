@@ -206,7 +206,7 @@ func (t *genericPRTask) readyCandidateInstructions() string {
 		t.candidateCommand("submit") + " --verified '<checks and results>'" +
 		"\nIf you disprove a saved finding, append --disputed '<single-line rebuttal naming the finding and why it does not hold>'. " +
 		"Never copy SHAs into a candidate, write ready.json, or reuse a previous task's directory. If the version changed, stop and report the change for fresh verification. " +
-		"On success read back " + strconv.Quote(filepath.Join(t.dir, draftVerifiedFile)) + " beside this task's received directory and return to the input prompt for independent review. Only the runner may mark it Ready.\n"
+		"Only the runner records the version and results. Do not edit task copies. On success read back " + strconv.Quote(filepath.Join(t.dir, draftVerifiedFile)) + " beside this task's received directory and return to the input prompt for independent review. Only the runner may mark it Ready.\n"
 }
 
 func (c draftReadyCandidate) valid(number int) bool {
@@ -310,7 +310,17 @@ func (g *draftReadyGate) recordIncompleteQueueRevision(revision genericPRRevisio
 }
 
 func (g *draftReadyGate) checkedDraft(ctx context.Context, task *genericPRTask, candidate draftReadyCandidate) (string, error) {
+	v, _, err := g.pinnedVersion(task.receiptDigest, task.resumeDraftEvent)
+	if err != nil {
+		return "", err
+	}
 	revision, err := g.readRevision(ctx)
+	if v.Head != "" {
+		if v.draftReadyCandidate != candidate {
+			return "", errDraftAssignmentChanged
+		}
+		err = g.checkPin(v, revision, err)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -320,16 +330,10 @@ func (g *draftReadyGate) checkedDraft(ctx context.Context, task *genericPRTask, 
 			return "", err
 		}
 		if draftReceiptDigest(current) != task.receiptDigest {
-			return "", fmt.Errorf("PR #%d %w; saved task was replaced, inspect the active task before resuming", g.number, errDraftAssignmentChanged)
+			return "", fmt.Errorf("PR #%d %w; category=task repair=false saved task was replaced, inspect the active task before resuming", g.number, errDraftAssignmentChanged)
 		}
 	}
-	err = g.verifyRevision(revision, prDraft, candidate)
-	if err != nil {
-		if _, statErr := os.Lstat(filepath.Join(task.dir, draftVersionFile)); statErr == nil {
-			err = expireDraftVersion(task.dir, err)
-		}
-	}
-	return revision.draftEvent, err
+	return revision.draftEvent, g.verifyRevision(revision, prDraft, candidate)
 }
 
 // draftRevisionChangedError reports that GitHub no longer shows the expected
@@ -357,7 +361,8 @@ func (e *draftRevisionChangedError) Error() string {
 	if phase == "" {
 		phase = "closed"
 	}
-	return fmt.Sprintf("PR #%d changed phase, HEAD or live base (%s mismatch); expected phase=%s HEAD=%s live base=%s; actual phase=%s HEAD=%s live base=%s. Do not reuse evidence across versions. Recheck affected checks and obtain fresh independent review before Ready or merge.", e.number, strings.Join(differences, ", "), e.want, e.head, e.base, phase, e.actual.head, e.actual.base)
+	category := strings.NewReplacer("HEAD", "head", "live base", "live_base").Replace(strings.Join(differences, ","))
+	return fmt.Sprintf("PR #%d changed phase, HEAD or live base (%s mismatch); category=%s repair=false expected phase=%s HEAD=%s live base=%s; actual phase=%s HEAD=%s live base=%s. Do not reuse evidence across versions. Recheck affected checks and obtain fresh independent review before Ready or merge.", e.number, strings.Join(differences, ", "), category, e.want, e.head, e.base, phase, e.actual.head, e.actual.base)
 }
 
 func (g *draftReadyGate) verifyRevision(revision genericPRRevision, want prPhase, candidate draftReadyCandidate) error {
@@ -458,7 +463,7 @@ func (g *draftReadyGate) verifyManualMergeApproval(ctx context.Context, head, ba
 // pollForDispatch allows a Ready repair task to reach the final pre-send
 // verification. Observation alone cannot deliver a new task.
 func (g *draftReadyGate) pollForDispatch(ctx context.Context, dispatched, observe bool) (prPhase, error) {
-	phase, err := g.poll(ctx, dispatched)
+	phase, err := g.pollDraftState(ctx, dispatched, observe)
 	var changed *draftRevisionChangedError
 	if !observe && phase == prReady && errors.As(err, &changed) && changed.readyBase != "" {
 		return prReady, nil
@@ -468,7 +473,38 @@ func (g *draftReadyGate) pollForDispatch(ctx context.Context, dispatched, observ
 
 // poll checks the phase and revision from one GitHub observation.
 func (g *draftReadyGate) poll(ctx context.Context, readyDispatched bool) (prPhase, error) {
+	return g.pollDraftState(ctx, readyDispatched, false)
+}
+
+// Load the pin before querying. A begin that completes during a slow query
+// must not be invalidated by an observation made before the pin existed.
+func (g *draftReadyGate) pollDraftState(ctx context.Context, readyDispatched, watch bool) (prPhase, error) {
+	var pin draftVersion
+	if watch {
+		data, err := readGenericPRReport(filepath.Join(g.dir, "active-draft.json"))
+		if err != nil {
+			return "", err
+		}
+		var r draftTaskReceipt
+		if data != nil && json.Unmarshal(data, &r) == nil {
+			approval, err := g.readApproval()
+			if err != nil {
+				return "", err
+			}
+			// Once a Ready mutation has been attempted its reconciliation
+			// takes precedence over checking a Draft-only pin.
+			if approval == nil {
+				pin, _, err = g.pinnedVersion(draftReceiptDigest(data), r.DraftEvent)
+				if err != nil {
+					return "", err
+				}
+			}
+		}
+	}
 	revision, err := g.readRevision(ctx)
+	if pin.Head != "" {
+		err = g.checkPin(pin, revision, err)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -738,6 +774,13 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	task.refreshCandidate = false
 	report, err := g.candidateReport(task)
 	candidate, data := report.candidate, report.data
+	if errors.Is(err, errDraftHandoff) && candidate.valid(g.number) {
+		rev, queryErr := g.readRevision(ctx)
+		if queryErr != nil {
+			return false, errors.Join(err, queryErr)
+		}
+		return false, fmt.Errorf("expected phase=%s HEAD=%s live base=%s; actual phase=draft HEAD=%s live base=%s in ready.json. %w", rev.phase, rev.head, rev.base, candidate.Head, candidate.Base, err)
+	}
 	if refresh && err == nil && data == nil {
 		return false, errDraftCandidateNeeded
 	}
@@ -762,22 +805,45 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	if task.resumeReceipt != "" && task.resumeDraftEvent != draftEvent {
 		return false, fmt.Errorf("PR #%d Draft report belongs to an earlier assignment (expected Draft event %q, actual %q); omit --observe to send a fresh task", g.number, task.resumeDraftEvent, draftEvent)
 	}
+	if report.conflict.PR != 0 {
+		if _, writeErr := fmt.Fprintf(out, "PR #%d category=handoff repair=true expected phase=draft HEAD=%s live base=%s; actual phase=draft HEAD=%s live base=%s in ready.json. Using the verified result. Original saved at %q. Resume with %s.\n", g.number, candidate.Head, candidate.Base, report.conflict.Head, report.conflict.Base, g.originalCandidate(task), g.recoveryCommand(true)); writeErr != nil {
+			return false, writeErr
+		}
+	}
 	findings, digest, err := g.findings()
 	if err != nil {
 		return false, err
 	}
 	submission := candidateSubmission(task.dir, data)
-	rejected, err := g.rejectedSubmission(candidate, draftEvent, submission, digest)
+	prior, err := g.reviewedSubmission(candidate, draftEvent, submission, digest)
 	if err != nil {
 		return false, err
 	}
-	if rejected != nil {
+	if prior != nil && prior.Outcome == reviewPassed && report.verified != "" {
+		// A stop after the ledger write but before starting Ready does not
+		// require another reviewer. Never replay an uncertain mutation.
+		approval, err := g.readApproval()
+		if err != nil {
+			return false, err
+		}
+		if approval != nil {
+			return false, fmt.Errorf("%w: inspect the previous Ready request on PR #%d before resuming with --observe", errDraftReadyUpdate, g.number)
+		}
+		if _, err := verifyDraftReadyChecks(ctx, g.url); err != nil {
+			return false, fmt.Errorf("PR #%d: recheck Ready checks: %w", g.number, err)
+		}
+		if _, writeErr := fmt.Fprintf(out, "PR #%d: resumed passed independent review round %d.\n", g.number, prior.Round); writeErr != nil {
+			return false, writeErr
+		}
+		return g.finishDraftReview(ctx, task, candidate, digest, *prior, out)
+	}
+	if prior != nil && prior.ReviewerRejected {
 		// A rerun restored the Draft task whose candidate a recorded round
 		// already rejected, before its repair task was sent. Send that repair
 		// task instead of reviewing the same submission again.
 		fmt.Fprintf(out, "PR #%d: review round %d already rejected this Draft submission at HEAD %.12s; sending its repair task without another review.\n",
-			g.number, rejected.round, candidate.Head)
-		return false, rejected.rejection
+			g.number, prior.Round, candidate.Head)
+		return false, &draftReadyRejection{draftReadyCandidate: candidate, draftEvent: draftEvent, reason: prior.Reason}
 	}
 	history, err := g.reviewHistory(candidate.Head, candidate.Base, 5)
 	if err != nil {
@@ -933,9 +999,35 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	}
 	// verifyDraftReadyChecks confirmed these names for this HEAD and live base.
 	round.VerifiedChecks = verified
+	if report.verified != "" {
+		round.FindingsDigest = findingsDigest(digest)
+	}
 	if err := end(reviewPassed, result.Reason, "",
 		"The runner marks the PR Ready; the Ready agent reviews and merges this HEAD directly.", nil); err != nil {
 		return false, err
+	}
+	return g.finishDraftReview(ctx, task, candidate, digest, round, out)
+}
+
+func (g *draftReadyGate) finishDraftReview(ctx context.Context, task *genericPRTask, candidate draftReadyCandidate, digest [32]byte, round reviewRound, out io.Writer) (bool, error) {
+	draftEvent := round.DraftEvent
+	if round.FindingsDigest != "" {
+		// The ledger write or recovery may have taken time. Revalidate
+		// immediately before starting the irreversible part of the handoff.
+		event, err := g.checkedDraft(ctx, task, candidate)
+		if err != nil {
+			return false, err
+		}
+		if event != draftEvent {
+			return false, errDraftAssignmentChanged
+		}
+		_, now, err := g.findings()
+		if err != nil {
+			return false, err
+		}
+		if now != digest {
+			return false, errors.New(findingsChangedReason(g.number))
+		}
 	}
 	approval := draftReadyApproval{draftReadyCandidate: candidate, Findings: digest, DraftEvent: draftEvent, AwaitingReadyVerification: true}
 	if err := g.markReady(ctx, approval); err != nil {

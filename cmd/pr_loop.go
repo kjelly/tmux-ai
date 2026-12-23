@@ -300,7 +300,8 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	command.Long += `
 For built-in GitHub Draft tasks, draft-candidate begin pins the pushed HEAD and live base
 before verification. Submit results with draft-candidate submit. Use --observe to resume
-the same handoff. A changed version requires fresh verification and independent review.`
+the same handoff without dispatching again. Task files are read-back copies. Never
+edit ready.json. A changed version requires fresh verification and independent review.`
 	command.Long += "\nOmit numbers in a terminal to select up to 100 listed open items with built-in fzf (Tab to mark, Enter to confirm, Esc to cancel)."
 	command.Long += "\nUse --agent for a shared command or preset. Role flags override --agent, then loop defaults apply.\nUse 'codex app-server', 'codex exec {prompt}', 'agy -p {prompt}', 'omp -p {prompt}', 'pi -p {prompt}' or 'opencode run {prompt}' for non-interactive turns. Legacy 'pi -p', 'pi --print' and 'opencode run' still work.\nThe auto mode recognizes 'direnv exec DIR' and 'ollama launch AGENT --model MODEL --' prefixes."
 	flags := command.Flags()
@@ -337,7 +338,7 @@ the same handoff. A changed version requires fresh verification and independent 
 	flags.StringVar(&options.Reviewer.Mode, "reviewer-mode", "auto", agentModeHelp+" (independent Draft review)")
 	flags.StringVar(&options.Scope.Mode, "scope-mode", "auto", agentModeHelp+" (scope review)")
 	flags.StringVarP(&options.ReadyAgent, "ready", "r", "", "Command or preset for ready PRs")
-	flags.BoolVarP(&options.WaitDraftCI, "wait-ci", "c", false, "Poll CI after the managed draft agent hands off a verified revision")
+	flags.BoolVarP(&options.WaitDraftCI, "wait-ci", "c", false, "Poll CI for the pinned Draft version (built-in prompts submit only check names and a request ID)")
 	checkoutHelp := "Use a dedicated clone for managed PR agents"
 	if issues {
 		checkoutHelp = "Use dedicated clones for Issue implementation and PR stages"
@@ -929,6 +930,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				var verifyResult func(context.Context, *prDraftCIHandoff) error
 				if draftGate != nil && genericTask != nil && genericTask.resumeReceipt != "" {
 					draftEvent = &genericTask.resumeDraftEvent
+					managed.draftCI.task = genericTask
 					verifyResult = func(ctx context.Context, result *prDraftCIHandoff) error {
 						return draftGate.verifyDraftCIResult(ctx, ex, genericTask, managed.draftCI.dir, result, runOptions.receiptTimeout())
 					}
@@ -1038,6 +1040,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					err = draftGate.beginDraft()
 				}
 				return phase, err
+			}
+			if genericTask != nil && genericTask.phase == prDraft && !genericTask.readyAccepted && !genericTask.refreshCandidate {
+				return draftGate.pollDraftState(ctx, false, true)
 			}
 			return draftGate.pollForDispatch(ctx, readyDispatched, runOptions.Observe && genericTask == nil)
 		})
