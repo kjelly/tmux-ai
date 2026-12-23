@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -162,13 +163,14 @@ fragment IssueLoopPR on PullRequest {
 `
 
 type issueLoop struct {
-	repo      issueLoopRepository
-	numbers   []int
-	agent     string
-	options   prLoopOptions
-	out       io.Writer
-	systemOne prSystemOneDiagnoser
-	advisor   *loopSystemOne
+	repo         issueLoopRepository
+	numbers      []int
+	dependencies issueDependencyState
+	agent        string
+	options      prLoopOptions
+	out          io.Writer
+	systemOne    prSystemOneDiagnoser
+	advisor      *loopSystemOne
 	// queryTimeout bounds one GitHub issue query; zero means issueLoopQueryTimeout.
 	queryTimeout time.Duration
 	// simulatedDone records issues this dry run planned without writing to
@@ -200,6 +202,12 @@ func (githubForge) issue(ctx context.Context, repo issueLoopRepository, number i
 		if errors.Is(err, context.DeadlineExceeded) && parent.Err() == nil {
 			return issueLoopStatus{}, &issueQueryTimeout{number: number, timeout: timeout, err: err}
 		}
+		// gh exits non-zero with GitHub's NOT_FOUND on stderr when the number
+		// is a pull request or does not exist. That is the same answer as a
+		// null node below, so one bad declaration cannot abort the batch.
+		if exitNotFoundIssue(err, number) {
+			return issueLoopStatus{}, fmt.Errorf("query GitHub issue #%d: %w", number, errIssueNotFound)
+		}
 		return issueLoopStatus{}, fmt.Errorf("query GitHub issue #%d: %w", number, err)
 	}
 	var response struct {
@@ -213,10 +221,24 @@ func (githubForge) issue(ctx context.Context, repo issueLoopRepository, number i
 		return issueLoopStatus{}, fmt.Errorf("query GitHub issue: %s", response.Errors[0].Message)
 	}
 	status := response.Data.Node
+	if status.Issue.Number == 0 {
+		return status, fmt.Errorf("query GitHub issue #%d: %w", number, errIssueNotFound)
+	}
 	if status.Issue.Number != number || status.Issue.URL != fmt.Sprintf("%s/issues/%d", repo.URL, number) {
 		return status, fmt.Errorf("GitHub did not return the expected issue #%d", number)
 	}
 	return status, nil
+}
+
+// exitNotFoundIssue reports GitHub's NOT_FOUND answer for the queried issue on
+// the stderr of a failed gh call.
+func exitNotFoundIssue(err error, number int) bool {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return false
+	}
+	msg := strings.ToLower(string(exit.Stderr))
+	return strings.Contains(msg, "could not resolve to an issue") && strings.Contains(msg, "number of "+strconv.Itoa(number))
 }
 
 // issueQueryTimeout marks a single GitHub issue query that exceeded its own
@@ -276,6 +298,11 @@ func (l *issueLoop) selectPR(status issueLoopStatus) (issueLoopPR, error) {
 }
 
 var errIssueClosureUnverified = errors.New("issue is closed without a verified merged PR")
+
+// errIssueNotFound reports a number GitHub does not return as an Issue in this
+// repository: a pull request number, another repository's number, or one that
+// does not exist.
+var errIssueNotFound = errors.New("no such GitHub issue")
 
 func (l *issueLoop) selectClosingPR(closer issueLoopCloser, issue int) (issueLoopPR, error) {
 	isMergedHere := func(pr issueLoopPR) bool {
@@ -476,16 +503,13 @@ func (l *issueLoop) checkIssueDependencies(ctx context.Context, number int, revi
 			return deferredTrackingIssue{reason: "open sub-issues: " + strings.Join(open, ", ")}
 		}
 	}
-	blockers, err := l.openTrackingRelationsWithRetry(ctx, number, "dependencies/blocked_by")
+	blockers, err := l.openDependencies(ctx, current)
 	if err != nil {
 		return err
 	}
-	blockers = filterSimulatedIssues(blockers, l.repo, l.simulatedDone)
+
 	if len(blockers) > 0 {
-		return deferredTrackingIssue{
-			reason: "open blocking issues: " + strings.Join(blockers, ", "),
-			plain:  true,
-		}
+		return l.waitForDependencies(blockers, true)
 	}
 	return nil
 }
@@ -509,7 +533,8 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	agent.options.GenericPrompts = true
 	var lastDispatch prPhase
 	defer func() {
-		if runErr != nil {
+		var deferred deferredTrackingIssue
+		if runErr != nil && !errors.As(runErr, &deferred) {
 			agent.cancelTimedOutRuns(ctx, runErr)
 			options := l.options
 			options.Number = result.Number
@@ -527,7 +552,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	var err error
 	recheck := func() bool {
 		status, pr, err = l.recheckLinkedPR(ctx, number)
-		if err == nil && parent != nil {
+		if err == nil && (parent != nil || status.Issue.State == "OPEN") {
 			err = l.checkIssueDependencies(ctx, number, parent, status)
 		}
 		if err != nil || pr.Number != 0 {
@@ -603,6 +628,13 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	lastDispatch = issueImplementation
 	pr, err = l.waitForDraftPR(ctx, number, ex, pane, blocker)
 	if err != nil {
+		var d deferredTrackingIssue
+		if errors.As(err, &d) {
+			if finishErr := agent.finishPR(ctx); finishErr != nil {
+				return pr, fmt.Errorf("finish blocked issue agent: %w", finishErr)
+			}
+			agent.cleanupCheckout(ctx)
+		}
 		return pr, err
 	}
 	fmt.Fprintf(l.out, "Verified Draft PR %s for issue #%d; waiting for the issue agent to finish.\n", pr.URL, number)
@@ -883,8 +915,24 @@ func (l *issueLoop) prepareBranch(ctx context.Context, agent *managedPRAgents, n
 		}
 	}
 	if fastForward {
-		_, err = agent.runCheckoutCommand(ctx, "git", "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", remoteBranch)
+		if _, err := agent.runCheckoutCommand(ctx, "git", "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", remoteBranch); err != nil {
+			return err
+		}
 	}
+	// A branch with no commits of its own only records where the Issue was
+	// dispatched, so it follows the default branch. A redispatch after a
+	// prerequisite merged into the default branch then starts from that merged
+	// code instead of the base the earlier attempt saw. Committed work is never
+	// moved.
+	base := "refs/remotes/origin/" + l.repo.Default.Name
+	ahead, err := agent.runCheckoutCommand(ctx, "git", "rev-list", "--count", base+"..HEAD")
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(string(ahead)) != "0" {
+		return nil
+	}
+	_, err = agent.runCheckoutCommand(ctx, "git", "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", base)
 	return err
 }
 
@@ -933,6 +981,9 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, ex tmux.Exec
 			return pr, fmt.Errorf("read issue agent's blocker in pane %s: %w", pane, err)
 		}
 		if reason := strings.TrimSpace(string(data)); reason != "" {
+			if err := l.agentDependency(ctx, status, data); err != nil {
+				return pr, err
+			}
 			return pr, fmt.Errorf("issue agent in pane %s reported a blocker: %q", pane, reason)
 		}
 		if err := watch.poll(ctx, issueImplementation, pane, time.Now()); err != nil {

@@ -15,13 +15,15 @@ import (
 	"time"
 )
 
-// deferredTrackingIssue reports a batch item that needs another run. retryable
-// means open blockers alone caused the deferral, so other sub-issues in the
-// same run may clear them.
+// deferredTrackingIssue reports a batch item that needs another run. deps
+// records same-repository prerequisites, so the batch wakes the item once they
+// close. retryable additionally says that this pass hit only those waits, with
+// no sibling failure.
 type deferredTrackingIssue struct {
 	reason    string
 	plain     bool
 	retryable bool
+	deps      []int
 }
 
 func (e deferredTrackingIssue) Error() string { return e.reason }
@@ -305,10 +307,11 @@ func filterSimulatedIssues(urls []string, repo issueLoopRepository, done map[int
 func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors []int, managed *managedPRAgents, tr *trackingRunner) error {
 	failedChildren := make(map[int]string)
 	processedChildren := make(map[int]bool)
-	// blockedChildren holds sub-issues deferred only by open blockers. Retry
+	// blockedChildren holds sub-issues deferred with recorded wait deps. Retry
 	// them once another sub-issue makes progress, because finishing it may
-	// clear the blocker.
-	blockedChildren := make(map[int]string)
+	// clear the blocker. A failure inside such a child does not make it final:
+	// its waits must still reach the parent.
+	blockedChildren := make(map[int]deferredTrackingIssue)
 	progressed := false
 
 	for {
@@ -324,13 +327,12 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 			return fmt.Errorf("unexpected issue state %q for tracking issue #%d", status.Issue.State, number)
 		}
 
-		blockers, err := l.openTrackingRelationsWithRetry(ctx, number, "dependencies/blocked_by")
+		blockers, err := l.openDependencies(ctx, status)
 		if err != nil {
 			return err
 		}
-		blockers = tr.filterSimulated(blockers, l.repo)
 		if len(blockers) > 0 {
-			return deferredTrackingIssue{reason: "open blocking issues: " + strings.Join(blockers, ", "), retryable: true}
+			return l.waitForDependencies(blockers, false)
 		}
 
 		var sameRepo []int
@@ -367,14 +369,23 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 				progressed = false
 			}
 			for _, sub := range sameRepo {
-				if processedChildren[sub] && failedChildren[sub] == "" && blockedChildren[sub] == "" {
+				if processedChildren[sub] && failedChildren[sub] == "" && blockedChildren[sub].reason == "" {
 					failedChildren[sub] = fmt.Sprintf("sub-issue #%d is still open after processing", sub)
+				}
+			}
+			// A failure recorded on an earlier visit stays final for this batch:
+			// a dependency wake-up retries the waiting sub-issues, not the ones
+			// that already failed. Waiting children clear their own record.
+			for _, sub := range sameRepo {
+				if msg := tr.attempted[sub]; msg != "" && msg != "planned" &&
+					failedChildren[sub] == "" && blockedChildren[sub].reason == "" {
+					failedChildren[sub] = msg
 				}
 			}
 
 			var candidates []int
 			for _, sub := range sameRepo {
-				if failedChildren[sub] == "" && blockedChildren[sub] == "" {
+				if failedChildren[sub] == "" && blockedChildren[sub].reason == "" {
 					candidates = append(candidates, sub)
 				}
 			}
@@ -382,14 +393,25 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 			blockedURLs := make(map[int][]string, len(candidates))
 			siblingBlockers := make(map[int][]int, len(candidates))
 			nextChild := 0
+			var childStatus issueLoopStatus
 			for _, sub := range candidates {
-				deps, err := l.openTrackingRelationsWithRetry(ctx, sub, "dependencies/blocked_by")
+				child, err := l.queryWithRetry(ctx, sub)
+				var deps []string
+				if err == nil && child.Issue.State != "CLOSED" {
+					deps, err = l.openDependencies(ctx, child)
+				}
 				if err != nil {
-					return err
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					msg := fmt.Sprintf("sub-issue #%d failed: %v", sub, err)
+					failedChildren[sub], tr.attempted[sub] = msg, msg
+					fmt.Fprintf(l.out, "Tracking issue #%d: %s; checking other sub-issues.\n", number, msg)
+					continue
 				}
 				deps = tr.filterSimulated(deps, l.repo)
 				if len(deps) == 0 {
-					nextChild = sub
+					nextChild, childStatus = sub, child
 					break
 				}
 				blockedURLs[sub] = deps
@@ -416,18 +438,6 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 					}
 				}
 
-				childStatus, err := l.queryWithRetry(ctx, nextChild)
-				if err != nil {
-					if ctx.Err() != nil {
-						return ctx.Err()
-					}
-					msg := fmt.Sprintf("sub-issue #%d failed: %v", nextChild, err)
-					failedChildren[nextChild] = msg
-					tr.attempted[nextChild] = msg
-					processedChildren[nextChild] = true
-					fmt.Fprintf(l.out, "Tracking issue #%d: %s; deferring parent after remaining runnable sub-issues.\n", number, msg)
-					continue
-				}
 				if childStatus.Issue.State == "CLOSED" {
 					fmt.Fprintf(l.out, "Sub-issue #%d is already closed; returning to #%d.\n", nextChild, number)
 					processedChildren[nextChild] = true
@@ -454,10 +464,11 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 					}
 					processedChildren[nextChild] = true
 					var blocked deferredTrackingIssue
-					if err != nil && errors.As(err, &blocked) && blocked.retryable {
-						// The blocker may be another sub-issue in this batch;
-						// retry once that sub-issue makes progress.
-						blockedChildren[nextChild] = err.Error()
+					if err != nil && errors.As(err, &blocked) && len(blocked.deps) > 0 {
+						// The waits may name another sub-issue in this batch;
+						// retry once that sub-issue makes progress, even when a
+						// sibling failure keeps the child itself from passing.
+						blockedChildren[nextChild] = blocked
 						tr.attempted[nextChild] = ""
 						fmt.Fprintf(l.out, "Tracking issue #%d: sub-issue #%d deferred for open blockers (%v); checking other sub-issues.\n", number, nextChild, err)
 					} else if err != nil {
@@ -478,6 +489,13 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 					return ctx.Err()
 				}
 				processedChildren[nextChild] = true
+				var waiting deferredTrackingIssue
+				if errors.As(err, &waiting) && len(waiting.deps) > 0 {
+					blockedChildren[nextChild] = waiting
+					tr.attempted[nextChild] = ""
+					fmt.Fprintf(l.out, "Tracking issue #%d: sub-issue #%d deferred for open blockers (%v); checking other sub-issues.\n", number, nextChild, err)
+					continue
+				}
 				if l.options.DryRun {
 					if err != nil {
 						msg := fmt.Sprintf("sub-issue #%d failed: %v", nextChild, err)
@@ -513,17 +531,21 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 			}
 			retryable := len(crossRepo) == 0
 			var reasons []string
+			var depsToWait []int
 			for _, sub := range sameRepo {
 				if msg := failedChildren[sub]; msg != "" {
 					reasons = append(reasons, msg)
 					retryable = false
-				} else if msg := blockedChildren[sub]; msg != "" {
-					reasons = append(reasons, msg)
+				} else if wait := blockedChildren[sub]; wait.reason != "" {
+					reasons = append(reasons, fmt.Sprintf("sub-issue #%d: %s", sub, wait.reason))
+					depsToWait = append(depsToWait, wait.deps...)
 				} else if deps := blockedURLs[sub]; len(deps) > 0 {
 					reasons = append(reasons, fmt.Sprintf("sub-issue #%d blocked by %s", sub, strings.Join(deps, ", ")))
 					for _, dep := range deps {
-						if _, same := l.repo.parseIssueURL(dep); !same {
+						if n, same := l.repo.parseIssueURL(dep); !same {
 							retryable = false
+						} else if !slices.Contains(sameRepo, n) {
+							depsToWait = append(depsToWait, n)
 						}
 					}
 				}
@@ -535,7 +557,9 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 				reasons = append(reasons, "no runnable sub-issues remain")
 				retryable = false
 			}
-			return deferredTrackingIssue{reason: strings.Join(reasons, "; "), retryable: retryable}
+			// A failed sub-issue keeps its own failure; the waits of the other
+			// sub-issues still wake this parent once their blockers complete.
+			return deferredTrackingIssue{reason: strings.Join(reasons, "; "), retryable: retryable, deps: depsToWait}
 		}
 
 		if len(crossRepo) > 0 {
@@ -595,12 +619,12 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 			fmt.Fprintf(l.out, "Tracking issue #%d is already closed.\n", number)
 			return nil
 		}
-		newBlockers, err := l.openTrackingRelationsWithRetry(ctx, number, "dependencies/blocked_by")
+		newBlockers, err := l.openDependencies(ctx, fresh)
 		if err != nil {
 			return err
 		}
 		if len(newBlockers) > 0 {
-			return deferredTrackingIssue{reason: "open blocking issues: " + strings.Join(newBlockers, ", ")}
+			return l.waitForDependencies(newBlockers, false)
 		}
 		if fresh.Issue.SubIssues.TotalCount > 0 {
 			newSubs, err := l.openTrackingRelationsWithRetry(ctx, number, "sub_issues")
@@ -637,6 +661,12 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 				return ctx.Err()
 			}
 			if err != nil {
+				var wait deferredTrackingIssue
+				if errors.As(err, &wait) && len(wait.deps) > 0 {
+					wait.retryable = true
+					wait.plain = false
+					return wait
+				}
 				l.cleanupTrackingFailure(ctx, managed, number, err)
 				return deferredTrackingIssue{reason: "parent implementation failed: " + err.Error()}
 			}

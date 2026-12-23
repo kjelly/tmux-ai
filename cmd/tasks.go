@@ -350,7 +350,11 @@ func projectJobTasks(ctx context.Context, ex tmux.Executor, job loopJob, progres
 	if job.Spec.Kind == "issue-loop" {
 		kind = "issue"
 	}
-	current := min(max(progress.Index, 0), len(job.Spec.Numbers)-1)
+	numbers := job.Spec.Numbers
+	if kind == "issue" && progress.Dependencies != nil {
+		numbers = slices.Concat(numbers, progress.Dependencies.Extra)
+	}
+	current := min(max(progress.Index, 0), len(numbers)-1)
 	// All items share the same resume action, including those waiting behind
 	// the current item. Check the Ready pane at most once per job.
 	var resume string
@@ -359,7 +363,11 @@ func projectJobTasks(ctx context.Context, ex tmux.Executor, job loopJob, progres
 		resume = jobResumeHint(ctx, ex, &job, progress)
 	}
 	var tasks []taskView
-	for i, number := range job.Spec.Numbers {
+	for i, number := range numbers {
+		// A retry reuses the original task identity. Show its latest position.
+		if len(numbers) > len(job.Spec.Numbers) && slices.Contains(numbers[i+1:], number) {
+			continue
+		}
 		t := taskView{
 			ID: fmt.Sprintf("%s/%d", job.ID, number), Repo: job.Spec.Options.Repo, Kind: kind, Number: number,
 			Job: job.ID, JobState: job.State, Basis: basisJob,
@@ -371,11 +379,11 @@ func projectJobTasks(ctx context.Context, ex tmux.Executor, job loopJob, progres
 		case i == current:
 			projectCurrentTask(&t, job, progress, resume)
 		case i < current:
-			t.State, t.Reason = taskDone, fmt.Sprintf("finished before item #%d", job.Spec.Numbers[current])
+			t.State, t.Reason = taskDone, fmt.Sprintf("finished before item #%d", numbers[current])
 		default:
-			projectLaterTask(&t, job, job.Spec.Numbers[current], resume)
+			projectLaterTask(&t, job, numbers[current], resume)
 		}
-		if slices.Contains(progress.DeferredIssues, number) {
+		if slices.Contains(progress.DeferredIssues, number) && !(i >= len(job.Spec.Numbers) && i >= current && job.State == jobRunning && progress.Phase != "issue deferred") {
 			t.State, t.Reason = taskBlocked, "deferred: its remaining work is not finished"
 			t.Next = "check the issue or its blockers, then run it again"
 		}

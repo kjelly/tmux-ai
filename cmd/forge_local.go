@@ -68,7 +68,7 @@ func (p localPreview) list(ctx context.Context, kind, repo, _ string) ([]loopIte
 }
 
 func localLoopCommand(cmd *cobra.Command, o prLoopOptions, kind string, numbers []int, background bool, shared, issueAgent string) error {
-	for _, flag := range []string{"repo", "wait-ci", "ready-to-merge-label", "recommend-close-label", "needs-human-label"} {
+	for _, flag := range []string{"repo", "include-dependencies", "wait-ci", "ready-to-merge-label", "recommend-close-label", "needs-human-label"} {
 		if cmd.Flags().Changed(flag) {
 			return fmt.Errorf("--%s is GitHub-only; remove it for --forge local", flag)
 		}

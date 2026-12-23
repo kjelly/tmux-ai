@@ -168,7 +168,8 @@ func (f *trackingTestForge) issue(_ context.Context, _ issueLoopRepository, numb
 	f.issueCalls = append(f.issueCalls, number)
 	iss, ok := f.issues[number]
 	if !ok {
-		return issueLoopStatus{}, fmt.Errorf("missing issue #%d", number)
+		// GitHub answers an unknown or pull request number with a null node.
+		return issueLoopStatus{}, fmt.Errorf("query GitHub issue #%d: %w", number, errIssueNotFound)
 	}
 	var st issueLoopStatus
 	st.Issue.Number = number
@@ -421,6 +422,56 @@ func TestIssueLoopTrackingRetriesChildBlockedBySibling(t *testing.T) {
 	}
 }
 
+// Waking a parent after a prerequisite completes retries the wait, not a
+// sub-issue that already failed in this batch.
+func TestIssueLoopTrackingReentrySkipsFailedChild(t *testing.T) {
+	_, agentCmd, _ := setupAcceptanceAgent(t)
+	f := newTrackingTestForge("kjelly/hufu")
+	u := func(n int) string { return fmt.Sprintf("%s/issues/%d", f.repo.URL, n) }
+	// #207 -> #250 (waits for #205), #260 (reports a plain blocker).
+	f.issues[207] = &trackingTestIssue{state: "OPEN", subURLs: []string{u(250), u(260)}}
+	f.issues[250] = &trackingTestIssue{state: "OPEN", blockers: []string{u(205)}}
+	f.issues[205] = &trackingTestIssue{state: "OPEN"}
+	f.issues[260] = &trackingTestIssue{state: "OPEN"}
+
+	var out bytes.Buffer
+	l, managed := newTestIssueLoop(f, &out, agentCmd)
+	var leafOrder []int
+	tr := &trackingRunner{
+		attempted:     make(map[int]string),
+		simulatedDone: make(map[int]bool),
+		runLeaf: func(_ context.Context, num int, _ bool, _ *issueLoopStatus) (bool, error) {
+			leafOrder = append(leafOrder, num)
+			if num == 260 {
+				return false, deferredTrackingIssue{reason: "reported a blocker: decision needed", plain: true}
+			}
+			f.issues[num].state = "CLOSED"
+			return false, nil
+		},
+	}
+	ctx := context.WithValue(context.Background(), forgeContextKey{}, f)
+	var def deferredTrackingIssue
+	if err := l.processTracking(ctx, 207, []int{207}, managed, tr); !errors.As(err, &def) || !slices.Equal(def.deps, []int{205}) {
+		t.Fatalf("expected deferred parent waiting for #205, got %v\n%s", err, out.String())
+	}
+	if !slices.Equal(leafOrder, []int{260}) {
+		t.Fatalf("leaf order = %v, want [260]", leafOrder)
+	}
+
+	// #205 merges and the batch re-enters #207 to retry the recorded wait.
+	f.issues[205].state = "CLOSED"
+	if err := l.processTracking(ctx, 207, []int{207}, managed, tr); !errors.As(err, &def) || !strings.Contains(def.reason, "sub-issue #260 failed") {
+		t.Fatalf("expected #260 failure to keep the parent deferred, got %v\n%s", err, out.String())
+	}
+	if !slices.Equal(leafOrder, []int{260, 250}) {
+		t.Fatalf("leaf order after wake = %v, want [260 250]; a failed sub-issue was dispatched again", leafOrder)
+	}
+	if f.issues[250].state != "CLOSED" || f.issues[207].state != "OPEN" {
+		t.Fatalf("states = #250 %s, #207 %s; want #250 closed and the parent deferred by #260",
+			f.issues[250].state, f.issues[207].state)
+	}
+}
+
 func TestIssueLoopResolveRechecksBlockedIssue(t *testing.T) {
 	_, agentCmd, _ := setupAcceptanceAgent(t)
 	f := newTrackingTestForge("kjelly/hufu")
@@ -634,8 +685,13 @@ func TestIssueLoopTrackingChildFailureNeedsHumanAndCycles(t *testing.T) {
 		t.Fatalf("parent must stay open when child fails")
 	}
 
-	// Sub-issue needs-human defers parent with reason.
-	tr.runLeaf = func(context.Context, int, bool, *issueLoopStatus) (bool, error) { return true, nil }
+	// Sub-issue needs-human defers parent with reason. A new batch starts with
+	// a fresh attempted map; failures are final only within one batch.
+	tr = &trackingRunner{
+		attempted:     make(map[int]string),
+		simulatedDone: make(map[int]bool),
+		runLeaf:       func(context.Context, int, bool, *issueLoopStatus) (bool, error) { return true, nil },
+	}
 	err = l.processTracking(ctx, 207, []int{207}, managed, tr)
 	if !errors.As(err, &def) || !strings.Contains(def.reason, "needs human intervention") {
 		t.Fatalf("expected needs-human deferral, got %v", err)
@@ -659,7 +715,8 @@ func TestIssueLoopTrackingChildFailureNeedsHumanAndCycles(t *testing.T) {
 	f3.issues[251] = &trackingTestIssue{state: "OPEN", blockers: []string{u(250)}}
 	l3, managed3 := newTestIssueLoop(f3, &out, agentCmd)
 	ctx3 := context.WithValue(context.Background(), forgeContextKey{}, f3)
-	err = l3.processTracking(ctx3, 207, []int{207}, managed3, tr)
+	tr3 := &trackingRunner{attempted: make(map[int]string), simulatedDone: make(map[int]bool)}
+	err = l3.processTracking(ctx3, 207, []int{207}, managed3, tr3)
 	if !errors.As(err, &def) || !strings.Contains(def.reason, "dependency cycle: #250 -> #251 -> #250") {
 		t.Fatalf("expected sibling cycle deferral, got %v", err)
 	}
@@ -738,6 +795,7 @@ func TestIssueLoopTrackingHufuAndResume(t *testing.T) {
 		transient string
 	}{
 		{name: "parent-own-pr", numbers: []int{208}},
+		{name: "agent-dependency", numbers: []int{207, 205}},
 		{name: "hufu-default", numbers: []int{206, 207, 265}},
 		{name: "dedup-and-existing-pr", numbers: []int{207, 250, 265}, preOpenPR: true},
 		{name: "job-resume-during-child", numbers: []int{206, 207, 265}, preOpenPR: true, resumeJob: true},
@@ -830,6 +888,7 @@ func runHufuEndToEndScenario(t *testing.T, numbers []int, preOpenPR, resumeJob b
 	}
 	st := ghState{
 		Issues: map[string]string{
+			"205": "OPEN",
 			"206": "OPEN",
 			"207": "OPEN",
 			"208": "OPEN",
@@ -848,6 +907,11 @@ func runHufuEndToEndScenario(t *testing.T, numbers []int, preOpenPR, resumeJob b
 		Events:      []string{},
 		Arm:         transient,
 		FailGraphql: map[string]int{},
+	}
+	agentDependency := slices.Equal(numbers, []int{207, 205})
+	t.Setenv("HUFU_REPORT_DEP", "")
+	if agentDependency {
+		t.Setenv("HUFU_REPORT_DEP", "1")
 	}
 	if preOpenPR {
 		// Create branch tmux-ai/issue-250 and push it to origin so checkout succeeds.
@@ -932,7 +996,7 @@ with open(lock_path, "w") as lf:
         print(json.dumps({"data": {"node": {
             "issue": {
                 "number": n, "url": f"{repo}/issues/{n}", "state": state, "title": f"issue {n}",
-                "body": "Implement the final PR here after #244." if n == 208 else "",
+                "body": "Implement the final PR here after #244." if n == 208 else ("Requires #205." if n == 250 and os.getenv("HUFU_REPORT_DEP") else ""),
                 "labels": {"nodes": labels}, "subIssues": {"totalCount": len(subs)},
                 "closedByPullRequestsReferences": {"totalCount": len(pr_nodes), "nodes": pr_nodes},
                 "timelineItems": {"nodes": timeline},
@@ -1015,6 +1079,15 @@ if role == "issue":
     receipt = pathlib.Path(json.loads(task.split("create the empty directory ", 1)[1].split(" to confirm receipt", 1)[0]))
     receipt.mkdir()
     num = int(re.search(r'/issues/(\d+)', task).group(1))
+    if num == 250 and os.getenv("HUFU_REPORT_DEP") and json.loads(state_path.read_text())["issues"]["205"] == "OPEN":
+        assert '"blocked_by"' in task
+        update(lambda s:s["events"].append("blocked:250"))
+        report = pathlib.Path(m.group(1)).parent / "blocked.txt"
+        tmp = report.with_suffix(".tmp")
+        tmp.write_text(json.dumps(dict(status="blocked", reason="dependency", blocked_by=[205], evidence="Requires #205.")))
+        tmp.replace(report)
+        input("> ")
+        sys.exit(0)
     pr_num = num + 1
     branch = f"tmux-ai/issue-{num}"
     pathlib.Path(f"issue-{num}.txt").write_text(f"fix {num}\n")
@@ -1136,6 +1209,13 @@ elif role == "ready":
 	}
 	if err := json.Unmarshal(raw, &st); err != nil {
 		t.Fatal(err)
+	}
+	if agentDependency {
+		want := []string{"blocked:250", "implement:205", "draft:205", "merge:205", "implement:250", "draft:250", "merge:250", "accept:207", "close:207"}
+		if !slices.Equal(st.Events, want) {
+			t.Fatalf("events=%v want=%v\n%s", st.Events, want, &out)
+		}
+		return
 	}
 	if slices.Equal(numbers, []int{208}) {
 		want := []string{"accept:208", "implement:208", "draft:208", "merge:208"}
