@@ -1077,9 +1077,11 @@ tmux-ai pr-loop 42 --repo owner/repo --draft-pane %1 --ready-pane %2 --observe
 命令、輪詢、CI 或恢復過程偵測到變動時，會在 PR 的 state 目錄留下 `<摘要>-draft-expired.txt`。
 診斷包括 `category=head`、`live_base`、`phase` 或 `assignment` 和 `repair=false`。
 即使分支又回到原 SHA，也不可重用過期的驗證。
-先確認原工作已停止，
-檢查 PR 和 pane。仍為 Draft 時，以原命令省略 `--observe` 建立新任務，保留已推送的工作與審查發現，
-重新確認受影響的檢查並重新獨立審查。若已離開 Draft，先核對 Ready 或佇列狀態，不可用舊任務授權合併。
+Draft 任務進行中修好 CI 失敗而 push 新 HEAD、或目標分支前進時，兩個 loop 保留已推送的工作與審查發現，
+直接換成新任務，重新確認受影響的檢查並重新獨立審查，不因版本變動停止 runner。
+其餘情況先確認原工作已停止，
+檢查 PR 和 pane。仍為 Draft 時，以原命令省略 `--observe` 建立新任務，重新確認受影響的檢查並重新獨立審查。
+若已離開 Draft 或 Draft 指派已變，先核對 Ready 或佇列狀態，不可用舊任務授權合併。
 單純查詢失敗時，排除原因後重試失敗的命令，或以 `--observe` 接回原任務。
 
 Draft agent 認為某個保存發現不成立、不打算為它改程式時，可在 `submit` 加上
@@ -1287,7 +1289,9 @@ tmux 無法列出 pane（沒有 tmux server 除外），以及以 `--observe` �
 已完成的 `SUCCESS`、`SKIPPED` 與 `NEUTRAL` check 都視為通過。
 
 CI 通過後，draft agent 讀取結果檔並重核專案的送審條件。CI 失敗或 head/base 變動時，
-agent 可讀取原因並決定後續處理。缺少或尚未完成的 checks 會繼續等待，受
+agent 可讀取原因並決定後續處理。agent 修好失敗並 push 新 HEAD 後，runner 在下一次輪詢
+發現版本已變，會在原 pane 以新任務重新確認版本和受影響的 checks，再接回獨立審查，
+不需要重啟 runner。缺少或尚未完成的 checks 會繼續等待，受
 `--phase-timeout` 限制。等待已交接的 CI 時，若 `gh pr view` 執行失敗，runner 會
 保留交接並在階段時限內重試。GitHub 再次確認 PR 仍為 Draft 後，才會繼續查 CI。
 需要轉 Ready 才會開始的 checks 須依專案規則處理。`--wait-ci` 適用於

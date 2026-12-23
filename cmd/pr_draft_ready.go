@@ -504,6 +504,11 @@ func (g *draftReadyGate) pollDraftState(ctx context.Context, readyDispatched, wa
 	revision, err := g.readRevision(ctx)
 	if pin.Head != "" {
 		err = g.checkPin(pin, revision, err)
+		if err != nil && revision.phase == prDraft {
+			// Report the observed phase with the pin failure so the loop can
+			// replace the expired task instead of stopping the Draft flow.
+			return prDraft, err
+		}
 	}
 	if err != nil {
 		return "", err

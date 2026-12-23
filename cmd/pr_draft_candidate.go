@@ -179,6 +179,25 @@ func (g *draftReadyGate) checkPin(v draftVersion, rev genericPRRevision, queryEr
 	return errors.Join(err, publishTaskResult(g.recordPath(v.Receipt, draftExpiredFile), err.Error(), nil))
 }
 
+// A repair push during the Draft task moves the PR HEAD. The runner records
+// that change when the next poll observes it, invalidating the pinned
+// version. Replace the task instead of stopping so the loop revalidates the
+// current revision and obtains fresh review without a manual restart.
+func (g *draftReadyGate) supersededDraftTask(task *genericPRTask) (bool, error) {
+	if task == nil || task.phase != prDraft || task.readyAccepted || task.receiptDigest == "" || task.resumeReceipt == "" {
+		return false, nil
+	}
+	_, id, err := g.activeDraft(task.dir)
+	if err != nil || id != task.receiptDigest {
+		return false, nil
+	}
+	expired, err := readGenericPRReport(g.recordPath(id, draftExpiredFile))
+	if err != nil || expired == nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func knownRevisionField(s string) string {
 	if s == "" {
 		return "unknown"

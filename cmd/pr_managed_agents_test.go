@@ -465,6 +465,10 @@ number = int(sys.argv[1])
 path = pathlib.Path(os.environ["TMUXAI_TEST_PR_STATE"] + ("" if number == 333 else "-next"))
 view = json.loads(path.read_text())
 view.update(headRefOid=os.environ["TMUXAI_TEST_PR_HEAD"], url=f"https://github.com/owner/repo/pull/{number}")
+# The agent pushes a repair commit during the Draft task.
+pushed = pathlib.Path(str(path) + ".pushed-head")
+if pushed.exists():
+    view["headRefOid"] = pushed.read_text().strip()
 print(json.dumps(view))
 if number == 334 and view.get("labels"):
     path.write_text(json.dumps({"number": number, "state": "MERGED"}))
@@ -503,7 +507,13 @@ if [ "$1 $2 $3 $4 $5" = 'api --hostname github.com graphql --paginate' ]; then
   esac
   case "$TMUXAI_TEST_PR_LOOP_MODE" in
     native*) ;;
-    *) head="$TMUXAI_TEST_PR_HEAD"; if [ "$count" = 3 ]; then conclusion=FAILURE; fi ;;
+    *)
+      head="$TMUXAI_TEST_PR_HEAD"
+      if [ -f "$TMUXAI_TEST_PR_STATE.pushed-head" ]; then
+        head=$(cat "$TMUXAI_TEST_PR_STATE.pushed-head")
+      elif [ "$count" = 3 ]; then
+        conclusion=FAILURE
+      fi ;;
   esac
   status=COMPLETED
   if [ -z "$conclusion" ]; then status=IN_PROGRESS; fi
@@ -538,6 +548,10 @@ view.update(isInMergeQueue=False, headRefOid=os.environ["TMUXAI_TEST_PR_HEAD"],
             baseRef={"target": {"oid": "b" * 40}}, labels={"nodes": view.get("labels", [])},
             draftTransitions={"nodes": [{"id": "draft-assignment"}] if view.get("enteredDraft") else []},
             timelineItems={"nodes": [], "pageInfo": {"hasPreviousPage": False}})
+# A repair push during the Draft task moves the PR HEAD.
+pushed = path.with_suffix(".pushed-head")
+if pushed.exists():
+    view["headRefOid"] = pushed.read_text().strip()
 # Publish a replacement after the rejection is durable, before repair delivery.
 if os.environ["TMUXAI_TEST_PR_LOOP_MODE"].startswith("draft-review-moved"):
     root = pathlib.Path(os.environ["XDG_STATE_HOME"])
@@ -710,8 +724,15 @@ while True:
             candidate("begin")
         if mode != "repair" and not mode.startswith("draft-review-"):
             handoff = pathlib.Path(json.loads(prompt.split("atomically write ", 1)[1].split(" as ", 1)[0]))
-            for round_number, head in enumerate(("a", "c", "d"), 1):
-                request = f"{round_number:032x}"
+            if mode == "generic":
+                # One handoff per task: the failed run is repaired by pushing a
+                # new HEAD, which the runner must revalidate in a fresh task.
+                heads = ("a",) if count == 1 else ("d",)
+            else:
+                heads = ("a", "c", "d")
+            repaired = False
+            for round_number, head in enumerate(heads, 1):
+                request = f"{count if mode == 'generic' else round_number:032x}"
                 tmp_handoff = handoff.with_suffix(".tmp")
                 tmp_handoff.write_text(json.dumps({
                     "request": request,
@@ -726,15 +747,31 @@ while True:
                     time.sleep(0.02)
                 assert result.exists()
                 message = result.read_text()
-                if round_number == 1:
-                    assert '"CI / ci-success" (FAILURE)' in message
-                if round_number == 2:
-                    assert ("CI handoff expired" if native else "CI did not pass") in message
-                if round_number == 3:
-                    assert "CI checks passed at HEAD " + ("d" * 40 if native else published_head) in message
-                    assert "all repository Ready requirements" in message
+                if mode == "generic":
+                    if count == 1:
+                        assert '"CI / ci-success" (FAILURE)' in message
+                        assert "Investigate and repair" in message
+                        pathlib.Path(first + ".ci-result-head").unlink(missing_ok=True)
+                        pathlib.Path(first + ".pushed-head").write_text("d" * 40 + "\n")
+                        repaired = True
+                    else:
+                        assert "CI checks passed at HEAD " + "d" * 40 in message
+                        assert "all repository Ready requirements" in message
+                else:
+                    if round_number == 1:
+                        assert '"CI / ci-success" (FAILURE)' in message
+                    if round_number == 2:
+                        assert ("CI handoff expired" if native else "CI did not pass") in message
+                    if round_number == 3:
+                        assert "CI checks passed at HEAD " + ("d" * 40 if native else published_head) in message
+                        assert "all repository Ready requirements" in message
                 pathlib.Path(first + ".ci-result-head").unlink(missing_ok=True)
-                log_line(f"/repair {number} turn {round_number + 1}")
+                if mode != "generic":
+                    log_line(f"/repair {number} turn {round_number + 1}")
+                if repaired:
+                    break
+            if repaired:
+                continue
         if not native:
             report = task.with_name("ready.json")
             if mode == "draft-review-repair":
@@ -1041,9 +1078,16 @@ while True:
 		}
 		return
 	}
+	// A built-in Draft task hands off twice; a failed run is repaired by a push
+	// that expires the pinned version, so the runner revalidates the new HEAD in
+	// a fresh task instead of stopping for a manual restart.
 	want := []string{"ready:start:pr-333", "ready:$review 333", "draft:start:pr-333", "draft:/repair 333 turn 1",
-		"draft:/repair 333 turn 2", "draft:/repair 333 turn 3", "draft:/repair 333 turn 4",
-		"ready:$review 333", "ready:start:pr-334", "ready:$review 334"}
+		"draft:/repair 333 turn 2", "ready:$review 333", "ready:start:pr-334", "ready:$review 334"}
+	if mode != "generic" {
+		want = []string{"ready:start:pr-333", "ready:$review 333", "draft:start:pr-333", "draft:/repair 333 turn 1",
+			"draft:/repair 333 turn 2", "draft:/repair 333 turn 3", "draft:/repair 333 turn 4",
+			"ready:$review 333", "ready:start:pr-334", "ready:$review 334"}
+	}
 	if got := strings.Split(strings.TrimSpace(string(data)), "\n"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("managed agent lifecycle = %v, want %v\n%s", got, want, out.String())
 	}

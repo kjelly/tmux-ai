@@ -26,6 +26,11 @@ import (
 	"github.com/spf13/pflag"
 )
 
+// A repair push moves the PR HEAD while the Draft task is still running. The
+// runner invalidates the pinned version, then asks the same agent to
+// revalidate the superseded revision in a fresh task.
+const supersededDraftFollowup = "The pinned Draft version expired because the PR HEAD or live base changed. Revalidate the current revision and the affected checks in this task before handing off CI or Ready again."
+
 type prPhase string
 
 const (
@@ -900,6 +905,15 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			if phase == prDraft && draftGate != nil && genericTask.draftApprovalSuperseded(draftGate.lastDraftEvent) {
 				return "GitHub reports a new return to Draft after the previous Ready approval. Verify the new Draft assignment and submit a fresh Ready candidate.", nil
 			}
+			if draftGate != nil && phase == prDraft && genericTask != nil {
+				superseded, err := draftGate.supersededDraftTask(genericTask)
+				if err != nil {
+					return "", err
+				}
+				if superseded {
+					return supersededDraftFollowup, nil
+				}
+			}
 			if err := genericTask.checkBlocker(ctx, number, phase, out); err != nil {
 				return "", err
 			}
@@ -1042,7 +1056,21 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				return phase, err
 			}
 			if genericTask != nil && genericTask.phase == prDraft && !genericTask.readyAccepted && !genericTask.refreshCandidate {
-				return draftGate.pollDraftState(ctx, false, true)
+				phase, err := draftGate.pollDraftState(ctx, false, true)
+				var changed *draftRevisionChangedError
+				if err != nil && phase == prDraft && errors.As(err, &changed) {
+					// A repair push expired the pinned version. Keep polling so
+					// checkPane replaces the task instead of stopping for a person.
+					superseded, supErr := draftGate.supersededDraftTask(genericTask)
+					if supErr != nil {
+						return "", errors.Join(err, supErr)
+					}
+					if superseded {
+						fmt.Fprintf(out, "PR #%d: pinned Draft verification expired; revalidating the current revision with a fresh task.\n", genericTask.number)
+						return prDraft, nil
+					}
+				}
+				return phase, err
 			}
 			return draftGate.pollForDispatch(ctx, readyDispatched, runOptions.Observe && genericTask == nil)
 		})
