@@ -216,7 +216,7 @@ func TestDraftCandidateGuards(t *testing.T) {
 }
 
 func TestDraftCandidateReviewChanges(t *testing.T) {
-	for _, when := range []string{"before", "during", "replacement", "replaced during review"} {
+	for _, when := range []string{"before", "during", "replacement", "replaced during review", "reassigned during review", "ready during review"} {
 		t.Run(when, func(t *testing.T) {
 			gate, task, _ := candidateFixture(t)
 			for _, action := range []string{"begin", "submit"} {
@@ -225,6 +225,12 @@ func TestDraftCandidateReviewChanges(t *testing.T) {
 				}
 			}
 			change := func() {
+				switch when {
+				case "reassigned during review":
+					t.Setenv("TEST_EVENT", "second")
+				case "ready during review":
+					t.Setenv("TEST_DRAFT", "false")
+				}
 				if strings.Contains(when, "replace") {
 					if err := atomicReplaceFile(task.resumeReceipt, []byte(`{"Dir":"elsewhere"}`)); err != nil {
 						t.Fatal(err)
@@ -245,6 +251,10 @@ func TestDraftCandidateReviewChanges(t *testing.T) {
 			}, io.Discard)
 			if ok || err == nil || called != during {
 				t.Fatalf("accepted=%v reviewed=%v err=%v", ok, called, err)
+			}
+			wantRetry := when == "before" || when == "during"
+			if retry, checkErr := gate.canRevalidateDraft(task, err); checkErr != nil || retry != wantRetry {
+				t.Fatalf("retry=%v, check error=%v, review error=%v", retry, checkErr, err)
 			}
 			rounds, err := gate.reviewRounds()
 			if err != nil || blockingCount(rounds) != 0 || (!during && len(rounds) != 0) || (during && (len(rounds) != 1 || rounds[0].Outcome != reviewRevisionChanged)) {

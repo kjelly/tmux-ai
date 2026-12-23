@@ -1079,6 +1079,8 @@ tmux-ai pr-loop 42 --repo owner/repo --draft-pane %1 --ready-pane %2 --observe
 即使分支又回到原 SHA，也不可重用過期的驗證。
 Draft 任務進行中修好 CI 失敗而 push 新 HEAD、或目標分支前進時，兩個 loop 保留已推送的工作與審查發現，
 直接換成新任務，重新確認受影響的檢查並重新獨立審查，不因版本變動停止 runner。
+若在獨立審查期間才發現 HEAD 或 live base 已變，runner 會把該輪記為 `revision_changed`，
+捨棄舊結論。只要仍是同一次 Draft 指派且原任務的過期紀錄已保存，就會自動派送新任務重新驗證。
 其餘情況先確認原工作已停止，
 檢查 PR 和 pane。仍為 Draft 時，以原命令省略 `--observe` 建立新任務，重新確認受影響的檢查並重新獨立審查。
 若已離開 Draft 或 Draft 指派已變，先核對 Ready 或佇列狀態，不可用舊任務授權合併。

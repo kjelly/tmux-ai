@@ -975,6 +975,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if !genericTask.readyAccepted {
 					accepted, err := draftGate.accept(ctx, genericTask, reviewDraft, out)
 					if err != nil {
+						if retry, checkErr := draftGate.canRevalidateDraft(genericTask, err); checkErr != nil {
+							return "", errors.Join(err, checkErr)
+						} else if retry {
+							return supersededDraftFollowup, nil
+						}
 						if errors.Is(err, errDraftCandidateNeeded) {
 							return "The reviewed revision changed before repair. Check the saved findings against the current HEAD and live base and submit a fresh candidate.", nil
 						}
@@ -1060,11 +1065,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			if genericTask != nil && genericTask.phase == prDraft && !genericTask.readyAccepted && !genericTask.refreshCandidate {
 				phase, err := draftGate.pollDraftState(ctx, false, true)
-				var changed *draftRevisionChangedError
-				if err != nil && phase == prDraft && errors.As(err, &changed) {
-					// A repair push expired the pinned version. Keep polling so
-					// checkPane replaces the task instead of stopping for a person.
-					superseded, supErr := draftGate.supersededDraftTask(genericTask)
+				if err != nil && phase == prDraft {
+					// Let checkPane answer any pending CI request before replacing the task.
+					superseded, supErr := draftGate.canRevalidateDraft(genericTask, err)
 					if supErr != nil {
 						return "", errors.Join(err, supErr)
 					}
