@@ -52,7 +52,8 @@ type loopJob struct {
 type loopProgress struct {
 	Index, Item, PR       int
 	Phase, Pane, Identity string
-	DeferredIssues        []int `json:",omitempty"`
+	Dependencies          *issueDependencyState `json:",omitempty"`
+	DeferredIssues        []int                 `json:",omitempty"`
 	// ReadyPane and ReadyIdentity name the Ready agent the job launched for
 	// the current item, which must be gone for a resume in the Ready phase
 	// without confirmation.

@@ -1484,7 +1484,7 @@ Draft 任務會以同樣方式回報並移除，即使已出現回執也不採�
 tmux-ai issue-loop 12 15 19 -R owner/repo -i codex -d claude -r codex
 ```
 
-依輸入順序處理 Issue。若有唯一一支在同一 repository、且經 GitHub 確認有關聯的
+第一輪依輸入順序處理 Issue。同批稍後解除的依賴會在下一輪重新檢查。若有唯一一支在同一 repository、且經 GitHub 確認有關聯的
 開啟中 PR，就直接接續其目前階段。否則，runner 預設會在目前工作目錄切到
 `tmux-ai/issue-<number>` 分支，再啟動實作 agent。實作階段要求工作樹乾淨，且
 `origin` 的 fetch 和 push URL 都指向目標 repository。若已有 Issue 分支，會保留本地提交、
@@ -1544,7 +1544,7 @@ PR 合併或收到已核實的關閉建議後，runner 會處理下一個 Issue�
 
 預設（`--tracking expand`）會遞迴展開同一 repository 中仍開啟的子 Issue，優先從最深層、
 沒有未完成 `blocked by` 依賴的子項開始，依既有實作、PR 審查與直接合併流程處理。
-輸出會標示父子階層與目前進度。單純的 blocker 與跨 repository 的子 Issue 不會自動派工；
+輸出會標示父子階層與目前進度。預設只派工指定項目和同一 repository 的子 Issue。
 若子項失敗、需要人工介入、或相依形成循環，會記錄原因並延後受影響的父項，繼續執行同批其他獨立項目。
 等待同批其他子項完成而解除的相依，會在該子項完成後重新嘗試。
 若子項同時列在原始批次內，或已有關聯 PR，會沿用現有進度而不重複派工，單一 write slot 也能完成父子交接。
@@ -1566,9 +1566,49 @@ runner 會核對引文、複查標題與內文、子項、阻擋關係及既有 
 加上 `--tracking defer` 可保留原本的延後行為：開啟中的追蹤單只列出仍開啟的子 Issue 與
 `blocked by` 依賴（或提示檢查結案條件），延後處理並繼續同批後續項目，方便改為直接指定子 Issue 執行。
 
-有項目延後時，整批跑完才以非零狀態結束並列出延後的編號，`--dry-run` 也會顯示對應預覽。
+整批跑完仍有項目延後時，才以非零狀態結束並列出延後的編號，`--dry-run` 也會顯示對應預覽。
 背景執行會保留延後的編號供摘要，結束後會放行下一個背景工作。要重新檢查先前延後的項目，
 請以這些編號另跑一批。
+
+#### Issue 前置依賴
+
+假設 #207 的子項 #250 需要 #205。可以明列兩張母單，也可以讓 runner 自動加入同一 repository 的前置 Issue。
+
+```bash
+# 先看哪些前置項目尚未完成，不會派工
+tmux-ai issue-loop 207 --dry-run
+
+# 第一輪先延後 #207，處理完 #205 後再檢查 #207
+tmux-ai issue-loop 207 205
+
+# 預覽自動展開結果，確認範圍後執行
+tmux-ai issue-loop 207 --include-dependencies --dry-run
+tmux-ai issue-loop 207 --include-dependencies
+```
+
+GitHub 的 `issue-loop` 會合併原生 `blocked by` 關係與 Issue 內文的明確宣告。下列寫法各自成行即可。
+
+```markdown
+## Dependencies
+- Blocked by #205
+- Blocked by #245, #246
+
+拆自 #207。前置 PR 須先合併（#248、#205）。
+```
+
+一般引用、引用區塊、程式碼範例及 `owner/repo#123` 不會當成本地依賴。只把仍開啟的 Issue 當作阻擋，
+沿用 GitHub Issue 的開關狀態，沒有額外驗證每張前置單的結案 PR。父單的依賴會擋住整棵子樹，
+只有子項需要等待時，請把依賴寫在該子項。
+
+實作 agent 若發現其他明確的前置要求，可在原本的 `blocked.txt` 回報
+`{"status":"blocked","reason":"dependency","blocked_by":[205],"evidence":"Requires #205."}`。
+runner 核對原文引句、編號和 GitHub 現況後，會等依賴解除再派工。無法核對的回報和舊版純文字會沿用一般阻塞處理。
+預覽不啟動 agent，因此只看得到 GitHub 關係、支援的內文格式與已保存的回報。
+
+`--include-dependencies` 會遞迴加入同一 repository 的未完成前置項目，可能啟動實作並合併額外 PR。
+共用的前置項目只加入一次，跨 repository 的依賴只列出，不自動派工。每輪結束時會重新檢查同批的前置項目，
+有進展才重試，遇到循環或沒有可繼續的工作就列出原因並結束。背景工作會保存追加的項目與等待關係供 `jobs resume` 接續。
+runner 不會寫入 GitHub 的依賴關係。新批次會重新讀取 Issue，若希望長期保留依賴，請登記 GitHub 關係或使用上述宣告。
 
 Draft 或 Ready agent 回報 blocker 時，runner 會在關聯 PR 留言並加上 `needs-human`
 （可用 `--needs-human-label` 自訂）。若還有下一筆，標記成功並完成 pane 清理後就繼續，不會關閉該 Issue 或 PR。

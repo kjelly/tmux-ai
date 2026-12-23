@@ -633,6 +633,9 @@ elif action == ["api", "graphql"]:
         (root / "draft-observed").touch()
     print(json.dumps(dict(data=dict(node=dict(issue=issue)))))
 elif action == ["api", "--hostname"]:
+    if args[3] == "--paginate" and args[4] in [f"repos/owner/repo/issues/{n}/dependencies/blocked_by?per_page=100" for n in (12, 15)]:
+        print("[]")
+        sys.exit(0)
     if mode == "agent-blocker":
         assert args[3] == "graphql"
         head = subprocess.check_output(["git", "-C", root / "source", "rev-parse", "tmux-ai/issue-12"], text=True).strip()

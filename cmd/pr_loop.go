@@ -39,6 +39,7 @@ type prLoopOptions struct {
 	commands                         loopForge
 	ForgeRepoID                      string `json:",omitempty"`
 	Forge                            string `json:",omitempty"`
+	IncludeDependencies              bool   `json:",omitempty"`
 	Tracking                         string `json:",omitempty"`
 	Number                           int
 	Repo, DraftPane, ReadyPane       string
@@ -70,6 +71,7 @@ type prLoopOptions struct {
 	jobProgress                      *loopProgress
 	saveJobProgress                  func() error
 	jobStartIndex                    int
+	jobNumbers                       []int
 	// verifyJobTargets checks that the tmux server a server job was submitted
 	// with is still running. Pane IDs are unique within one server's lifetime,
 	// so the runner checks it before it uses a pane or starts an agent.
@@ -284,6 +286,7 @@ launch an agent to implement the issue and create a Draft PR. Run the same
 Draft, Ready and merge flow as pr-loop before starting the next issue.
 Expand tracking issues by processing same-repo open sub-issues first, then verify parent acceptance criteria before closing.
 Use --tracking defer to defer tracking issues and continue the batch.
+Revisit issues unblocked later in this batch. Use --include-dependencies to add same-repository prerequisites.
 After labeling a PR for a Draft or Ready agent blocker, continue with the next issue.
 The issue agent defaults to --draft.
 Issue implementation, Draft and Ready use the current working directory by default.
@@ -305,6 +308,7 @@ Use --dry-run to query GitHub and show the plan without launching agents.`
 	flags.BoolVarP(&background, "background", "b", false, "Submit this loop to the local tmux-ai server")
 	if issues {
 		flags.StringVar(&options.SAPlan, "sa-plan", "auto", "Plan new issues before implementation: auto, always or off")
+		flags.BoolVar(&options.IncludeDependencies, "include-dependencies", false, "Also process open same-repository prerequisites of the selected GitHub issues")
 		flags.StringVar(&options.Tracking, "tracking", "expand", "How to handle tracking issues: expand or defer")
 		flags.StringVar(&options.SA.Program, "sa", "", "Issue planning command or preset (defaults to scope agent)")
 		flags.StringVar(&options.SA.Mode, "sa-mode", "auto", agentModeHelp+" (issue planning)")
@@ -530,10 +534,12 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		}
 		return pane, recordLoopPane(ctx, ex, runOptions, pane)
 	}
-	attemptedSubIssues := make(map[int]string)
-	simulatedDone := make(map[int]bool)
+	var attemptedSubIssues map[int]string
+	var simulatedDone map[int]bool
 	if issues != nil {
-		issues.simulatedDone = simulatedDone
+		issues.prepareDependencies(options)
+		attemptedSubIssues = issues.dependencies.Attempted
+		simulatedDone = issues.simulatedDone
 	}
 	runPR := func(ctx context.Context, item, number, index int, observe, hasNextIssue, inTracking bool) (bool, error) {
 		runOptions.Observe = observe
@@ -1153,7 +1159,22 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		}
 		return false, nil
 	}
-	for index, item := range numbers {
+	for index := 0; ; index++ {
+		if index == len(numbers) {
+			if issues == nil {
+				break
+			}
+			options.admission.release()
+			next, err := issues.nextDependencyRound(ctx, deferred, attemptedSubIssues)
+			if err != nil {
+				return err
+			}
+			if len(next) == 0 {
+				break
+			}
+			numbers = append(numbers, next...)
+		}
+		item := numbers[index]
 		options.admission.release()
 		claim, label := fmt.Sprintf("pr#%d", item), fmt.Sprintf("PR #%d", item)
 		if issues != nil {
@@ -1189,99 +1210,79 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		runOptions.Observe = options.Observe && index == 0
 		if issues != nil {
 			fmt.Fprintf(out, "[%d/%d] Issue #%d\n", index+1, len(numbers), number)
-			if reason, done := attemptedSubIssues[item]; done {
-				if runOptions.DryRun && simulatedDone[item] {
-					fmt.Fprintf(out, "Issue #%d was already planned under a tracking issue; skipping.\n", item)
-					if p := options.jobProgress; p != nil {
-						p.Phase = "preview complete"
-						if err := options.saveJobProgress(); err != nil {
-							return err
-						}
-					}
-					continue
+			if runOptions.DryRun && simulatedDone[item] {
+				issues.recordWait(item, deferredTrackingIssue{})
+				if i := slices.Index(deferred, item); i >= 0 {
+					deferred = slices.Delete(deferred, i, i+1)
 				}
-				if reason != "" {
-					fmt.Fprintf(out, "Issue #%d was already attempted under a tracking issue (%s); skipping.\n", item, reason)
-					if p := options.jobProgress; p != nil {
-						p.Phase = "no PR work needed"
-						if err := options.saveJobProgress(); err != nil {
-							return err
-						}
+				fmt.Fprintf(out, "Issue #%d was already planned under a tracking issue; skipping.\n", item)
+				if p := options.jobProgress; p != nil {
+					p.Phase = "preview complete"
+					p.DeferredIssues = deferred
+					if err := options.saveJobProgress(); err != nil {
+						return err
 					}
-					continue
 				}
+				continue
 			}
+			if reason := attemptedSubIssues[item]; reason != "" {
+				fmt.Fprintf(out, "Issue #%d was already attempted under a tracking issue (%s); skipping.\n", item, reason)
+				if p := options.jobProgress; p != nil {
+					p.Phase = "no PR work needed"
+					if err := options.saveJobProgress(); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			var tracking bool
+			var err error
 			if !runOptions.deferTracking() {
 				status, err := issues.queryWithRetry(ctx, item)
 				if err != nil {
 					return fmt.Errorf("Issue #%d [%d/%d]: %w", item, index+1, len(numbers), err)
 				}
-				tracking, err := issues.isOpenTracking(ctx, status)
+				tracking, err = issues.isOpenTracking(ctx, status)
 				if err != nil {
 					return fmt.Errorf("Issue #%d [%d/%d]: %w", item, index+1, len(numbers), err)
 				}
-				if tracking {
-					tr := &trackingRunner{
-						admission:       options.admission,
-						jobProgress:     options.jobProgress,
-						saveJobProgress: options.saveJobProgress,
-						attempted:       attemptedSubIssues,
-						simulatedDone:   simulatedDone,
-						observe:         runOptions.Observe,
-						runLeaf: func(ctx context.Context, child int, obs bool, parent *issueLoopStatus) (bool, error) {
-							if managed != nil {
-								managed.issueDispatch = nil
-							}
-							resolved, err := issues.resolve(ctx, child, managed, obs, parent)
-							if err != nil {
-								return false, err
-							}
-							if resolved == 0 {
-								return false, nil
-							}
-							if err := options.admission.bindClaim(ctx, fmt.Sprintf("pr#%d", resolved)); err != nil {
-								return false, fmt.Errorf("PR #%d: %w", resolved, err)
-							}
-							return runPR(ctx, child, resolved, index, obs, true, true)
-						},
-					}
-					err = issues.processTracking(ctx, item, []int{item}, managed, tr)
-					var waiting deferredTrackingIssue
-					isDeferred := errors.As(err, &waiting)
-					if err != nil && !isDeferred {
-						return fmt.Errorf("Issue #%d [%d/%d]: %w", item, index+1, len(numbers), err)
-					}
-					if isDeferred {
-						fmt.Fprintf(out, "Tracking issue #%d deferred: %s. Continuing the batch.\n", item, waiting.reason)
-						if !slices.Contains(deferred, item) {
-							deferred = append(deferred, item)
-						}
-					} else if i := slices.Index(deferred, item); i >= 0 {
-						deferred = slices.Delete(deferred, i, i+1)
-					}
-					if p := options.jobProgress; p != nil {
-						p.DeferredIssues = deferred
-						switch {
-						case isDeferred:
-							p.Phase = "issue deferred"
-						case runOptions.DryRun:
-							p.Phase = "preview complete"
-						default:
-							p.Phase = "tracking issue closed"
-						}
-						if err := options.saveJobProgress(); err != nil {
-							return err
-						}
-					}
-					continue
-				}
 			}
-			resolved, err := issues.resolve(ctx, item, managed, runOptions.Observe, nil)
+			var resolved int
+			if tracking {
+				tr := &trackingRunner{
+					admission:       options.admission,
+					jobProgress:     options.jobProgress,
+					saveJobProgress: options.saveJobProgress,
+					attempted:       attemptedSubIssues,
+					simulatedDone:   simulatedDone,
+					observe:         runOptions.Observe,
+					runLeaf: func(ctx context.Context, child int, obs bool, parent *issueLoopStatus) (bool, error) {
+						if managed != nil {
+							managed.issueDispatch = nil
+						}
+						resolved, err := issues.resolve(ctx, child, managed, obs, parent)
+						if err != nil {
+							return false, err
+						}
+						if resolved == 0 {
+							return false, nil
+						}
+						if err := options.admission.bindClaim(ctx, fmt.Sprintf("pr#%d", resolved)); err != nil {
+							return false, fmt.Errorf("PR #%d: %w", resolved, err)
+						}
+						return runPR(ctx, child, resolved, index, obs, true, true)
+					},
+				}
+				err = issues.processTracking(ctx, item, []int{item}, managed, tr)
+			} else {
+				resolved, err = issues.resolve(ctx, item, managed, runOptions.Observe, nil)
+			}
 			var waiting deferredTrackingIssue
 			isDeferred := errors.As(err, &waiting)
 			if err != nil && !isDeferred {
 				return fmt.Errorf("Issue #%d [%d/%d]: %w", number, index+1, len(numbers), err)
 			}
+			issues.recordWait(item, waiting)
 			if isDeferred {
 				fmt.Fprintln(out, waiting.summary(item))
 				if !slices.Contains(deferred, item) {
@@ -1300,6 +1301,8 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 						p.Phase = "issue deferred"
 					case runOptions.DryRun:
 						p.Phase = "preview complete"
+					case tracking:
+						p.Phase = "tracking issue closed"
 					default:
 						p.Phase = "no PR work needed"
 					}
@@ -1314,8 +1317,12 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				return fmt.Errorf("Issue #%d [%d/%d]: PR #%d: %w", item, index+1, len(numbers), number, err)
 			}
 		}
-		if _, err := runPR(ctx, item, number, index, runOptions.Observe, issues != nil && index+1 < len(numbers), false); err != nil {
+		paused, err := runPR(ctx, item, number, index, runOptions.Observe, issues != nil && index+1 < len(numbers), false)
+		if err != nil {
 			return err
+		}
+		if issues != nil && options.DryRun && !paused {
+			simulatedDone[item] = true
 		}
 	}
 	if managed != nil {

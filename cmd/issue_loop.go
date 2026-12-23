@@ -162,13 +162,14 @@ fragment IssueLoopPR on PullRequest {
 `
 
 type issueLoop struct {
-	repo      issueLoopRepository
-	numbers   []int
-	agent     string
-	options   prLoopOptions
-	out       io.Writer
-	systemOne prSystemOneDiagnoser
-	advisor   *loopSystemOne
+	repo         issueLoopRepository
+	numbers      []int
+	dependencies issueDependencyState
+	agent        string
+	options      prLoopOptions
+	out          io.Writer
+	systemOne    prSystemOneDiagnoser
+	advisor      *loopSystemOne
 	// queryTimeout bounds one GitHub issue query; zero means issueLoopQueryTimeout.
 	queryTimeout time.Duration
 	// simulatedDone records issues this dry run planned without writing to
@@ -476,16 +477,13 @@ func (l *issueLoop) checkIssueDependencies(ctx context.Context, number int, revi
 			return deferredTrackingIssue{reason: "open sub-issues: " + strings.Join(open, ", ")}
 		}
 	}
-	blockers, err := l.openTrackingRelationsWithRetry(ctx, number, "dependencies/blocked_by")
+	blockers, err := l.openDependencies(ctx, current)
 	if err != nil {
 		return err
 	}
-	blockers = filterSimulatedIssues(blockers, l.repo, l.simulatedDone)
+
 	if len(blockers) > 0 {
-		return deferredTrackingIssue{
-			reason: "open blocking issues: " + strings.Join(blockers, ", "),
-			plain:  true,
-		}
+		return l.waitForDependencies(blockers, true)
 	}
 	return nil
 }
@@ -509,7 +507,8 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	agent.options.GenericPrompts = true
 	var lastDispatch prPhase
 	defer func() {
-		if runErr != nil {
+		var deferred deferredTrackingIssue
+		if runErr != nil && !errors.As(runErr, &deferred) {
 			agent.cancelTimedOutRuns(ctx, runErr)
 			options := l.options
 			options.Number = result.Number
@@ -527,7 +526,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	var err error
 	recheck := func() bool {
 		status, pr, err = l.recheckLinkedPR(ctx, number)
-		if err == nil && parent != nil {
+		if err == nil && (parent != nil || status.Issue.State == "OPEN") {
 			err = l.checkIssueDependencies(ctx, number, parent, status)
 		}
 		if err != nil || pr.Number != 0 {
@@ -603,6 +602,13 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	lastDispatch = issueImplementation
 	pr, err = l.waitForDraftPR(ctx, number, ex, pane, blocker)
 	if err != nil {
+		var d deferredTrackingIssue
+		if errors.As(err, &d) {
+			if finishErr := agent.finishPR(ctx); finishErr != nil {
+				return pr, fmt.Errorf("finish blocked issue agent: %w", finishErr)
+			}
+			agent.cleanupCheckout(ctx)
+		}
 		return pr, err
 	}
 	fmt.Fprintf(l.out, "Verified Draft PR %s for issue #%d; waiting for the issue agent to finish.\n", pr.URL, number)
@@ -933,6 +939,9 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, ex tmux.Exec
 			return pr, fmt.Errorf("read issue agent's blocker in pane %s: %w", pane, err)
 		}
 		if reason := strings.TrimSpace(string(data)); reason != "" {
+			if err := l.agentDependency(ctx, status, data); err != nil {
+				return pr, err
+			}
 			return pr, fmt.Errorf("issue agent in pane %s reported a blocker: %q", pane, reason)
 		}
 		if err := watch.poll(ctx, issueImplementation, pane, time.Now()); err != nil {

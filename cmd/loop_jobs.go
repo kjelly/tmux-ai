@@ -288,12 +288,17 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 	if err := readLoopJSON(path, &progress); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if progress.Index < 0 || progress.Index >= len(job.Spec.Numbers) {
+	numbers := job.Spec.Numbers
+	if job.Spec.Kind == "issue-loop" && progress.Dependencies != nil {
+		numbers = append(numbers, progress.Dependencies.Extra...)
+	}
+	if progress.Index < 0 || progress.Index >= len(numbers) {
 		return errors.New("invalid saved loop position")
 	}
 	options.jobProgress = &progress
 	options.jobID = id
 	options.jobStartIndex = progress.Index
+	options.jobNumbers = job.Spec.Numbers
 	options.saveJobProgress = func() error { return saveLoopJSON(path, progress) }
 	options.legacyPaneDiagnostics = job.Spec.LegacyDiagnostics
 	model, ollamaHost = job.Spec.Model, job.Spec.Host
@@ -307,7 +312,7 @@ func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 			return err
 		}
 	}
-	err := executeLoop(ctx, out, options, job.Spec.Numbers[progress.Index:], job.Spec.Kind == "issue-loop", job.Spec.IssueAgent)
+	err := executeLoop(ctx, out, options, numbers[progress.Index:], job.Spec.Kind == "issue-loop", job.Spec.IssueAgent)
 	if _, ok := err.(deferredIssueBatch); ok {
 		progress.Phase = loopPhaseBatchDeferred
 		if saveErr := options.saveJobProgress(); saveErr != nil {
@@ -449,7 +454,11 @@ func listLoopJobs(ctx context.Context, out io.Writer, dir string) error {
 	for _, j := range result.Jobs {
 		item := ""
 		if p := j.Progress; p.Item != 0 {
-			item = fmt.Sprintf("#%d (%d/%d)", p.Item, p.Index+1, len(j.Numbers))
+			total := len(j.Numbers)
+			if p.Dependencies != nil {
+				total += len(p.Dependencies.Extra)
+			}
+			item = fmt.Sprintf("#%d (%d/%d)", p.Item, p.Index+1, total)
 			if j.Kind == "issue-loop" && p.PR != 0 {
 				item += fmt.Sprintf(" -> PR #%d", p.PR)
 			}
