@@ -1178,6 +1178,18 @@ agent 確認已讀取後，runner 才開始等待 GitHub 狀態變化。任務�
 `--task-receipt-timeout`（預設五分鐘）。逾時或 agent 退出時，runner 會停下並顯示
 pane 與已等待的時間供檢查。
 
+Draft 任務的 agent 可能略過收件步驟就開始修正，直到 `draft-candidate begin` 拒絕執行才補建回執。
+因此 `pr-loop` 和 `issue-loop` 在 Draft 任務逾時後，只要原 agent 仍在原 pane，且最近 30 秒內
+（`--task-receipt-timeout` 較短時以它為準）畫面顯示正在工作，就會繼續等同一份回執，不重送任務：
+
+- **收件證據**　只有任務目錄中的 `received` 目錄算收件。畫面忙碌只影響等待時間，
+  runner 不會代建回執，也不會因 HEAD 變動或模型判斷而視為已收件。
+- **等待上限**　每次執行最多等 `--task-receipt-timeout` 的 12 倍（預設一小時），且不超過 `--phase-timeout`。
+  畫面停在輸入提示、需要人工輸入或無法辨識時不延長，錯誤訊息會附上最後看到的狀態。
+- **取消與接續**　Ctrl-C 可隨時停止等待，agent 的工作不受影響。之後加上 `--observe` 會核對原 pane 與
+  Draft 指派，再以相同規則繼續等待。
+- **換手**　原 agent 已結束且 pane 由其他程序使用時，即使出現回執也不採用。查詢不到 pane 時視為未知，不會另派任務。
+
 使用 `--system-one-model` 且等待 AGY 收件逾時時，runner 會先檢查 pane 是否顯示正在工作、
 需要人工輸入或已回到閒置的輸入提示。辨識出閒置提示時，runner 不呼叫模型也不延長期限。
 畫面無法判斷時，runner 會核對 AGY 仍擁有原 pane，再把兩次畫面節錄送到 `--host` 的 Ollama 做分類，整段判斷最多六秒。
@@ -1411,7 +1423,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--ready-to-merge-label` | 空 | 審查通過後貼上既有的 GitHub 標籤，供手動合併。啟用內建提示詞，與自訂階段指令擇一 |
 | `--recommend-close-label` | 空 | 對已核實的關閉建議加上既有的 GitHub 標籤，適用於內建提示詞 |
 | `--agent-start-timeout` | `1m` | 等待新啟動的 agent 出現輸入提示的上限（另加 2 秒穩定視窗） |
-| `--task-receipt-timeout` | `5m` | 送出通用任務後的收件期限。啟用 System One 時，仍在工作的 AGY 最多延長一次 |
+| `--task-receipt-timeout` | `5m` | 送出通用任務後的收件期限。原 agent 仍在工作時，Draft 任務最多等到 12 倍時間。啟用 System One 時，仍在工作的 AGY 最多延長一次 |
 | `--draft-pane` / `--ready-pane` | 空 | 已啟動 agent 的 window 編號或完整 pane target，與 agent 參數擇一組 |
 | `--draft-command` | 內建提示詞 | 自訂 Draft 階段指令，需同時指定 `--ready-command` |
 | `--ready-command` | 內建提示詞 | 自訂 Ready 階段指令，需同時指定 `--draft-command` |
