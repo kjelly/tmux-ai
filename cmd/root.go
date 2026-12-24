@@ -69,7 +69,11 @@ func buildVersion() string {
 func Execute() error {
 	err := rootCmd.Execute()
 	if err != nil {
-		fmt.Fprintln(rootCmd.ErrOrStderr(), "Error:", err)
+		out, label := rootCmd.ErrOrStderr(), "Error:"
+		if styledTerminal(out) {
+			label = "\x1b[1;31m" + label + "\x1b[0m"
+		}
+		fmt.Fprintln(out, label, err)
 	}
 	return err
 }
