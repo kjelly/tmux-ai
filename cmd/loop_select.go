@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -34,12 +35,17 @@ func pickLoopNumbers(cmd *cobra.Command, f repositoryForge, kind, repo, excludeL
 // Use the flags updated by the agent menu, before preset expansion. Replay
 // concrete numbers even when the original input came from stdin or a file.
 func printLoopRerun(cmd *cobra.Command, numbers []int) {
+	observe, _ := cmd.Flags().GetBool("observe")
+	fmt.Fprintln(cmd.ErrOrStderr(), "Rerun:", loopRerunCommand(cmd, numbers, observe))
+}
+
+func loopRerunCommand(cmd *cobra.Command, numbers []int, observe bool) string {
 	args := []string{"tmux-ai", cmd.Name()}
 	for _, n := range numbers {
 		args = append(args, strconv.Itoa(n))
 	}
 	cmd.Flags().Visit(func(f *pflag.Flag) {
-		if f.Name == "select-agents" || f.Name == "file" {
+		if f.Name == "observe" || f.Name == "select-agents" || f.Name == "file" {
 			return
 		}
 		flag := "--" + f.Name
@@ -56,7 +62,49 @@ func printLoopRerun(cmd *cobra.Command, numbers []int) {
 			args = append(args, flag, f.Value.String())
 		}
 	})
-	fmt.Fprintln(cmd.ErrOrStderr(), "Rerun:", shellJoin(args))
+	if observe {
+		args = append(args, "--observe")
+	}
+	return shellJoin(args)
+}
+
+// Foreground retries use the original selection, not the expanded dependency
+// rounds or the PR numbers resolved from issues. Server jobs have their own cursor.
+type loopRetry struct {
+	done   map[int]bool
+	resume int
+}
+
+func (r *loopRetry) complete(n int) {
+	if r != nil {
+		r.done[n] = true
+	}
+}
+
+func (r *loopRetry) failure(cmd *cobra.Command, numbers []int, err error) error {
+	if err == nil {
+		return nil
+	}
+	var remaining []int
+	for _, n := range numbers {
+		if !r.done[n] {
+			remaining = append(remaining, n)
+		}
+	}
+	if len(remaining) == 0 {
+		return fmt.Errorf("%w\nAll %d items finished. No items to rerun.", err, len(numbers))
+	}
+	observe, _ := cmd.Flags().GetBool("observe")
+	observe = observe && remaining[0] == numbers[0]
+	finished := len(numbers) - len(remaining)
+	if r.resume != 0 && !r.done[r.resume] {
+		// A saved Draft handoff must be observed first, even if earlier
+		// items were deferred. Never transfer --observe to another item.
+		remaining = append([]int{r.resume}, slices.DeleteFunc(remaining, func(n int) bool { return n == r.resume })...)
+		observe = true
+	}
+	return fmt.Errorf("%w\n%d of %d items finished. %d remaining. Check for active agents before retrying.\nRerun: %s",
+		err, finished, len(numbers), len(remaining), loopRerunCommand(cmd, remaining, observe))
 }
 
 func loopItemHasLabel(item loopItem, label string) bool {

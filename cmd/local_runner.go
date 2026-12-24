@@ -51,6 +51,7 @@ func executeLocal(ctx context.Context, out io.Writer, o prLoopOptions, numbers [
 		if err != nil {
 			return fmt.Errorf("local item #%d: %w", n, err)
 		}
+		o.retry.complete(n)
 		r.o.Observe = false
 		if progress := o.jobProgress; progress != nil {
 			progress.Index, progress.Item, progress.Phase = o.jobStartIndex+i, n, "complete"

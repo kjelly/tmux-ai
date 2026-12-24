@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -389,5 +390,58 @@ func TestInteractiveLoopRerun(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type failingBatchForge struct{ memoryLoopForge }
+
+func (f *failingBatchForge) phase(ctx context.Context, repo string, n int) (prPhase, error) {
+	if len(f.reads) == 1 {
+		return "", fmt.Errorf("invalid repository")
+	}
+	return f.memoryLoopForge.phase(ctx, repo, n)
+}
+
+func TestLoopRerunAfterFailure(t *testing.T) {
+	for _, issues := range []bool{false, true} {
+		cmd := newLoopCommand(issues)
+		t.Run(cmd.Name(), func(t *testing.T) {
+			cmd.SetArgs([]string{"7", "9", "5", "-A", "codex", "-R", "demo", "-n", "-o", "--stable-polls", "1"})
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			ctx := context.WithValue(t.Context(), forgeContextKey{}, &failingBatchForge{})
+			err := cmd.ExecuteContext(ctx)
+			want := "Rerun: tmux-ai " + cmd.Name() + " 9 5 --agent codex --dry-run --repo demo --stable-polls 1"
+			if err == nil || !strings.Contains(err.Error(), "invalid repository") || !strings.Contains(err.Error(), "1 of 3") || !strings.HasSuffix(err.Error(), want) {
+				t.Fatalf("error = %v, want original cause, progress and %q", err, want)
+			}
+		})
+	}
+}
+
+func TestLoopRetryProgress(t *testing.T) {
+	cmd := newLoopCommand(true)
+	if err := cmd.ParseFlags([]string{"-a", "--file", "batch", "--ready", "pi"}); err != nil {
+		t.Fatal(err)
+	}
+	numbers := []int{4, 5, 6, 7}
+	r := &loopRetry{done: make(map[int]bool)}
+	r.complete(5)
+	r.resume = 6
+	cause := context.Canceled
+	err := r.failure(cmd, numbers, cause)
+	if !errors.Is(err, cause) || !strings.HasSuffix(err.Error(), "Rerun: tmux-ai issue-loop 6 4 7 --ready pi --observe") {
+		t.Fatalf("lost saved handoff or earlier deferred item: %v", err)
+	}
+	r.complete(6)
+	r.complete(7)
+	err = r.failure(cmd, numbers, deferredIssueBatch{4})
+	if !strings.HasSuffix(err.Error(), "Rerun: tmux-ai issue-loop 4 --ready pi") {
+		t.Fatalf("deferred retry: %v", err)
+	}
+	r.complete(4)
+	err = r.failure(cmd, numbers, cause)
+	if !errors.Is(err, cause) || strings.Contains(err.Error(), "Rerun:") {
+		t.Fatalf("cleanup failure after completion: %v", err)
 	}
 }

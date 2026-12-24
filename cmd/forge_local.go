@@ -132,10 +132,13 @@ func localLoopCommand(cmd *cobra.Command, o prLoopOptions, kind string, numbers 
 	if background {
 		return submitLoopJob(ctx, cmd.OutOrStdout(), cmd.Name(), o, numbers, issueAgent)
 	}
+	o.retry = &loopRetry{done: make(map[int]bool)}
 	if !o.DryRun {
-		return executeLocal(ctx, cmd.OutOrStdout(), o, numbers, kind == "Issue", issueAgent)
+		err = executeLocal(ctx, cmd.OutOrStdout(), o, numbers, kind == "Issue", issueAgent)
+	} else {
+		err = p.run(ctx, cmd.OutOrStdout(), o, numbers, kind == "Issue")
 	}
-	return p.run(ctx, cmd.OutOrStdout(), o, numbers, kind == "Issue")
+	return o.retry.failure(cmd, numbers, err)
 }
 
 var errLocalDispatch = errors.New("local preview cannot dispatch agents")
@@ -194,6 +197,7 @@ func (p localPreview) run(ctx context.Context, out io.Writer, o prLoopOptions, n
 		if _, err := fmt.Fprintf(out, "[local %s] %s: %s\n", p.store.Repo.ID, target, next); err != nil {
 			return err
 		}
+		o.retry.complete(n)
 		if progress := o.jobProgress; progress != nil {
 			progress.Index, progress.Item, progress.PR, progress.Phase = o.jobStartIndex+i, n, pr, "preview complete"
 			if err := o.saveJobProgress(); err != nil {
