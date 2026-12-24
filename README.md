@@ -1756,10 +1756,14 @@ Claude Code 透過 `.claude/skills/` 的 symlink 共用同一份內容。
 | 建立回歸測試 | [tmux-ai-regression-testing](.agents/skills/tmux-ai-regression-testing/SKILL.md)　重現已回答的問題仍觸發提醒，補上正反案例。 |
 | 回顧重複故障 | [tmux-ai-retro](.agents/skills/tmux-ai-retro/SKILL.md)　從兩輪審查紀錄找出最早能攔下故障的地方。 |
 
-### 修復 pr-loop / issue-loop 的 agent skill
+### 調查與修復 pr-loop / issue-loop 的 agent skill
 
-repo 附有 `tmux-ai-loop-repair` skill：指定 tmux window 或 pane，要求 agent 修好其中的
-`pr-loop` / `issue-loop` 並追到成功時使用。內容放在 `.agents/skills/tmux-ai-loop-repair/`，
+在 Codex 輸入 `$tmux-ai-loop-repair session_name:window_index` 即可唯讀調查。
+例如 `$tmux-ai-loop-repair tmux-qs:3` 會查明原指令停止或等待的原因、目前進度與下一步，
+不會重跑或送出按鍵。也可指定 pane，例如 `$tmux-ai-loop-repair %971`。
+要讓 agent 動手修復，可輸入 `$tmux-ai-loop-repair tmux-qs:3 修好並追到成功`。
+
+[Skill](.agents/skills/tmux-ai-loop-repair/SKILL.md) 放在 `.agents/skills/tmux-ai-loop-repair/`，
 Codex、agy 與 pi 從這裡讀取；Claude Code 透過 `.claude/skills/` 的 symlink 讀取同一份檔案。
 pi 須先信任這個專案才會載入專案 skill，也可用 `pi --skill .agents/skills/tmux-ai-loop-repair` 指定。
 修改 skill 的 `scripts/inspect-pane.sh` 後，執行 `.agents/skills/tmux-ai-loop-repair/scripts/inspect-pane-test.sh`
