@@ -134,9 +134,9 @@ func localLoopCommand(cmd *cobra.Command, o prLoopOptions, kind string, numbers 
 	}
 	o.retry = &loopRetry{done: make(map[int]bool)}
 	if !o.DryRun {
-		err = executeLocal(ctx, cmd.OutOrStdout(), o, numbers, kind == "Issue", issueAgent)
+		err = executeLocal(ctx, newLoopOutput(cmd.OutOrStdout()), o, numbers, kind == "Issue", issueAgent)
 	} else {
-		err = p.run(ctx, cmd.OutOrStdout(), o, numbers, kind == "Issue")
+		err = p.run(ctx, newLoopOutput(cmd.OutOrStdout()), o, numbers, kind == "Issue")
 	}
 	return o.retry.failure(cmd, numbers, err)
 }

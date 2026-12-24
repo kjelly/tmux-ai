@@ -285,7 +285,7 @@ Bare window numbers select windows in the session containing $TMUX_PANE.`,
 				}
 			}
 			runOptions.retry = &loopRetry{done: make(map[int]bool)}
-			err = executeLoop(ctx, out, runOptions, numbers, issues, issueAgent)
+			err = executeLoop(ctx, newLoopOutput(out), runOptions, numbers, issues, issueAgent)
 			return runOptions.retry.failure(cmd, numbers, err)
 		},
 	}
@@ -1905,7 +1905,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 						return nil
 					}
 					dispatched, phaseStarted = phase, now()
-					fmt.Fprintln(out, "Waiting for PR state to change; unchanged state will not resend the command.")
+					fmt.Fprintln(out, "Waiting for PR state to change.")
 				}
 				if phase == dispatched {
 					inspect = phase

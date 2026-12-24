@@ -236,10 +236,16 @@ func paneServer(ctx context.Context, ex tmux.Executor, pane string) (tmuxServer,
 }
 
 func reportArchivedSessions(out io.Writer, rec *agentsession.Record) {
+	titled := false
 	for _, s := range rec.Sessions {
-		if s.Archive != nil {
-			fmt.Fprintf(out, "Archived %s session %s (%s): %s\n", rec.Label(), s.ID, s.Archive.Kind, s.Archive.Location)
+		if s.Archive == nil {
+			continue
 		}
+		if !titled {
+			fmt.Fprintf(out, "Archived %s\n", rec.Label())
+			titled = true
+		}
+		fmt.Fprintf(out, "  Session: %s (%s)\n  Location: %s\n", s.ID, s.Archive.Kind, s.Archive.Location)
 	}
 	fmt.Fprintf(out, "  View: tmux-ai agent-sessions show %s --last-turn\n", rec.ID)
 	if len(rec.Sessions) > 1 {
