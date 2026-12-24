@@ -26,6 +26,7 @@ tmux-ai 是一人使用的工具：`pr-loop` 與 `issue-loop` 預設作者、審
   - [背景任務](#背景任務--server--monitor)
   - [tasks](#tasks--loop-任務狀態投影)
   - [stats](#stats--比較模型的-draft-審查結果)
+  - [loop](#loop--選擇處理-issue-或-pr)
   - [pr-loop](#pr-loop--依-pr-狀態派工)
   - [issue-loop](#issue-loop--逐一實作-issue-並處理-pr)
 - [Target 語法](#target-語法)
@@ -789,6 +790,24 @@ gh pr list --json number --jq '.[].number' | tmux-ai pr-loop - --dry-run
 ```
 
 派工前會驗證整份清單。空清單、重複編號或非正整數都會讓整批停止，編號錯誤會標出來源和行號。`--background` 在提交時就會保存解析好的編號，之後修改檔案不會改變已提交的任務。
+
+### `loop` — 選擇處理 Issue 或 PR
+
+`loop` 啟動時先用內建 fzf 選單詢問要處理 Issue 還是 PR，再把相同的編號與旗標交給
+`issue-loop` 或 `pr-loop` 執行。
+
+```bash
+tmux-ai loop
+tmux-ai loop 12 15 -R owner/repo -A codex -n
+```
+
+- 用 ↑、↓ 或 Tab 移動，Enter 或 Space 確認，Esc 取消整次啟動。
+- 接受 `issue-loop` 與 `pr-loop` 的所有旗標，舊名稱也適用。`--help` 以 `(Issue only)`、
+  `(PR only)` 標出只屬於其中一個指令的旗標，例如 `--issue` 和 `--draft-pane`。
+  選了另一種類型時會直接報錯，不會派工。
+- 選定後的編號選單、agent 選單、`--background` 和錯誤處理都由對應的指令負責。
+  `Rerun:` 與背景工作顯示的是 `issue-loop` 或 `pr-loop`，重跑時不會再出現這個選單。
+- 選單需要互動式終端機。腳本請直接呼叫 `issue-loop` 或 `pr-loop`。
 
 ### `pr-loop` — 依 PR 狀態派工
 
