@@ -123,7 +123,7 @@ func localLoopCommand(cmd *cobra.Command, o prLoopOptions, kind string, numbers 
 		return err
 	}
 	if len(numbers) == 0 {
-		numbers, err = selectForgeNumbers(ctx, p, kind, "", "", cmd.ErrOrStderr(), pickLoopItems)
+		numbers, err = pickLoopNumbers(cmd, p, kind, "", "")
 		if err != nil || len(numbers) == 0 {
 			return err
 		}

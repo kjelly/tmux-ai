@@ -13,6 +13,10 @@ import (
 	"testing"
 )
 
+func selectLoopNumbers(ctx context.Context, kind, repo, excludeLabel string, out io.Writer, pick func(string, []string) ([]string, error)) ([]int, error) {
+	return selectForgeNumbers(ctx, forgeFor(ctx), kind, repo, excludeLabel, out, pick)
+}
+
 func TestSelectLoopNumbers(t *testing.T) {
 	const list = `printf '%s' '[{"number":7,"title":"標題\n#99","labels":[]},{"number":8,"title":"second","labels":[{"name":"enhancement"}]}]'`
 	const listWithMixedCaseLabel = `printf '%s' '[{"number":7,"title":"blocked","labels":[{"name":"NEEDS-HUMAN"}]},{"number":8,"title":"ready","labels":[{"name":"bug"}]}]'`
@@ -324,6 +328,64 @@ func TestLoopCommandInteractiveNeedsHumanFilter(t *testing.T) {
 				}
 				if len(files) != 0 {
 					t.Fatalf("expected no background job files in XDG_STATE_HOME, found %v", files)
+				}
+			})
+		}
+	}
+}
+
+func TestInteractiveLoopRerun(t *testing.T) {
+	terminal, items, agents := loopTerminal, pickLoopItems, pickAgentRow
+	t.Cleanup(func() { loopTerminal, pickLoopItems, pickAgentRow = terminal, items, agents })
+	loopTerminal = func(io.Reader) bool { return true }
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cfg := userConfig{Agents: map[string]agentPreset{"alpha": {Command: "codex"}, "review's choice": {Command: "pi"}}}
+	for _, issues := range []bool{false, true} {
+		for _, tc := range []struct {
+			name string
+			args []string
+			want string
+		}{
+			{"numbers", nil, "9 7"},
+			{"agents", []string{"-a", "7"}, "7"},
+			{"both", []string{"-a"}, "9 7"},
+			{"explicit", []string{"7"}, ""},
+			{"cancel", []string{"-a"}, ""},
+		} {
+			cmd := newLoopCommand(issues)
+			t.Run(cmd.Name()+"/"+tc.name, func(t *testing.T) {
+				steps := []string{"Ready", "review's choice", "Continue"}
+				pickAgentRow = func(_ string, rows []string) (int, error) {
+					next := steps[0]
+					steps = steps[1:]
+					return slices.IndexFunc(rows, func(row string) bool { return strings.HasPrefix(row, next) }), nil
+				}
+				pickLoopItems = func(_ string, rows []string) ([]string, error) {
+					if tc.name == "cancel" {
+						return nil, nil
+					}
+					return []string{rows[1], rows[0]}, nil
+				}
+				f := &stubListForge{items: []loopItem{{Number: 7}, {Number: 9}}}
+				ctx := context.WithValue(t.Context(), forgeContextKey{}, f)
+				ctx = context.WithValue(ctx, userConfigKey{}, cfg)
+				cmd.SetArgs(append([]string{"-A", "alpha", "-n", "--archive-sessions=false", "--extra-review", "alpha", "--extra-review", "alpha", "-R", "demo", "--stable-polls", "1"}, tc.args...))
+				var stderr bytes.Buffer
+				cmd.SetOut(io.Discard)
+				cmd.SetErr(&stderr)
+				if err := cmd.ExecuteContext(ctx); err != nil {
+					t.Fatal(err)
+				}
+				want := ""
+				if tc.want != "" {
+					want = "Rerun: tmux-ai " + cmd.Name() + " " + tc.want + " --agent alpha --archive-sessions=false --dry-run --extra-review alpha --extra-review alpha"
+					if tc.name != "numbers" {
+						want += " --ready " + shellQuote("review's choice")
+					}
+					want += " --repo demo --stable-polls 1\n"
+				}
+				if stderr.String() != want {
+					t.Fatalf("got %q, want %q", stderr.String(), want)
 				}
 			})
 		}

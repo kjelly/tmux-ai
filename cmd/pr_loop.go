@@ -194,6 +194,9 @@ Bare window numbers select windows in the session containing $TMUX_PANE.`,
 				if err != nil || !ok {
 					return err
 				}
+				if len(numbers) > 0 {
+					printLoopRerun(cmd, numbers)
+				}
 			}
 			if backend == "local" {
 				return localLoopCommand(cmd, options, kind, numbers, background, sharedAgent, configuredIssueAgent)
@@ -260,7 +263,7 @@ Bare window numbers select windows in the session containing $TMUX_PANE.`,
 				return err
 			}
 			if len(args) == 0 && len(files) == 0 {
-				numbers, err = selectLoopNumbers(cmd.Context(), kind, runOptions.Repo, runOptions.NeedsHumanLabel, cmd.ErrOrStderr(), pickLoopItems)
+				numbers, err = pickLoopNumbers(cmd, runOptions.commands, kind, runOptions.Repo, runOptions.NeedsHumanLabel)
 				if err != nil || len(numbers) == 0 {
 					return err
 				}

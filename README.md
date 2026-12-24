@@ -225,6 +225,11 @@ tmux-ai pr-loop -a
   用 ↑、↓ 移動、Tab 多選、Enter 確認，全程不必輸入文字。
   選擇只套用到本次批次，包含 `--background` 提交的工作，不會修改設定檔。
   使用既有 `--draft-pane` 或 `--ready-pane` 時不能搭配此旗標。
+- 用選單確認 agent 或 Issue／PR 編號後，`tmux-ai` 會在派工或提交背景工作前，
+  將重跑指令印到標準錯誤。例如 `Rerun: tmux-ai pr-loop 42 37 --draft codex --ready pi`。
+  複製 `Rerun:` 後面的指令，在相同目錄與設定下執行，就能依原順序重跑整批，略過選單。
+  指令保留明確指定的旗標，包含命令列直接傳入的 shell 指令。含機密的指令請改用設定檔 preset，
+  畫面只會顯示 preset 名稱。
 
 ### Loop 的 System One 設定
 

@@ -11,6 +11,8 @@ import (
 	"unicode"
 
 	"github.com/junegunn/fzf/src"
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"golang.org/x/term"
 )
 
@@ -21,8 +23,40 @@ var loopTerminal = func(in io.Reader) bool {
 	return ok && term.IsTerminal(int(f.Fd()))
 }
 
-func selectLoopNumbers(ctx context.Context, kind, repo, excludeLabel string, out io.Writer, pick func(string, []string) ([]string, error)) ([]int, error) {
-	return selectForgeNumbers(ctx, forgeFor(ctx), kind, repo, excludeLabel, out, pick)
+func pickLoopNumbers(cmd *cobra.Command, f repositoryForge, kind, repo, excludeLabel string) ([]int, error) {
+	numbers, err := selectForgeNumbers(cmd.Context(), f, kind, repo, excludeLabel, cmd.ErrOrStderr(), pickLoopItems)
+	if err == nil && len(numbers) > 0 {
+		printLoopRerun(cmd, numbers)
+	}
+	return numbers, err
+}
+
+// Use the flags updated by the agent menu, before preset expansion. Replay
+// concrete numbers even when the original input came from stdin or a file.
+func printLoopRerun(cmd *cobra.Command, numbers []int) {
+	args := []string{"tmux-ai", cmd.Name()}
+	for _, n := range numbers {
+		args = append(args, strconv.Itoa(n))
+	}
+	cmd.Flags().Visit(func(f *pflag.Flag) {
+		if f.Name == "select-agents" || f.Name == "file" {
+			return
+		}
+		flag := "--" + f.Name
+		if values, ok := f.Value.(pflag.SliceValue); ok {
+			for _, value := range values.GetSlice() {
+				args = append(args, flag, value)
+			}
+		} else if f.Value.Type() == "bool" {
+			if f.Value.String() == "false" {
+				flag += "=false"
+			}
+			args = append(args, flag)
+		} else {
+			args = append(args, flag, f.Value.String())
+		}
+	})
+	fmt.Fprintln(cmd.ErrOrStderr(), "Rerun:", shellJoin(args))
 }
 
 func loopItemHasLabel(item loopItem, label string) bool {

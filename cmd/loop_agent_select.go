@@ -11,7 +11,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func pickAgentRow(prompt string, rows []string) (int, error) {
+var pickAgentRow = func(prompt string, rows []string) (int, error) {
 	header := "↑↓/Tab: move | Enter/Space: select | Esc: cancel"
 	bind := "tab:down,space:accept"
 	if prompt != "Agents" {
