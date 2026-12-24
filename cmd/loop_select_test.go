@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -12,6 +13,10 @@ import (
 	"strings"
 	"testing"
 )
+
+func selectLoopNumbers(ctx context.Context, kind, repo, excludeLabel string, out io.Writer, pick func(string, []string) ([]string, error)) ([]int, error) {
+	return selectForgeNumbers(ctx, forgeFor(ctx), kind, repo, excludeLabel, out, pick)
+}
 
 func TestSelectLoopNumbers(t *testing.T) {
 	const list = `printf '%s' '[{"number":7,"title":"標題\n#99","labels":[]},{"number":8,"title":"second","labels":[{"name":"enhancement"}]}]'`
@@ -327,5 +332,116 @@ func TestLoopCommandInteractiveNeedsHumanFilter(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestInteractiveLoopRerun(t *testing.T) {
+	terminal, items, agents := loopTerminal, pickLoopItems, pickAgentRow
+	t.Cleanup(func() { loopTerminal, pickLoopItems, pickAgentRow = terminal, items, agents })
+	loopTerminal = func(io.Reader) bool { return true }
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cfg := userConfig{Agents: map[string]agentPreset{"alpha": {Command: "codex"}, "review's choice": {Command: "pi"}}}
+	for _, issues := range []bool{false, true} {
+		for _, tc := range []struct {
+			name string
+			args []string
+			want string
+		}{
+			{"numbers", nil, "9 7"},
+			{"agents", []string{"-a", "7"}, "7"},
+			{"both", []string{"-a"}, "9 7"},
+			{"explicit", []string{"7"}, ""},
+			{"cancel", []string{"-a"}, ""},
+		} {
+			cmd := newLoopCommand(issues)
+			t.Run(cmd.Name()+"/"+tc.name, func(t *testing.T) {
+				steps := []string{"Ready", "review's choice", "Continue"}
+				pickAgentRow = func(_ string, rows []string) (int, error) {
+					next := steps[0]
+					steps = steps[1:]
+					return slices.IndexFunc(rows, func(row string) bool { return strings.HasPrefix(row, next) }), nil
+				}
+				pickLoopItems = func(_ string, rows []string) ([]string, error) {
+					if tc.name == "cancel" {
+						return nil, nil
+					}
+					return []string{rows[1], rows[0]}, nil
+				}
+				f := &stubListForge{items: []loopItem{{Number: 7}, {Number: 9}}}
+				ctx := context.WithValue(t.Context(), forgeContextKey{}, f)
+				ctx = context.WithValue(ctx, userConfigKey{}, cfg)
+				cmd.SetArgs(append([]string{"-A", "alpha", "-n", "--archive-sessions=false", "--extra-review", "alpha", "--extra-review", "alpha", "-R", "demo", "--stable-polls", "1"}, tc.args...))
+				var stderr bytes.Buffer
+				cmd.SetOut(io.Discard)
+				cmd.SetErr(&stderr)
+				if err := cmd.ExecuteContext(ctx); err != nil {
+					t.Fatal(err)
+				}
+				want := ""
+				if tc.want != "" {
+					want = "Rerun: tmux-ai " + cmd.Name() + " " + tc.want + " --agent alpha --archive-sessions=false --dry-run --extra-review alpha --extra-review alpha"
+					if tc.name != "numbers" {
+						want += " --ready " + shellQuote("review's choice")
+					}
+					want += " --repo demo --stable-polls 1\n"
+				}
+				if stderr.String() != want {
+					t.Fatalf("got %q, want %q", stderr.String(), want)
+				}
+			})
+		}
+	}
+}
+
+type failingBatchForge struct{ memoryLoopForge }
+
+func (f *failingBatchForge) phase(ctx context.Context, repo string, n int) (prPhase, error) {
+	if len(f.reads) == 1 {
+		return "", fmt.Errorf("invalid repository")
+	}
+	return f.memoryLoopForge.phase(ctx, repo, n)
+}
+
+func TestLoopRerunAfterFailure(t *testing.T) {
+	for _, issues := range []bool{false, true} {
+		cmd := newLoopCommand(issues)
+		t.Run(cmd.Name(), func(t *testing.T) {
+			cmd.SetArgs([]string{"7", "9", "5", "-A", "codex", "-R", "demo", "-n", "-o", "--stable-polls", "1"})
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			ctx := context.WithValue(t.Context(), forgeContextKey{}, &failingBatchForge{})
+			err := cmd.ExecuteContext(ctx)
+			want := "Rerun: tmux-ai " + cmd.Name() + " 9 5 --agent codex --dry-run --repo demo --stable-polls 1"
+			if err == nil || !strings.Contains(err.Error(), "invalid repository") || !strings.Contains(err.Error(), "1 of 3") || !strings.HasSuffix(err.Error(), want) {
+				t.Fatalf("error = %v, want original cause, progress and %q", err, want)
+			}
+		})
+	}
+}
+
+func TestLoopRetryProgress(t *testing.T) {
+	cmd := newLoopCommand(true)
+	if err := cmd.ParseFlags([]string{"-a", "--file", "batch", "--ready", "pi"}); err != nil {
+		t.Fatal(err)
+	}
+	numbers := []int{4, 5, 6, 7}
+	r := &loopRetry{done: make(map[int]bool)}
+	r.complete(5)
+	r.resume = 6
+	cause := context.Canceled
+	err := r.failure(cmd, numbers, cause)
+	if !errors.Is(err, cause) || !strings.HasSuffix(err.Error(), "Rerun: tmux-ai issue-loop 6 4 7 --ready pi --observe") {
+		t.Fatalf("lost saved handoff or earlier deferred item: %v", err)
+	}
+	r.complete(6)
+	r.complete(7)
+	err = r.failure(cmd, numbers, deferredIssueBatch{4})
+	if !strings.HasSuffix(err.Error(), "Rerun: tmux-ai issue-loop 4 --ready pi") {
+		t.Fatalf("deferred retry: %v", err)
+	}
+	r.complete(4)
+	err = r.failure(cmd, numbers, cause)
+	if !errors.Is(err, cause) || strings.Contains(err.Error(), "Rerun:") {
+		t.Fatalf("cleanup failure after completion: %v", err)
 	}
 }

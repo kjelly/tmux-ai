@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
 
 	"github.com/junegunn/fzf/src"
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"golang.org/x/term"
 )
 
@@ -21,8 +24,87 @@ var loopTerminal = func(in io.Reader) bool {
 	return ok && term.IsTerminal(int(f.Fd()))
 }
 
-func selectLoopNumbers(ctx context.Context, kind, repo, excludeLabel string, out io.Writer, pick func(string, []string) ([]string, error)) ([]int, error) {
-	return selectForgeNumbers(ctx, forgeFor(ctx), kind, repo, excludeLabel, out, pick)
+func pickLoopNumbers(cmd *cobra.Command, f repositoryForge, kind, repo, excludeLabel string) ([]int, error) {
+	numbers, err := selectForgeNumbers(cmd.Context(), f, kind, repo, excludeLabel, cmd.ErrOrStderr(), pickLoopItems)
+	if err == nil && len(numbers) > 0 {
+		printLoopRerun(cmd, numbers)
+	}
+	return numbers, err
+}
+
+// Use the flags updated by the agent menu, before preset expansion. Replay
+// concrete numbers even when the original input came from stdin or a file.
+func printLoopRerun(cmd *cobra.Command, numbers []int) {
+	observe, _ := cmd.Flags().GetBool("observe")
+	fmt.Fprintln(cmd.ErrOrStderr(), "Rerun:", loopRerunCommand(cmd, numbers, observe))
+}
+
+func loopRerunCommand(cmd *cobra.Command, numbers []int, observe bool) string {
+	args := []string{"tmux-ai", cmd.Name()}
+	for _, n := range numbers {
+		args = append(args, strconv.Itoa(n))
+	}
+	cmd.Flags().Visit(func(f *pflag.Flag) {
+		if f.Name == "observe" || f.Name == "select-agents" || f.Name == "file" {
+			return
+		}
+		flag := "--" + f.Name
+		if values, ok := f.Value.(pflag.SliceValue); ok {
+			for _, value := range values.GetSlice() {
+				args = append(args, flag, value)
+			}
+		} else if f.Value.Type() == "bool" {
+			if f.Value.String() == "false" {
+				flag += "=false"
+			}
+			args = append(args, flag)
+		} else {
+			args = append(args, flag, f.Value.String())
+		}
+	})
+	if observe {
+		args = append(args, "--observe")
+	}
+	return shellJoin(args)
+}
+
+// Foreground retries use the original selection, not the expanded dependency
+// rounds or the PR numbers resolved from issues. Server jobs have their own cursor.
+type loopRetry struct {
+	done   map[int]bool
+	resume int
+}
+
+func (r *loopRetry) complete(n int) {
+	if r != nil {
+		r.done[n] = true
+	}
+}
+
+func (r *loopRetry) failure(cmd *cobra.Command, numbers []int, err error) error {
+	if err == nil {
+		return nil
+	}
+	var remaining []int
+	for _, n := range numbers {
+		if !r.done[n] {
+			remaining = append(remaining, n)
+		}
+	}
+	if len(remaining) == 0 {
+		return fmt.Errorf("%w\nAll %d items finished. No items to rerun.", err, len(numbers))
+	}
+	observe, _ := cmd.Flags().GetBool("observe")
+	observe = observe && remaining[0] == numbers[0]
+	finished := len(numbers) - len(remaining)
+	if r.resume != 0 && !r.done[r.resume] {
+		// A saved Draft handoff must be observed first, even if earlier
+		// items were deferred. Never transfer --observe to another item.
+		remaining = append([]int{r.resume}, slices.DeleteFunc(remaining, func(n int) bool { return n == r.resume })...)
+		observe = true
+	}
+	return fmt.Errorf("%w\n%d of %d items finished. %d remaining. Check for active agents before retrying.\nRerun: %s",
+		err, finished, len(numbers), len(remaining), loopRerunCommand(cmd, remaining, observe))
 }
 
 func loopItemHasLabel(item loopItem, label string) bool {

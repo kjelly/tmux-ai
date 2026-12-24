@@ -73,6 +73,7 @@ type prLoopOptions struct {
 	WaitDraftCI                      bool
 	GenericPrompts, IsolatedCheckout bool
 	ArchiveSessions                  bool
+	retry                            *loopRetry
 	jobProgress                      *loopProgress
 	saveJobProgress                  func() error
 	jobStartIndex                    int
@@ -194,6 +195,9 @@ Bare window numbers select windows in the session containing $TMUX_PANE.`,
 				if err != nil || !ok {
 					return err
 				}
+				if len(numbers) > 0 {
+					printLoopRerun(cmd, numbers)
+				}
 			}
 			if backend == "local" {
 				return localLoopCommand(cmd, options, kind, numbers, background, sharedAgent, configuredIssueAgent)
@@ -260,7 +264,7 @@ Bare window numbers select windows in the session containing $TMUX_PANE.`,
 				return err
 			}
 			if len(args) == 0 && len(files) == 0 {
-				numbers, err = selectLoopNumbers(cmd.Context(), kind, runOptions.Repo, runOptions.NeedsHumanLabel, cmd.ErrOrStderr(), pickLoopItems)
+				numbers, err = pickLoopNumbers(cmd, runOptions.commands, kind, runOptions.Repo, runOptions.NeedsHumanLabel)
 				if err != nil || len(numbers) == 0 {
 					return err
 				}
@@ -280,7 +284,9 @@ Bare window numbers select windows in the session containing $TMUX_PANE.`,
 					defer lock.Close()
 				}
 			}
-			return executeLoop(ctx, out, runOptions, numbers, issues, issueAgent)
+			runOptions.retry = &loopRetry{done: make(map[int]bool)}
+			err = executeLoop(ctx, out, runOptions, numbers, issues, issueAgent)
+			return runOptions.retry.failure(cmd, numbers, err)
 		},
 	}
 	if issues {
@@ -490,6 +496,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		issues.systemOne, issues.advisor = systemOne, advisor
 		issues.options.receiptDiagnoser = runOptions.receiptDiagnoser
 	}
+	var currentItem int
 	var genericTask *genericPRTask
 	var managed *managedPRAgents
 	if runOptions.launchAgents() {
@@ -505,6 +512,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 		}
 		if genericTask.canResumeDraftAfter(ctx, runErr) {
+			if options.retry != nil {
+				options.retry.resume = currentItem
+			}
 			fmt.Fprintf(out, "PR #%d: saved Draft handoff; rerun with --observe to resume.\n", genericTask.number)
 			return
 		}
@@ -552,6 +562,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		simulatedDone = issues.simulatedDone
 	}
 	runPR := func(ctx context.Context, item, number, index int, observe, hasNextIssue, inTracking bool) (bool, error) {
+		currentItem = item
 		runOptions.Observe = observe
 		if pausedForPerson(ctx, options, number, out) {
 			if managed != nil && managed.sessionAnchor != "" {
@@ -824,6 +835,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 							if rollbackErr != nil {
 								err = errors.Join(err, fmt.Errorf("roll back unsent Draft handoff: %w", rollbackErr))
 							} else if restored && previous == nil {
+								if options.retry != nil {
+									options.retry.resume = currentItem
+								}
 								fmt.Fprintf(out, "PR #%d: restored the previous Draft handoff; rerun with --observe to resume.\n", number)
 							}
 						}
@@ -1174,6 +1188,10 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			return false, fmt.Errorf("PR #%d [%d/%d]: %w", number, index+1, len(numbers), err)
 		}
+		// The item succeeded even if closing or resetting its panes fails.
+		if !blocked {
+			options.retry.complete(item)
+		}
 		if managed != nil {
 			if err := managed.finishPR(ctx); err != nil {
 				advisor.recovery(ctx, runOptions, 0, lastDispatch, genericTask, managed, err)
@@ -1262,6 +1280,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		if issues != nil {
 			fmt.Fprintf(out, "[%d/%d] Issue #%d\n", index+1, len(numbers), number)
 			if runOptions.DryRun && simulatedDone[item] {
+				options.retry.complete(item)
 				issues.recordWait(item, deferredTrackingIssue{})
 				if i := slices.Index(deferred, item); i >= 0 {
 					deferred = slices.Delete(deferred, i, i+1)
@@ -1346,6 +1365,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				p.DeferredIssues = deferred
 			}
 			if resolved == 0 {
+				if !isDeferred {
+					options.retry.complete(item)
+				}
 				if p := options.jobProgress; p != nil {
 					switch {
 					case isDeferred:
