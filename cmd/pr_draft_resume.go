@@ -484,8 +484,11 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 		if submitted.IsZero() {
 			submitted = time.Now()
 		}
+		if err := g.verifyPendingDraftProcess(ctx, receipt, options.receiptTimeout()); err != nil {
+			return nil, err
+		}
 		fmt.Fprintf(out, "PR #%d: saved Draft task in pane %s has no receipt yet.\n", g.number, receipt.Pane)
-		if err := waitForTaskReceipt(ctx, ex, receipt.Pane, receipt.Dir, "generic PR", options, submitted, out); err != nil {
+		if err := waitForDraftTaskReceipt(ctx, ex, receipt.Pane, receipt.Dir, "generic PR", options, submitted, out); err != nil {
 			if errors.Is(err, errTaskAgentExited) {
 				// A replacement agent started in the same shell keeps the pane
 				// identity but never read this task, so it cannot be resumed.
@@ -497,6 +500,9 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 			return nil, fmt.Errorf("PR #%d saved Draft task is still unconfirmed; inspect pane %s, then rerun with --observe to keep waiting: %w", g.number, receipt.Pane, err)
 		}
 		if err := g.verifyDraftPane(ctx, ex, receipt, options.receiptTimeout(), false); err != nil {
+			return nil, err
+		}
+		if err := g.verifyPendingDraftProcess(ctx, receipt, options.receiptTimeout()); err != nil {
 			return nil, err
 		}
 		if _, err := g.savedDraftRevision(ctx, draftReceiptDigest(data), receipt.DraftEvent); err != nil {
@@ -559,6 +565,25 @@ func (g *draftReadyGate) verifyDraftPane(ctx context.Context, ex tmux.Executor, 
 	}
 	if !draftPaneIdentityMatches(receipt.Identity, identity) {
 		return fmt.Errorf("PR #%d Draft pane %s changed; omit --observe to send a new task", g.number, receipt.Pane)
+	}
+	return nil
+}
+
+// verifyPendingDraftProcess refuses to credit a missing or late receipt to a
+// program that replaced the recorded agent under the same pane PID. Only tasks
+// with a CI handoff record that process.
+func (g *draftReadyGate) verifyPendingDraftProcess(ctx context.Context, receipt draftTaskReceipt, timeout time.Duration) error {
+	if receipt.Process == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	process, err := draftPaneProcess(ctx, receipt.Identity)
+	if err != nil {
+		return fmt.Errorf("PR #%d could not verify the agent in Draft pane %s; retry --observe: %w: %w", g.number, receipt.Pane, errDraftPaneUnverified, err)
+	}
+	if process != receipt.Process {
+		return fmt.Errorf("PR #%d Draft pane %s runs a different process than the recorded agent, which never confirmed its task; inspect the pane, then omit --observe to send a new task", g.number, receipt.Pane)
 	}
 	return nil
 }

@@ -331,6 +331,9 @@ func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, promp
 		}
 		return fmt.Errorf("%s task %s in pane %s after %s; inspect the pane before retrying: %w", kind, status, pane, receiptElapsed(started), err)
 	}
+	if publishAfterEnter {
+		return waitForDraftTaskReceipt(ctx, ex, pane, dir, kind, options, time.Now(), out)
+	}
 	return waitForTaskReceipt(ctx, ex, pane, dir, kind, options, time.Now(), out)
 }
 
@@ -374,12 +377,18 @@ func agentTaskPointer(kind, path, note string, publishAfterEnter bool) string {
 // waitForTaskReceipt continues to require an on-disk receipt, including when
 // the AGY activity check grants more time on the original pane.
 func waitForTaskReceipt(parent context.Context, ex tmux.Executor, pane, dir, kind string, options prLoopOptions, submitted time.Time, out io.Writer) error {
+	return waitForReceipt(parent, ex, pane, dir, kind, options, submitted, out, nil)
+}
+
+// draft is nil unless the task is a recorded Draft handoff.
+func waitForReceipt(parent context.Context, ex tmux.Executor, pane, dir, kind string, options prLoopOptions, submitted time.Time, out io.Writer, draft *draftReceiptWatch) error {
 	timeout := options.receiptTimeout()
 	receipt := filepath.Join(dir, "received")
 	fmt.Fprintf(out, "Waiting up to %s for pane %s to confirm receipt of the %s task.\n", timeout, pane, kind)
 	deadline := time.Now().Add(timeout)
-	// The deadline moves at most twice: for the AGY assessment and for one
-	// extension. Each move cancels the previous context, and so does return.
+	// The deadline moves for the AGY assessment, for one AGY extension and while
+	// a Draft agent is seen working; parent bounds the last. Each move cancels
+	// the previous context, and so does return.
 	var ctx context.Context
 	cancel := func() {}
 	defer func() { cancel() }()
@@ -402,6 +411,9 @@ wait:
 		info, err := os.Lstat(receipt)
 		switch {
 		case err == nil && info.IsDir():
+			if draft.replaced(parent) {
+				return fmt.Errorf("pane %s: another process replaced the agent; its receipt of the %s task is not trusted: %w", pane, kind, errTaskAgentExited)
+			}
 			return nil
 		case err == nil:
 			return fmt.Errorf("invalid %s task receipt from pane %s", kind, pane)
@@ -410,6 +422,15 @@ wait:
 		}
 		if agentExited {
 			return fmt.Errorf("pane %s: %s task not received after %s: %w", pane, kind, receiptElapsed(submitted), errTaskAgentExited)
+		}
+		if parent.Err() == nil && ctx.Err() != nil && draft.stillWorking() {
+			deadline = time.Now().Add(draft.window)
+			setDeadline(deadline)
+			if !draft.extended {
+				draft.extended = true
+				limit, _ := parent.Deadline()
+				fmt.Fprintf(out, "Pane %s: no receipt after %s, but the original agent still looks busy; waiting up to %s more while it works. The task is not resent.\n", pane, receiptElapsed(submitted), time.Until(limit).Round(time.Second))
+			}
 		}
 		if parent.Err() != nil || assessed && ctx.Err() != nil {
 			break
@@ -468,17 +489,25 @@ wait:
 					agentExited = true
 					continue
 				}
+				draft.busy()
 			}
 			if state.Dead || state.Known && (state.Command == "" || isShellCommand(state.Command)) {
 				// Recheck the receipt in case the agent wrote it before exiting.
 				agentExited = true
 				continue
 			}
+			if draft.replaced(ctx) {
+				agentExited = true
+				continue
+			}
+			draft.sample(ctx, deadline)
 		}
 		_ = waitPRPoll(ctx, poll-time.Since(probeStart))
 	}
 	if !known {
 		status = "pane unavailable and receipt unconfirmed"
+	} else if status == "receipt still pending" {
+		status = draft.status(status)
 	}
 	err := parent.Err()
 	if err == nil {

@@ -354,7 +354,7 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
-	for _, mode := range []string{"native", "native-superseded-ci", "generic", "blocked", "repair", "draft-review-base", "draft-review-base-issue", "draft-review-moved", "draft-review-moved-issue", "draft-review-moved-stale", "draft-review-repair", "draft-review-repeat", "draft-review-limit", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery", "superseded-ci-head", "superseded-ci-base"} {
+	for _, mode := range []string{"native", "native-superseded-ci", "generic", "blocked", "repair", "draft-review-base", "draft-review-base-issue", "draft-review-moved", "draft-review-moved-issue", "draft-review-moved-stale", "draft-review-repair", "draft-review-repeat", "draft-review-limit", "draft-review-late", "draft-review-late-issue", "draft-review-interrupted", "draft-review-interrupted-issue", "draft-review-interrupted-received", "draft-review-interrupted-received-issue", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery", "superseded-ci-head", "superseded-ci-base"} {
 		t.Run(mode, func(t *testing.T) { testLivePRLoopManagedAgents(t, mode) })
 	}
 }
@@ -667,6 +667,13 @@ while True:
             while not pathlib.Path(first + ".release-receipt").exists():
                 time.sleep(0.02)
             time.sleep(0.5)
+        if mode.startswith(("draft-review-late", "draft-review-interrupted")) and role == "draft" and count == 1:
+            # The agent skips the receipt step and starts on the repair.
+            print("working (esc to interrupt)", flush=True)
+            pathlib.Path(first + ".late-started").touch(exist_ok=False)
+            while not pathlib.Path(first + ".late-release").exists():
+                time.sleep(0.02)
+            print("\033[2J\033[H", end="", flush=True)
         receipt.mkdir()
         if prompt.startswith("Independently review Draft PR "):
             assert "Do not query branch protection settings" in prompt and "repository rules" not in prompt
@@ -926,7 +933,7 @@ while True:
 			// All three cases need a fresh verification task for the moved version.
 			args = append(args, "--max-actions", "3")
 		}
-		err := run(args)
+		err := runWithLateReceipt(t, mode, state, args, &ctx, run)
 		// Issue #106: independent reviews open in the PR's session.
 		if strings.Contains(out.String(), "Review #333 tmux session") || !strings.Contains(out.String(), "PR #333 tmux session") {
 			t.Fatalf("independent review opened its own tmux session:\n%s", &out)
@@ -952,6 +959,17 @@ while True:
 				t.Fatalf("unexpected reviews after base change: %+v, err %v", rounds, err)
 			}
 			want = append(want, "ready:start:pr-333", "ready:$review 333")
+		case "draft-review-late", "draft-review-late-issue", "draft-review-interrupted", "draft-review-interrupted-issue",
+			"draft-review-interrupted-received", "draft-review-interrupted-received-issue":
+			want = append(want, "ready:start:pr-333", "ready:$review 333")
+			if err != nil || !strings.Contains(out.String(), "merged; stopped") {
+				t.Fatalf("Draft with a late receipt did not merge: %v\n%s", err, &out)
+			}
+			extended := strings.Contains(out.String(), "original agent still looks busy")
+			resumed := strings.Contains(out.String(), "resumed Draft handoff from pane")
+			if interrupted := strings.Contains(mode, "interrupted"); resumed != interrupted || !strings.Contains(mode, "received") && !extended {
+				t.Fatalf("unexpected receipt wait: extended=%t resumed=%t\n%s", extended, resumed, &out)
+			}
 		case "draft-review-repair", "draft-review-moved", "draft-review-moved-issue", "draft-review-moved-stale":
 			want = append(want, "ready:start:pr-333", "ready:$review 333")
 			if err != nil || !strings.Contains(out.String(), "merged; stopped") {
