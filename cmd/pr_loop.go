@@ -285,8 +285,11 @@ Bare window numbers select windows in the session containing $TMUX_PANE.`,
 				}
 			}
 			runOptions.retry = &loopRetry{done: make(map[int]bool)}
-			err = executeLoop(ctx, newLoopOutput(out), runOptions, numbers, issues, issueAgent)
-			return runOptions.retry.failure(cmd, numbers, err)
+			out = newLoopOutput(out)
+			err = executeLoop(ctx, out, runOptions, numbers, issues, issueAgent)
+			err = runOptions.retry.failure(cmd, numbers, err)
+			finishLoopTitle(out, err)
+			return err
 		},
 	}
 	if issues {

@@ -114,6 +114,8 @@ tmux-ai pr-loop 80 -R owner/repo -A codex -n
 
 在終端機執行時，每則訊息前會有彩色標記：`━━` 新項目、`▶` 派工、`…` 等待、`✓` 完成、`!` 警告、`✗` 失敗、`·` 一般資訊。項目標題、完成、警告與失敗會以粗體顯示。輸出導向檔案或 pipe、使用 `--background`、設定 `NO_COLOR` 或 `TERM=dumb` 時維持純文字。
 
+同樣在終端機執行時，runner 會把目前狀態寫進終端機標題，例如 `… [1/2] PR #80: waiting for checks`；失敗結束時標題改為 `✗` 加上錯誤訊息。在 tmux 裡這是 pane 標題 `#T`：`set-titles on` 且 `set-titles-string` 含 `#T` 時會顯示在外層終端機標題；要在狀態列看到，請在 `window-status-format` 加上 `#T`。維持純文字的情況下不會更動標題。
+
 升級提醒：本版移除 `pingpong`、`coordinate`、`workflow`、`handoff complete`、`relay`、`schedule`、`broadcast`、`repl`、`popup`、`template`、`context`、`pipe`、`watch` 與 `run`。舊的工作流程和交接 preset 無法直接匯入 loop。請更新相關腳本與 tmux 快捷鍵。對既有 pane 送出問題可用 `ask`，追蹤輸出可用 `follow`。`follow --then` 不再自動載入 `context.md`。
 
 ---
