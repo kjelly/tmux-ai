@@ -37,7 +37,7 @@ var (
 	prNumberedSelection  = regexp.MustCompile(`^[›❯>]` + prHorizontalSpace + `*[0-9]+[.)](?:` + prHorizontalSpace + `|$)`)
 	prHorizontalRule     = regexp.MustCompile(`^─{3,}$`)
 	agyWorkingFooter     = regexp.MustCompile(`(?i)^esc to cancel(?:` + prHorizontalSpace + `{2,}\S.*)?$`)
-	agyRunningTimer      = regexp.MustCompile(`^● +\[[0-9]{2}:[0-9]{2}:[0-9]{2}\] .+ timer running$`)
+	agyRunningTimer      = regexp.MustCompile(`^● +\[[0-9]{2}:[0-9]{2}:[0-9]{2}\] (.+ timer running)$`)
 	agySpinner           = regexp.MustCompile(`^[⠀-⣿]+\s+`)
 	agyProgressAge       = regexp.MustCompile(`(?: ·)?\s+[0-9]+[hms](?:[0-9]+[ms])*$`)
 	claudeBackgroundTask = regexp.MustCompile(`(?:^| · |, )[1-9][0-9]* (?:shells?|monitors?)(?:, ?| · |$)`)
@@ -113,29 +113,29 @@ func inspectPiEditor(lines []string) (start, end int, activity prPaneActivity) {
 
 // agy leaves the composer visible while working. Its shortcut footer can even
 // return to the idle label while the panel above shows a subagent or timer.
-func agyIsWorking(lines []string) bool {
+func inspectAgyPanel(lines []string) (start int, working bool) {
 	footer := len(lines) - 1
 	if footer < 1 || !prHorizontalRule.MatchString(strings.TrimSpace(lines[footer-1])) {
-		return false
+		return 0, false
 	}
 	label := strings.TrimSpace(lines[footer])
-	if agyWorkingFooter.MatchString(label) {
-		return true
+	working = agyWorkingFooter.MatchString(label)
+	if !working && (!strings.HasPrefix(label, "? for shortcuts") ||
+		!(strings.HasSuffix(label, " subagent(s)") || strings.HasSuffix(label, " task(s) · /tasks"))) {
+		return 0, false
 	}
-	if !strings.HasPrefix(label, "? for shortcuts") ||
-		!(strings.HasSuffix(label, " subagent(s)") || strings.HasSuffix(label, " task(s) · /tasks")) {
-		return false
-	}
-	for row := footer - 2; row >= 0; row-- {
-		line := strings.TrimSpace(lines[row])
+	start = footer - 1
+	for start > 0 {
+		line := strings.TrimSpace(lines[start-1])
 		if prHorizontalRule.MatchString(line) {
 			break
 		}
+		start--
 		if strings.HasPrefix(line, "● Agent(") || agyRunningTimer.MatchString(line) {
-			return true
+			working = true
 		}
 	}
-	return false
+	return start, working
 }
 
 // Claude shows its input prompt while a background shell or monitor is running.
@@ -164,7 +164,7 @@ func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
 	firstPromptRow := max(0, len(lines)-6)
 	composerStart, composerEnd, openCode := inspectOpenCodeComposer(lines)
 	piStart, piEnd, pi := inspectPiEditor(lines)
-	agyWorking := agyIsWorking(lines)
+	agyPanelStart, agyWorking := inspectAgyPanel(lines)
 	working := openCode == prPaneWorking || pi == prPaneWorking || agyWorking || claudeHasBackgroundTasks(lines)
 	needsInput := openCode == prPaneNeedsInput || pi == prPaneNeedsInput
 	prompt := openCode == prPanePrompt || pi == prPanePrompt
@@ -181,6 +181,10 @@ func inspectPRPaneScreen(screen string) (prPaneActivity, string) {
 		case row >= firstPromptRow && prNumberedSelection.MatchString(trimmed):
 			needsInput = true
 		case row == len(lines)-1 && agyWorking:
+		case agyWorking && row >= agyPanelStart && agyRunningTimer.MatchString(trimmed):
+			// Ignore the clock only for progress. Model evidence and result
+			// verification still use the original capture.
+			output = append(output, agyRunningTimer.ReplaceAllString(trimmed, "● $1"))
 		case agyWorking && (agySpinner.MatchString(trimmed) || strings.HasPrefix(trimmed, "● Agent(")):
 			output = append(output, agyProgressAge.ReplaceAllString(agySpinner.ReplaceAllString(trimmed, ""), ""))
 		case row >= firstControlRow && prWorkingLine.MatchString(trimmed):
@@ -237,6 +241,7 @@ type prPaneWatch struct {
 
 	phase        prPhase
 	pane         string
+	panePID      int
 	last         prPaneActivity
 	lastActivity prPaneActivity
 	lastOutput   string
@@ -246,6 +251,7 @@ type prPaneWatch struct {
 	diagnosed    bool
 	unavailable  int
 
+	waitingReported bool
 	systemOneFrame  string
 	systemOneCancel context.CancelFunc
 	systemOneResult <-chan prSystemOneResult
@@ -263,13 +269,14 @@ type prPaneWatch struct {
 
 func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, now time.Time) error {
 	if w.phase != phase || w.pane != paneID {
+		w.panePID = 0
 		w.resetSystemOne()
 		w.pane = paneID
 		w.phase, w.last, w.lastActivity, w.lastOutput = phase, 0, 0, ""
 		w.haveCapture, w.sawActivity, w.diagnosed = false, false, false
 		w.unavailable = 0
 		w.lastProgress = now
-		w.inputKey, w.modelInput = "", ""
+		w.inputKey = ""
 	}
 	state := readPaneStateContext(ctx, w.executor, paneID)
 	if err := ctx.Err(); err != nil {
@@ -285,6 +292,7 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		unavailable = prPaneShell
 	}
 	if unavailable == 0 && state.runSocket != "" {
+		w.resetSystemOne()
 		busy, err := state.runRequest(ctx, loopRunRequest{})
 		if err != nil {
 			return fmt.Errorf("pane %s: %w", paneID, err)
@@ -314,6 +322,12 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		return nil
 	}
 	w.unavailable = 0
+	// A respawn can preserve both the pane ID and the visible text.
+	if w.panePID != state.PID {
+		w.resetSystemOne()
+		w.inputKey = ""
+		w.panePID = state.PID
+	}
 	if state.InMode {
 		w.resetSystemOne()
 		w.report(phase, paneID, prPaneInMode)
@@ -336,7 +350,10 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 	if !w.haveCapture || output != w.lastOutput || activity != w.lastActivity || w.systemOne != nil && w.systemOneFrame == "" {
 		w.lastProgress, w.diagnosed = now, false
 		if w.systemOne != nil {
-			w.resetSystemOne()
+			w.cancelSystemOneRequest()
+			if activity != w.lastActivity {
+				w.waitingReported = false
+			}
 			w.systemOneFrame = boundedPRPaneScreen(screen)
 		}
 	}
@@ -374,6 +391,12 @@ type prSystemOneResult struct {
 }
 
 func (w *prPaneWatch) resetSystemOne() {
+	w.cancelSystemOneRequest()
+	w.waitingReported = false
+	w.modelInput = ""
+}
+
+func (w *prPaneWatch) cancelSystemOneRequest() {
 	if w.systemOneCancel != nil {
 		w.systemOneCancel()
 	}
@@ -385,18 +408,7 @@ func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen
 	case result := <-w.systemOneResult:
 		w.systemOneCancel()
 		w.systemOneCancel, w.systemOneResult = nil, nil
-		// Act on the result only for the exact screen it judged, and not
-		// while the pane shows a running indicator.
-		if w.alertInput && result.err == nil && result.diagnosis.State == "needs_input" &&
-			activity != prPaneWorking && boundedPRPaneScreen(screen) == w.systemOneAsked {
-			w.modelInput = w.systemOneAsked
-		}
-		if result.err != nil {
-			fmt.Fprintf(w.out, "%s pane %s: Ollama System One diagnostic unavailable: %v\n", w.label(w.phase), w.pane, result.err)
-		} else {
-			fmt.Fprintf(w.out, "%s pane %s: Ollama System One diagnostic (%s): %s%s\n", w.label(w.phase), w.pane, result.diagnosis.State, result.diagnosis.Summary,
-				w.staleNote(screen, now))
-		}
+		w.reportSystemOne(result, screen, now, activity)
 	default:
 	}
 	if w.diagnosed || strings.TrimSpace(screen) == "" || now.Sub(w.lastProgress) < w.diagnoseAfter || ctx.Err() != nil {
@@ -435,6 +447,30 @@ func (w *prPaneWatch) pollSystemOne(ctx context.Context, state paneState, screen
 		diagnosis, err := classify(requestCtx, input)
 		result <- prSystemOneResult{diagnosis: diagnosis, err: err}
 	}()
+}
+
+func (w *prPaneWatch) reportSystemOne(result prSystemOneResult, screen string, now time.Time, activity prPaneActivity) {
+	if result.err != nil {
+		w.waitingReported = false
+		fmt.Fprintf(w.out, "%s pane %s: Ollama System One diagnostic unavailable: %v\n", w.label(w.phase), w.pane, result.err)
+		return
+	}
+	d := result.diagnosis
+	note := w.staleNote(screen, now)
+	// Historical advice must neither establish nor clear the current state.
+	if note == "" {
+		if w.alertInput && d.State == "needs_input" && activity != prPaneWorking {
+			w.modelInput = w.systemOneAsked
+		}
+		if d.State == "waiting" && w.waitingReported {
+			return
+		}
+		w.waitingReported = d.State == "waiting"
+	}
+	if d.State == "waiting" {
+		d.Summary += " (reason unknown)"
+	}
+	fmt.Fprintf(w.out, "%s pane %s: Ollama System One diagnostic (%s): %s%s\n", w.label(w.phase), w.pane, d.State, d.Summary, note)
 }
 
 // updateHumanInput reports once when the pane starts needing a person, again
