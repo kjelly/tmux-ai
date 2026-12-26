@@ -270,6 +270,13 @@ func TestPollDraftCIResultUsesCurrentTaskFile(t *testing.T) {
 	}
 	original, replacement := strings.Repeat("1", 32), strings.Repeat("2", 32)
 	writeRequest(original)
+	var timingLog bytes.Buffer
+	at := time.Unix(1000, 0)
+	ctx = withLoopTiming(ctx, &timingLog, false)
+	timer := timingFor(ctx)
+	timer.now = func() time.Time { return at }
+	timer.beginPR(333)
+	timer.enter("draft")
 	// No tmux executor is installed. Publishing CI must be independent of
 	// whichever process is reading the pane when the request completes.
 	agents := &managedPRAgents{
@@ -277,6 +284,7 @@ func TestPollDraftCIResultUsesCurrentTaskFile(t *testing.T) {
 		out:     io.Discard,
 	}
 	waiting, err := agents.pollDraftCI(ctx, 333, nil, func(context.Context, *prDraftCIHandoff) error {
+		at = at.Add(4 * time.Minute)
 		writeRequest(replacement)
 		return nil
 	})
@@ -290,6 +298,9 @@ func TestPollDraftCIResultUsesCurrentTaskFile(t *testing.T) {
 	waiting, err = agents.pollDraftCI(ctx, 333, nil, nil)
 	if err != nil || !waiting {
 		t.Fatalf("current request: waiting = %t, err = %v", waiting, err)
+	}
+	if strings.Count(timingLog.String(), "finished CI wait elapsed=4m0s total=4m0s") != 1 {
+		t.Fatal(timingLog.String())
 	}
 	result := filepath.Join(dir, "result-"+replacement+".txt")
 	if err := publishTaskResult(result, "duplicate observer", nil); err != nil {

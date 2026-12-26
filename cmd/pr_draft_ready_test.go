@@ -2664,6 +2664,11 @@ esac
 		verdict := func(approved bool, reason string) draftReadyReview {
 			return draftReadyReview{draftReadyCandidate: candidate, Approved: &approved, Reason: reason}
 		}
+		var timingLog bytes.Buffer
+		at := time.Unix(1000, 0)
+		timer := &loopTiming{out: &timingLog, now: func() time.Time { return at }}
+		timer.beginPR(104)
+		ctx := context.WithValue(ctx, timingKey{}, timer)
 		round := func(t *testing.T, review func(context.Context, draftReadyCandidate, string) (draftReadyReview, error)) (string, error) {
 			t.Helper()
 			var out bytes.Buffer
@@ -2707,11 +2712,15 @@ esac
 		}
 		// Round 4: the target branch moves while the reviewer works.
 		out, err = round(t, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
+			at = at.Add(2 * time.Minute)
 			t.Setenv("TMUXAI_GATE_BASE", advanced)
 			return verdict(true, "verified"), nil
 		})
 		if err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") || !strings.Contains(out, "review round 4 revision_changed") {
 			t.Fatalf("base change not recorded: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "round=4 HEAD="+head+" base="+base+" review=2m0s outcome=revision_changed") {
+			t.Fatal(out)
 		}
 		rounds, err := gate.reviewRounds()
 		if err != nil || len(rounds) != 4 {
@@ -2756,9 +2765,13 @@ esac
 			if !strings.Contains(findings, "round 4 revision_changed") || !strings.Contains(findings, "superseded: live base is now cccccccccccc") {
 				t.Fatalf("reviewer cannot tell superseded evidence: %q", findings)
 			}
+			at = at.Add(3 * time.Minute)
 			approved := true
 			return draftReadyReview{draftReadyCandidate: current, Approved: &approved, Reason: "verified at the new base"}, nil
-		}, io.Discard)
+		}, &timingLog)
+		if !strings.Contains(timingLog.String(), "round=5 HEAD="+head+" base="+advanced+" review=3m0s outcome=passed") || !strings.Contains(timingLog.String(), "current ready elapsed=0s total=5m0s") {
+			t.Fatal(timingLog.String())
+		}
 		if !ok || err != nil {
 			t.Fatalf("accept = %v, %v", ok, err)
 		}
@@ -2780,7 +2793,8 @@ esac
 		if phase, err := restarted.poll(ctx, false); phase != prReady || err != nil {
 			t.Fatalf("poll = %s, %v", phase, err)
 		}
-		if text := report.String(); !strings.Contains(text, "round 5 passed at HEAD eeeeeeeeeeee, base cccccccccccc") ||
+		if text := report.String(); !strings.Contains(text, "review=unknown") ||
+			!strings.Contains(text, "round 5 passed at HEAD eeeeeeeeeeee, base cccccccccccc") ||
 			!strings.Contains(text, `verified checks: "test", "CI / repo verification"`) ||
 			!strings.Contains(text, "reusable: same HEAD and live base") || !strings.Contains(text, "round 1 needs_fix") ||
 			!strings.Contains(text, "superseded: live base is now cccccccccccc") {
@@ -2800,7 +2814,8 @@ esac
 		if _, err := moving.poll(ctx, false); err == nil || !strings.Contains(err.Error(), "changed phase, HEAD or live base") {
 			t.Fatalf("moved base kept the approval: %v", err)
 		}
-		if text := report.String(); !strings.Contains(text, "round 5 passed") || !strings.Contains(text, "re-verify: live base is now dddddddddddd") {
+		if text := report.String(); !strings.Contains(text, "review=unknown") ||
+			!strings.Contains(text, "round 5 passed") || !strings.Contains(text, "re-verify: live base is now dddddddddddd") {
 			t.Fatalf("handoff report after the base moved = %q", text)
 		}
 	})

@@ -162,6 +162,9 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 	handoffPath := filepath.Join(ci.dir, "handoff.json")
 	handoff, err := ci.readHandoff(handoffPath)
 	if err != nil || handoff == nil {
+		if ci.handoff != nil && err == nil {
+			timingFor(ctx).enter("draft")
+		}
 		ci.handoff = nil
 		return false, err
 	}
@@ -170,6 +173,9 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 	}
 	resultPath := filepath.Join(ci.dir, "result-"+handoff.Request+".txt")
 	if _, err := os.Lstat(resultPath); !errors.Is(err, os.ErrNotExist) {
+		if ci.handoff != nil && err == nil {
+			timingFor(ctx).enter("draft")
+		}
 		ci.handoff = nil
 		return false, err
 	}
@@ -184,6 +190,7 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 			}
 			ci.prURL = target.URL
 		}
+		timingFor(ctx).enter("CI wait")
 		ci.handoff = handoff
 		ci.queryErrors = 0
 		fmt.Fprintf(a.out, "PR #%d: waiting for %d CI checks at HEAD %.12s.\n", number, len(handoff.Checks), handoff.Head)
@@ -268,6 +275,7 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 		response = draftCIExpired()
 	}
 	ci.handoff = nil
+	timingFor(ctx).enter("draft")
 	fmt.Fprintf(a.out, "PR #%d: recorded Draft CI result. %s\n", number, response.prompt)
 	return true, nil
 }

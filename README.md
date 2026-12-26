@@ -1159,6 +1159,33 @@ label。若 `issue-loop` 還有下一筆，貼標成功後會等目前的 agent 
 不加 `--observe` 重跑，讓 runner 派送新任務。`--observe` 接回的 Draft 任務會沿用原本的 `blocker.json`，在同一個 HEAD
 立刻再次停下；Ready PR 則會跳過初始派送，沒有 agent 工作。
 
+**從 runner 輸出看各階段耗時**
+
+`issue-loop` 和 `pr-loop` 會在階段切換時印出 `timing`。等待期間，距上次更新滿一分鐘後，
+下一次輪詢會再顯示目前階段。以下節錄同一次執行的輸出（SHA 已縮短）。
+
+```text
+Issue #12 timing: finished issue elapsed=10m0s total=10m0s
+PR #40 timing: finished handoff elapsed=1m0s total=11m0s
+PR #40 timing: finished draft elapsed=2m0s total=13m0s
+PR #40 timing: current CI wait elapsed=1m0s total=14m0s
+PR #40 timing: finished CI wait elapsed=3m0s total=16m0s
+PR #40 timing: finished candidate elapsed=1m0s total=18m0s
+PR #40 timing: round=1 HEAD=8f312a base=61ba93 review=4m0s outcome=passed
+PR #40 timing: finished ready elapsed=2m0s total=24m0s
+```
+
+`elapsed` 是該段已過時間。`issue` 從派工到確認 Draft PR，`handoff` 到 PR 階段接手。
+`draft` 包含 agent 作業，只有交給 runner 輪詢的 CI 才另列為 `CI wait`。
+`candidate` 從讀到候選回報開始，`review` 包括啟動與收尾獨立 reviewer，
+後續的版本與 checks 複驗另列為 `verification`。每輪的 `base` 是當時的 live base。
+`ready` 包含後續審查與等待合併。
+
+`total` 從 Issue 派工算到目前或觀測到合併。直接接手 PR 時從開始追蹤 PR 起算。
+並行工作只算一次。用 `--observe` 恢復 Draft 時，沿用回執中的 Issue 或 Draft 派工時間，
+包含停機時間。無法還原的階段耗時、缺漏或異常的時間顯示 `unknown`。
+計時只出現在 runner 輸出，既有審查紀錄沒有 reviewer 開始時間。runner 不從 pane 存活時間推算本機測試耗時。
+
 每輪獨立審查的結果會寫入同一目錄的 `review-rounds.json`，保留最近 50 輪。每筆記錄受審的
 HEAD、live base、結論與下一個具體動作，以及受審的候選回報識別碼 `submission`（reviewer 退回的 `needs_fix` 輪次另記 `reviewer_rejected` 與保存發現的快照 `findings_digest`），並分開記錄 checks：`reported_checks` 是 reviewer 列出的名稱，
 僅代表其說法；`verified_checks` 只在該輪通過、runner 已在 GitHub 核實這些 checks 在受審版本通過時寫入。結論分為

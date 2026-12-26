@@ -594,6 +594,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 		}
 		runOptions.Number = number
+		timingFor(ctx).beginPR(number)
 		if issues == nil && len(numbers) > 1 {
 			fmt.Fprintf(out, "[%d/%d] PR #%d\n", index+1, len(numbers), number)
 		}
@@ -923,6 +924,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if err != nil {
 					return "", err
 				}
+				if genericTask != nil {
+					timingFor(ctx).resume(genericTask.dispatch)
+				}
 			}
 			if phase == prDraft && draftGate != nil && genericTask.draftApprovalSuperseded(draftGate.lastDraftEvent) {
 				return "GitHub reports a new return to Draft after the previous Ready approval. Verify the new Draft assignment and submit a fresh Ready candidate.", nil
@@ -1127,6 +1131,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			query = func(ctx context.Context, repo string, pr int) (prPhase, error) {
 				phase, err := guardedQuery(ctx, repo, pr)
 				if err == nil && phase == prMerged {
+					timingFor(ctx).enter("")
 					err = issues.waitForIssueClosure(ctx, item, pr)
 				}
 				return phase, err
@@ -1285,6 +1290,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				return err
 			}
 		}
+		ctx := withLoopTiming(ctx, out, runOptions.DryRun)
 		number := item
 		if managed != nil {
 			managed.issueDispatch = nil
@@ -1343,6 +1349,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 						if managed != nil {
 							managed.issueDispatch = nil
 						}
+						ctx = withLoopTiming(ctx, out, runOptions.DryRun)
 						resolved, err := issues.resolve(ctx, child, managed, obs, parent)
 						if err != nil {
 							return false, err
@@ -1766,6 +1773,7 @@ func (githubForge) workflow(ctx context.Context, repo string, number int) (prWor
 // handBack runs before a PR returns from the ready phase to the draft agent. It
 // reports whether the Draft state must be confirmed again.
 func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send prCommandSender, reviewReady func(context.Context) error, checkPane func(context.Context, prPhase) (string, error), handBack func(context.Context) (bool, error), waitingForDraftCI func() bool, wait func(context.Context, time.Duration) error, now func() time.Time, out io.Writer) error {
+	timing := timingFor(ctx)
 	var dispatched, candidate prPhase
 	var phaseStarted time.Time
 	phaseTimeoutError := func() error {
@@ -1825,10 +1833,12 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 			queryErrors = 0
 			switch phase {
 			case prMerged:
+				timing.enter("")
 				fmt.Fprintf(out, "PR %s#%d: merged; stopped.\n", o.Repo, o.Number)
 				return nil
 			case prQueued:
 				if dispatched != prQueued {
+					timing.enter(string(phase))
 					fmt.Fprintf(out, "PR #%d is in the merge train (merge-queue); waiting for GitHub to confirm merge.\n", o.Number)
 					dispatched, phaseStarted = prQueued, now()
 				}
@@ -1848,6 +1858,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 				}
 				if stable >= o.StablePolls && phase != dispatched {
 					if o.Observe && dispatched == "" {
+						timing.enter(string(phase) + " (observed)")
 						fmt.Fprintf(out, "PR %s#%d: observing %s; initial command skipped.\n", o.Repo, o.Number, phase)
 						o.Observe = false
 					} else {
@@ -1865,6 +1876,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 						if actions >= o.MaxActions {
 							return fmt.Errorf("reached --max-actions=%d before merge", o.MaxActions)
 						}
+						timing.enter(string(phase))
 						if phase == prReady {
 							if o.DryRun {
 								showPRReviewPlan(o, out)
@@ -1946,6 +1958,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 					err = fmt.Errorf("reached --max-actions=%d before merge", o.MaxActions)
 				} else {
 					text := strings.ReplaceAll(o.DraftCommand, "{pr}", strconv.Itoa(o.Number))
+					timing.enter("draft")
 					err = send(checkCtx, prDraft, text+" "+followup)
 					if errors.Is(err, errDraftRepairSuperseded) {
 						fmt.Fprintf(out, "PR #%d: Draft changed before repair delivery; no task sent. Checking the current candidate.\n", o.Number)
@@ -1985,6 +1998,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 		if retryReason != "" {
 			fmt.Fprintf(out, "PR #%d: %s; retrying in %s.\n", o.Number, retryReason, pollDelay)
 		}
+		timing.poll()
 		if err := wait(ctx, pollDelay); err != nil {
 			return err
 		}
