@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -90,5 +91,59 @@ func TestLoopOutputWrite(t *testing.T) {
 	want := "━━ [1/2] PR #1\n▶ PR #1 draft agent x started in pane %5.\n    View: tmux-ai x\n\a… Waiting for a.\n  second line\npartial\n\n━━ [2/2] PR #2\n"
 	if plain != want {
 		t.Errorf("got  %q\nwant %q", plain, want)
+	}
+}
+
+func TestLoopOutputTitle(t *testing.T) {
+	var buffer bytes.Buffer
+	out := &loopOutput{out: &buffer, title: true}
+	title := func(write func()) string {
+		t.Helper()
+		buffer.Reset()
+		write()
+		m := regexp.MustCompile(`\x1b\]2;([^\a]*)\a`).FindAllStringSubmatch(buffer.String(), -1)
+		switch len(m) {
+		case 0:
+			return ""
+		case 1:
+			return m[0][1]
+		}
+		t.Fatalf("several titles in %q", buffer.String())
+		return ""
+	}
+	print := func(text string) func() { return func() { fmt.Fprint(out, text) } }
+	for _, tc := range []struct{ text, want string }{
+		{"[1/2] PR #1\n", "[1/2] PR #1"},
+		{"PR #1 draft agent x started in pane %5.\n", "▶ [1/2] PR #1 draft agent x started in pane %5."},
+		// Details, general information and model text keep the title.
+		{"  View: tmux-ai x\n", ""},
+		{"Admission: admitted, o/r: 1 of 2 write slots in use\n", ""},
+		{"Issue #13 triage: System One ready (0.30): Could not verify.\n", ""},
+		{"Waiting for a.\nWaiting for b.\n", "… [1/2] Waiting for a."},
+		// An unchanged state is not sent again.
+		{"Waiting for a.\n", ""},
+		{"PR query failed (1/3): \"a\x07b\u009c\"\n", `! [1/2] PR query failed (1/3): "ab"`},
+		{"[1/1] Issue #2\n", "[1/1] Issue #2"},
+		{"Waiting for " + string(bytes.Repeat([]byte("é"), 200)) + "\n", "… Waiting for " + string(bytes.Repeat([]byte("é"), 85)) + "…"},
+	} {
+		if got := title(print(tc.text)); got != tc.want {
+			t.Errorf("%q: title %q, want %q", tc.text, got, tc.want)
+		}
+	}
+	if got := title(func() { finishLoopTitle(out, nil) }); got != "" {
+		t.Errorf("success changed the title to %q", got)
+	}
+	if got := title(func() { finishLoopTitle(out, errors.New("PR #2: boom\nRerun: x")) }); got != "✗ PR #2: boom" {
+		t.Errorf("failure title %q", got)
+	}
+
+	// Without a terminal title, nothing is added to the output.
+	plain := &loopOutput{out: &buffer}
+	if got := title(func() {
+		fmt.Fprint(plain, "Waiting for a.\n")
+		finishLoopTitle(plain, errors.New("x"))
+		finishLoopTitle(&buffer, errors.New("x"))
+	}); got != "" {
+		t.Errorf("title %q written without a terminal title", got)
 	}
 }

@@ -133,12 +133,15 @@ func localLoopCommand(cmd *cobra.Command, o prLoopOptions, kind string, numbers 
 		return submitLoopJob(ctx, cmd.OutOrStdout(), cmd.Name(), o, numbers, issueAgent)
 	}
 	o.retry = &loopRetry{done: make(map[int]bool)}
+	out := newLoopOutput(cmd.OutOrStdout())
 	if !o.DryRun {
-		err = executeLocal(ctx, newLoopOutput(cmd.OutOrStdout()), o, numbers, kind == "Issue", issueAgent)
+		err = executeLocal(ctx, out, o, numbers, kind == "Issue", issueAgent)
 	} else {
-		err = p.run(ctx, newLoopOutput(cmd.OutOrStdout()), o, numbers, kind == "Issue")
+		err = p.run(ctx, out, o, numbers, kind == "Issue")
 	}
-	return o.retry.failure(cmd, numbers, err)
+	err = o.retry.failure(cmd, numbers, err)
+	finishLoopTitle(out, err)
+	return err
 }
 
 var errLocalDispatch = errors.New("local preview cannot dispatch agents")

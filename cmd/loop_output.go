@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"unicode"
 
 	"golang.org/x/term"
 )
@@ -18,6 +19,9 @@ type loopOutput struct {
 	out     io.Writer
 	started bool
 	midLine bool
+	// title mirrors the current state in the terminal title.
+	title              bool
+	progress, lastName string
 }
 
 // newLoopOutput returns out unchanged unless it is a terminal that accepts
@@ -26,7 +30,7 @@ func newLoopOutput(out io.Writer) io.Writer {
 	if !styledTerminal(out) {
 		return out
 	}
-	return &loopOutput{out: out}
+	return &loopOutput{out: out, title: true}
 }
 
 func styledTerminal(out io.Writer) bool {
@@ -124,6 +128,7 @@ func (o *loopOutput) writeMessage(b *strings.Builder, line string) {
 	if style == loopHeading && o.started {
 		b.WriteByte('\n')
 	}
+	o.writeTitle(b, style, text)
 	b.WriteString("\x1b[" + style.color + "m" + style.marker + "\x1b[0m ")
 	if style.bold {
 		b.WriteString("\x1b[1m" + highlightLoopLine(text, true) + "\x1b[0m")
@@ -144,4 +149,64 @@ func highlightLoopLine(line string, bold bool) string {
 		}
 		return "\x1b[1m" + match + "\x1b[22m"
 	})
+}
+
+const loopTitleLimit = 100
+
+var loopTitleProgress = regexp.MustCompile(`^\[\d+/(\d+)\]`)
+
+// writeTitle sets the terminal title (the pane title inside tmux) to the
+// latest state of the loop. General information keeps the previous title:
+// it rarely changes what the user is waiting for, and some of it is text
+// written by a model.
+func (o *loopOutput) writeTitle(b *strings.Builder, style loopLineStyle, text string) {
+	if !o.title || style == loopInfo {
+		return
+	}
+	var name string
+	if style == loopHeading {
+		o.progress = ""
+		if m := loopTitleProgress.FindStringSubmatch(text); m != nil && m[1] != "1" {
+			o.progress = m[0] + " "
+		}
+		name = text
+	} else {
+		name = style.marker + " " + o.progress + text
+	}
+	if name = loopTitleText(name); name != o.lastName {
+		o.lastName = name
+		b.WriteString("\x1b]2;" + name + "\a")
+	}
+}
+
+// loopTitleText drops control characters, which could end the title sequence
+// early, and shortens long messages.
+func loopTitleText(text string) string {
+	runes := []rune(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, text))
+	if len(runes) > loopTitleLimit {
+		return string(runes[:loopTitleLimit-1]) + "…"
+	}
+	return string(runes)
+}
+
+// finishLoopTitle shows a failed run in the title. The error itself is
+// printed by the root command, outside this writer, so without this the
+// title would keep the last state before the failure. A successful run
+// already ends on its own result.
+func finishLoopTitle(out io.Writer, err error) {
+	o, ok := out.(*loopOutput)
+	if !ok || err == nil {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var b strings.Builder
+	line, _, _ := strings.Cut(err.Error(), "\n")
+	o.writeTitle(&b, loopFailure, line)
+	io.WriteString(o.out, b.String())
 }
