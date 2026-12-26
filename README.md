@@ -1525,6 +1525,7 @@ tmux-ai pr-loop 333 --draft claude --ready codex \
 並附上模型信心值。查詢在背景執行，最多等 30 秒。畫面有新進展、切換 pane 或階段後，
 舊查詢會捨棄。查詢期間畫面若只有輸入框文字、計時器或側欄這類不算進展的內容改變，結果仍會印出，
 但會標註「the screen changed during the diagnosis; it describes the screen from Ns ago」，表示它描述的是 N 秒前的畫面。
+連續的 `waiting` 只提示一次並標明原因未知，不因信心值或計時器改變而重印。執行狀態改變或出現其他診斷結果後，會再次提示。
 
 `issue-loop` 等待 Draft PR 時，若 agent pane 停在需要人工回應的提示（權限確認、選單、登入），
 runner 會輸出一次 `Issue #N pane %P needs human input ("提示文字"); respond in the pane…` 並響鈴，

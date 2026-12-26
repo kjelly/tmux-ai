@@ -1176,6 +1176,8 @@ func TestSystemOneWaitingReplay(t *testing.T) {
 			{"timer", timer, strings.Replace(timer, "08:15:21", "08:15:24", 1), 1},
 			{"spinner", "⣟ Checking... 1s\n" + agyRunningFixture, "⣷ Checking... 4s\n" + agyRunningFixture, 1},
 			{"output", timer, "CI check completed\n" + timer, 2},
+			// The timer always changes while the model runs.
+			{"ticking output", "step 1\n• Working (TICKs • esc to interrupt)", "step 2\n• Working (TICKs • esc to interrupt)", 2},
 		} {
 			t.Run(string(phase)+"/"+tc.name, func(t *testing.T) {
 				ex := tmux.NewFakeExecutor()
@@ -1189,7 +1191,7 @@ func TestSystemOneWaitingReplay(t *testing.T) {
 					}}
 				t.Cleanup(w.resetSystemOne)
 				for i, screen := range []string{tc.first, tc.first, tc.first, tc.next, tc.next, tc.next} {
-					ex.Captures["%1"] = screen
+					ex.Captures["%1"] = strings.ReplaceAll(screen, "TICK", strconv.Itoa(i))
 					if err := w.poll(context.Background(), phase, "%1", time.Unix(100+int64(i), 0)); err != nil {
 						t.Fatal(err)
 					}

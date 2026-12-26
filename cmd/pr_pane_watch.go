@@ -457,16 +457,17 @@ func (w *prPaneWatch) reportSystemOne(result prSystemOneResult, screen string, n
 	}
 	d := result.diagnosis
 	note := w.staleNote(screen, now)
-	// Historical advice must neither establish nor clear the current state.
-	if note == "" {
-		if w.alertInput && d.State == "needs_input" && activity != prPaneWorking {
-			w.modelInput = w.systemOneAsked
-		}
-		if d.State == "waiting" && w.waitingReported {
-			return
-		}
-		w.waitingReported = d.State == "waiting"
+	// Only the exact screen the model judged can raise an input request.
+	if note == "" && w.alertInput && d.State == "needs_input" && activity != prPaneWorking {
+		w.modelInput = w.systemOneAsked
 	}
+	// New output or activity cancels the request, so a changed screen here
+	// differs only in rows that are not progress, such as a running timer.
+	// It must not repeat the notice.
+	if d.State == "waiting" && w.waitingReported {
+		return
+	}
+	w.waitingReported = d.State == "waiting"
 	if d.State == "waiting" {
 		d.Summary += " (reason unknown)"
 	}
