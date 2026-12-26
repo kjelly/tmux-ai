@@ -624,6 +624,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 		return issueLoopPR{}, err
 	}
 	started := time.Now().UTC().Format(time.RFC3339)
+	timingFor(ctx).beginIssue(number)
 	if err := sendAgentTask(ctx, ex, pane, dir, "issue", prompt, "", l.options, l.out, nil, false); err != nil {
 		return issueLoopPR{}, err
 	}
@@ -952,6 +953,7 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, agent *manag
 	var createErr error
 	var delay time.Duration
 	for {
+		timingFor(ctx).poll()
 		status, err := l.queryOnce(ctx, number)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -981,6 +983,7 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, agent *manag
 				pr.HeadRefName != issueLoopBranch(number) || pr.BaseRefName != l.repo.Default.Name {
 				return pr, fmt.Errorf("expected a Draft PR from %s into %s, got %s", issueLoopBranch(number), l.repo.Default.Name, pr.URL)
 			}
+			timingFor(ctx).enter("handoff")
 			return pr, nil
 		}
 		data, err := readGenericPRReport(blocker)

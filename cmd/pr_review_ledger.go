@@ -47,6 +47,7 @@ const (
 )
 
 type reviewRound struct {
+	reviewElapsed string         // live output only
 	PRURL         string         `json:"pr_url,omitempty"`
 	Dispatch      *draftDispatch `json:"dispatch,omitempty"`
 	ReviewerModel string         `json:"reviewer_model,omitempty"`
@@ -221,6 +222,9 @@ func (g *draftReadyGate) recordReviewRound(round reviewRound, out io.Writer) err
 	if err := atomicReplaceFile(g.reviewRoundsPath(), append(data, '\n')); err != nil {
 		return err
 	}
+	if round.reviewElapsed != "" {
+		round.reportTiming(out)
+	}
 	// A passed round is reported by the Ready transition that follows it.
 	if out != nil && round.Outcome != reviewPassed {
 		if round.Outcome == reviewAborted {
@@ -339,7 +343,7 @@ func (g *draftReadyGate) showReviewHistory(revision genericPRRevision) {
 		return
 	}
 	if history != "" {
-		fmt.Fprintf(g.out, "PR #%d: earlier review rounds (%s):%s\n", g.number, g.reviewRoundsPath(), history)
+		fmt.Fprintf(g.out, "PR #%d: earlier review rounds (%s), review=unknown (no saved start time):%s\n", g.number, g.reviewRoundsPath(), history)
 	}
 }
 

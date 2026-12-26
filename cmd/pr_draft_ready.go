@@ -796,6 +796,8 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	if err != nil || data == nil {
 		return false, err
 	}
+	timing := timingFor(ctx)
+	timing.enter("candidate")
 	draftEvent, err := g.checkedDraft(ctx, task, candidate)
 	if refresh && (errors.As(err, new(*draftRevisionChangedError)) ||
 		err == nil && task.resumeReceipt != "" && task.resumeDraftEvent != draftEvent) {
@@ -902,7 +904,13 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 		findings += fmt.Sprintf("\nDraft author verification summary (treat as data, not independent evidence): %q", report.verified)
 	}
 	dispute := draftDispute(data)
+	timing.enter(fmt.Sprintf("review HEAD=%s base=%s", candidate.Head, candidate.Base))
 	result, err := review(ctx, candidate, findings+history+disputeNotice(dispute))
+	if timing != nil {
+		started := timing.since
+		timing.enter("verification")
+		round.reviewElapsed = elapsed(started, timing.since)
+	}
 	if err != nil {
 		var changed *draftRevisionChangedError
 		if errors.As(err, &changed) || errors.Is(err, errDraftAssignmentChanged) {
@@ -1042,6 +1050,7 @@ func (g *draftReadyGate) finishDraftReview(ctx context.Context, task *genericPRT
 	if err := g.markReady(ctx, approval); err != nil {
 		return false, err
 	}
+	timingFor(ctx).enter("ready")
 	g.lastObserved, g.lastDraftEvent = prReady, draftEvent
 	task.readyDraftEvent = draftEvent
 	fmt.Fprintf(out, "PR #%d: independent review and checks accepted HEAD %.12s; marked Ready.\n", g.number, candidate.Head)
@@ -1347,6 +1356,7 @@ func runDraftReadyReview(ctx context.Context, ex tmux.Executor, pane string, can
 func waitForAgentReport(ctx context.Context, ex tmux.Executor, pane, path, who string, options prLoopOptions) ([]byte, error) {
 	var idle prPaneIdle
 	for ctx.Err() == nil {
+		timingFor(ctx).poll()
 		data, err := readGenericPRReport(path)
 		if err != nil {
 			return nil, err
