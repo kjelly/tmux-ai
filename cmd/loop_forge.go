@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -36,7 +37,7 @@ type issueForge interface {
 	linkedPR(issueLoopRepository, issueLoopStatus) (issueLoopPR, error)
 	relations(context.Context, issueLoopRepository, int, string) ([]string, error)
 	closeIssue(context.Context, issueLoopRepository, int, string) error
-	implementationPrompt(issueLoopRepository, string, int, string) string
+	implementationPrompt(issueLoopRepository, string, int, string, bool) string
 	closingInstruction(issueLoopRepository, int) string
 }
 
@@ -119,9 +120,15 @@ func (githubForge) prompts(label bool) (string, string) {
 	return genericDraftPRPrompt, genericReadyPRPrompt
 }
 
-func (githubForge) implementationPrompt(repo issueLoopRepository, issueURL string, number int, blocker string) string {
-	return fmt.Sprintf(`Implement GitHub issue %s in this checkout. Read the issue and repository instructions. Make and validate only the changes needed for issue #%d. Do not add persisted state, flags, options or special cases for rare inputs that the issue does not ask for; list such cases as known limitations instead. Use the current branch %q, which may contain work from an interrupted run. Commit and push to origin without force, then open one Draft PR in %s targeting %q with "Closes #%d" in its body. In the PR body, also record the original failure, the expected result, the acceptance cases you ran, and a short list of what the PR does not do and its known limitations, so a later reviewer can tell which evidence belongs to which revision and leave out-of-scope cases to a follow-up instead of blocking the PR. If that PR already exists, reuse it. Leave it in Draft for the runner. Do not close the issue, mark the PR ready, merge it, or start other issues. Report the PR URL when you finish. If you cannot complete the task, atomically write the concrete reason as plain text under 4096 bytes to %q and return to the input prompt. For an explicit unmet same-repository dependency instead write JSON to that same path under the same limit: {"status":"blocked","reason":"dependency","blocked_by":[123],"evidence":"Requires #123"}. Quote the exact issue body sentence identifying the open prerequisites by number. Do not infer prerequisites from related issues or examples.`,
-		issueURL, number, issueLoopBranch(number), repo.selector(), repo.Default.Name, number, blocker)
+func (githubForge) implementationPrompt(repo issueLoopRepository, issueURL string, number int, blocker string, runnerPush bool) string {
+	action := fmt.Sprintf(`Commit and push to origin without force, then open one Draft PR in %s targeting %q with "Closes #%d" in its body.`, repo.selector(), repo.Default.Name, number)
+	finish := "Report the PR URL when you finish."
+	if runnerPush {
+		action = fmt.Sprintf(`Commit locally. Do not push or create or edit a PR. The runner will push to %s and open a missing Draft PR targeting %q. Write the actual title and full multiline PR body including "Closes #%d".`, repo.selector(), repo.Default.Name, number)
+		finish = fmt.Sprintf(`Atomically write {"sha":"<full git rev-parse HEAD>","title":"<actual title>","body":"<full body>"} to %q. Keep HEAD unchanged. Wait for the PR on GitHub or feedback in %q. If asked, complete the missing content and atomically replace the request. Report the PR URL when available.`, filepath.Join(filepath.Dir(blocker), "publish.json"), filepath.Join(filepath.Dir(blocker), "publish-needed.txt"))
+	}
+	return fmt.Sprintf(`Implement GitHub issue %s in this checkout. Read the issue and repository instructions. Make and validate only the changes needed for issue #%d. Do not add persisted state, flags, options or special cases for rare inputs that the issue does not ask for; list such cases as known limitations instead. Use the current branch %q, which may contain work from an interrupted run. %s In the PR body, also record the original failure, the expected result, the acceptance cases you ran, and a short list of what the PR does not do and its known limitations, so a later reviewer can tell which evidence belongs to which revision and leave out-of-scope cases to a follow-up instead of blocking the PR. If that PR already exists, reuse it. Leave it in Draft for the runner. Do not close the issue, mark the PR ready, merge it, or start other issues. %s If you cannot complete the task, atomically write the concrete reason as plain text under 4096 bytes to %q and return to the input prompt. For an explicit unmet same-repository dependency instead write JSON to that same path under the same limit: {"status":"blocked","reason":"dependency","blocked_by":[123],"evidence":"Requires #123"}. Quote the exact issue body sentence identifying the open prerequisites by number. Do not infer prerequisites from related issues or examples.`,
+		issueURL, number, issueLoopBranch(number), action, finish, blocker)
 }
 
 func (githubForge) closingInstruction(repo issueLoopRepository, item int) string {

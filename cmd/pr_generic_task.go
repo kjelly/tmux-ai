@@ -55,6 +55,10 @@ const maxReportSize = 4096
 
 // Generic reports are small, atomically published files in the active task.
 func readGenericPRReport(path string) ([]byte, error) {
+	return readTaskReport(path, maxReportSize)
+}
+
+func readTaskReport(path string, limit int64) ([]byte, error) {
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
 		return nil, nil
@@ -62,7 +66,7 @@ func readGenericPRReport(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Size() > maxReportSize {
+	if !info.Mode().IsRegular() || info.Size() > limit {
 		return nil, fmt.Errorf("invalid generic PR report file")
 	}
 	file, err := os.Open(path)
@@ -70,11 +74,11 @@ func readGenericPRReport(path string) ([]byte, error) {
 		return nil, err
 	}
 	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, maxReportSize+1))
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > maxReportSize {
+	if int64(len(data)) > limit {
 		return nil, fmt.Errorf("generic PR report is too large")
 	}
 	return data, nil
@@ -146,6 +150,10 @@ func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt
 	prompt += t.blockerInstructions() + t.repairInstructions()
 	note := t.mergeAuthorization(options)
 	if t.phase == prDraft {
+		if options.RunnerPush {
+			prompt = strings.Replace(prompt, draftPushInstruction, "commit locally and hand off the commit as described below", 1)
+			prompt += fmt.Sprintf(` No agent push or PR edit. For each local repair (including retained commits), atomically write {"sha":"<full git rev-parse HEAD>"} to %q. Wait for the runner to remove that request and verify GitHub shows that SHA before CI or candidate verification. Keep the checkout unchanged while waiting.`, filepath.Join(t.dir, "publish.json"))
+		}
 		prompt += t.readyCandidateInstructions()
 		note = " Use draft-candidate begin and submit for this prompt.txt only."
 	}

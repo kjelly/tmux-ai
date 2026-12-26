@@ -17,7 +17,7 @@ import (
 const genericPRRevisionQuery = `query($url: URI!, $queueBefore: String) {
   resource(url: $url) {
     ... on PullRequest {
-      number state isDraft isInMergeQueue headRefOid
+      number state isDraft isInMergeQueue headRefOid headRefName headRepository { url }
       mergeQueueEntry { id }
       baseRef { target { oid } }
       labels(first: 100) { nodes { name } }
@@ -50,7 +50,7 @@ func (t *genericPRTask) blockerInstructions() string {
 	var condition string
 	switch t.phase {
 	case prDraft:
-		condition = "Use this report only if you verified that you cannot proceed within this task, such as when you lack permission to push and cannot recover it. A fixable review finding is work to complete, not a reason to stop. Explain what prevents progress and what would unblock it."
+		condition = "Use this report only if you verified that you cannot proceed within this task. A fixable review finding is work to complete, not a reason to stop. Explain what prevents progress and what would unblock it."
 	case prReady:
 		condition = "Use this report only for a blocker that the Draft phase cannot repair. Continue monitoring checks that are still running."
 	default:
@@ -201,6 +201,7 @@ func queryGenericPRRevision(ctx context.Context, prURL string, number int) (prPh
 type genericPRRevision struct {
 	phase                  prPhase
 	head, base             string
+	sourceURL, branch      string
 	draftEvent             string
 	draftHistoryKnown      bool
 	queueEvent             string
@@ -311,6 +312,8 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 				IsDraft         *bool
 				IsInMergeQueue  *bool
 				HeadRefOid      string
+				HeadRefName     string
+				HeadRepository  struct{ URL string }
 				BaseRef         struct{ Target struct{ Oid string } }
 				MergeQueueEntry struct{ ID string }
 				Labels          struct {
@@ -341,7 +344,7 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 		return genericPRRevision{}, fmt.Errorf("GitHub returned PR #%d, expected #%d", pr.Number, number)
 	}
 	draftEvent, draftHistoryKnown := pr.DraftTransitions.assignment()
-	revision := genericPRRevision{head: pr.HeadRefOid, base: pr.BaseRef.Target.Oid, draftEvent: draftEvent, draftHistoryKnown: draftHistoryKnown}
+	revision := genericPRRevision{sourceURL: pr.HeadRepository.URL, branch: pr.HeadRefName, head: pr.HeadRefOid, base: pr.BaseRef.Target.Oid, draftEvent: draftEvent, draftHistoryKnown: draftHistoryKnown}
 	if timeline := pr.TimelineItems; timeline != nil && timeline.Nodes != nil && timeline.PageInfo != nil && timeline.PageInfo.HasPreviousPage != nil {
 		revision.queueHistoryKnown = validPRQueueHistory(timeline.Nodes)
 		revision.queueHistoryPartial = *timeline.PageInfo.HasPreviousPage

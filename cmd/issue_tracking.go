@@ -166,25 +166,9 @@ func (l *issueLoop) queryWithRetry(ctx context.Context, number int) (issueLoopSt
 		ctx, cancel = context.WithTimeout(ctx, l.options.PhaseTimeout)
 		defer cancel()
 	}
-	var delay time.Duration
-	for {
-		status, err := l.queryOnce(ctx, number)
-		if err == nil {
-			return status, nil
-		}
-		if ctx.Err() != nil {
-			return issueLoopStatus{}, ctx.Err()
-		}
-		kind, reason := classifyGitHubQuery(err)
-		if kind != githubNetworkFailure {
-			return issueLoopStatus{}, err
-		}
-		delay = nextGitHubRetry(delay, l.retryInterval())
-		fmt.Fprintf(l.out, "Issue #%d: %s; retrying in %s.\n", number, reason, delay)
-		if err := waitPRPoll(ctx, delay); err != nil {
-			return issueLoopStatus{}, err
-		}
-	}
+	return retryGitHubRead(ctx, l.out, fmt.Sprintf("Issue #%d", number), l.retryInterval(), func() (issueLoopStatus, error) {
+		return l.queryOnce(ctx, number)
+	})
 }
 
 func (l *issueLoop) openTrackingRelationsWithRetry(ctx context.Context, number int, relation string) ([]string, error) {

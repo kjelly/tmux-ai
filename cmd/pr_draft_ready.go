@@ -199,7 +199,7 @@ func (t *genericPRTask) candidateCommand(action string) string {
 }
 
 func (t *genericPRTask) readyCandidateInstructions() string {
-	return "\n\nKeep the PR in Draft. After your final push and BEFORE verifying the candidate, run:\n" +
+	return "\n\nKeep the PR in Draft. After the final push and BEFORE verifying the candidate, run:\n" +
 		t.candidateCommand("begin") +
 		"\nConfirm the printed pushed HEAD and live base (baseRef.target.oid, never baseRefOid) match the work you verify. Check the pre-Ready requirements for this exact version. " +
 		"Only after they pass, replace the summary below with your actual results and run:\n" +
