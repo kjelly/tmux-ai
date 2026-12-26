@@ -69,7 +69,9 @@ func (a *managedPRAgents) publishCommit(ctx context.Context, repo issueLoopRepos
 		return err
 	}
 	readHead := func() (string, error) {
-		line, err := git("ls-remote", "--refs", remote, ref)
+		line, err := retryGitHubRead(ctx, a.out, "Remote branch "+branch, a.options.PollInterval, func() (string, error) {
+			return git("ls-remote", "--refs", remote, ref)
+		})
 		if err != nil || line == "" {
 			return "", err
 		}

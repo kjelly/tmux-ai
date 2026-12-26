@@ -46,6 +46,18 @@ func classifyGitHubQuery(err error) (githubQueryFailure, string) {
 	if strings.Contains(lower, "error connecting to ") && strings.Contains(lower, "check your internet connection") {
 		return githubNetworkFailure, msg
 	}
+	// Git adds its own summary around the transport error.
+	if strings.HasPrefix(lower, "fatal: unable to access ") {
+		for _, marker := range []string{"could not resolve host", "failed to connect to ", "connection timed out", "connection reset by peer"} {
+			if strings.Contains(lower, marker) {
+				return githubNetworkFailure, msg
+			}
+		}
+	}
+	if strings.HasPrefix(lower, "ssh: ") {
+		lower, _, _ = strings.Cut(lower, "\n")
+		lower = strings.TrimSpace(lower)
+	}
 	for _, suffix := range []string{
 		": no route to host", ": network is unreachable", ": connection refused",
 		": connection timed out", ": connection reset by peer", ": broken pipe", ": i/o timeout",

@@ -66,7 +66,12 @@ func publishFixture(t *testing.T, repo, branch string) (work, bare, sha string) 
 	publishFile(t, filepath.Join(root, "git"), `#!/bin/sh
 case " $* " in
  *" push "*) echo "$*" >> "$BARE/pushes";;
- *" ls-remote "*) ;;
+ *" ls-remote "*)
+  # Every other read fails, both before and after the push.
+  if [ -n "$LS_REMOTE_ERROR" ] && mkdir "$BARE/unreachable" 2>/dev/null; then
+   printf '%b' "$LS_REMOTE_ERROR" >&2; exit 128
+  fi
+  rmdir "$BARE/unreachable" 2>/dev/null;;
  *) exec "$REAL_GIT" "$@";;
 esac
 exec "$REAL_GIT" -c "url.$BARE.insteadOf=$DEST" "$@"
@@ -118,6 +123,35 @@ if mkdir "$BARE/outage" 2>/dev/null; then echo 'api: connection reset by peer' >
 				t.Fatalf("create mismatch or missing retry %v %s", err, out)
 			}
 			assertPublished(t, bare, issueLoopBranch(12), sha)
+		})
+	}
+}
+
+func TestRunnerPushRemoteReadRetries(t *testing.T) {
+	for _, tc := range []struct {
+		name, stderr string
+		retries      int
+	}{
+		{"https", "fatal: unable to access 'https://github.com/owner/repo/': Could not resolve host: github.com\\n", 2},
+		{"ssh", "ssh: connect to host github.com port 22: Connection refused\\r\\nfatal: Could not read from remote repository.\\n", 2},
+		{"denied", "git@github.com: Permission denied (publickey).\\r\\nfatal: Could not read from remote repository.\\n", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work, bare, sha := publishFixture(t, "https://github.com/owner/repo", issueLoopBranch(12))
+			t.Setenv("LS_REMOTE_ERROR", tc.stderr)
+			l, ex, _ := newDraftWaitFixture(t, "#!/bin/sh\nexit 90\n")
+			l.options.RunnerPush = true
+			var out bytes.Buffer
+			a := &managedPRAgents{executor: ex, checkout: work, options: l.options, out: &out}
+			err := a.publishCommit(t.Context(), l.repo, issueLoopBranch(12), sha, false)
+			if got := strings.Count(out.String(), "retrying in"); got != tc.retries || (err == nil) != (tc.retries > 0) {
+				t.Fatalf("retries = %d, err = %v\n%s", got, err, &out)
+			}
+			if tc.retries > 0 {
+				assertPublished(t, bare, issueLoopBranch(12), sha)
+			} else if _, err := os.Stat(filepath.Join(bare, "pushes")); !os.IsNotExist(err) {
+				t.Fatal("unexpected push")
+			}
 		})
 	}
 }
