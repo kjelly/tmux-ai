@@ -25,6 +25,7 @@ import (
 // from records the loop already saves, so a restart loses nothing and nothing
 // can disagree with the loop.
 //
+//   - A held admission lease identifies a running foreground item.
 //   - Server job records and their progress say which items are queued,
 //     running, finished, stopped or failed. They are authoritative.
 //   - Agent launch records (agent-sessions) list the attempts of an item and
@@ -64,6 +65,7 @@ const (
 const taskPaneTimeout = 5 * time.Second
 
 type taskPane struct {
+	Socket string `json:"socket,omitempty"`
 	ID     string `json:"id"`
 	Status string `json:"status"`
 	Detail string `json:"detail,omitempty"`
@@ -93,22 +95,25 @@ type taskEvidence struct {
 }
 
 type taskView struct {
-	ID       string        `json:"id"`
-	Repo     string        `json:"repo,omitempty"`
-	Kind     string        `json:"kind"`
-	Number   int           `json:"number"`
-	Job      string        `json:"job"`
-	JobState string        `json:"job_state"`
-	State    string        `json:"state"`
-	Basis    string        `json:"basis"`
-	Phase    string        `json:"phase,omitempty"`
-	Reason   string        `json:"reason,omitempty"`
-	Next     string        `json:"next,omitempty"`
-	PR       int           `json:"pr,omitempty"`
-	PRURL    string        `json:"pr_url,omitempty"`
-	Pane     *taskPane     `json:"pane,omitempty"`
-	Attempts []taskAttempt `json:"attempts,omitempty"`
-	Evidence *taskEvidence `json:"evidence,omitempty"`
+	Source    string        `json:"source"`
+	RunnerPID int           `json:"runner_pid,omitempty"`
+	Agent     string        `json:"agent"`
+	ID        string        `json:"id"`
+	Repo      string        `json:"repo,omitempty"`
+	Kind      string        `json:"kind"`
+	Number    int           `json:"number"`
+	Job       string        `json:"job,omitempty"`
+	JobState  string        `json:"job_state,omitempty"`
+	State     string        `json:"state"`
+	Basis     string        `json:"basis"`
+	Phase     string        `json:"phase"`
+	Reason    string        `json:"reason,omitempty"`
+	Next      string        `json:"next,omitempty"`
+	PR        int           `json:"pr,omitempty"`
+	PRURL     string        `json:"pr_url,omitempty"`
+	Pane      *taskPane     `json:"pane,omitempty"`
+	Attempts  []taskAttempt `json:"attempts,omitempty"`
+	Evidence  *taskEvidence `json:"evidence,omitempty"`
 }
 
 type taskReport struct {
@@ -121,14 +126,13 @@ func init() {
 }
 
 func newTasksCommand() *cobra.Command {
-	group := loopCommand("tasks", "List loop tasks rebuilt from saved job, session and review records")
+	group := loopCommand("tasks", "List foreground loop items and background jobs")
 	group.PersistentPreRunE = func(*cobra.Command, []string) error { return nil }
-	group.Long = `Every Issue or PR that a server job works on is a task. The projection reads
-the job records, the agent launch records and the saved review rounds, so it
-works after a restart and does not need the server.
+	group.Long = `List foreground items with admission leases and all saved server job items.
+No running server is needed. Use the task ID from list with tasks show.
 
-State is one of queued, running, needs_input, blocked, done or cancelled. A
-task's state comes from its job record. needs_input is the one observation:
+State is one of queued, running, needs_input, blocked, done or cancelled.
+A foreground runner holds its lease while running. For needs_input,
 the recorded pane still has its saved identity and its screen asks a person
 for a response. A pane that closed or was replaced is shown as gone or stale
 and is never counted as the current worker.`
@@ -204,21 +208,31 @@ func writeTaskTable(out, errOut io.Writer, report taskReport) error {
 		fmt.Fprintln(errOut, "warning:", warning)
 	}
 	table := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(table, "TASK\tSTATE\tITEM\tPR\tPANE\tREASON\tNEXT")
+	fmt.Fprintln(table, "TASK\tSOURCE\tPID\tSTATE\tREPO\tITEM\tPHASE\tAGENT\tPR\tPANE\tREASON\tNEXT")
 	for _, t := range report.Tasks {
 		pane := "-"
 		if t.Pane != nil {
-			pane = t.Pane.ID + " " + t.Pane.Status
+			pane = t.Pane.location()
 		}
-		pr := "-"
-		if t.PRURL != "" {
-			pr = t.PRURL
-		} else if t.PR != 0 {
-			pr = fmt.Sprintf("#%d", t.PR)
+		pid := "-"
+		if t.RunnerPID > 0 {
+			pid = fmt.Sprint(t.RunnerPID)
 		}
-		fmt.Fprintf(table, "%s\t%s\t%s #%d\t%s\t%s\t%s\t%s\n", t.ID, t.State, t.Kind, t.Number, pr, pane, orDash(t.Reason), orDash(t.Next))
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s #%d\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			t.ID, t.Source, pid, t.State, orDash(t.Repo), t.Kind, t.Number, orDash(t.Phase), orDash(t.Agent), t.prLabel(), pane, orDash(t.Reason), orDash(t.Next))
 	}
 	return table.Flush()
+}
+
+func (p taskPane) location() string {
+	return strings.TrimSpace(p.Socket + " " + p.ID + " " + p.Status)
+}
+
+func (t taskView) prLabel() string {
+	if t.PRURL == "" && t.PR != 0 {
+		return fmt.Sprintf("#%d", t.PR)
+	}
+	return orDash(t.PRURL)
 }
 
 func orDefault(text, fallback string) string {
@@ -239,13 +253,19 @@ func writeTaskDetail(out io.Writer, t taskView) error {
 	fmt.Fprintf(out, "Task:     %s\n", t.ID)
 	fmt.Fprintf(out, "Item:     %s #%d in %s\n", t.Kind, t.Number, orDash(t.Repo))
 	fmt.Fprintf(out, "State:    %s (basis: %s)\n", t.State, t.Basis)
-	fmt.Fprintf(out, "Owner:    job %s, %s\n", t.Job, t.JobState)
+	fmt.Fprintf(out, "Source:   %s\n", t.Source)
+	if t.Job != "" {
+		fmt.Fprintf(out, "Owner:    job %s, %s\n", t.Job, t.JobState)
+	} else {
+		fmt.Fprintf(out, "Runner:   PID %d\n", t.RunnerPID)
+	}
+	fmt.Fprintf(out, "Agent:    %s\n", orDash(t.Agent))
 	fmt.Fprintf(out, "Phase:    %s\n", orDash(t.Phase))
 	fmt.Fprintf(out, "Reason:   %s\n", orDash(t.Reason))
 	fmt.Fprintf(out, "Next:     %s\n", orDash(t.Next))
-	fmt.Fprintf(out, "PR:       %s\n", orDash(t.PRURL))
+	fmt.Fprintf(out, "PR:       %s\n", t.prLabel())
 	if t.Pane != nil {
-		fmt.Fprintf(out, "Pane:     %s %s", t.Pane.ID, t.Pane.Status)
+		fmt.Fprintf(out, "Pane:     %s", t.Pane.location())
 		if t.Pane.Detail != "" {
 			fmt.Fprintf(out, " (%s)", t.Pane.Detail)
 		}
@@ -307,7 +327,7 @@ func buildTasks(ctx context.Context, ex tmux.Executor, dir string) (taskReport, 
 	if err != nil {
 		report.Warnings = append(report.Warnings, fmt.Sprintf("agent launch records are unreadable, so attempts are omitted: %v", err))
 	}
-	serverUp := loopServerRunning(dir)
+	serverUp, _ := taskLockHeld(filepath.Join(dir, "server.lock"))
 	for _, job := range jobs {
 		var progress loopProgress
 		progressErr := readLoopJSON(loopJobPath(dir, job.ID, ".progress.json"), &progress)
@@ -324,22 +344,23 @@ func buildTasks(ctx context.Context, ex tmux.Executor, dir string) (taskReport, 
 		}
 		report.Tasks = append(report.Tasks, projectJobTasks(ctx, ex, job, progress, launches)...)
 	}
+	report.addForegroundTasks(ctx, ex, dir, launches)
 	return report, nil
 }
 
-// loopServerRunning reports whether a server holds the service lock. It never
-// creates the lock file.
-func loopServerRunning(dir string) bool {
-	path := filepath.Join(dir, "server.lock")
-	if _, err := os.Stat(path); err != nil {
-		return false
-	}
-	lock, err := lockLoopFile(path, syscall.LOCK_SH)
+// Probe only existing locks. Admission's normal scan can reclaim leases,
+// and lockLoopFile would recreate a lock removed during a query.
+func taskLockHeld(path string) (bool, error) {
+	file, err := os.Open(path)
 	if err != nil {
-		return errors.Is(err, errLoopLocked)
+		return false, err
 	}
-	lock.Close()
-	return false
+	defer file.Close()
+	err = syscall.Flock(int(file.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return true, nil
+	}
+	return false, err
 }
 
 func projectJobTasks(ctx context.Context, ex tmux.Executor, job loopJob, progress loopProgress, launches []*agentsession.Record) []taskView {
@@ -370,7 +391,7 @@ func projectJobTasks(ctx context.Context, ex tmux.Executor, job loopJob, progres
 		}
 		t := taskView{
 			ID: fmt.Sprintf("%s/%d", job.ID, number), Repo: job.Spec.Options.Repo, Kind: kind, Number: number,
-			Job: job.ID, JobState: job.State, Basis: basisJob,
+			Source: "background", Job: job.ID, JobState: job.State, Basis: basisJob,
 		}
 		if kind == "pr" {
 			t.PR = number
@@ -404,9 +425,12 @@ func projectJobTasks(ctx context.Context, ex tmux.Executor, job loopJob, progres
 		for _, rec := range launches {
 			if rec.JobID == job.ID && rec.Item == number {
 				t.Attempts = append(t.Attempts, taskAttemptOf(rec))
+				if t.Pane != nil && t.Pane.Status == taskPaneLive && matchesTaskLaunch(rec, progress.Pane, progress.Identity) {
+					t.Agent = rec.Agent
+				}
 			}
 		}
-		slices.SortFunc(t.Attempts, func(a, b taskAttempt) int { return a.Started.Compare(b.Started) })
+		sortTaskAttempts(&t)
 		tasks = append(tasks, t)
 	}
 	return tasks
@@ -539,11 +563,13 @@ func humanInputExcerpt(row string) string {
 // screen is returned only for a live pane and only when asked for.
 func inspectTaskPane(ctx context.Context, ex tmux.Executor, id, identity string, withScreen bool) (taskPane, string) {
 	pane := taskPane{ID: id}
-	socket, _, ok := strings.Cut(identity, "\t")
-	if !ok || socket == "" {
+	parts := strings.Split(identity, "\t")
+	if len(parts) != 3 || slices.Contains(parts, "") || id == "" {
 		pane.Status, pane.Detail = taskPaneUnknown, "no identity was saved with the pane"
 		return pane, ""
 	}
+	socket := parts[0]
+	pane.Socket = socket
 	ctx, cancel := context.WithTimeout(ctx, taskPaneTimeout)
 	defer cancel()
 	out, err := ex.ExecContext(ctx, "-S", socket, "display-message", "-p", "-t", id, loopPaneIdentity+"\t#{pane_dead}")
@@ -557,7 +583,7 @@ func inspectTaskPane(ctx context.Context, ex tmux.Executor, id, identity string,
 	}
 	fields := strings.Split(strings.TrimRight(out, "\n"), "\t")
 	switch {
-	case len(fields) != 4:
+	case len(fields) != 4 || (fields[3] != "0" && fields[3] != "1"):
 		pane.Status, pane.Detail = taskPaneUnknown, "tmux did not report the pane identity"
 	case strings.Join(fields[:3], "\t") != identity:
 		pane.Status, pane.Detail = taskPaneStale, "the pane ID now belongs to another process"
@@ -575,6 +601,15 @@ func inspectTaskPane(ctx context.Context, ex tmux.Executor, id, identity string,
 		return pane, ""
 	}
 	return pane, screen
+}
+
+func matchesTaskLaunch(rec *agentsession.Record, pane, identity string) bool {
+	return pane != "" && rec.Pane == pane && rec.TmuxSocket != "" && rec.TmuxStarted != "" &&
+		strings.HasPrefix(identity, rec.TmuxSocket+"\t"+rec.TmuxStarted+"\t")
+}
+
+func sortTaskAttempts(t *taskView) {
+	slices.SortFunc(t.Attempts, func(a, b taskAttempt) int { return a.Started.Compare(b.Started) })
 }
 
 func taskAttemptOf(rec *agentsession.Record) taskAttempt {

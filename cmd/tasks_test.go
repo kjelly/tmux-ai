@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -626,5 +627,221 @@ func TestTasksBatchResumeHint(t *testing.T) {
 				t.Errorf("%s task #%d: %q", state, task.Number, task.Next)
 			}
 		}
+	}
+}
+
+func TestTasksForegroundAndBackground(t *testing.T) {
+	dir := taskTestState(t)
+	issue := testAdmission(t, dir, "one", 2)
+	pr := testAdmission(t, dir, "two", 2)
+	background := testAdmission(t, dir, "three", 2)
+	background.jobID = "0000000000000abc"
+	saveTaskJob(t, dir, background.jobID, jobQueued, "pr-loop", []int{9}, nil)
+	for _, a := range []*loopAdmission{issue, pr, background} {
+		t.Cleanup(a.release)
+	}
+	mustAdmit(t, issue, "issue#7")
+	mustAdmit(t, pr, "pr#7")
+	mustAdmit(t, background, "pr#9")
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := newTasksCommand()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	var report taskReport
+	if err := json.Unmarshal([]byte(run("list", "--json")), &report); err != nil || len(report.Tasks) != 3 {
+		t.Fatalf("mixed tasks: %+v, %v", report, err)
+	}
+	var id string
+	for _, task := range report.Tasks {
+		if task.Kind == "issue" {
+			id = task.ID
+		}
+	}
+	if id == "" || report.Tasks[1].Repo == report.Tasks[2].Repo {
+		t.Fatalf("missing distinct repos: %+v", report)
+	}
+	if err := issue.bindClaim(context.Background(), "pr#12"); err != nil {
+		t.Fatal(err)
+	}
+	detail := run("show", id)
+	if !strings.Contains(detail, "#12") || !strings.Contains(detail, "foreground") || strings.Contains(detail, "job ") {
+		t.Fatal(detail)
+	}
+	if got := run("list", "--state", "running"); strings.Count(got, "foreground") != 2 || strings.Contains(got, background.jobID) {
+		t.Fatal(got)
+	}
+	if got := run("show", background.jobID+"/9"); !strings.Contains(got, "queued") || !strings.Contains(got, "background") {
+		t.Fatal(got)
+	}
+	issue.release()
+	if got := run("list"); strings.Contains(got, id) {
+		t.Fatal(got)
+	}
+}
+
+func TestTasksForegroundObservation(t *testing.T) {
+	dir := taskTestState(t)
+	a := testAdmission(t, dir, "one", 2)
+	t.Cleanup(a.release)
+	mustAdmit(t, a, "issue#7")
+	if err := a.bindClaim(context.Background(), "pr#12"); err != nil {
+		t.Fatal(err)
+	}
+	a.record.Panes = []admissionPane{{ID: "%7", Identity: taskTestIdentity}}
+	if err := a.markDispatch(); err != nil {
+		t.Fatal(err)
+	}
+	path := a.path("lease-" + a.token + ".json")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, socket := range []string{"/other", "/tmp/tmux-1000/default"} {
+		rec, err := agentsession.Create("claude", "/work", "PR #12 draft agent")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec.Agent, rec.Item, rec.Phase = "claude", 12, "draft"
+		rec.Pane, rec.TmuxSocket, rec.TmuxStarted = "%7", socket, "1700000000"
+		if err := rec.Save(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	query := func(ex *tmux.FakeExecutor, wantState, wantPane string) {
+		t.Helper()
+		report, err := buildTasks(context.Background(), ex, dir)
+		if err != nil || len(report.Warnings) != 0 {
+			t.Fatalf("%+v %v", report, err)
+		}
+		if wantState == "" {
+			if len(report.Tasks) != 0 {
+				t.Fatal(report)
+			}
+		} else {
+			task := taskByNumber(t, report, 7)
+			if task.State != wantState || task.Pane == nil || task.Pane.Status != wantPane || len(task.Attempts) != 1 || task.PR != 12 {
+				t.Fatalf("%+v", task)
+			}
+			if wantPane == taskPaneLive && (task.Agent != "claude" || task.Phase != "draft") {
+				t.Fatal(task)
+			}
+			if wantPane != taskPaneLive && task.Agent != "" {
+				t.Fatal(task)
+			}
+		}
+		for _, call := range ex.ExecCalls {
+			if call[2] != "display-message" && !(call[2] == "capture-pane" && wantState == taskNeedsInput) {
+				t.Fatalf("unexpected call %v", call)
+			}
+		}
+	}
+	unavailable := tmux.NewFakeExecutor()
+	unavailable.ExecError = errors.New("error connecting to socket (Permission denied)")
+	query(unavailable, taskRunning, taskPaneUnknown)
+	query(paneTmux(taskTestIdentity, false, taskTestApproval), taskNeedsInput, taskPaneLive)
+	query(paneTmux(taskTestIdentity+"1", false, taskTestApproval), taskRunning, taskPaneStale)
+	a.abandon()
+	query(unavailable, taskBlocked, taskPaneUnknown)
+	query(paneTmux(taskTestIdentity, false, taskTestApproval), taskBlocked, taskPaneLive)
+	query(paneTmux(taskTestIdentity+"1", false, taskTestApproval), "", "")
+	query(paneTmux(taskTestIdentity, true, ""), "", "")
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("lease changed: %s %v", after, err)
+	}
+}
+
+// A runner that resumes with --observe, or that works through the sub-issues
+// of a tracking issue, still shows the agent in its recorded pane.
+func TestTasksForegroundMatchesLaunchByPane(t *testing.T) {
+	dir := taskTestState(t)
+	rec, err := agentsession.Create("claude", "/work", "Issue #101 issue agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Agent, rec.Item, rec.Phase = "claude", 101, "issue"
+	rec.Pane, rec.TmuxSocket, rec.TmuxStarted = "%7", "/tmp/tmux-1000/default", "1700000000"
+	if err := rec.Save(); err != nil {
+		t.Fatal(err)
+	}
+	// The lease starts after the launch, as it does when a runner takes over.
+	a := testAdmission(t, dir, "one", 2)
+	t.Cleanup(a.release)
+	mustAdmit(t, a, "issue#100")
+	a.record.Panes = []admissionPane{{ID: "%7", Identity: taskTestIdentity}}
+	for _, claim := range []string{"issue#99", "pr#150", "issue#101"} {
+		if err := a.bindClaim(context.Background(), claim); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report, err := buildTasks(context.Background(), paneTmux(taskTestIdentity, false, ""), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := taskByNumber(t, report, 100)
+	if task.Agent != "claude" || task.Phase != "issue" || len(task.Attempts) != 1 {
+		t.Errorf("launch not matched: %+v", task)
+	}
+	if task.PR != 0 {
+		t.Errorf("PR #%d belongs to an earlier sub-issue", task.PR)
+	}
+}
+
+// A runner that stops while tmux answers leaves its dispatched work listed.
+func TestTasksForegroundRunnerStopsDuringQuery(t *testing.T) {
+	dir := taskTestState(t)
+	a := testAdmission(t, dir, "one", 2)
+	mustAdmit(t, a, "issue#7")
+	a.record.Panes = []admissionPane{{ID: "%7", Identity: taskTestIdentity}}
+	if err := a.markDispatch(); err != nil {
+		t.Fatal(err)
+	}
+	ex := paneTmux(taskTestIdentity, false, "")
+	answer := ex.ExecHook
+	ex.ExecHook = func(args []string) (string, bool, error) {
+		a.abandon()
+		return answer(args)
+	}
+	report, err := buildTasks(context.Background(), ex, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task := taskByNumber(t, report, 7); task.State != taskBlocked {
+		t.Fatalf("%+v", task)
+	}
+}
+
+// Only a live runner's lock is probed, so listing tasks cannot make a
+// resuming runner find an exited runner's lease locked.
+func TestTasksForegroundLeavesExitedRunnerLock(t *testing.T) {
+	dir := taskTestState(t)
+	a := testAdmission(t, dir, "one", 2)
+	mustAdmit(t, a, "issue#7")
+	exited := exec.Command("true")
+	if err := exited.Run(); err != nil {
+		t.Fatal(err)
+	}
+	a.record.PID = exited.Process.Pid
+	if err := a.markDispatch(); err != nil {
+		t.Fatal(err)
+	}
+	lock := a.path("lease-" + a.token + ".lock")
+	a.abandon()
+	// Without the file, any attempt to open the lock drops the task.
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	report, err := buildTasks(context.Background(), tmux.NewFakeExecutor(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task := taskByNumber(t, report, 7); task.State != taskBlocked {
+		t.Fatalf("%+v", task)
 	}
 }
