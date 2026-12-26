@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -1352,5 +1353,45 @@ func TestIssueLoopIsolatedRetryReportsRetainedClone(t *testing.T) {
 	}
 	if got := checkoutGit(t, next.checkout, "rev-parse", "HEAD"); got != head {
 		t.Errorf("retry HEAD = %s, want pushed %s", got, head)
+	}
+}
+
+func TestIssueExitReconcilesDraft(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		visible int
+		job     string
+	}{
+		{"immediate", 0, ""}, {"delayed", 2, ""}, {"unknown", 99, ""}, {"background", 99, "abc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DRAFT_WAIT_HANG", "0")
+			gh := strings.Replace(draftWaitGH, "printf", fmt.Sprintf(`if [ "$n" -lt %d ]; then
+echo '{"data":{"node":{"issue":{"number":12,"url":"https://github.com/owner/repo/issues/12","state":"OPEN","closedByPullRequestsReferences":{"totalCount":0,"nodes":[]}}}}}'
+exit 0
+fi
+printf`, tc.visible), 1)
+			loop, ex, out := newDraftWaitFixture(t, gh)
+			loop.options.jobID = tc.job
+			ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|1||"
+			pr, err := loop.waitForDraftPR(t.Context(), 12, &managedPRAgents{executor: ex}, "%1", filepath.Join(t.TempDir(), "blocked.txt"))
+			if tc.visible < 3 {
+				if err != nil || pr.Number != 40 {
+					t.Fatalf("PR %d, %v", pr.Number, err)
+				}
+			} else {
+				want := "issue-loop"
+				if tc.job != "" {
+					want = "jobs resume abc --confirmed --retry"
+				}
+				if err == nil || !strings.Contains(err.Error()+out.String(), want) || !strings.Contains(err.Error()+out.String(), "tmux-ai/issue-12") {
+					t.Fatalf("missing recovery: %v %s", err, out)
+				}
+			}
+			count, _ := os.ReadFile(os.Getenv("DRAFT_WAIT_COUNT"))
+			if strings.TrimSpace(string(count)) != fmt.Sprint(min(tc.visible+1, 3)) || len(ex.SendKeysCalls)+len(ex.SendLinesCalls)+len(ex.NewWindowCalls) != 0 {
+				t.Fatalf("queries %s or redispatched", count)
+			}
+		})
 	}
 }

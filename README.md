@@ -1661,6 +1661,14 @@ tmux-ai issue-loop 12 15 19 -R owner/repo -i codex -d claude -r codex
 
 等待實作 agent 建立 Draft PR 期間若斷線，runner 會保留原有 agent 並自動重試，詳見 [GitHub 查詢失敗時的重試](#github-查詢失敗時的重試)。
 
+#### Agent 退出或 runner 中斷後怎麼接續
+
+先用 `tmux-ai tasks` 找到原 pane 和背景工作 ID，檢查畫面、工作樹及 GitHub。若還有 runner 或 agent 在工作，或無法確認身分，先等候或排除查詢問題，避免重送 Enter 或另開 agent。保留原本的工作目錄、tmux server、`TMPDIR` 和 `XDG_STATE_HOME`。
+
+- **Issue #12 已推送，還沒看到 Draft**　檢查 `git status`、`git log -1` 和 GitHub 上的 `tmux-ai/issue-12`。runner 在偵測到退出後會再查一次關聯，仍查不到就停止。GitHub 可能延遲顯示，先核對分支上的 PR 和 `Closes #12`。確認原工作已停止、未提交內容已處理後，重跑原命令，例如 `tmux-ai issue-loop 12 --repo owner/repo --agent codex`。已有關聯 PR 就接續該 PR，只有推送完成時則從建立 Draft 接續。
+- **前景已保存 Draft 派工**　例如 Issue #12 已交給 PR #40 的 Draft agent。若仍是原 agent，在原命令加上 `--observe`，例如 `tmux-ai issue-loop 12 --repo owner/repo --agent codex --observe`。直接從 PR 開始的工作則用 `tmux-ai pr-loop 40 --repo owner/repo --agent codex --observe`。兩者都核對原任務、pane、Draft 交接與已固定的版本，尚未收件就繼續等原回執。只有啟用 CI 交接且已記錄 process 的任務能額外辨識同 PID 下替換的程式。
+- **背景工作**　先用 `tmux-ai jobs logs ID` 查看紀錄。確認原 agent 已停止並檢查保留的工作後，再用 `tmux-ai jobs resume ID --confirmed --retry` 從現況重試。這會重新派工，請勿和前景接續同時執行。Ready 階段可直接接續的條件見上方 `jobs resume` 說明。
+
 #### 授權 runner 推送提交
 
 GitHub 的兩個 loop 使用內建提示詞、由 runner 啟動 agent 時，可加上 `--runner-push`。

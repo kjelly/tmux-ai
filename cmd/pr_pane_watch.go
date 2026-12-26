@@ -317,6 +317,9 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		// Recheck GitHub before treating an exit as fatal. A successful
 		// command can exit as its final GitHub update becomes visible.
 		if w.unavailable >= 2 {
+			if phase == prDraft && unavailable == prPaneUnavailable {
+				return fmt.Errorf("%s pane %s: %w; check the original agent before retrying", w.label(phase), paneID, errDraftPaneUnverified)
+			}
 			return fmt.Errorf("%s pane %s: %s before the PR state changed", w.label(phase), paneID, prPaneUnavailableReason(unavailable))
 		}
 		return nil

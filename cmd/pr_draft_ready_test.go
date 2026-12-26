@@ -31,6 +31,10 @@ func TestDraftReadyGate(t *testing.T) {
 case "$1 $2" in
   "api --hostname")
     [ "$TMUXAI_GATE_QUERY_FAIL" != true ] || exit 1
+    if [ -n "$TMUXAI_GATE_OUTAGE" ] && mkdir "$TMUXAI_GATE_OUTAGE" 2>/dev/null; then
+      echo 'api: connection reset by peer' >&2
+      exit 1
+    fi
     [ "$7 $8" = '-f url=https://github.com/owner/repo/pull/104' ] || exit 43
     event="$TMUXAI_GATE_QUEUE_EVENT"
     nodes="$TMUXAI_GATE_TIMELINE_NODES"
@@ -724,6 +728,42 @@ esac
 			t.Fatal(err)
 		}
 		publishTestDraftTask(t, task)
+		t.Run("acknowledged task survives network loss and cancellation", func(t *testing.T) {
+			path := filepath.Join(task.dir, "received")
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+			defer os.Remove(path)
+			observed := &managedPRAgents{executor: ex, options: agents.options}
+			opts := testPRLoopOptions()
+			var out bytes.Buffer
+			t.Setenv("TMUXAI_GATE_OUTAGE", filepath.Join(t.TempDir(), "once"))
+			wait, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+			defer cancel()
+			if _, err := gate.resumeDraftTask(wait, ex, task.pane, observed, opts, &out); !errors.Is(err, context.DeadlineExceeded) || observed.activePane != "" || !strings.Contains(out.String(), "retrying") {
+				t.Fatalf("canceled recovery: %v %s", err, &out)
+			}
+			t.Setenv("TMUXAI_GATE_OUTAGE", filepath.Join(t.TempDir(), "once"))
+			opts.PollInterval = time.Millisecond
+			resumed, err := gate.resumeDraftTask(ctx, ex, task.pane, observed, opts, &out)
+			if err != nil || resumed.dir != task.dir || strings.Count(out.String(), "retrying") != 2 || len(ex.SendKeysCalls)+len(ex.SendLinesCalls)+len(ex.NewWindowCalls) != 0 {
+				t.Fatalf("recovery after outage: %v %s", err, &out)
+			}
+		})
+		t.Run("acknowledged task with a replacement under the same PID", func(t *testing.T) {
+			path := filepath.Join(task.dir, "received")
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+			defer os.Remove(path)
+			setProcess("Mon Dec 9 10:05:00 2026 other-agent")
+			defer setProcess("Mon Dec 9 10:00:00 2026 claude --resume")
+			observed := &managedPRAgents{executor: ex, options: agents.options}
+			_, err := gate.resumeDraftTask(ctx, ex, task.pane, observed, testPRLoopOptions(), io.Discard)
+			if err == nil || !strings.Contains(err.Error(), "different process") || observed.activePane != "" || observed.draftCI != nil {
+				t.Fatalf("adopted replacement agent: %v", err)
+			}
+		})
 		t.Run("acknowledgment survives a slower GitHub revision check", func(t *testing.T) {
 			receiptPath := filepath.Join(task.dir, "received")
 			if err := os.Mkdir(receiptPath, 0o700); err != nil {

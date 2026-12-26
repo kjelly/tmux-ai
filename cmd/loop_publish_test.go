@@ -98,6 +98,10 @@ if [ ! -f "$BARE/create" ]; then
  exit 0
 fi
 if mkdir "$BARE/outage" 2>/dev/null; then echo 'api: connection reset by peer' >&2; exit 1; fi
+if mkdir "$BARE/delay" 2>/dev/null; then
+ echo '{"data":{"node":{"issue":{"number":12,"url":"https://github.com/owner/repo/issues/12","state":"OPEN"}}}}'
+ exit 0
+fi
 ` + strings.Replace(draftWaitGH[strings.Index(draftWaitGH, "printf"):], `"isDraft":true`, `"isDraft":true,"headRefOid":"`+sha+`"`, 1)
 			loop, ex, out := newDraftWaitFixture(t, gh)
 			loop.options.RunnerPush = true

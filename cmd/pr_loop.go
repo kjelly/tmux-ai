@@ -40,6 +40,13 @@ const (
 	prMerged prPhase = "merged"
 )
 
+func (o prLoopOptions) recoveryStep(foreground string) string {
+	if o.jobID != "" {
+		return fmt.Sprintf("inspect tmux-ai jobs logs %s and the pane, then only after confirming the agent stopped use tmux-ai jobs resume %s --confirmed --retry", o.jobID, o.jobID)
+	}
+	return foreground
+}
+
 type prLoopOptions struct {
 	commands                         loopForge
 	ForgeRepoID                      string `json:",omitempty"`
@@ -523,7 +530,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			if options.retry != nil {
 				options.retry.resume = currentItem
 			}
-			fmt.Fprintf(out, "PR #%d: saved Draft handoff; rerun with --observe to resume.\n", genericTask.number)
+			fmt.Fprintf(out, "PR #%d: saved Draft handoff; %s.\n", genericTask.number, options.recoveryStep("rerun with --observe to resume"))
 			return
 		}
 		if genericTask.keepForLiveAgent(ctx, ex, runErr, out) {
@@ -847,7 +854,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 								if options.retry != nil {
 									options.retry.resume = currentItem
 								}
-								fmt.Fprintf(out, "PR #%d: restored the previous Draft handoff; rerun with --observe to resume.\n", number)
+								fmt.Fprintf(out, "PR #%d: restored the previous Draft handoff; %s.\n", number, options.recoveryStep("rerun with --observe to resume"))
 							}
 						}
 						return fmt.Errorf("%w: %w", errPRPromptDelivery, err)

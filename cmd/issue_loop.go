@@ -601,6 +601,10 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 		return issueLoopPR{}, err
 	}
 	defer func() {
+		if runErr != nil && agent.activePane != "" && keepAgentTask(ctx, ex, fmt.Sprintf("Issue #%d", number), pane, dir, l.out) {
+			fmt.Fprintln(l.out, l.options.recoveryStep("Check the pane and linked PR before restarting issue-loop. Do not redispatch while the agent may be working."))
+			return
+		}
 		if err := os.RemoveAll(dir); err != nil {
 			fmt.Fprintf(l.out, "Could not remove issue task directory %q: %v\n", dir, err)
 		}
@@ -950,7 +954,7 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, agent *manag
 		diagnoseAfter: l.options.DiagnoseIdleAfter, systemOne: l.systemOne}
 	defer watch.resetSystemOne()
 	var submitted string
-	var createErr error
+	var createErr, stopped error
 	var delay time.Duration
 	for {
 		timingFor(ctx).poll()
@@ -996,8 +1000,8 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, agent *manag
 			}
 			return pr, fmt.Errorf("issue agent in pane %s reported a blocker: %q", pane, reason)
 		}
-		if createErr != nil {
-			return pr, fmt.Errorf("Draft creation unconfirmed, rerun to reconcile: %w", createErr)
+		if stopped != nil {
+			return pr, fmt.Errorf("%w; no linked Draft confirmed for %s. Check pane %s, uncommitted changes and the remote branch for an existing PR before any new work; %s", stopped, issueLoopBranch(number), pane, l.options.recoveryStep("once the agent has stopped and GitHub is current, rerun issue-loop to reconcile"))
 		}
 		if l.options.RunnerPush && submitted == "" {
 			submitted, createErr = l.publishIssue(ctx, agent, number, filepath.Dir(blocker))
@@ -1008,8 +1012,15 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, agent *manag
 				continue
 			}
 		}
-		if err := watch.poll(ctx, issueImplementation, pane, time.Now()); err != nil {
-			return pr, err
+		// A final read can see a delayed link even after a lost create
+		// response or an agent exit. Never publish again while reconciling.
+		if createErr != nil {
+			stopped = fmt.Errorf("Draft creation unconfirmed: %w", createErr)
+		} else {
+			stopped = watch.poll(ctx, issueImplementation, pane, time.Now())
+		}
+		if stopped != nil {
+			fmt.Fprintf(l.out, "Issue #%d: checking the Draft link again after %v.\n", number, stopped)
 		}
 		if err := waitPRPoll(ctx, l.options.PollInterval); err != nil {
 			return pr, fmt.Errorf("waiting for a Draft PR: %w", err)
