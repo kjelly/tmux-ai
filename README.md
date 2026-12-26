@@ -1460,6 +1460,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `--scope` | Ready | 連續阻擋時負責根因與範圍審查的 SA 指令或 preset |
 | `--review-command` | 空 | 在 runner 的目錄執行並將審查結果發佈到 PR 的 shell 命令，可重複指定 |
 | `--extra-review` | 空 | 將審查結果發佈到 PR 的 coding agent 啟動指令，可重複指定 |
+| `--runner-push` | `false` | 授權 runner 推送本次交接的提交，必要時以 agent 原稿建立 Draft PR |
 | `-c`, `--wait-ci` | `false` | draft agent 交接已驗證的候選版本後，由 runner 等待 CI |
 | `-I`, `--isolated` | `false` | 為 PR agent 建立專用 clone |
 | `--archive-sessions` | `true` | 任務完成後先封存啟動的 agent 原生對話再關閉 pane；封存失敗時保留 pane，沒有轉接器的 agent 不封存、照舊關閉 |
@@ -1625,12 +1626,27 @@ tmux-ai issue-loop 12 15 19 -R owner/repo -i codex -d claude -r codex
 中斷後重跑時，runner 從 Git 與 GitHub 現況重新核對，不依賴上一個 agent 的回報：確認目前分支就是 `tmux-ai/issue-<number>`，並把 HEAD、預設分支 SHA、領先與尚未推送的提交數，以及下一步（推送、建立 Draft PR）顯示出來並附在實作提示詞。已有關聯 PR 時直接接續，不重複建立；重新派工的 agent 沒有先前 session 的記憶，只能依這份已核實的狀態接手。
 工作樹有未提交的變更時，runner 在錯誤訊息列出變更的路徑並保持原樣，明確回報這些尚未存成提交的內容。
 使用 `--isolated` 重跑時會建立新的 clone；若先前保留的 `issue-loop-*` clone 內有 origin 沒有的該 Issue 分支提交或未提交變更，runner 會停止並列出該 clone 的位置，不會當成全新工作派工。
-agent 會驗證變更、push 並建立以預設分支為目標的 Draft PR。PR 說明使用
+預設由 agent 驗證變更、push 並建立以預設分支為目標的 Draft PR。PR 說明使用
 `Closes #<number>` 建立關聯，並記錄原始失敗、預期結果、已執行的驗收案例，以及這支 PR 不做的事與已知限制。
 實作提示詞也要求 agent 不為 Issue 沒要求的罕見輸入新增保存的狀態、旗標、選項或特例，改列為已知限制；獨立審查依 PR 說明寫明的限制，把範圍外的情況列為 follow-up 而不阻擋。省略 `--issue` 時使用 `--draft` 的啟動指令。
 也可使用 [pr-loop](#pr-loop--依-pr-狀態派工) 的非互動派工方式，例如 `--issue 'pi -p'`。
 
 等待實作 agent 建立 Draft PR 期間若斷線，runner 會保留原有 agent 並自動重試，詳見 [GitHub 查詢失敗時的重試](#github-查詢失敗時的重試)。
+
+#### 授權 runner 推送提交
+
+GitHub 的兩個 loop 使用內建提示詞、由 runner 啟動 agent 時，可加上 `--runner-push`。
+授權只適用於本次指令指定的項目，包含 issue-loop 轉入的 PR 修正階段。runner 需要對來源分支的推送權限，新建 PR 時也需要 GitHub 寫入權限。
+
+```bash
+tmux-ai issue-loop 218 --repo owner/repo --agent codex --runner-push
+tmux-ai pr-loop 40 --repo owner/repo --agent codex --runner-push
+```
+
+- agent 在本機驗證並 commit，直接在本輪任務目錄原子寫入 `publish.json`，不必先嘗試推送。只有本機提交、拒絕訊息或 blocker 都不會觸發推送。
+- 新 Issue 的交接包含 `sha`（完整 HEAD）、`title`、`body`。agent 自行撰寫上述完整說明，缺標題、內文或關閉關鍵字時依 `publish-needed.txt` 補齊。runner 原樣使用標題與內文，向預設分支建立 Draft PR。
+- 既有 Draft PR 只交接 `sha`。runner 核對實際 checkout、乾淨工作樹、分支、HEAD 和遠端網址，僅以一般 push 更新原來源分支，保留標題與說明。一般 checkout 的 origin 須對應來源儲存庫，跨 fork 可用 `--isolated`。runner 確認遠端 SHA 後移除請求，agent 再確認 GitHub HEAD 並按原流程處理 CI、送審與 Ready。
+- 中斷後以相同參數重跑。若 runner 提示仍有進行中的 Draft 任務，加上 `--observe` 和原授權。尚無 PR 的 Issue 重新派工後須重新交接，已推送相同 SHA 時只補建缺少的 PR。建立結果不明時先重查 GitHub，已有 PR 就接續。目的地、HEAD 不符或分支分歧時保留工作，先檢查原 checkout 並處理差異，不會強制推送。
 
 #### 實作前的 SA 規劃
 

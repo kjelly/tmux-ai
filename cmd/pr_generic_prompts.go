@@ -37,10 +37,12 @@ const minimalRepairNotice = "Fix a finding with the smallest change that resolve
 	"correct the underlying design when supported by the architecture review, narrow the PR to what its linked issue asks, or state the limitation in the PR description and report why the PR keeps it. " +
 	"Do not merge another PR's or issue's work into this PR. "
 
+const draftPushInstruction = "push normally to the verified PR head"
+
 const genericDraftPRPrompt = "Handle Draft PR #{pr} at {pr-url} using the prepared checkout. " +
 	"Read repository instructions, the PR diff, reviews, unresolved threads and CI for that exact PR. " +
 	branchProtectionNotice +
-	"Handle any CI result from tmux-ai first. If review or CI finds a verified defect that can be fixed in this PR, continue as the implementer: fix it, test, and push normally to the verified PR head. Repeat for new fixable findings. " +
+	"Handle any CI result from tmux-ai first. If review or CI finds a verified defect that can be fixed in this PR, continue as the implementer: fix it, test, and " + draftPushInstruction + ". Repeat for new fixable findings. " +
 	minimalRepairNotice +
 	singleAccountNotice +
 	"Verify the current PR head, live base and evidence before requesting Ready. " +

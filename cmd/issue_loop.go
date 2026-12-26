@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/llmore/tmux-ai/internal/agentsession"
-	"github.com/llmore/tmux-ai/internal/tmux"
 )
 
 const issueImplementation prPhase = "issue"
@@ -607,8 +606,11 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 		}
 	}()
 	blocker := filepath.Join(dir, "blocked.txt")
-	prompt := forgeFor(ctx).implementationPrompt(l.repo, issueURL, number, blocker)
+	prompt := forgeFor(ctx).implementationPrompt(l.repo, issueURL, number, blocker, l.options.RunnerPush)
 	if note := resume.describe(); note != "" {
+		if l.options.RunnerPush {
+			note = fmt.Sprintf("Branch %s HEAD %s, default branch %s, remote branch SHA %q, %d unpushed commits. Hand off the verified SHA even if already pushed.", resume.Branch, resume.Head, resume.Base, resume.Remote, resume.Unpushed)
+		}
 		prompt += "\n\nVerified workspace state, read from git by the runner rather than from the earlier agent's report: " + note +
 			" Redispatch starts a new agent with no memory of the earlier session, so review this work, finish only what remains, and do not repeat a commit, push or PR that already exists."
 	}
@@ -626,7 +628,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 		return issueLoopPR{}, err
 	}
 	lastDispatch = issueImplementation
-	pr, err = l.waitForDraftPR(ctx, number, ex, pane, blocker)
+	pr, err = l.waitForDraftPR(ctx, number, agent, pane, blocker)
 	if err != nil {
 		var d deferredTrackingIssue
 		if errors.As(err, &d) {
@@ -936,16 +938,18 @@ func (l *issueLoop) prepareBranch(ctx context.Context, agent *managedPRAgents, n
 	return err
 }
 
-func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, ex tmux.Executor, pane, blocker string) (issueLoopPR, error) {
+func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, agent *managedPRAgents, pane, blocker string) (issueLoopPR, error) {
 	if l.options.PhaseTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, l.options.PhaseTimeout)
 		defer cancel()
 	}
 	fmt.Fprintf(l.out, "Waiting for a Draft PR for issue #%d.\n", number)
-	watch := prPaneWatch{executor: ex, number: number, out: l.out, quiet: !l.options.WatchPane, alertInput: true,
+	watch := prPaneWatch{executor: agent.executor, number: number, out: l.out, quiet: !l.options.WatchPane, alertInput: true,
 		diagnoseAfter: l.options.DiagnoseIdleAfter, systemOne: l.systemOne}
 	defer watch.resetSystemOne()
+	var submitted string
+	var createErr error
 	var delay time.Duration
 	for {
 		status, err := l.queryOnce(ctx, number)
@@ -970,6 +974,9 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, ex tmux.Exec
 			return issueLoopPR{}, err
 		}
 		if pr.Number != 0 {
+			if submitted != "" && pr.HeadRefOid != submitted {
+				return pr, fmt.Errorf("Draft PR HEAD %s differs from submitted %s", pr.HeadRefOid, submitted)
+			}
 			if pr.State != "OPEN" || !pr.IsDraft || pr.HeadRepo.ID != l.repo.ID ||
 				pr.HeadRefName != issueLoopBranch(number) || pr.BaseRefName != l.repo.Default.Name {
 				return pr, fmt.Errorf("expected a Draft PR from %s into %s, got %s", issueLoopBranch(number), l.repo.Default.Name, pr.URL)
@@ -985,6 +992,18 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, ex tmux.Exec
 				return pr, err
 			}
 			return pr, fmt.Errorf("issue agent in pane %s reported a blocker: %q", pane, reason)
+		}
+		if createErr != nil {
+			return pr, fmt.Errorf("Draft creation unconfirmed, rerun to reconcile: %w", createErr)
+		}
+		if l.options.RunnerPush && submitted == "" {
+			submitted, createErr = l.publishIssue(ctx, agent, number, filepath.Dir(blocker))
+			if submitted == "" && createErr != nil {
+				return pr, createErr
+			}
+			if submitted != "" {
+				continue
+			}
 		}
 		if err := watch.poll(ctx, issueImplementation, pane, time.Now()); err != nil {
 			return pr, err

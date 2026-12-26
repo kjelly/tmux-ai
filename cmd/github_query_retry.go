@@ -3,6 +3,8 @@ package cmd
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os/exec"
 	"strings"
 	"time"
@@ -65,4 +67,28 @@ func nextGitHubRetry(previous, interval time.Duration) time.Duration {
 		return previous
 	}
 	return min(2*previous, time.Minute)
+}
+
+// Only use this for reads. After an ambiguous write, reconcile state separately.
+func retryGitHubRead[T any](ctx context.Context, out io.Writer, label string, interval time.Duration, read func() (T, error)) (T, error) {
+	var zero T
+	var delay time.Duration
+	for {
+		status, err := read()
+		if err == nil {
+			return status, nil
+		}
+		if ctx.Err() != nil {
+			return zero, ctx.Err()
+		}
+		kind, reason := classifyGitHubQuery(err)
+		if kind != githubNetworkFailure {
+			return zero, err
+		}
+		delay = nextGitHubRetry(delay, interval)
+		fmt.Fprintf(out, "%s: %s; retrying in %s.\n", label, reason, delay)
+		if err := waitPRPoll(ctx, delay); err != nil {
+			return zero, err
+		}
+	}
 }

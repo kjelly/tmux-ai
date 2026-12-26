@@ -233,7 +233,7 @@ func TestIssueDependenciesAgent(t *testing.T) {
 		if err := os.WriteFile(file, []byte(tc.data), 0600); err != nil {
 			t.Fatal(err)
 		}
-		_, err := l.waitForDraftPR(ctx, 250, nil, "pane", file)
+		_, err := l.waitForDraftPR(ctx, 250, &managedPRAgents{}, "pane", file)
 		var d deferredTrackingIssue
 		if !tc.valid {
 			if err == nil || errors.As(err, &d) || !strings.Contains(err.Error(), "reported a blocker") {

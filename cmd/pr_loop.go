@@ -70,6 +70,7 @@ type prLoopOptions struct {
 	MaxReviewRounds                  int
 	NeedsHumanLabel                  string
 	Observe, DryRun, WatchPane       bool
+	RunnerPush                       bool `json:",omitempty"`
 	WaitDraftCI                      bool
 	GenericPrompts, IsolatedCheckout bool
 	ArchiveSessions                  bool
@@ -198,6 +199,9 @@ Bare window numbers select windows in the session containing $TMUX_PANE.`,
 				if len(numbers) > 0 {
 					printLoopRerun(cmd, numbers)
 				}
+			}
+			if options.RunnerPush && backend == "local" {
+				return fmt.Errorf("--runner-push requires GitHub")
 			}
 			if backend == "local" {
 				return localLoopCommand(cmd, options, kind, numbers, background, sharedAgent, configuredIssueAgent)
@@ -352,6 +356,7 @@ edit ready.json. A changed version requires fresh verification and independent r
 	flags.StringVar(&options.Reviewer.Mode, "reviewer-mode", "auto", agentModeHelp+" (independent Draft review)")
 	flags.StringVar(&options.Scope.Mode, "scope-mode", "auto", agentModeHelp+" (scope review)")
 	flags.StringVarP(&options.ReadyAgent, "ready", "r", "", "Command or preset for ready PRs")
+	flags.BoolVar(&options.RunnerPush, "runner-push", false, "Authorize runner pushes of agent-submitted commits and creation of missing GitHub Draft PRs")
 	flags.BoolVarP(&options.WaitDraftCI, "wait-ci", "c", false, "Poll CI for the pinned Draft version (built-in prompts submit only check names and a request ID)")
 	checkoutHelp := "Use a dedicated clone for managed PR agents"
 	if issues {
@@ -428,7 +433,7 @@ func executeLoop(ctx context.Context, out io.Writer, options prLoopOptions, numb
 			return err
 		}
 	}
-	if issues || f.name() != "github" {
+	if issues || options.RunnerPush || f.name() != "github" {
 		options.Repo = repo.selector()
 	}
 	if issues {
@@ -924,6 +929,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			if err := genericTask.checkBlocker(ctx, number, phase, out); err != nil {
 				return "", err
+			}
+			if phase == prDraft && runOptions.RunnerPush && genericTask != nil && genericTask.phase == prDraft {
+				if err := genericTask.publishRepair(ctx, managed, issues, item); err != nil {
+					return "", err
+				}
 			}
 			if phase == prReady && genericTask != nil && genericTask.pendingRepair != nil {
 				return "", nil
@@ -1565,6 +1575,9 @@ func (o prLoopOptions) validateAgentModes(issueAgent string, issues bool) error 
 func (o prLoopOptions) deferTracking() bool { return o.Tracking == "defer" }
 
 func (o prLoopOptions) validate() error {
+	if o.RunnerPush && (!o.GenericPrompts || !o.launchAgents() || o.forgeCommands().name() != "github") {
+		return fmt.Errorf("--runner-push requires managed GitHub agents with built-in prompts")
+	}
 	switch o.Tracking {
 	case "", "expand", "defer":
 	default:
