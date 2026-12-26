@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -753,5 +754,94 @@ func TestTasksForegroundObservation(t *testing.T) {
 	query(paneTmux(taskTestIdentity, true, ""), "", "")
 	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("lease changed: %s %v", after, err)
+	}
+}
+
+// A runner that resumes with --observe, or that works through the sub-issues
+// of a tracking issue, still shows the agent in its recorded pane.
+func TestTasksForegroundMatchesLaunchByPane(t *testing.T) {
+	dir := taskTestState(t)
+	rec, err := agentsession.Create("claude", "/work", "Issue #101 issue agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Agent, rec.Item, rec.Phase = "claude", 101, "issue"
+	rec.Pane, rec.TmuxSocket, rec.TmuxStarted = "%7", "/tmp/tmux-1000/default", "1700000000"
+	if err := rec.Save(); err != nil {
+		t.Fatal(err)
+	}
+	// The lease starts after the launch, as it does when a runner takes over.
+	a := testAdmission(t, dir, "one", 2)
+	t.Cleanup(a.release)
+	mustAdmit(t, a, "issue#100")
+	a.record.Panes = []admissionPane{{ID: "%7", Identity: taskTestIdentity}}
+	for _, claim := range []string{"issue#99", "pr#150", "issue#101"} {
+		if err := a.bindClaim(context.Background(), claim); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report, err := buildTasks(context.Background(), paneTmux(taskTestIdentity, false, ""), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := taskByNumber(t, report, 100)
+	if task.Agent != "claude" || task.Phase != "issue" || len(task.Attempts) != 1 {
+		t.Errorf("launch not matched: %+v", task)
+	}
+	if task.PR != 0 {
+		t.Errorf("PR #%d belongs to an earlier sub-issue", task.PR)
+	}
+}
+
+// A runner that stops while tmux answers leaves its dispatched work listed.
+func TestTasksForegroundRunnerStopsDuringQuery(t *testing.T) {
+	dir := taskTestState(t)
+	a := testAdmission(t, dir, "one", 2)
+	mustAdmit(t, a, "issue#7")
+	a.record.Panes = []admissionPane{{ID: "%7", Identity: taskTestIdentity}}
+	if err := a.markDispatch(); err != nil {
+		t.Fatal(err)
+	}
+	ex := paneTmux(taskTestIdentity, false, "")
+	answer := ex.ExecHook
+	ex.ExecHook = func(args []string) (string, bool, error) {
+		a.abandon()
+		return answer(args)
+	}
+	report, err := buildTasks(context.Background(), ex, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task := taskByNumber(t, report, 7); task.State != taskBlocked {
+		t.Fatalf("%+v", task)
+	}
+}
+
+// Only a live runner's lock is probed, so listing tasks cannot make a
+// resuming runner find an exited runner's lease locked.
+func TestTasksForegroundLeavesExitedRunnerLock(t *testing.T) {
+	dir := taskTestState(t)
+	a := testAdmission(t, dir, "one", 2)
+	mustAdmit(t, a, "issue#7")
+	exited := exec.Command("true")
+	if err := exited.Run(); err != nil {
+		t.Fatal(err)
+	}
+	a.record.PID = exited.Process.Pid
+	if err := a.markDispatch(); err != nil {
+		t.Fatal(err)
+	}
+	lock := a.path("lease-" + a.token + ".lock")
+	a.abandon()
+	// Without the file, any attempt to open the lock drops the task.
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	report, err := buildTasks(context.Background(), tmux.NewFakeExecutor(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task := taskByNumber(t, report, 7); task.State != taskBlocked {
+		t.Fatalf("%+v", task)
 	}
 }

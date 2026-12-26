@@ -72,17 +72,23 @@ func foregroundTask(ctx context.Context, ex tmux.Executor, path string, launches
 		if i == 0 {
 			t.Kind, t.Number = kind, n
 		}
+		// A tracking issue claims its next sub-issue after the last one's PR.
 		if kind == "pr" {
 			t.PR = n
+		} else if t.Kind == "issue" {
+			t.PR = 0
 		}
 	}
 	lock := strings.TrimSuffix(path, ".json") + ".lock"
-	held, err := taskLockHeld(lock)
-	if err != nil {
-		return nil, err
+	// Leave the lock of an exited runner alone: a resuming runner that finds
+	// it locked would take the item for claimed.
+	held := !errors.Is(probeLoopRunner(r.PID), os.ErrProcessDone)
+	if held {
+		var err error
+		if held, err = taskLockHeld(lock); err != nil {
+			return nil, err
+		}
 	}
-	// Admission scans also briefly lock abandoned records.
-	held = held && !errors.Is(probeLoopRunner(r.PID), os.ErrProcessDone)
 	if !held {
 		if !r.Dispatched {
 			return nil, nil
@@ -103,14 +109,18 @@ func foregroundTask(ctx context.Context, ex tmux.Executor, path string, launches
 		return nil, nil
 	}
 	if held {
-		// The runner may have exited while tmux was answering.
-		if stillHeld, err := taskLockHeld(lock); err != nil || !stillHeld {
+		// The runner may have exited while tmux was answering. A lease is never
+		// held again, so reading it once more settles what it left behind.
+		if stillHeld, err := taskLockHeld(lock); err != nil {
 			return nil, err
+		} else if !stillHeld {
+			return foregroundTask(ctx, ex, path, launches)
 		}
 	}
+	// The pane alone ties a launch to the lease. A launch can predate the lease
+	// of a runner that took it over, and can name a sub-issue of the item.
 	for _, rec := range launches {
-		if rec.JobID != "" || rec.RunnerPID != r.PID || rec.StartedAt.Before(r.Started) ||
-			rec.Item <= 0 || (rec.Item != t.Number && rec.Item != t.PR) {
+		if rec.JobID != "" {
 			continue
 		}
 		for _, pane := range r.Panes {
