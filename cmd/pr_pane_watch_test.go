@@ -1164,3 +1164,147 @@ func TestActiveInputRequestHandlesAnyRows(t *testing.T) {
 	}
 	walk(nil, 4)
 }
+
+func TestSystemOneWaitingReplay(t *testing.T) {
+	timer := agyWaitingForTimerFixture
+	for _, phase := range []prPhase{issueImplementation, prDraft} {
+		for _, tc := range []struct {
+			name, first, next string
+			calls             int
+		}{
+			{"unchanged", timer, timer, 1},
+			{"timer", timer, strings.Replace(timer, "08:15:21", "08:15:24", 1), 1},
+			{"spinner", "⣟ Checking... 1s\n" + agyRunningFixture, "⣷ Checking... 4s\n" + agyRunningFixture, 1},
+			{"output", timer, "CI check completed\n" + timer, 2},
+			// The timer always changes while the model runs.
+			{"ticking output", "step 1\n• Working (TICKs • esc to interrupt)", "step 2\n• Working (TICKs • esc to interrupt)", 2},
+		} {
+			t.Run(string(phase)+"/"+tc.name, func(t *testing.T) {
+				ex := tmux.NewFakeExecutor()
+				ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||agy"
+				var out strings.Builder
+				calls := 0
+				w := prPaneWatch{executor: ex, out: &out, quiet: true, alertInput: phase == issueImplementation,
+					diagnoseAfter: time.Second, systemOne: func(context.Context, prPaneEvidence) (prPaneDiagnosis, error) {
+						calls++
+						return prPaneDiagnosis{State: "waiting", Summary: "model confidence " + strconv.Itoa(calls*10) + "%"}, nil
+					}}
+				t.Cleanup(w.resetSystemOne)
+				for i, screen := range []string{tc.first, tc.first, tc.first, tc.next, tc.next, tc.next} {
+					ex.Captures["%1"] = strings.ReplaceAll(screen, "TICK", strconv.Itoa(i))
+					if err := w.poll(context.Background(), phase, "%1", time.Unix(100+int64(i), 0)); err != nil {
+						t.Fatal(err)
+					}
+					if w.systemOneResult != nil {
+						awaitPaneDiagnosis(t, &w)
+					}
+				}
+				notices := strings.Count(out.String(), "System One diagnostic (waiting)")
+				t.Logf("calls=%d notices=%d", calls, notices)
+				if calls != tc.calls || notices != 1 || !strings.Contains(out.String(), "reason unknown") {
+					t.Fatalf("want %d calls and one qualified notice, got %q", tc.calls, out.String())
+				}
+			})
+		}
+	}
+}
+
+func awaitPaneDiagnosis(t *testing.T, w *prPaneWatch) {
+	t.Helper()
+	select {
+	case result := <-w.systemOneResult:
+		inbox := make(chan prSystemOneResult, 1)
+		inbox <- result
+		w.systemOneResult = inbox
+	case <-time.After(time.Second):
+		t.Fatal("model did not return")
+	}
+}
+
+func TestSystemOneWaitingTransitions(t *testing.T) {
+	for _, phase := range []prPhase{issueImplementation, prDraft} {
+		t.Run(string(phase), func(t *testing.T) {
+			ex := tmux.NewFakeExecutor()
+			const target = "display-message -p -t %1 " + paneStateFormat
+			const metadata = "0|0||agy\t1\t995\t0\t0\t120\t40\t0\t"
+			ex.ExecResult[target] = metadata + "100"
+			var out strings.Builder
+			w := prPaneWatch{executor: ex, out: &out, quiet: phase == issueImplementation, alertInput: phase == issueImplementation, diagnoseAfter: time.Second}
+			t.Cleanup(w.resetSystemOne)
+			now := time.Unix(100, 0)
+			poll := func(screen string) {
+				t.Helper()
+				ex.Captures["%1"] = screen
+				if err := w.poll(context.Background(), phase, "%1", now); err != nil {
+					t.Fatal(err)
+				}
+				now = now.Add(time.Second)
+			}
+			poll("disabled")
+			poll("disabled")
+			if strings.Contains(out.String(), "System One") {
+				t.Fatal(out.String())
+			}
+			diagnose := func(screen, verdict string) {
+				t.Helper()
+				w.systemOne = func(context.Context, prPaneEvidence) (prPaneDiagnosis, error) {
+					if verdict == "offline" {
+						return prPaneDiagnosis{}, errors.New("offline")
+					}
+					return prPaneDiagnosis{State: verdict, Summary: "model confidence 10%"}, nil
+				}
+				poll(screen)
+				poll(screen)
+				awaitPaneDiagnosis(t, &w)
+			}
+			const login = "Select login method\n  Claude account\n  Console account"
+			for range 2 {
+				diagnose("pending", "waiting")
+				poll("pending")
+				diagnose(login, "needs_input")
+				poll(login)
+				poll(login)
+				poll("Do you want to proceed?")
+				poll("Do you want to proceed?")
+				poll("Signed in successfully")
+			}
+			for _, state := range []string{"error", "offline"} {
+				for _, screen := range []string{"check A", "check B"} {
+					diagnose(screen, state)
+					poll(screen)
+				}
+			}
+			diagnose(login, "needs_input")
+			ex.ExecResult[target] = metadata + "200"
+			poll(login)
+			for _, msg := range []string{"diagnostic (waiting)", "diagnostic (needs_input)", "diagnostic (error)", "diagnostic unavailable: offline"} {
+				if strings.Count(out.String(), msg) != 2 {
+					t.Fatalf("want two %q reports: %s", msg, out.String())
+				}
+			}
+			want := 2 // PR watch rings for explicit approvals.
+			if phase == issueImplementation {
+				want = 4 // Issue watch also rings for verified logins.
+			}
+			if strings.Count(out.String(), "\a") != want {
+				t.Fatalf("want %d alerts: %s", want, out.String())
+			}
+			w.systemOne = func(ctx context.Context, _ prPaneEvidence) (prPaneDiagnosis, error) {
+				<-ctx.Done()
+				return prPaneDiagnosis{}, ctx.Err()
+			}
+			poll("in progress")
+			poll("in progress")
+			request := w.systemOneResult
+			poll("new output")
+			select {
+			case result := <-request:
+				if !errors.Is(result.err, context.Canceled) || w.systemOneResult != nil {
+					t.Fatalf("obsolete request survived: %v", result.err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("obsolete request was not canceled")
+			}
+		})
+	}
+}
