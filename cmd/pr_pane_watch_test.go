@@ -256,6 +256,19 @@ func TestPRPaneWatchFollowsStablePhase(t *testing.T) {
 	}
 }
 
+func TestDraftWatchUnknownOwnerKeepsHandoff(t *testing.T) {
+	ex := tmux.NewFakeExecutor()
+	watch := prPaneWatch{executor: ex, number: 333, out: io.Discard, quiet: true}
+	task := &genericPRTask{phase: prDraft, resumeReceipt: "active-draft.json"}
+	if err := watch.poll(t.Context(), prDraft, "%1", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	err := watch.poll(t.Context(), prDraft, "%1", time.Now())
+	if !errors.Is(err, errDraftPaneUnverified) || !task.canResumeDraftAfter(t.Context(), err) {
+		t.Fatalf("unavailable pane lost Draft recovery: %v", err)
+	}
+}
+
 func TestPRLoopAgentExitVersusMergeTrain(t *testing.T) {
 	for _, enqueued := range []bool{false, true} {
 		ex := tmux.NewFakeExecutor()

@@ -458,7 +458,14 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 	if err := g.verifyDraftPane(ctx, ex, receipt, options.receiptTimeout(), !pending); err != nil {
 		return nil, err
 	}
-	if _, err := g.savedDraftRevision(ctx, draftReceiptDigest(data), receipt.DraftEvent); err != nil {
+	// The caller's phase context bounds both checks, including any backoff.
+	verifyRevision := func() error {
+		_, err := retryGitHubRead(ctx, out, fmt.Sprintf("PR #%d Draft recovery", g.number), options.PollInterval, func() (genericPRRevision, error) {
+			return g.savedDraftRevision(ctx, draftReceiptDigest(data), receipt.DraftEvent)
+		})
+		return err
+	}
+	if err := verifyRevision(); err != nil {
 		return nil, err
 	}
 	if managed != nil {
@@ -484,7 +491,7 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 		if submitted.IsZero() {
 			submitted = time.Now()
 		}
-		if err := g.verifyPendingDraftProcess(ctx, receipt, options.receiptTimeout()); err != nil {
+		if err := g.verifySavedDraftProcess(ctx, receipt, options.receiptTimeout()); err != nil {
 			return nil, err
 		}
 		fmt.Fprintf(out, "PR #%d: saved Draft task in pane %s has no receipt yet.\n", g.number, receipt.Pane)
@@ -502,10 +509,7 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 		if err := g.verifyDraftPane(ctx, ex, receipt, options.receiptTimeout(), false); err != nil {
 			return nil, err
 		}
-		if err := g.verifyPendingDraftProcess(ctx, receipt, options.receiptTimeout()); err != nil {
-			return nil, err
-		}
-		if _, err := g.savedDraftRevision(ctx, draftReceiptDigest(data), receipt.DraftEvent); err != nil {
+		if err := verifyRevision(); err != nil {
 			return nil, err
 		}
 	}
@@ -515,6 +519,9 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 	// assignment matched together when GitHub answered. An assignment that
 	// changes after that is refused by accept through resumeDraftEvent.
 	if err := g.verifyDraftPane(ctx, ex, receipt, options.receiptTimeout(), false); err != nil {
+		return nil, err
+	}
+	if err := g.verifySavedDraftProcess(ctx, receipt, options.receiptTimeout()); err != nil {
 		return nil, err
 	}
 	current, err := readGenericPRReport(path)
@@ -569,10 +576,10 @@ func (g *draftReadyGate) verifyDraftPane(ctx context.Context, ex tmux.Executor, 
 	return nil
 }
 
-// verifyPendingDraftProcess refuses to credit a missing or late receipt to a
+// verifySavedDraftProcess refuses to credit a receipt to a
 // program that replaced the recorded agent under the same pane PID. Only tasks
 // with a CI handoff record that process.
-func (g *draftReadyGate) verifyPendingDraftProcess(ctx context.Context, receipt draftTaskReceipt, timeout time.Duration) error {
+func (g *draftReadyGate) verifySavedDraftProcess(ctx context.Context, receipt draftTaskReceipt, timeout time.Duration) error {
 	if receipt.Process == "" {
 		return nil
 	}
@@ -583,7 +590,7 @@ func (g *draftReadyGate) verifyPendingDraftProcess(ctx context.Context, receipt 
 		return fmt.Errorf("PR #%d could not verify the agent in Draft pane %s; retry --observe: %w: %w", g.number, receipt.Pane, errDraftPaneUnverified, err)
 	}
 	if process != receipt.Process {
-		return fmt.Errorf("PR #%d Draft pane %s runs a different process than the recorded agent, which never confirmed its task; inspect the pane, then omit --observe to send a new task", g.number, receipt.Pane)
+		return fmt.Errorf("PR #%d Draft pane %s runs a different process than the recorded agent; confirm the old task stopped before redispatch", g.number, receipt.Pane)
 	}
 	return nil
 }

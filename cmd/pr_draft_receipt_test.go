@@ -186,18 +186,18 @@ func TestPendingDraftResumeRejectsReplacedProcess(t *testing.T) {
 	}
 	gate := &draftReadyGate{number: 333}
 	receipt := draftTaskReceipt{Pane: pane, Identity: identity, Process: process}
-	if err := gate.verifyPendingDraftProcess(t.Context(), receipt, 5*time.Second); err != nil {
+	if err := gate.verifySavedDraftProcess(t.Context(), receipt, 5*time.Second); err != nil {
 		t.Fatalf("recorded agent was refused: %v", err)
 	}
 	receipt.Process = "an earlier agent"
-	if err := gate.verifyPendingDraftProcess(t.Context(), receipt, 5*time.Second); err == nil || !strings.Contains(err.Error(), "different process") {
+	if err := gate.verifySavedDraftProcess(t.Context(), receipt, 5*time.Second); err == nil || !strings.Contains(err.Error(), "different process") {
 		t.Fatalf("replacement process was accepted: %v", err)
 	}
 	if _, err := ex.Exec("kill-server"); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(200 * time.Millisecond)
-	if err := gate.verifyPendingDraftProcess(t.Context(), receipt, 5*time.Second); !errors.Is(err, errDraftPaneUnverified) {
+	if err := gate.verifySavedDraftProcess(t.Context(), receipt, 5*time.Second); !errors.Is(err, errDraftPaneUnverified) {
 		t.Fatalf("unknown process state = %v", err)
 	}
 }

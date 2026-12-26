@@ -255,13 +255,17 @@ func (t *genericPRTask) keepForLiveAgent(ctx context.Context, ex tmux.Executor, 
 	if t == nil || runErr == nil || t.pane == "" {
 		return false
 	}
+	return keepAgentTask(ctx, ex, fmt.Sprintf("PR #%d", t.number), t.pane, t.dir, out)
+}
+
+func keepAgentTask(ctx context.Context, ex tmux.Executor, label, pane, dir string, out io.Writer) bool {
 	probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskReceiptProbeInterval)
 	defer cancel()
-	state := readPaneStateContext(probe, ex, t.pane)
+	state := readPaneStateContext(probe, ex, pane)
 	if state.Known && (state.Dead || isShellCommand(state.Command)) {
 		return false
 	}
-	fmt.Fprintf(out, "PR #%d: kept task directory %q because pane %s may still be using it; remove it after the agent stops.\n", t.number, t.dir, t.pane)
+	fmt.Fprintf(out, "%s: kept task directory %q because pane %s may still be using it; remove it after the agent stops.\n", label, dir, pane)
 	return true
 }
 
