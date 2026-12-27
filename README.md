@@ -113,7 +113,7 @@ tmux-ai pr-loop 80 -R owner/repo -A codex -n
 `--isolated-checkout`、`--wait-draft-ci`、`--watch-pane`、`--poll-interval` 分別簡化為
 `--isolated`、`--wait-ci`、`--watch`、`--poll`。
 
-在終端機執行時，每則訊息前會有彩色標記：`━━` 新項目、`▶` 派工、`…` 等待、`✓` 完成、`!` 警告、`✗` 失敗、`·` 一般資訊。項目標題、完成、警告與失敗會以粗體顯示。輸出導向檔案或 pipe、使用 `--background`、設定 `TERM=dumb` 時維持純文字。設定 `NO_COLOR` 會關閉樣式，互動式終端機仍會原地更新計時。
+在終端機執行時，每則訊息前會有彩色標記：`━━` 新項目、`▶` 派工、`…` 等待、`✓` 完成、`!` 警告、`✗` 失敗、`·` 一般資訊。項目標題、完成、警告與失敗會以粗體顯示。輸出導向檔案或 pipe、使用 `--background`、設定 `TERM=dumb` 或未設定 `TERM` 時維持純文字。設定 `NO_COLOR` 會關閉樣式，互動式終端機仍會原地更新計時。
 
 同樣在終端機執行時，runner 會把目前狀態寫進終端機標題，例如 `… [1/2] PR #80: waiting for checks`；失敗結束時標題改為 `✗` 加上錯誤訊息。在 tmux 裡這是 pane 標題 `#T`：`set-titles on` 且 `set-titles-string` 含 `#T` 時會顯示在外層終端機標題；要在狀態列看到，請在 `window-status-format` 加上 `#T`。維持純文字的情況下不會更動標題。
 
@@ -1192,7 +1192,7 @@ label。若 `issue-loop` 還有下一筆，貼標成功後會等目前的 agent 
 
 `issue-loop` 和 `pr-loop` 會在階段切換時印出 `timing`。在互動式終端機（含 tmux），每次輪詢會在同一行更新目前階段、階段耗時和總耗時。遇到警告、重試或 pane 訊息時，runner 會先移除計時行，印完訊息再恢復顯示。窄視窗會截短計時行。階段結束、取消或失敗時會清除計時行。
 
-檔案、pipe、背景日誌和 `TERM=dumb` 使用純文字。同一階段距上次計時紀錄滿 10 分鐘後，下一次輪詢才會再印一次摘要。以下節錄同一次執行的輸出（SHA 已縮短）。
+檔案、pipe、背景日誌、`TERM=dumb` 和未設定 `TERM` 時使用純文字。同一階段距上次計時紀錄滿 10 分鐘後，下一次輪詢才會再印一次摘要。以下節錄同一次執行的輸出（SHA 已縮短）。
 
 ```text
 Issue #12 timing: finished issue elapsed=10m0s total=10m0s

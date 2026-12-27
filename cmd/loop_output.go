@@ -39,8 +39,11 @@ func styledTerminal(out io.Writer) bool {
 }
 
 func stylingAllowed(getenv func(string) string) bool {
-	name := getenv("TERM")
-	return getenv("NO_COLOR") == "" && name != "" && name != "dumb"
+	return getenv("NO_COLOR") == "" && controlAllowed(getenv("TERM"))
+}
+
+func controlAllowed(name string) bool {
+	return name != "" && name != "dumb"
 }
 
 type loopLineStyle struct {
@@ -228,7 +231,7 @@ func newForegroundOutput(out io.Writer) *foregroundOutput {
 	if styled, ok := out.(*loopOutput); ok {
 		out = styled.out
 	}
-	if f, ok := out.(*os.File); ok && os.Getenv("TERM") != "dumb" && term.IsTerminal(int(f.Fd())) {
+	if f, ok := out.(*os.File); ok && controlAllowed(os.Getenv("TERM")) && term.IsTerminal(int(f.Fd())) {
 		w.terminal = f
 		w.width = func() int {
 			width, _, _ := term.GetSize(int(f.Fd()))

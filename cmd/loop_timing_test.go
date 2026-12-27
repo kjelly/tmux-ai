@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -208,6 +209,24 @@ func TestLoopTimingTerminal(t *testing.T) {
 				t.Fatalf("finish: %q", screen.String())
 			}
 		})
+	}
+}
+
+func TestForegroundOutputTerminal(t *testing.T) {
+	terminal, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
+	if err != nil {
+		t.Skip(err)
+	}
+	defer terminal.Close()
+	for _, tc := range []struct {
+		term, noColor string
+		want          bool
+	}{{"tmux-256color", "", true}, {"tmux-256color", "1", true}, {"dumb", "", false}, {"", "", false}} {
+		t.Setenv("TERM", tc.term)
+		t.Setenv("NO_COLOR", tc.noColor)
+		if got := newForegroundOutput(newLoopOutput(terminal)).terminal != nil; got != tc.want {
+			t.Errorf("TERM=%q NO_COLOR=%q: got %v", tc.term, tc.noColor, got)
+		}
 	}
 }
 
