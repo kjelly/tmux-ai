@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoopOutputLeavesNonTerminalsPlain(t *testing.T) {
@@ -145,5 +147,18 @@ func TestLoopOutputTitle(t *testing.T) {
 		finishLoopTitle(&buffer, errors.New("x"))
 	}); got != "" {
 		t.Errorf("title %q written without a terminal title", got)
+	}
+}
+
+func TestLoopTitleClearsHumanInputAfterAgentResumes(t *testing.T) {
+	for _, label := range []string{"", issueAgentWait(12, 40).label} {
+		var b strings.Builder
+		out := &loopOutput{out: &b, title: true}
+		w := agentWait{label: label, started: time.Now()}
+		w.report(out, "%1", "needs human input, respond in this pane")
+		w.report(out, "%1", "working, waiting for input prompt")
+		if !strings.Contains(out.lastName, "working") {
+			t.Errorf("label %q: title stuck at %q", label, out.lastName)
+		}
 	}
 }

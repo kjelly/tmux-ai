@@ -71,7 +71,7 @@ var loopLineRules = []struct {
 	{regexp.MustCompile(`^Could not |^Session archive failed|criteria not met|review round \d+ aborted|^Unresolved dependency cycle`), loopFailure},
 	{regexp.MustCompile(`retrying (in|while)|failed \(\d|could not |unavailable|deferred|deferring|^Session archive skipped|^Retained |marked with|agent exited`), loopWarning},
 	{regexp.MustCompile(`; marked Ready\.$|: merged; stopped\.$|^Archived |^Verified Draft PR |^Issue #\d+ -> |verified and closed\.$|ready for manual merge\.$`), loopSuccess},
-	{regexp.MustCompile(`^Waiting |^Admission: waiting|[;:] waiting for |: waiting for `), loopWaiting},
+	{regexp.MustCompile(`^(Issue #\d+, Draft PR #\d+\. )?Waiting |^Admission: waiting|[;:] waiting for |: waiting for `), loopWaiting},
 	{regexp.MustCompile(` started in pane |: (draft|ready) -> |^Tracking issue .* -> sub-issue `), loopAction},
 }
 
