@@ -203,7 +203,7 @@ func (p localPreview) run(ctx context.Context, out io.Writer, o prLoopOptions, n
 		o.retry.complete(n)
 		if progress := o.jobProgress; progress != nil {
 			progress.Index, progress.Item, progress.PR, progress.Phase = o.jobStartIndex+i, n, pr, "preview complete"
-			if err := o.saveJobProgress(); err != nil {
+			if err := o.saveItemResult(false); err != nil {
 				return err
 			}
 		}

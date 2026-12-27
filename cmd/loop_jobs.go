@@ -256,6 +256,18 @@ func submitLoopJob(ctx context.Context, out io.Writer, kind string, options prLo
 	return err
 }
 
+func (o prLoopOptions) saveItemResult(paused bool) error {
+	p := o.jobProgress
+	if p == nil {
+		return nil
+	}
+	if p.Results == nil {
+		p.Results = make(map[int]loopItemResult)
+	}
+	p.Results[p.Item] = loopItemResult{PR: p.PR, Reason: p.Phase, Paused: paused}
+	return o.saveJobProgress()
+}
+
 func runLoopWorker(ctx context.Context, out io.Writer, dir, id string) error {
 	if !filepath.IsAbs(dir) || !validLoopID(id) {
 		return errors.New("invalid loop worker arguments")

@@ -750,7 +750,9 @@ tmux-ai tasks show 0123456789abcdef/138
 
 `tasks` 只讀取本機的紀錄，不查詢 GitHub。重啟後不會重複派工或建立 PR，是因為它根本不派工；runner 的重複處理防護仍由既有的 admission claim 與 `jobs resume` 的確認流程負責。
 
-已知限制：前景 loop 在等待名額時沒有項目紀錄，結束後也沒有歷史清單。多個 pane 時，優先顯示最後記錄且仍存活或無法確認的 pane。背景任務進度只保存目前項目，所以多個 PR 的任務中，較早被 `needs-human` 標籤跳過的 PR 無法辨識，會顯示為 `done`（只有最後處理的項目會顯示為 `blocked`）；issue-loop 的批次中，已完成的前幾個 Issue 不會顯示 PR 連結，因為任務進度只保存目前項目的 PR；在這項功能之前啟動的 agent 嘗試沒有任務標記，不會列在 `attempts`；尚未提供 Coordinator 的停止與重新派工動作（仍用 `jobs stop`、`jobs resume`）。
+背景 job 在切換項目前，會把各項結果、原因和對應的 PR 號碼存進同一份進度紀錄。即使整批 job 已經是 `done`，轉交人工的項目仍會列在 `tasks list --state blocked`，並顯示標籤及下一步。重啟後沿用已確認的結果，同一項重試後只更新該項。舊紀錄若無法確認個別結果，會顯示 `blocked` 和 `cannot confirm the outcome`，可用 `tmux-ai jobs logs JOB` 核對。
+
+已知限制：前景 loop 在等待名額時沒有項目紀錄，結束後也沒有歷史清單。多個 pane 時，優先顯示最後記錄且仍存活或無法確認的 pane。在這項功能之前啟動的 agent 嘗試沒有任務標記，不會列在 `attempts`；尚未提供 Coordinator 的停止與重新派工動作（仍用 `jobs stop`、`jobs resume`）。
 
 ---
 
