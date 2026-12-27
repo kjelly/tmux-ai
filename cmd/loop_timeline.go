@@ -245,7 +245,7 @@ func (r *timelineReport) addRounds(rows []historyRound, handoffs map[int]bool) {
 			if started := parseTimelineTime(t.ReviewStarted); started != nil {
 				r.Events = append(r.Events, timelineEvent{Source: source, Event: "review_started", Round: row.Round, At: started, Head: e.Head, Base: e.Base})
 			}
-			if t.Resumed {
+			if t.Resumed != nil && *t.Resumed {
 				r.Events = append(r.Events, timelineEvent{Source: source, Event: "resumed", Round: row.Round, At: parseTimelineTime(t.ObservedFrom), Unobserved: true})
 				e.Unobserved = true
 			}

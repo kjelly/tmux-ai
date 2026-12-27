@@ -108,8 +108,9 @@ pr-loop directly.`,
 			flags.AddFlag(f)
 		}
 	})
-	command.AddCommand(newHistoryCommand("stats", "Summarize local background tasks and independent reviews offline", summarizeLoopHistory))
-	command.AddCommand(newHistoryCommand("failures", "Rank local task and review failures by frequency and time to the next review", summarizeLoopFailures))
+	command.AddCommand(newHistoryCommand("stats", "Summarize local background tasks and independent reviews offline", readLoopHistory, summarizeLoopHistory))
+	command.AddCommand(newHistoryCommand("failures", "Rank local task and review failures by frequency and time to the next review", readLoopHistory, summarizeLoopFailures))
+	command.AddCommand(newHistoryCommand("retro", "Rank repeated rejections and time to the next review offline", readReviewHistory, summarizeRetro))
 	command.AddCommand(newTimelineCommand())
 	return command
 }

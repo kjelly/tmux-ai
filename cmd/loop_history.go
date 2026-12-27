@@ -13,7 +13,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func newHistoryCommand[T interface{ write(io.Writer) error }](name, description string, summarize func(loopHistory, historyWindow) T) *cobra.Command {
+func newHistoryCommand[T interface{ write(io.Writer) error }](name, description string, read func() (loopHistory, error), summarize func(loopHistory, historyWindow) T) *cobra.Command {
 	c := loopCommand(name, description)
 	c.Args = cobra.NoArgs
 	var since, repo string
@@ -31,7 +31,7 @@ func newHistoryCommand[T interface{ write(io.Writer) error }](name, description 
 		if repo != "" && (strings.Count(repo, "/") != 1 || historyRepo(repo) == "") {
 			return fmt.Errorf("expected --repo owner/name")
 		}
-		h, err := readLoopHistory()
+		h, err := read()
 		if err != nil {
 			return fmt.Errorf("cannot locate local loop history")
 		}
@@ -77,7 +77,7 @@ type historyRound struct {
 		ReviewMS      *int64 `json:"review_ms"`
 		ObservedFrom  string `json:"observed_from"`
 		ReviewStarted string `json:"review_started"`
-		Resumed       bool   `json:"resumed"`
+		Resumed       *bool  `json:"resumed"`
 	} `json:"timing"`
 	repo string
 	at   time.Time
@@ -92,10 +92,6 @@ type loopHistory struct {
 func readLoopHistory() (loopHistory, error) {
 	var h loopHistory
 	server, err := loopStateDir()
-	if err != nil {
-		return h, err
-	}
-	root, err := draftReadyRoot()
 	if err != nil {
 		return h, err
 	}
@@ -146,6 +142,18 @@ func readLoopHistory() (loopHistory, error) {
 			j.job = recoverRunningJob(j.job, j.progress, nil)
 		}
 		h.jobs = append(h.jobs, j)
+	}
+	return h.readLedgers()
+}
+
+func readReviewHistory() (loopHistory, error) {
+	return loopHistory{}.readLedgers()
+}
+
+func (h loopHistory) readLedgers() (loopHistory, error) {
+	root, err := draftReadyRoot()
+	if err != nil {
+		return h, err
 	}
 	dirs, err := os.ReadDir(root)
 	if err != nil && !os.IsNotExist(err) {
