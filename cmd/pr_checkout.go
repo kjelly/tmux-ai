@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/llmore/tmux-ai/internal/tmux"
@@ -193,6 +194,11 @@ func runPRCheckoutCommandWithEnv(ctx context.Context, dir string, env []string, 
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	command := exec.CommandContext(ctx, name, args...)
+	// A terminal sends Ctrl+C to the entire foreground process group.
+	// Let the runner decide when to cancel an in-flight Git or forge write.
+	if stopState(ctx) != nil {
+		command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
 	command.Dir = dir
 	command.Env = append(env, "GH_PROMPT_DISABLED=1", "GIT_TERMINAL_PROMPT=0")
 	command.WaitDelay = 2 * time.Second

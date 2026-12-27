@@ -834,6 +834,33 @@ tmux-ai loop 12 15 -R owner/repo -A codex -n
   `Rerun:` 與背景工作顯示的是 `issue-loop` 或 `pr-loop`，重跑時不會再出現這個選單。
 - 選單需要互動式終端機。腳本請直接呼叫 `issue-loop` 或 `pr-loop`。
 
+#### 前景執行時停止與接續
+
+`pr-loop`、`issue-loop` 和從 `loop` 選定的前景工作都可以按一次 **Ctrl+C**。
+看到 `Stop requested` 後，runner 會顯示目前項目和等待原因，不再接下一項。
+等名額時可以直接退出。Issue agent 即使已建立 Draft，也會等它完成測試和交接。
+內建 Draft 任務已有可接管的回執時，runner 可以先退出，agent 仍可能在原 pane 工作。
+獨立審查已開始時會先保存結果。正在寫入 GitHub 時會先核對結果。
+
+例如執行 `tmux-ai issue-loop 12 15 -A codex`，在第一項交接時按一次 Ctrl+C。
+退出時查看 `Completed`、`To resume` 和 `Not started`，依實際輸出的 `Rerun` 選擇接續方式。
+
+```bash
+# Issue 12 已完成，僅剩 15
+tmux-ai issue-loop 15 --agent codex
+
+# PR 40 的內建 Draft 任務仍可接管，接手後再處理 41
+tmux-ai pr-loop 40 41 --agent codex --observe
+```
+
+請使用原工作目錄、tmux server、`TMPDIR` 和 `XDG_STATE_HOME`。有 `--observe` 時，
+首項會核對原 pane、任務和版本，沿用仍有效的成果，不會重送原指令。
+若提示無法確認，先檢查原 pane、Git 分支和 PR 現況，確認 agent 已停止再重新派工。
+自訂指令沒有內建 Draft 回執，可能需要等到 PR 階段改變。全部完成時無須重跑。
+
+**再按一次 Ctrl+C 會強制取消**，可能中斷非互動 agent、留下未確認的寫入或未送出的輸入。
+請先檢查成果再重跑。SIGTERM 和背景 `jobs stop` 的行為不變。
+
 ### `pr-loop` — 依 PR 狀態派工
 
 可以[互動選取編號](#互動選取編號)，也可以[從檔案或 stdin 讀取編號](#從檔案或-stdin-讀取編號)。
@@ -1257,7 +1284,7 @@ Draft 任務的 agent 可能略過收件步驟就開始修正，直到 `draft-ca
   runner 不會代建回執，也不會因 HEAD 變動或模型判斷而視為已收件。
 - **等待上限**　每次執行最多等 `--task-receipt-timeout` 的 12 倍（預設一小時），且不超過 `--phase-timeout`。
   畫面停在輸入提示、需要人工輸入或無法辨識時不延長，錯誤訊息會附上最後看到的狀態。
-- **取消與接續**　Ctrl-C 可隨時停止等待，agent 的工作不受影響。之後加上 `--observe` 會核對原 pane 與
+- **停止與接續**　按一次 Ctrl+C 可停止等待內建 Draft 回執，agent 仍可繼續工作。依提示加上 `--observe` 會核對原 pane 與
   Draft 指派，再以相同規則繼續等待。
 - **換手**　原 agent 已結束且 pane 由其他程序使用時，即使出現回執也不採用。查詢不到 pane 時視為未知，不會另派任務。
 
@@ -1614,11 +1641,11 @@ tmux-ai pr-loop 333 --draft-pane 1 --ready-pane 2 --phase-timeout 0
 - 等待時間從 `--poll`（預設 10 秒）開始，每次加倍到 1 分鐘。若設定的間隔已超過 1 分鐘，就沿用該間隔。輪詢成功後恢復原間隔。重試不限次數，仍受取消與已開始的階段期限限制。
 - 認證失敗、權限不足或找不到資源（HTTP 401、403、404）立即回報。其他錯誤沿用各階段原有處理，例如一般 PR 狀態查詢連續三次取不到可用的版本資料就停止。
 
-傳送失敗可能已部分貼上，runner 會停止，不會自動重送 Enter。Ctrl-C 或
-SIGTERM 可停止 runner；已送入 agent 的工作仍會繼續。
+傳送失敗可能已部分貼上，runner 會停止，不會自動重送 Enter。前景按一次 Ctrl+C 可要求在安全交接點停止。
+再按一次或送出 SIGTERM 會取消 runner，可能中斷非互動 agent。
 
 批次中斷後可從當前 PR 和後續編號重新執行。
-如果 agent 還在處理當前 PR，將該 PR 放在第一個並加上 `--observe`。
+依 `Rerun` 提示接管時，將可觀察的 PR 放在第一個並加上 `--observe`。
 使用內建 Draft 提示詞時，按下 Enter 前會保存 pane 和交接目錄，`--observe` 會接續處理該任務的交接檔。
 若 runner 在收到回執前停止（例如超過 `--task-receipt-timeout`），`--observe` 會先核對原 pane
 與 Draft 指派，再於原 pane 繼續等待同一份回執，不會重送任務。原 pane 的 agent 在回執前退出時，

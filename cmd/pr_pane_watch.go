@@ -336,7 +336,7 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		w.report(phase, paneID, prPaneInMode)
 		return nil
 	}
-	if w.quiet && !w.alertInput && w.diagnose == nil && w.systemOne == nil {
+	if w.quiet && !w.alertInput && w.diagnose == nil && w.systemOne == nil && !stopRequested(ctx) {
 		return nil
 	}
 	screen, err := w.executor.CaptureScreenCleanContext(ctx, paneID)
@@ -349,6 +349,9 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		return nil
 	}
 	activity, output := inspectPRPaneScreen(screen)
+	if stopRequested(ctx) && activity == prPaneNeedsInput && phase != issueImplementation {
+		return stopForInspection(ctx, fmt.Sprintf("%s: respond in pane %s and verify agent completion.", w.label(phase), paneID))
+	}
 	changed := w.haveCapture && output != "" && output != w.lastOutput
 	if !w.haveCapture || output != w.lastOutput || activity != w.lastActivity || w.systemOne != nil && w.systemOneFrame == "" {
 		w.lastProgress, w.diagnosed = now, false

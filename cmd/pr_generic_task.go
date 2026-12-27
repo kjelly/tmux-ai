@@ -343,6 +343,11 @@ func sendAgentTask(ctx context.Context, ex tmux.Executor, pane, dir, kind, promp
 		}
 		return fmt.Errorf("%s task %s in pane %s after %s; inspect the pane before retrying: %w", kind, status, pane, receiptElapsed(started), err)
 	}
+	item := fmt.Sprintf("PR #%d", options.Number)
+	if t := timingFor(ctx); t != nil && t.item != "" {
+		item = t.item
+	}
+	startedLoopItem(ctx, fmt.Sprintf("%s %s task in pane %s, waiting for receipt and agent handoff", item, kind, pane))
 	if publishAfterEnter {
 		return waitForDraftTaskReceipt(ctx, ex, pane, dir, kind, options, time.Now(), out)
 	}
@@ -434,6 +439,9 @@ wait:
 		}
 		if agentExited {
 			return fmt.Errorf("pane %s: %s task not received after %s: %w", pane, kind, receiptElapsed(submitted), errTaskAgentExited)
+		}
+		if draft != nil && stopRequested(parent) {
+			return errLoopStopped
 		}
 		if parent.Err() == nil && ctx.Err() != nil && draft.stillWorking() {
 			deadline = time.Now().Add(draft.window)

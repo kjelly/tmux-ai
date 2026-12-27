@@ -988,6 +988,12 @@ done
 // stand-ins publish draft -> ready -> draft -> ready -> merged for the first PR,
 // and draft -> ready -> merged for the second. No GitHub repository is contacted.
 func TestLivePRLoopCycleWithFakeGH(t *testing.T) {
+	for _, trigger := range []string{"control", "merged; stopped", "Waiting for PR state to change."} {
+		t.Run(trigger, func(t *testing.T) { testLivePRBatchStop(t, trigger) })
+	}
+}
+
+func testLivePRBatchStop(t *testing.T, trigger string) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
@@ -1080,14 +1086,36 @@ while True:
 	if err != nil {
 		t.Fatal(err)
 	}
-	command.SetArgs([]string{"333", "334", "--repo", "owner/repo",
+	args := []string{"333", "334", "--repo", "owner/repo",
 		"--draft-pane", strings.TrimSpace(draftIndex), "--ready-pane", strings.TrimSpace(readyIndex),
 		"--draft-command", "/custom-ready {pr}", "--ready-command", "$custom-review {pr}",
-		"--poll-interval", "25ms", "--submit-delay", "50ms", "--max-actions", "4"})
-	var out bytes.Buffer
+		"--poll-interval", "25ms", "--submit-delay", "50ms", "--max-actions", "4"}
+	command.SetArgs(args)
+	var out interruptOutput
+	if trigger != "control" {
+		out.trigger = trigger
+	}
 	command.SetOut(&out)
 	if err := command.Execute(); err != nil {
 		t.Fatalf("PR loop failed: %v\n%s", err, out.String())
+	}
+	if trigger != "control" {
+		remaining := args
+		wantNumbers := "333 334"
+		if trigger == "merged; stopped" {
+			remaining = args[1:]
+			wantNumbers = "334"
+		}
+		log, err := os.ReadFile(logPath)
+		if err != nil || strings.Contains(string(log), "334") || !strings.Contains(out.String(), "Rerun: tmux-ai pr-loop "+wantNumbers+" --") {
+			t.Fatalf("stop: %v %s %s", err, log, out.String())
+		}
+		next := newPRLoopCommand()
+		next.SetArgs(remaining)
+		next.SetOut(&out)
+		if err := next.ExecuteContext(ctx); err != nil {
+			t.Fatalf("resume: %v %s", err, out.String())
+		}
 	}
 	commands, err := os.ReadFile(logPath)
 	if err != nil {

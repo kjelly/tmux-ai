@@ -245,6 +245,9 @@ func (l *issueLoop) nextDependencyRound(ctx context.Context, deferred []int, att
 	}
 	closed := map[int]bool{}
 	for _, item := range deferred {
+		if err := stopBeforeWork(ctx); err != nil {
+			return nil, err
+		}
 		wake := false
 		for _, n := range state.Waiting[item] {
 			if slices.Contains(state.Woken[item], n) {

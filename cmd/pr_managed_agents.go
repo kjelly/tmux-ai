@@ -538,6 +538,9 @@ func tagLaunchRecord(record *agentsession.Record, options prLoopOptions, number 
 }
 
 func (a *managedPRAgents) launchAgent(ctx context.Context, number int, phase prPhase, program string) (string, error) {
+	if err := stopBeforeWork(ctx); err != nil {
+		return "", err
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -949,6 +952,11 @@ func (a *managedPRAgents) waitForActiveAgent(ctx context.Context) error {
 	}
 	return waitForPRPaneScreen(ctx, a.executor, a.activePane, a.options.PollInterval, a.options.PhaseTimeout,
 		"return to its input prompt", a.out, func(screen string) (bool, error) {
+			if stopRequested(ctx) {
+				if activity, _ := inspectPRPaneScreen(screen); activity == prPaneNeedsInput {
+					return false, stopForInspection(ctx, fmt.Sprintf("Agent in pane %s needs input. Respond there and verify its handoff.", a.activePane))
+				}
+			}
 			return managedPRStartupReady(screen), nil
 		})
 }

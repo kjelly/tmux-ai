@@ -570,7 +570,7 @@ func TestLiveIssueLoop(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live issue loop tests")
 	}
-	for _, mode := range []string{"success", "success-plan", "success-invalid-plan", "linked-during-plan", "agent-blocker", "success-existing-session", "success-current", "success-deferred", "unlink-during-draft", "merged-without-closing"} {
+	for _, mode := range []string{"success", "stop-handoff", "stop-merged", "success-plan", "success-invalid-plan", "linked-during-plan", "agent-blocker", "success-existing-session", "success-current", "success-deferred", "unlink-during-draft", "merged-without-closing"} {
 		t.Run(mode, func(t *testing.T) { testLiveIssueLoop(t, mode) })
 	}
 }
@@ -606,6 +606,10 @@ func testLiveIssueLoop(t *testing.T, mode string) {
 	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	source := initPRCheckoutRepository(t, filepath.Join(dir, "source"))
+	if strings.HasPrefix(mode, "stop-") {
+		checkoutGit(t, source, "branch", "tmux-ai/issue-15")
+		checkoutGit(t, source, "update-ref", "refs/pull/41/head", "HEAD")
+	}
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(dir, "git-config"))
 	checkoutGit(t, source, "config", "--global", "url."+source+".insteadOf", "https://github.com/owner/repo")
 	write := func(name, contents string) string {
@@ -723,6 +727,9 @@ elif action == ["api", "--hostname"]:
 elif action == ["pr", "view"] and mode == "linked-during-plan":
     assert args[2] == "40"
     print(json.dumps(dict(labels=[dict(name="needs-human")])))
+elif action == ["pr", "view"] and args[2] == repo + "/pull/41":
+    head = subprocess.check_output(["git", "-C", root / "source", "rev-parse", "refs/heads/tmux-ai/issue-15"], text=True).strip()
+    print(json.dumps(dict(headRefOid=head, headRefName="tmux-ai/issue-15", headRepository=dict(name="repo"), headRepositoryOwner=dict(login="owner"))))
 elif action == ["pr", "view"] and args[2] == repo + "/pull/40":
     head = subprocess.check_output(["git", "-C", root / "source", "rev-parse", "refs/heads/tmux-ai/issue-12"], text=True).strip()
     if args[-1] == "headRefOid":
@@ -734,8 +741,11 @@ elif action == ["pr", "view"]:
     number = int(args[2])
     if number == 41:
         assert (root / "merge-confirmed").exists()
-        print(json.dumps(dict(number=41, state="MERGED")))
-        (root / "second-merge-confirmed").touch()
+        if mode.startswith("stop-") and not (root / "second-ready").exists():
+            print(json.dumps(dict(number=41, url=repo+"/pull/41", headRefName="tmux-ai/issue-15", state="OPEN", isDraft=False, labels=[])))
+        else:
+            print(json.dumps(dict(number=41, state="MERGED")))
+            (root / "second-merge-confirmed").touch()
     else:
         assert number == 40 and (root / "issue-agent-finished").exists(), "PR phase began before issue agent finished"
         fields = args[-1]
@@ -775,6 +785,11 @@ else:
     assert (root / "cache").resolve() in pathlib.Path.cwd().parents, pathlib.Path.cwd()
 prompt = input("> ")
 branch = subprocess.check_output(["git", "branch", "--show-current"], text=True).strip()
+if mode.startswith("stop-") and branch.startswith("tmux-ai/pr-41-"):
+    assert role == "ready" and prompt == "/ready 41", prompt
+    (root / "second-ready").touch(exist_ok=False)
+    input("> ")
+    sys.exit(0)
 if role in ("sa", "issue") or mode == "success-current":
     assert branch == "tmux-ai/issue-12", branch
 else:
@@ -853,7 +868,7 @@ elif role == "ready":
     assert prompt == "/ready 40", prompt
     record_session(role)
     (root / "ready-prompt-received").touch()
-    set_state("queued")
+    set_state("merged" if mode.startswith("stop-") else "queued")
 else:
     raise AssertionError(role)
 input("> ")
@@ -887,6 +902,40 @@ input("> ")
 	command := newIssueLoopCommand()
 	command.SetContext(ctx)
 	command.SetArgs(args)
+	if strings.HasPrefix(mode, "stop-") {
+		trigger := "Verified Draft PR"
+		remaining := "12 15"
+		rerun := args
+		if mode == "stop-merged" {
+			trigger = "merged; stopped"
+			remaining = "15"
+			rerun = args[1:]
+		}
+		interrupted := &interruptOutput{trigger: trigger}
+		command.SetOut(interrupted)
+		if err := command.Execute(); err != nil || !strings.Contains(interrupted.String(), "Rerun: tmux-ai issue-loop "+remaining+" --") || strings.Contains(interrupted.String(), "--observe") {
+			t.Fatalf("stop: %v\n%s", err, interrupted.String())
+		}
+		if _, err := os.Stat(filepath.Join(dir, "issue-agent-finished")); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"second-issue-queried", "second-ready", "second-merge-confirmed"} {
+			if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+				t.Fatalf("unexpected %s", name)
+			}
+		}
+		if mode == "stop-handoff" && strings.Contains(interrupted.String(), "/draft 40") {
+			t.Fatal(interrupted.String())
+		}
+		next := newIssueLoopCommand()
+		next.SetArgs(rerun)
+		var resumed bytes.Buffer
+		next.SetOut(&resumed)
+		if err := next.ExecuteContext(ctx); err != nil || strings.Count(resumed.String(), "/ready 41") != 1 || strings.Contains(resumed.String(), "Waiting for a Draft PR for issue") {
+			t.Fatalf("resume: %v\n%s", err, &resumed)
+		}
+		return
+	}
 	var out bytes.Buffer
 	command.SetOut(&out)
 	err = command.Execute()

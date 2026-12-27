@@ -190,6 +190,7 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 			}
 			ci.prURL = target.URL
 		}
+		loopStatus(ctx, fmt.Sprintf("PR #%d, waiting for CI at HEAD %.12s with a saved Draft handoff", number, handoff.Head))
 		timingFor(ctx).enter("CI wait")
 		ci.handoff = handoff
 		ci.queryErrors = 0

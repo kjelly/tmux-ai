@@ -42,6 +42,7 @@ func newLoopEntryCommand() *cobra.Command {
 pr-loop with the same numbers and flags. Everything after the choice,
 including number and agent menus, rerun hints and background jobs, belongs
 to that command; see its --help for details.
+After selection, Ctrl+C requests a safe stop. A second Ctrl+C forces cancellation.
 Flags marked "Issue only" or "PR only" are rejected for the other choice.
 The menu requires an interactive terminal. In scripts, call issue-loop or
 pr-loop directly.`,

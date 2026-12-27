@@ -99,7 +99,7 @@ func retryGitHubRead[T any](ctx context.Context, out io.Writer, label string, in
 		}
 		delay = nextGitHubRetry(delay, interval)
 		fmt.Fprintf(out, "%s: %s; retrying in %s.\n", label, reason, delay)
-		if err := waitPRPoll(ctx, delay); err != nil {
+		if err := waitUntilStop(ctx, delay); err != nil {
 			return zero, err
 		}
 	}
