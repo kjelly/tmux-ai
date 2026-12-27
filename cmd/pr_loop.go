@@ -618,16 +618,23 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		}
 		loopStatus(ctx, fmt.Sprintf("PR #%d, checking current phase before dispatch", number))
 		runOptions.Observe = observe
+		saveOutcome := func(paused bool) error {
+			p := options.jobProgress
+			if p == nil || inTracking {
+				return nil
+			}
+			p.PR = number
+			if paused {
+				p.Phase = "left to a person: label " + strconv.Quote(options.NeedsHumanLabel)
+			}
+			return options.saveItemResult(paused)
+		}
 		if pausedForPerson(ctx, options, number, out) {
+			if err := saveOutcome(true); err != nil {
+				return false, err
+			}
 			if managed != nil && managed.sessionAnchor != "" {
 				if err := managed.finishPR(ctx); err != nil {
-					return false, err
-				}
-			}
-			if p := options.jobProgress; p != nil {
-				p.PR = number
-				p.Phase = "left to a person: label " + strconv.Quote(options.NeedsHumanLabel)
-				if err := options.saveJobProgress(); err != nil {
 					return false, err
 				}
 			}
@@ -1310,6 +1317,10 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			return false, fmt.Errorf("PR #%d [%d/%d]: %w", number, index+1, len(numbers), err)
 		}
+		// Persist the decision before cleanup or admission for the next item.
+		if err := saveOutcome(blocked); err != nil {
+			return false, err
+		}
 		// The item succeeded even if closing or resetting its panes fails.
 		loopStatus(ctx, fmt.Sprintf("PR #%d, finishing pane cleanup", number))
 		if !blocked {
@@ -1424,7 +1435,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				if p := options.jobProgress; p != nil {
 					p.Phase = "preview complete"
 					p.DeferredIssues = deferred
-					if err := options.saveJobProgress(); err != nil {
+					if err := options.saveItemResult(false); err != nil {
 						return err
 					}
 				}
@@ -1434,7 +1445,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				fmt.Fprintf(out, "Issue #%d was already attempted under a tracking issue (%s); skipping.\n", item, reason)
 				if p := options.jobProgress; p != nil {
 					p.Phase = "no PR work needed"
-					if err := options.saveJobProgress(); err != nil {
+					if err := options.saveItemResult(false); err != nil {
 						return err
 					}
 				}
@@ -1519,7 +1530,15 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					default:
 						p.Phase = "no PR work needed"
 					}
-					if err := options.saveJobProgress(); err != nil {
+					if tracking {
+						p.PR = 0
+					}
+					if isDeferred {
+						delete(p.Results, item)
+						if err := options.saveJobProgress(); err != nil {
+							return err
+						}
+					} else if err := options.saveItemResult(false); err != nil {
 						return err
 					}
 				}

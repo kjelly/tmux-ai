@@ -49,7 +49,15 @@ type loopJob struct {
 	Hold              bool
 }
 
+type loopItemResult struct {
+	PR     int
+	Reason string
+	Paused bool
+}
+
 type loopProgress struct {
+	// Latest confirmed outcome by job item, independent of the resume cursor.
+	Results               map[int]loopItemResult `json:",omitempty"`
 	Index, Item, PR       int
 	Phase, Pane, Identity string
 	Dependencies          *issueDependencyState `json:",omitempty"`

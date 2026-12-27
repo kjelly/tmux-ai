@@ -97,7 +97,7 @@ func taskByNumber(t *testing.T, report taskReport, number int) taskView {
 func TestTasksListEveryStateAfterRestart(t *testing.T) {
 	dir := taskTestState(t)
 	saveTaskJob(t, dir, "00000000000000a1", jobQueued, "pr-loop", []int{10}, nil)
-	saveTaskJob(t, dir, "00000000000000a2", jobDone, "pr-loop", []int{20}, &loopProgress{Index: 0, Item: 20})
+	saveTaskJob(t, dir, "00000000000000a2", jobDone, "pr-loop", []int{20}, &loopProgress{Index: 0, Item: 20, Phase: "merged"})
 	saveTaskJob(t, dir, "00000000000000a3", jobStopped, "pr-loop", []int{30}, &loopProgress{Item: 30, Phase: "waiting for Draft"})
 	saveTaskJob(t, dir, "00000000000000a4", jobFailed, "issue-loop", []int{40}, &loopProgress{Item: 40, PR: 41, Phase: "Draft"})
 	// Running when the server died: no server holds the lock.
@@ -150,7 +150,7 @@ func TestTasksRunningJobWithServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for number, want := range map[int]string{7: taskDone, 8: taskRunning, 9: taskQueued} {
+	for number, want := range map[int]string{7: taskBlocked, 8: taskRunning, 9: taskQueued} {
 		if got := taskByNumber(t, report, number).State; got != want {
 			t.Errorf("#%d state = %s, want %s", number, got, want)
 		}
@@ -369,7 +369,7 @@ func TestTasksCarryReviewEvidenceAndAttempts(t *testing.T) {
 func TestTasksTableJSONAndStateFilter(t *testing.T) {
 	dir := taskTestState(t)
 	saveTaskJob(t, dir, "0000000000000c01", jobQueued, "pr-loop", []int{10}, nil)
-	saveTaskJob(t, dir, "0000000000000c02", jobDone, "pr-loop", []int{20}, nil)
+	saveTaskJob(t, dir, "0000000000000c02", jobDone, "pr-loop", []int{20}, &loopProgress{Item: 20, Phase: "merged"})
 
 	report, err := loadTaskReport(context.Background(), []string{taskDone})
 	if err != nil {
@@ -510,7 +510,7 @@ func TestTasksAdmissionWaitNamesTheWaitingItem(t *testing.T) {
 		want     map[int]string
 	}{
 		{"first item", loopProgress{Phase: wait}, map[int]string{4: taskQueued, 5: taskQueued}},
-		{"later item", loopProgress{Index: 1, Item: 4, Phase: wait}, map[int]string{4: taskDone, 5: taskQueued}},
+		{"later item", loopProgress{Index: 1, Item: 4, Results: map[int]loopItemResult{4: {Reason: "merged"}}, Phase: wait}, map[int]string{4: taskDone, 5: taskQueued}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := taskTestState(t)
@@ -567,7 +567,7 @@ func TestPRBatchSavesTheWaitingItemPositionBeforeAdmission(t *testing.T) {
 func TestTasksDeferredBatchBlocksOnlyDeferredIssues(t *testing.T) {
 	dir := taskTestState(t)
 	holdTaskServer(t, dir)
-	saveTaskJob(t, dir, "0000000000000d01", jobFailed, "issue-loop", []int{3, 4}, &loopProgress{Index: 1, Item: 4, Phase: loopPhaseBatchDeferred, DeferredIssues: []int{3}})
+	saveTaskJob(t, dir, "0000000000000d01", jobFailed, "issue-loop", []int{3, 4}, &loopProgress{Index: 1, Item: 4, Results: map[int]loopItemResult{4: {Reason: "merged"}}, Phase: loopPhaseBatchDeferred, DeferredIssues: []int{3}})
 	report, err := buildTasks(context.Background(), tmux.NewFakeExecutor(), dir)
 	if err != nil {
 		t.Fatal(err)

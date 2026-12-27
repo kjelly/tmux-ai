@@ -48,6 +48,9 @@ func executeLocal(ctx context.Context, out io.Writer, o prLoopOptions, numbers [
 		}
 		selectLoopItem(ctx, n, fmt.Sprintf("local item #%d", n))
 		startedLoopItem(ctx, fmt.Sprintf("local item #%d, waiting for completion", n))
+		if p := o.jobProgress; p != nil && p.Item != n {
+			p.PR = 0
+		}
 		if issues {
 			err = r.runIssue(ctx, n)
 		} else {
@@ -60,7 +63,7 @@ func executeLocal(ctx context.Context, out io.Writer, o prLoopOptions, numbers [
 		r.o.Observe = false
 		if progress := o.jobProgress; progress != nil {
 			progress.Index, progress.Item, progress.Phase = o.jobStartIndex+i, n, "complete"
-			if err = o.saveJobProgress(); err != nil {
+			if err = o.saveItemResult(false); err != nil {
 				return err
 			}
 		}

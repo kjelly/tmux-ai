@@ -438,6 +438,9 @@ func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRA
 		return 0, err
 	}
 	if pr.State == "MERGED" {
+		if p := l.options.jobProgress; p != nil && p.Item == number {
+			p.PR = pr.Number
+		}
 		fmt.Fprintf(l.out, "Issue #%d was resolved by merged PR #%d; skipping.\n", number, pr.Number)
 		return 0, nil
 	}

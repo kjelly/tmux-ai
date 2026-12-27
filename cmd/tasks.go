@@ -396,11 +396,20 @@ func projectJobTasks(ctx context.Context, ex tmux.Executor, job loopJob, progres
 		if kind == "pr" {
 			t.PR = number
 		}
+		result, confirmed := progress.Results[number]
 		switch {
+		case confirmed:
+			if kind == "issue" {
+				t.PR = result.PR
+			}
+			t.State, t.Reason, t.Phase = taskDone, result.Reason, result.Reason
+			if result.Paused {
+				projectPausedTask(&t, result.Reason)
+			}
 		case i == current:
 			projectCurrentTask(&t, job, progress, resume)
 		case i < current:
-			t.State, t.Reason = taskDone, fmt.Sprintf("finished before item #%d", numbers[current])
+			projectUnconfirmedTask(&t)
 		default:
 			projectLaterTask(&t, job, numbers[current], resume)
 		}
@@ -409,10 +418,12 @@ func projectJobTasks(ctx context.Context, ex tmux.Executor, job loopJob, progres
 			t.Next = "check the issue or its blockers, then run it again"
 		}
 		if i == current && progress.Item == number {
-			if kind == "issue" {
-				t.PR = progress.PR
+			if !confirmed {
+				if kind == "issue" {
+					t.PR = progress.PR
+				}
+				t.Phase = progress.Phase
 			}
-			t.Phase = progress.Phase
 			if progress.Pane != "" {
 				observeTaskPane(ctx, ex, &t, progress)
 			}
@@ -449,10 +460,13 @@ func projectCurrentTask(t *taskView, job loopJob, progress loopProgress, resume 
 		t.State, t.Reason = taskQueued, "the job is waiting for the loop server to dispatch it"
 		t.Next = "tmux-ai server start, if the server is not running"
 	case jobDone:
-		// The runner skips an item left to a person and still finishes.
-		t.State = taskDone
-		if paused {
+		switch {
+		case paused:
 			projectPausedTask(t, phase)
+		case started && (phase == string(prMerged) || phase == "complete" || phase == "no PR work needed" || phase == "preview complete" || phase == "tracking issue closed"):
+			t.State, t.Reason = taskDone, phase
+		default:
+			projectUnconfirmedTask(t)
 		}
 	case jobRunning, jobStopping:
 		t.State = taskRunning
@@ -479,9 +493,7 @@ func projectCurrentTask(t *taskView, job loopJob, progress loopProgress, resume 
 		t.Next = resume
 	case jobFailed:
 		if phase == loopPhaseBatchDeferred {
-			// The batch reached its last item; the deferred tracking issues are
-			// the blocked ones.
-			t.State, t.Reason = taskDone, "the batch finished; its deferred tracking issues are blocked"
+			projectUnconfirmedTask(t)
 			break
 		}
 		t.State, t.Reason = taskBlocked, orDefault(job.Detail, "the job failed")
@@ -489,6 +501,11 @@ func projectCurrentTask(t *taskView, job loopJob, progress loopProgress, resume 
 	default:
 		t.State, t.Reason = taskBlocked, "unknown job state "+job.State
 	}
+}
+
+func projectUnconfirmedTask(t *taskView) {
+	t.State, t.Reason = taskBlocked, "cannot confirm the outcome from the saved job progress"
+	t.Next = "check tmux-ai jobs logs " + t.Job + " and verify the item"
 }
 
 func projectPausedTask(t *taskView, phase string) {
@@ -500,7 +517,7 @@ func projectPausedTask(t *taskView, phase string) {
 func projectLaterTask(t *taskView, job loopJob, current int, resume string) {
 	switch job.State {
 	case jobDone:
-		t.State = taskDone
+		projectUnconfirmedTask(t)
 	case jobStopped:
 		t.State, t.Reason = taskCancelled, "the job stopped before this item"
 	case jobInterrupted, jobFailed:
