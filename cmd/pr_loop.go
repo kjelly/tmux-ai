@@ -2229,6 +2229,10 @@ func waitForPRPanePrompt(ctx context.Context, ex tmux.Executor, pane string, o p
 }
 
 func waitForPRPaneScreen(ctx context.Context, ex tmux.Executor, pane string, poll, timeout time.Duration, expectation string, out io.Writer, check func(string) (bool, error)) error {
+	return waitForPaneScreen(ctx, nil, ex, pane, poll, timeout, expectation, out, check)
+}
+
+func waitForPaneScreen(ctx context.Context, progress *agentWait, ex tmux.Executor, pane string, poll, timeout time.Duration, expectation string, out io.Writer, check func(string) (bool, error)) error {
 	if timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
@@ -2240,27 +2244,40 @@ func waitForPRPaneScreen(ctx context.Context, ex tmux.Executor, pane string, pol
 		if ctx.Err() != nil {
 			break
 		}
+		if progress != nil && progress.pid != 0 && state.HasPID && state.PID != progress.pid {
+			progress.report(out, pane, "pane replaced, original agent status unknown, inspect pane")
+			return fmt.Errorf("agent in pane %s was replaced", pane)
+		}
 		if err != nil {
+			if progress != nil {
+				progress.report(out, pane, "agent status unknown, inspect pane")
+			}
 			return err
 		}
+		var screen string
 		if state.runSocket != "" {
 			busy, err := state.runRequest(ctx, loopRunRequest{})
 			if !busy || err != nil {
 				return err
 			}
 		} else if !state.InMode {
-			screen, err := ex.CaptureScreenCleanContext(ctx, pane)
+			screen, err = ex.CaptureScreenCleanContext(ctx, pane)
 			if ctx.Err() != nil {
 				break
 			}
 			if err != nil {
+				if progress != nil {
+					progress.report(out, pane, "screen unknown, inspect pane")
+				}
 				return fmt.Errorf("read pane %s before starting the next PR: %w", pane, err)
 			}
 			if ready, err := check(screen); ready || err != nil {
 				return err
 			}
 		}
-		if !reported {
+		if progress != nil {
+			progress.observe(out, pane, state, screen)
+		} else if !reported {
 			fmt.Fprintf(out, "Waiting for pane %s to %s.\n", pane, expectation)
 			reported = true
 		}

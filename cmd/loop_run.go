@@ -303,18 +303,46 @@ func (a *managedPRAgents) waitRunExit(ctx context.Context, pane string) error {
 	if !ok {
 		return nil
 	}
+	return a.waitRunStatus(ctx, pane, state.PID, state.runRequest)
+}
+
+func (a *managedPRAgents) waitRunStatus(ctx context.Context, pane string, pid int, request func(context.Context, loopRunRequest) (bool, error)) error {
+	w := a.newAgentWait(pane)
 	if a.options.PhaseTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, a.options.PhaseTimeout)
 		defer cancel()
 	}
 	for {
-		busy, err := state.runRequest(ctx, loopRunRequest{})
+		busy, err := request(ctx, loopRunRequest{})
 		if err != nil {
+			if ctx.Err() == nil {
+				w.report(a.out, pane, "successful exit unconfirmed, inspect pane")
+			}
 			return fmt.Errorf("wait for run agent in pane %s: %w", pane, err)
 		}
 		if !busy {
 			return nil
+		}
+		// Only the pinned helper determines completion. Sample tmux for
+		// diagnostics at summary time, never on every helper poll.
+		if a.out != nil && time.Since(w.reported) >= time.Minute {
+			reason := "non-interactive task still running, waiting for exit"
+			if !w.reported.IsZero() {
+				probe, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+				current := readPaneStateContext(probe, a.executor, pane)
+				cancel()
+				w.changed = time.Time{}
+				switch {
+				case !current.HasPID || current.Dead:
+					reason += ", pane status unknown"
+				case current.PID != pid:
+					reason += ", pane replaced, inspect original agent"
+				case current.HasLastOutputTime:
+					w.changed = current.LastOutputTime
+				}
+			}
+			w.report(a.out, pane, reason)
 		}
 		if err := waitPRPoll(ctx, min(a.options.PollInterval, 250*time.Millisecond)); err != nil {
 			return err

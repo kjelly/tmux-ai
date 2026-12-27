@@ -663,7 +663,9 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 		}
 		return pr, err
 	}
-	fmt.Fprintf(l.out, "Verified Draft PR %s for issue #%d; waiting for the issue agent to finish.\n", pr.URL, number)
+	agent.handoff = issueAgentWait(number, pr.Number)
+	loopStatus(ctx, agent.handoff.label+"waiting for issue agent in pane "+pane)
+	fmt.Fprintf(l.out, "Verified Draft PR %s for issue #%d; waiting for the issue agent in pane %s to finish.\n", pr.URL, number, pane)
 	if err := agent.handoffIssueAgentToPRSession(ctx, managed, pr.URL, pr.Number); err != nil {
 		return pr, err
 	}
@@ -674,6 +676,10 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 		Head: resume.Head, SubmittedHead: pr.HeadRefOid}
 	agent.cleanupCheckout(ctx)
 	return pr, nil
+}
+
+func issueAgentWait(issue, pr int) agentWait {
+	return agentWait{started: time.Now(), label: fmt.Sprintf("Issue #%d, Draft PR #%d. ", issue, pr)}
 }
 
 func (l *issueLoop) prepareCheckout(ctx context.Context, agent *managedPRAgents, number int) error {
