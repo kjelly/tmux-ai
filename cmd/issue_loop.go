@@ -1026,10 +1026,14 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, agent *manag
 			return pr, fmt.Errorf("read issue agent's blocker in pane %s: %w", pane, err)
 		}
 		if reason := strings.TrimSpace(string(data)); reason != "" {
-			if err := l.agentDependency(ctx, status, data); err != nil {
+			detail, err := l.agentDependency(ctx, status, data)
+			if err != nil {
 				return pr, err
 			}
-			return pr, fmt.Errorf("issue agent in pane %s reported a blocker: %q", pane, reason)
+			if detail != "" {
+				detail = " (" + detail + ")"
+			}
+			return pr, fmt.Errorf("issue agent in pane %s reported a blocker: %q%s", pane, reason, detail)
 		}
 		if stopped != nil {
 			return pr, fmt.Errorf("%w; no linked Draft confirmed for %s. Check pane %s, uncommitted changes and the remote branch for an existing PR before any new work; %s", stopped, issueLoopBranch(number), pane, l.options.recoveryStep("once the agent has stopped and GitHub is current, rerun issue-loop to reconcile"))
