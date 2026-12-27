@@ -1213,6 +1213,14 @@ PR #40 timing: finished ready elapsed=2m0s total=24m0s
 包含停機時間。無法還原的階段耗時、缺漏或異常的時間顯示 `unknown`。
 計時只出現在 runner 輸出，既有審查紀錄沒有 reviewer 開始時間。runner 不從 pane 存活時間推算本機測試耗時。
 
+Draft 獨立 reviewer 應先驗證暫存檔的 JSON 和欄位型別，再原子改名為 `verdict.json`。
+遇到空檔、JSON 語法錯誤或欄位型別解碼失敗時，每輪最多補交一次，沿用原階段期限。
+原 reviewer 還在工作時，runner 等它原子替換檔案。確認工作結束後仍無有效結果時，
+runner 重新核對候選版本與指派，再用新任務目錄派工。兩種補交方式共用一次額度。
+審查紀錄的 `verdict_errors` 只保留錯誤摘要，`verdict_retries` 記錄補交次數（省略代表零）。
+補交仍無效時只記一輪 `aborted`，不增加阻擋輪數。確認 reviewer 已停止後，可用原選項加上
+`pr-loop --observe <PR>` 接續已保存的 Draft。
+
 每輪獨立審查的結果會寫入同一目錄的 `review-rounds.json`，保留最近 50 輪。每筆記錄受審的
 HEAD、live base、結論與下一個具體動作，以及受審的候選回報識別碼 `submission`（reviewer 退回的 `needs_fix` 輪次另記 `reviewer_rejected` 與保存發現的快照 `findings_digest`），並分開記錄 checks：`reported_checks` 是 reviewer 列出的名稱，
 僅代表其說法；`verified_checks` 只在該輪通過、runner 已在 GitHub 核實這些 checks 在受審版本通過時寫入。結論分為

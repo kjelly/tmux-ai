@@ -39,6 +39,7 @@ type draftReadyCandidate struct {
 }
 
 type draftReadyReview struct {
+	retry verdictRetry
 	draftReadyCandidate
 	Approved *bool  `json:"approved"`
 	Reason   string `json:"reason"`
@@ -912,6 +913,7 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	}
 	loopStatus(ctx, fmt.Sprintf("PR #%d, waiting for independent review and its saved verdict", g.number))
 	result, err := review(ctx, candidate, findings+history+disputeNotice(dispute))
+	round.VerdictErrors, round.VerdictRetries = result.retry.failures, result.retry.count
 	if errors.Is(err, errLoopStopped) {
 		return false, err
 	}
@@ -924,6 +926,9 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 		var changed *draftRevisionChangedError
 		if errors.As(err, &changed) || errors.Is(err, errDraftAssignmentChanged) {
 			return false, revisionFailure(err)
+		}
+		if len(round.VerdictErrors) > 0 {
+			return false, end(reviewAborted, err.Error(), "a valid independent review verdict", "Check the reviewer pane, then resume with "+g.recoveryCommand(true), err)
 		}
 		return false, end(reviewAborted, err.Error(), "the independent review verdict",
 			"Check the reviewer pane, then rerun pr-loop (with --observe while the Draft task is saved) to request a fresh independent review of this candidate.", err)
@@ -1344,7 +1349,32 @@ func quotedCheckNames(names []string) string {
 	return strings.Join(quoted, ", ")
 }
 
-func runDraftReadyReview(ctx context.Context, ex tmux.Executor, pane string, candidate draftReadyCandidate, prURL, findings string, options prLoopOptions, out io.Writer) (draftReadyReview, error) {
+// Never include reviewer-supplied values or syntax fragments in diagnostics.
+func verdictDecodeFailure(data []byte, err error) string {
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return "empty verdict"
+	}
+	switch e := err.(type) {
+	case *json.SyntaxError:
+		return fmt.Sprintf("JSON syntax error at byte %d", e.Offset)
+	case *json.UnmarshalTypeError:
+		if e.Field != "" {
+			return "wrong JSON type for " + e.Field
+		}
+	}
+	return "wrong JSON type for verdict"
+}
+
+var errReviewerStopped = errors.New("reviewer stopped after an invalid verdict")
+
+// Shared by both deliveries of a single independent review. A replacement
+// on the original path and a new task consume the same retry.
+type verdictRetry struct {
+	failures []string
+	count    int
+}
+
+func (retry *verdictRetry) runDraftReadyReview(ctx context.Context, ex tmux.Executor, pane string, candidate draftReadyCandidate, prURL, findings string, options prLoopOptions, out io.Writer, beforeEnter func() error) (draftReadyReview, error) {
 	var result draftReadyReview
 	dir, err := newAgentTaskDir("tmux-ai-draft-review-")
 	if err != nil {
@@ -1355,30 +1385,59 @@ func runDraftReadyReview(ctx context.Context, ex tmux.Executor, pane string, can
 	prompt := fmt.Sprintf("Independently review Draft PR %s at HEAD %s against live base %s. Verify those revisions in GitHub and review the diff against the repository instructions. "+
 		draftReviewRules+
 		reviewSeverityNotice+
-		"Atomically write %q as {\"pr\":%d,\"head_sha\":%q,\"base_sha\":%q,\"approved\":true or false,\"reason\":\"single-line verdict with evidence or concrete finding\",\"severity\":\"blocker, major or minor\",\"scope\":\"regression, in_scope or edge_case\"}; severity and scope are required when approved is false and classify the most serious finding. "+
+		"Write a temporary file in the destination directory, validate its JSON and field types before renaming it, and correct any invalid submission by atomic replacement before returning. Atomically write %q as {\"pr\":%d,\"head_sha\":%q,\"base_sha\":%q,\"approved\":true or false,\"reason\":\"single-line verdict with evidence or concrete finding\",\"severity\":\"blocker, major or minor\",\"scope\":\"regression, in_scope or edge_case\"}; severity and scope are required when approved is false and classify the most serious finding. "+
 		"Reject when a saved finding is still blocking under these rules or you find a blocking defect in the change; report a finding the rules above leave to a follow-up with approved false and its classification, so tmux-ai records it as a follow-up without holding the Draft. Return to your prompt after reporting. Saved findings:%s",
 		prURL, candidate.Head, candidate.Base, path, candidate.PR, candidate.Head, candidate.Base, findings)
-	if err := sendAgentTask(ctx, ex, pane, dir, "Draft acceptance review", prompt, "", options, out, nil, false); err != nil {
+	if err := sendAgentTask(ctx, ex, pane, dir, "Draft acceptance review", prompt, "", options, out, beforeEnter, false); err != nil {
 		return result, err
 	}
 	fmt.Fprintf(out, "PR #%d: pane %s confirmed receipt; waiting for the independent Draft review verdict.\n", candidate.PR, pane)
-	data, err := waitForAgentReport(ctx, ex, pane, path, "independent reviewer", options)
-	if err != nil {
-		return result, err
+	if len(retry.failures) > 0 {
+		retry.count = 1
 	}
-	if err := json.Unmarshal(data, &result); err != nil {
-		return result, fmt.Errorf("invalid independent review verdict from pane %s", pane)
+	var previous os.FileInfo
+	read := func() ([]byte, error) {
+		data, err := readNewTaskReport(path, maxReportSize, &previous)
+		if data == nil || err != nil {
+			return nil, err
+		}
+		if len(retry.failures) > 0 {
+			retry.count = 1
+		}
+		// Unmarshal can populate fields before reporting a type error.
+		var verdict draftReadyReview
+		if err := json.Unmarshal(data, &verdict); err != nil {
+			summary := verdictDecodeFailure(data, err)
+			retry.failures = append(retry.failures, summary)
+			if retry.count == 1 {
+				return nil, fmt.Errorf("PR #%d: invalid independent review verdict from pane %s after 1 retry: %s", candidate.PR, pane, summary)
+			}
+			fmt.Fprintf(out, "PR #%d: invalid independent review verdict from pane %s (%s); allowing verdict retry 1/1.\n", candidate.PR, pane, summary)
+			return nil, nil
+		}
+		result = verdict
+		return data, nil
 	}
-	return result, nil
+	_, err = waitForReport(ctx, ex, pane, "independent reviewer", options, read)
+	if errors.Is(err, errAgentWithoutReport) && previous != nil && retry.count == 0 {
+		return result, errReviewerStopped
+	}
+	return result, err
 }
+
+var errAgentWithoutReport = errors.New("without a verdict")
 
 // waitForAgentReport waits for a read-only agent to write its report at path.
 // An agent that returns to its prompt without one fails the wait.
 func waitForAgentReport(ctx context.Context, ex tmux.Executor, pane, path, who string, options prLoopOptions) ([]byte, error) {
+	return waitForReport(ctx, ex, pane, who, options, func() ([]byte, error) { return readGenericPRReport(path) })
+}
+
+func waitForReport(ctx context.Context, ex tmux.Executor, pane, who string, options prLoopOptions, read func() ([]byte, error)) ([]byte, error) {
 	var idle prPaneIdle
 	for ctx.Err() == nil {
 		timingFor(ctx).poll()
-		data, err := readGenericPRReport(path)
+		data, err := read()
 		if err != nil {
 			return nil, err
 		}
@@ -1395,9 +1454,9 @@ func waitForAgentReport(ctx context.Context, ex tmux.Executor, pane, path, who s
 				return nil, err
 			}
 			if !busy {
-				data, err := readGenericPRReport(path)
+				data, err := read()
 				if data == nil && err == nil {
-					err = fmt.Errorf("%s in pane %s exited without a verdict", who, pane)
+					err = fmt.Errorf("%s in pane %s exited %w", who, pane, errAgentWithoutReport)
 				}
 				return data, err
 			}
@@ -1413,7 +1472,11 @@ func waitForAgentReport(ctx context.Context, ex tmux.Executor, pane, path, who s
 		if err != nil {
 			idle = prPaneIdle{}
 		} else if idle.settled(screen, time.Now()) {
-			return nil, fmt.Errorf("%s in pane %s returned without a verdict", who, pane)
+			data, err := read()
+			if data == nil && err == nil {
+				err = fmt.Errorf("%s in pane %s returned %w", who, pane, errAgentWithoutReport)
+			}
+			return data, err
 		}
 		if err := waitPRPoll(ctx, min(options.PollInterval, time.Second)); err != nil {
 			break

@@ -59,6 +59,12 @@ func readGenericPRReport(path string) ([]byte, error) {
 }
 
 func readTaskReport(path string, limit int64) ([]byte, error) {
+	return readNewTaskReport(path, limit, nil)
+}
+
+// A reviewer publishes by rename. Identify the file actually opened so a
+// replacement racing the read is never mistaken for the rejected file.
+func readNewTaskReport(path string, limit int64, previous *os.FileInfo) ([]byte, error) {
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
 		return nil, nil
@@ -74,6 +80,16 @@ func readTaskReport(path string, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	defer file.Close()
+	if previous != nil {
+		current, err := file.Stat()
+		if err != nil {
+			return nil, err
+		}
+		if *previous != nil && os.SameFile(*previous, current) {
+			return nil, nil
+		}
+		*previous = current
+	}
 	data, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if err != nil {
 		return nil, err

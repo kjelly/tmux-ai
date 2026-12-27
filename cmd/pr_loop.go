@@ -722,11 +722,49 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		}
 		reviewDraft := func(ctx context.Context, candidate draftReadyCandidate, findings string) (draftReadyReview, error) {
 			var result draftReadyReview
-			err := withReviewer(ctx, runOptions.Reviewer, func(ctx context.Context, pane string) error {
-				var err error
-				result, err = runDraftReadyReview(ctx, ex, pane, candidate, promptURL, findings, runOptions, out)
-				return err
-			})
+			var retry verdictRetry
+			run := func(beforeEnter func() error) error {
+				return withReviewer(ctx, runOptions.Reviewer, func(ctx context.Context, pane string) error {
+					var err error
+					result, err = retry.runDraftReadyReview(ctx, ex, pane, candidate, promptURL, findings, runOptions, out, beforeEnter)
+					return err
+				})
+			}
+			err := run(nil)
+			if errors.Is(err, errReviewerStopped) {
+				// The old task has stopped. Check before launching another
+				// reviewer and again at delivery after startup.
+				verify := func() error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if err := stopBeforeWork(ctx); err != nil {
+						return err
+					}
+					if issues != nil {
+						if err := issues.verifyHandoff(ctx, item, number); err != nil {
+							return fmt.Errorf("%w: %w", errIssuePRHandoff, err)
+						}
+					}
+					event, err := draftGate.checkedDraft(ctx, genericTask, candidate)
+					if err != nil {
+						return err
+					}
+					if event != genericTask.resumeDraftEvent {
+						return errDraftAssignmentChanged
+					}
+					return ctx.Err()
+				}
+				if err = verify(); err == nil {
+					err = run(func() error {
+						if err := verify(); err != nil {
+							return err
+						}
+						return checkPersonPause(ctx, runOptions, number, out)
+					})
+				}
+			}
+			result.retry = retry
 			return result, err
 		}
 		reviewScope := func(ctx context.Context, streak []reviewRound) (scopeVerdict, error) {
