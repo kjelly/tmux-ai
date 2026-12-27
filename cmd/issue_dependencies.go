@@ -228,10 +228,6 @@ func (l *issueLoop) agentDependency(ctx context.Context, status issueLoopStatus,
 		}
 		return l.openReferences(ctx, n, r.BlockedBy, nil)
 	})
-	var missing deferredTrackingIssue
-	if errors.As(err, &missing) {
-		return missing.reason, nil
-	}
 	if err != nil {
 		return "", err
 	}

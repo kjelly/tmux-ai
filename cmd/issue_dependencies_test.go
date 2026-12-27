@@ -243,6 +243,18 @@ func TestIssueDependenciesAgent(t *testing.T) {
 			t.Fatalf("dependency: %v", err)
 		}
 	}
+	// A quoted number that is not an issue defers only this item, as on dispatch.
+	body := f.issues[250].body
+	f.issues[250].body = "Requires #205\nRequires #9999"
+	if err := os.WriteFile(file, []byte(`{"status":"blocked","reason":"dependency","blocked_by":[205,9999],"evidence":"Requires #205\nRequires #9999"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := l.waitForDraftPR(ctx, 250, &managedPRAgents{}, "pane", file)
+	var unknown deferredTrackingIssue
+	if !errors.As(err, &unknown) || !strings.Contains(unknown.reason, "prerequisite #9999 is not an issue") {
+		t.Fatalf("unknown prerequisite: %v", err)
+	}
+	f.issues[250].body = body
 	l.options.DryRun = true
 	if _, err := l.resolve(ctx, 250, nil, false, nil); err == nil {
 		t.Fatal("repeated dispatch while still blocked")
