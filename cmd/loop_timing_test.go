@@ -51,10 +51,18 @@ func TestLoopTiming(t *testing.T) {
 						advance(1)
 						timer.enter("review HEAD=a base=b")
 						advance(4)
-						reviewRound{PR: 40, Round: 1, Head: "a", Base: "b", reviewElapsed: elapsed(timer.since, at), Outcome: reviewNeedsFix}.reportTiming(&out)
+						first := timer.since
+						if got := timer.finishReview(); got == nil || got.CIWaitMS != 180000 || got.ReviewMS != 240000 || got.Resumed {
+							t.Fatalf("first review timing = %+v", got)
+						}
+						reviewRound{PR: 40, Round: 1, Head: "a", Base: "b", reviewElapsed: elapsed(first, at), Outcome: reviewNeedsFix}.reportTiming(&out)
 						timer.enter("review HEAD=c base=d")
 						advance(3)
-						reviewRound{PR: 40, Round: 2, Head: "c", Base: "d", reviewElapsed: elapsed(timer.since, at), Outcome: reviewPassed}.reportTiming(&out)
+						second := timer.since
+						if got := timer.finishReview(); got == nil || got.CIWaitMS != 0 || got.ReviewMS != 180000 || got.Resumed {
+							t.Fatalf("second review timing = %+v", got)
+						}
+						reviewRound{PR: 40, Round: 2, Head: "c", Base: "d", reviewElapsed: elapsed(second, at), Outcome: reviewPassed}.reportTiming(&out)
 						timer.enter("ready")
 					}
 				}
@@ -245,5 +253,16 @@ func TestLoopTimingTerminalExit(t *testing.T) {
 				t.Fatalf("exit: %v, %q", err, screen.String())
 			}
 		})
+	}
+}
+
+func TestReviewTimingInvalidClock(t *testing.T) {
+	at := time.Unix(1000, 0)
+	timer := &loopTiming{out: &bytes.Buffer{}, now: func() time.Time { return at }}
+	timer.beginPR(40)
+	timer.enter("review")
+	at = at.Add(-time.Second)
+	if got := timer.finishReview(); got != nil {
+		t.Fatalf("backwards clock recorded %+v", got)
 	}
 }

@@ -783,6 +783,10 @@ tmux-ai stats --since 48h --json
 `dispatch.base_sha` 是 Draft 派工時的時間和版本，外層 `time`、`head_sha`、`base_sha` 是審查結果時間與受審版本。
 同次 `issue-loop` 派工實作並交接新 PR 時，`dispatch.issue` 另記 Issue 編號、模型、開始時間、派工前 HEAD 和發現 Draft PR 時的 HEAD。
 `--observe` 從交接檔恢復原派工資料。若新增欄位會讓交接檔超過 4 KiB，該檔省略派工統計欄位，恢復後該輪不納入統計。
+GitHub 兩個 loop 的新審查輪次在 `timing` 保存 runner 實際觀測的時間。`observed_from` 從開始處理 PR、接管或上一輪獨立審查返回時起算，
+`resumed` 表示這段從接管開始。`ci_wait_ms` 累計這段內進入 CI 等待階段的毫秒數，零代表未觀測到等待，不能推斷 CI 沒有執行。
+`review_started` 與 `review_ms` 記錄獨立審查的開始時間及持續毫秒數，包含等候回覆，不含隨後的驗證。舊資料或計時異常缺少 `timing` 時，耗時未知。
+
 只有進入獨立審查才留下輪次，未送審的失敗、花費、合併後回歸不在統計內。
 模型組合的結果可用來追查修正過程，單靠退回次數無法認定缺陷的作者。
 

@@ -17,6 +17,10 @@ type loopTiming struct {
 	now                func() time.Time
 	start, since, last time.Time
 	stage              string
+	observedSince      time.Time
+	ciWait             time.Duration
+	resumed            bool
+	invalidInterval    bool
 }
 
 type timingKey struct{}
@@ -46,6 +50,7 @@ func (t *loopTiming) beginPR(number int) {
 		return
 	}
 	t.item = fmt.Sprintf("PR #%d", number)
+	t.resetObservation(t.now(), false)
 	if t.start.IsZero() {
 		t.start = t.now()
 	}
@@ -95,6 +100,11 @@ func (t *loopTiming) enter(stage string) {
 	t.clear()
 	at := t.now()
 	if t.stage != "" {
+		if at.Before(t.since) {
+			t.invalidInterval = true
+		} else if t.stage == "CI wait" {
+			t.ciWait += at.Sub(t.since)
+		}
 		t.report("finished", at)
 	}
 	t.stage, t.since = stage, at
@@ -111,6 +121,7 @@ func (t *loopTiming) resume(d *draftDispatch) {
 	}
 	at := t.now()
 	t.clear()
+	t.resetObservation(at, true)
 	t.start, t.since = time.Time{}, time.Time{}
 	if d != nil {
 		t.start, _ = time.Parse(time.RFC3339, d.Started)
@@ -131,4 +142,35 @@ func (t *loopTiming) resume(d *draftDispatch) {
 
 func (r reviewRound) reportTiming(out io.Writer) {
 	fmt.Fprintf(out, "PR #%d timing: round=%d HEAD=%s base=%s review=%s outcome=%s\n", r.PR, r.Round, r.Head, r.Base, r.reviewElapsed, r.Outcome)
+}
+
+// Only count stages this runner observed. A restored receipt can predate
+// takeover by hours and cannot tell us what happened during that gap.
+type reviewTiming struct {
+	ObservedFrom  string `json:"observed_from"`
+	Resumed       bool   `json:"resumed"`
+	CIWaitMS      int64  `json:"ci_wait_ms"`
+	ReviewStarted string `json:"review_started"`
+	ReviewMS      int64  `json:"review_ms"`
+}
+
+func (t *loopTiming) resetObservation(at time.Time, resumed bool) {
+	t.observedSince, t.resumed = at, resumed
+	t.ciWait, t.invalidInterval = 0, false
+}
+
+func (t *loopTiming) finishReview() *reviewTiming {
+	started := t.since
+	t.enter("verification")
+	defer t.resetObservation(t.since, false)
+	if t.invalidInterval || t.observedSince.IsZero() || started.Before(t.observedSince) || t.ciWait > started.Sub(t.observedSince) {
+		return nil
+	}
+	return &reviewTiming{
+		ObservedFrom:  t.observedSince.UTC().Format(time.RFC3339Nano),
+		Resumed:       t.resumed,
+		CIWaitMS:      t.ciWait.Milliseconds(),
+		ReviewStarted: started.UTC().Format(time.RFC3339Nano),
+		ReviewMS:      t.since.Sub(started).Milliseconds(),
+	}
 }

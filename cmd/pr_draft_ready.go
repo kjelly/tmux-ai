@@ -919,7 +919,7 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	}
 	if timing != nil {
 		started := timing.since
-		timing.enter("verification")
+		round.Timing = timing.finishReview()
 		round.reviewElapsed = elapsed(started, timing.since)
 	}
 	if err != nil {
