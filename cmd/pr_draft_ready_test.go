@@ -3660,8 +3660,6 @@ exit 1
 	})
 }
 
-// An older reviewer may still send "checks"; the runner ignores it and reads
-// GitHub's checks itself.
 func TestDraftVerdictAtomicReplacement(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "verdict.json")
 	var previous os.FileInfo
@@ -3681,6 +3679,8 @@ func TestDraftVerdictAtomicReplacement(t *testing.T) {
 	}
 }
 
+// An older reviewer may still send "checks"; the runner ignores it and reads
+// GitHub's checks itself.
 func TestDraftReadyVerdictJSON(t *testing.T) {
 	var verdict draftReadyReview
 	if err := json.Unmarshal([]byte(`{"pr":104,"head_sha":"head","base_sha":"base","approved":true,"reason":"line","checks":[]}`), &verdict); err != nil ||
