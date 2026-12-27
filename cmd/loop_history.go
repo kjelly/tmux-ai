@@ -67,6 +67,7 @@ func readLoopHistory() (loopHistory, error) {
 	if err != nil && !os.IsNotExist(err) {
 		h.invalid++
 	}
+	serverUp, _ := taskLockHeld(filepath.Join(server, "server.lock"))
 	for _, entry := range entries {
 		id, ok := strings.CutSuffix(entry.Name(), ".job.json")
 		if !ok {
@@ -103,6 +104,10 @@ func readLoopHistory() (loopHistory, error) {
 		} else if !os.IsNotExist(err) {
 			h.invalid++
 			continue
+		}
+		// Match tasks: with no server, nobody runs a job saved as running.
+		if !serverUp && (j.job.State == jobRunning || j.job.State == jobStopping) {
+			j.job = recoverRunningJob(j.job, j.progress, nil)
 		}
 		h.jobs = append(h.jobs, j)
 	}

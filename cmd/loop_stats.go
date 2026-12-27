@@ -183,7 +183,7 @@ func summarizeLoopHistory(h loopHistory, w historyWindow) loopStats {
 }
 
 var itemHeading = regexp.MustCompile(`^\[[0-9]+/[0-9]+\] (Issue|PR) #([0-9]+)$`)
-var stageLine = regexp.MustCompile(`^(Issue|PR) #([0-9]+) timing: finished (issue|handoff|draft|candidate|verification|ready) elapsed=(\S+) total=\S+$`)
+var stageLine = regexp.MustCompile(`^(?:Issue|PR) #[0-9]+ timing: finished (issue|handoff|draft|candidate|verification|ready) elapsed=(\S+) total=\S+$`)
 
 func (s *loopStats) readJobLog(j historyJob, tasks []taskView) {
 	info, err := os.Lstat(j.logPath)
@@ -200,10 +200,9 @@ func (s *loopStats) readJobLog(j historyJob, tasks []taskView) {
 		return
 	}
 	defer f.Close()
-	items, prs, seen := map[int]bool{}, map[int]bool{}, map[int]bool{}
+	items, seen := map[int]bool{}, map[int]bool{}
 	for _, t := range tasks {
 		items[t.Number] = true
-		prs[t.PR] = true
 	}
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
@@ -218,17 +217,15 @@ func (s *loopStats) readJobLog(j historyJob, tasks []taskView) {
 			}
 		}
 		if m := stageLine.FindStringSubmatch(line); m != nil {
-			n, _ := strconv.Atoi(m[2])
-			if m[1] == "Issue" && (!items[n] || j.job.Spec.Kind != "issue-loop") || m[1] == "PR" && !prs[n] {
-				continue
-			}
-			d, err := time.ParseDuration(m[4])
+			// The log belongs to this job, including stages of sub-issues
+			// that are not job items.
+			d, err := time.ParseDuration(m[2])
 			if err != nil || d < 0 {
-				s.Stages[m[3]].add(nil)
+				s.Stages[m[1]].add(nil)
 				continue
 			}
 			ms := d.Milliseconds()
-			s.Stages[m[3]].add(&ms)
+			s.Stages[m[1]].add(&ms)
 		}
 	}
 	if scanner.Err() != nil {

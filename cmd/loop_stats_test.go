@@ -30,6 +30,7 @@ func runLoopStats(t *testing.T, args ...string) string {
 
 func TestLoopStatsBackground(t *testing.T) {
 	dir := taskTestState(t)
+	holdTaskServer(t, dir)
 	t.Setenv("PATH", t.TempDir())
 	saveTaskJob(t, dir, "0000000000000001", jobFailed, "issue-loop", []int{1, 2, 3}, &loopProgress{Index: 2, Item: 3, Pane: "SECRET", Results: map[int]loopItemResult{1: {PR: 11, Reason: "merged"}, 2: {PR: 12, Reason: "complete"}}})
 	saveTaskJob(t, dir, "0000000000000002", jobRunning, "pr-loop", []int{20}, &loopProgress{Item: 20, Phase: "SECRET"})
@@ -51,6 +52,7 @@ func TestLoopStatsBackground(t *testing.T) {
 
 func TestLoopStatsHistory(t *testing.T) {
 	dir := taskTestState(t)
+	holdTaskServer(t, dir)
 	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
 	from, err := statsCutoff("30d", now)
 	if err != nil || !from.Equal(now.AddDate(0, 0, -30)) {
@@ -169,5 +171,44 @@ func TestLoopStatsOfflineEntries(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %s in %s", want, out)
 		}
+	}
+}
+
+func TestLoopStatsServerExited(t *testing.T) {
+	dir := taskTestState(t)
+	saveTaskJob(t, dir, "0000000000000030", jobRunning, "pr-loop", []int{5}, &loopProgress{Item: 5, Phase: "draft"})
+	saveTaskJob(t, dir, "0000000000000031", jobStopping, "issue-loop", []int{6}, &loopProgress{Item: 6})
+	saveTaskJob(t, dir, "0000000000000032", jobQueued, "pr-loop", []int{7}, nil)
+	stats := func() loopStats {
+		t.Helper()
+		var s loopStats
+		data := runLoopStats(t, "--json")
+		if err := json.Unmarshal([]byte(data), &s); err != nil {
+			t.Fatal(err, data)
+		}
+		return s
+	}
+	if s := stats(); s.Tasks[taskRunning] != 0 || s.Tasks[taskBlocked] != 2 || s.Tasks[taskQueued] != 1 || s.Completion != nil {
+		t.Fatalf("server exited: %+v", s)
+	}
+	holdTaskServer(t, dir)
+	if s := stats(); s.Tasks[taskRunning] != 2 || s.Tasks[taskQueued] != 1 {
+		t.Fatalf("server running: %+v", s)
+	}
+}
+
+// A tracking issue runs sub-issues that are not items of the job.
+func TestLoopStatsTrackingStages(t *testing.T) {
+	dir := taskTestState(t)
+	id := "0000000000000040"
+	saveTaskJob(t, dir, id, jobDone, "issue-loop", []int{1}, &loopProgress{Item: 1, Results: map[int]loopItemResult{1: {Reason: "tracking issue closed"}}})
+	log := "[1/1] Issue #1\nIssue #2 timing: finished issue elapsed=1m0s total=1m0s\nPR #12 timing: finished draft elapsed=30s total=1m30s\n"
+	if err := os.WriteFile(loopJobPath(dir, id, ".log"), []byte(log), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var s loopStats
+	data := runLoopStats(t, "--json")
+	if err := json.Unmarshal([]byte(data), &s); err != nil || s.Tasks[taskDone] != 1 || s.Retries != 0 || s.Stages["issue"].Samples != 1 || s.Stages["draft"].Samples != 1 {
+		t.Fatal(err, data)
 	}
 }
