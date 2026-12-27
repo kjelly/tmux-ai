@@ -772,6 +772,21 @@ tmux-ai loop stats --since 48h --repo owner/name --json
 
 ---
 
+### `loop failures` — 找出常見故障與後續間隔最長的類別
+
+```bash
+tmux-ai loop failures
+tmux-ai loop failures --since 30d --repo owner/name --json
+```
+
+沿用 `loop stats` 的本機資料、期間與 repo 篩選。依事件數由多至少排列，`interval_rank` 依有效間隔總秒數由長至短排名。沒有異常時 JSON 的 `failures` 為空陣列。
+
+- 背景任務失敗（`failed`）和轉人工（`human`）以 `job ID/項目編號` 識別。審查以 repo 和 PR 編號計受影響任務數，包含 Issue 交接的 PR。同一任務可能同時出現在兩類紀錄，不能相加為事故總數。缺 repo 的舊紀錄另標 `unlinked=true`，審查案例只用本次報表的紀錄檔序號和 PR 號碼識別。
+- 審查分為明確退回（`rejected`）、中止（`aborted`）、版本變動（`revision_changed`）及新增發現（`findings_changed`）。舊格式先按既有規則轉換，無明確退回證據的 `needs_fix` 單列。後續通過仍保留前面的事件。`repeats` 計同份紀錄中同一 PR 相鄰兩輪同類事件的次數，不能從相同檔名或 `repeated` 推斷根因。
+- 從本輪結果到下一輪結果的間隔可能含人工處理與停機。例如 10:00、10:10 退回，10:40 通過，退回有 2 筆有效樣本（`samples`），連退 1 次，共 2,400 秒。若中止 1 次後隔 3,600 秒才有結果，退回次數居首，中止間隔居首。期間內沒有下一輪或時間倒置計入 `unknown`。任務結果不計輪次間隔。
+
+---
+
 ### `stats` — 比較模型的 Draft 審查結果
 
 ```bash

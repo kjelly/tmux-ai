@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"bufio"
-	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
@@ -12,40 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/spf13/cobra"
 )
-
-func newLoopStatsCommand() *cobra.Command {
-	c := loopCommand("stats", "Summarize local background tasks and independent reviews offline")
-	c.Args = cobra.NoArgs
-	var since, repo string
-	var asJSON bool
-	c.Flags().StringVar(&since, "since", "30d", "Include results within this duration (e.g. 30d or 48h)")
-	c.Flags().StringVar(&repo, "repo", "", "Only include this GitHub repository (owner/name)")
-	c.Flags().BoolVar(&asJSON, "json", false, "Print statistics as JSON")
-	c.PersistentPreRunE = func(*cobra.Command, []string) error { return nil }
-	c.RunE = func(cmd *cobra.Command, _ []string) error {
-		now := time.Now()
-		from, err := statsCutoff(since, now)
-		if err != nil {
-			return err
-		}
-		if repo != "" && (strings.Count(repo, "/") != 1 || historyRepo(repo) == "") {
-			return fmt.Errorf("expected --repo owner/name")
-		}
-		h, err := readLoopHistory()
-		if err != nil {
-			return fmt.Errorf("cannot locate local loop history")
-		}
-		report := summarizeLoopHistory(h, historyWindow{from, now, historyRepo(repo)})
-		if asJSON {
-			return json.NewEncoder(cmd.OutOrStdout()).Encode(report)
-		}
-		return report.write(cmd.OutOrStdout())
-	}
-	return c
-}
 
 type stageStats struct {
 	Samples int      `json:"samples"`
@@ -119,7 +85,7 @@ func summarizeLoopHistory(h loopHistory, w historyWindow) loopStats {
 			if confirmed && result.Reason == "" && !result.Paused {
 				state = "unknown"
 				s.Invalid++
-			} else if !confirmed && j.job.State == jobFailed && i == active && j.progress.Phase != loopPhaseBatchDeferred && !slices.Contains(j.progress.DeferredIssues, t.Number) {
+			} else if !confirmed && j.failedItem(i, active, t.Number) {
 				state = jobFailed
 			} else if !confirmed && j.job.State == jobDone && state == taskBlocked && !strings.HasPrefix(t.Phase, "left to a person") && !slices.Contains(j.progress.DeferredIssues, t.Number) {
 				state = "unknown"

@@ -2,11 +2,47 @@ package cmd
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/spf13/cobra"
 )
+
+func newHistoryCommand[T interface{ write(io.Writer) error }](name, description string, summarize func(loopHistory, historyWindow) T) *cobra.Command {
+	c := loopCommand(name, description)
+	c.Args = cobra.NoArgs
+	var since, repo string
+	var asJSON bool
+	c.Flags().StringVar(&since, "since", "30d", "Include results within this duration (e.g. 30d or 48h)")
+	c.Flags().StringVar(&repo, "repo", "", "Only include this GitHub repository (owner/name)")
+	c.Flags().BoolVar(&asJSON, "json", false, "Print report as JSON")
+	c.PersistentPreRunE = func(*cobra.Command, []string) error { return nil }
+	c.RunE = func(cmd *cobra.Command, _ []string) error {
+		now := time.Now()
+		from, err := statsCutoff(since, now)
+		if err != nil {
+			return err
+		}
+		if repo != "" && (strings.Count(repo, "/") != 1 || historyRepo(repo) == "") {
+			return fmt.Errorf("expected --repo owner/name")
+		}
+		h, err := readLoopHistory()
+		if err != nil {
+			return fmt.Errorf("cannot locate local loop history")
+		}
+		report := summarize(h, historyWindow{from, now, historyRepo(repo)})
+		if asJSON {
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(report)
+		}
+		return report.write(cmd.OutOrStdout())
+	}
+	return c
+}
 
 type historyWindow struct {
 	from, through time.Time
@@ -154,4 +190,8 @@ func readLoopHistory() (loopHistory, error) {
 		h.ledgers = append(h.ledgers, ledger)
 	}
 	return h, nil
+}
+
+func (j historyJob) failedItem(i, active, number int) bool {
+	return j.job.State == jobFailed && i == active && j.progress.Phase != loopPhaseBatchDeferred && !slices.Contains(j.progress.DeferredIssues, number)
 }
