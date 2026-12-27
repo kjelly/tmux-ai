@@ -110,5 +110,6 @@ pr-loop directly.`,
 	})
 	command.AddCommand(newHistoryCommand("stats", "Summarize local background tasks and independent reviews offline", summarizeLoopHistory))
 	command.AddCommand(newHistoryCommand("failures", "Rank local task and review failures by frequency and time to the next review", summarizeLoopFailures))
+	command.AddCommand(newTimelineCommand())
 	return command
 }
