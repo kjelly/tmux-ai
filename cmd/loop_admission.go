@@ -154,6 +154,8 @@ func (a *loopAdmission) withGate(ctx context.Context, fn func() error) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-stopSignal(ctx):
+			return errLoopStopped
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
@@ -362,6 +364,8 @@ func (a *loopAdmission) acquire(ctx context.Context, claims []string, onWait fun
 		select {
 		case <-ctx.Done():
 			return "", ctx.Err()
+		case <-stopSignal(ctx):
+			return "", errLoopStopped
 		case <-time.After(admissionPoll):
 		}
 	}

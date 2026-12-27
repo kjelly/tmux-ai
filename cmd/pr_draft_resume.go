@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/llmore/tmux-ai/internal/tmux"
+
+	"github.com/llmore/tmux-ai/internal/procgroup"
 )
 
 type draftTaskReceipt struct {
@@ -163,6 +165,7 @@ func draftPaneProcess(ctx context.Context, identity string) (string, error) {
 		return "", fmt.Errorf("invalid pane process ID in %q", identity)
 	}
 	command := exec.CommandContext(ctx, "ps", "-o", "lstart=,args=", "-p", strconv.Itoa(pid))
+	procgroup.Isolate(command)
 	command.WaitDelay = 100 * time.Millisecond
 	output, err := command.Output()
 	if err != nil {
@@ -496,6 +499,9 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 		}
 		fmt.Fprintf(out, "PR #%d: saved Draft task in pane %s has no receipt yet.\n", g.number, receipt.Pane)
 		if err := waitForDraftTaskReceipt(ctx, ex, receipt.Pane, receipt.Dir, "generic PR", options, submitted, out); err != nil {
+			if errors.Is(err, errLoopStopped) {
+				return &genericPRTask{dir: receipt.Dir, pane: receipt.Pane, number: g.number, phase: prDraft, resumeReceipt: path, receiptDigest: draftReceiptDigest(data)}, err
+			}
 			if errors.Is(err, errTaskAgentExited) {
 				// A replacement agent started in the same shell keeps the pane
 				// identity but never read this task, so it cannot be resumed.
@@ -671,4 +677,20 @@ func (t *genericPRTask) forgetDraftTask(out io.Writer) {
 			fmt.Fprintf(out, "Could not remove Draft task receipt %q: %v\n", t.resumeReceipt, err)
 		}
 	}
+}
+
+func (t *genericPRTask) verifyStopPane(ctx context.Context, ex tmux.Executor, o prLoopOptions) error {
+	data, err := readGenericPRReport(t.resumeReceipt)
+	if err != nil {
+		return err
+	}
+	var receipt draftTaskReceipt
+	if json.Unmarshal(data, &receipt) != nil || receipt.Dir != t.dir || receipt.Pane != t.pane || t.receiptDigest != "" && draftReceiptDigest(data) != t.receiptDigest {
+		return errors.New("saved Draft task changed")
+	}
+	g := draftReadyGate{number: t.number}
+	if err := g.verifyDraftPane(ctx, ex, receipt, o.receiptTimeout(), true); err != nil {
+		return err
+	}
+	return g.verifySavedDraftProcess(ctx, receipt, o.receiptTimeout())
 }

@@ -533,6 +533,17 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	var lastDispatch prPhase
 	defer func() {
 		var deferred deferredTrackingIssue
+		if errors.Is(runErr, errLoopStopped) {
+			if lastDispatch == issueImplementation || stopState(ctx).inspect != "" {
+				return
+			}
+			if err := agent.finishPR(ctx); err != nil {
+				runErr = err
+				return
+			}
+			agent.cleanupCheckout(ctx)
+			return
+		}
 		if runErr != nil && !errors.As(runErr, &deferred) {
 			agent.cancelTimedOutRuns(ctx, runErr)
 			options := l.options
@@ -540,6 +551,9 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 			l.advisor.recovery(ctx, options, number, lastDispatch, nil, agent, runErr)
 		}
 	}()
+	if err := stopBeforeWork(ctx); err != nil {
+		return issueLoopPR{}, err
+	}
 	if err := l.prepareCheckout(ctx, agent, number); err != nil {
 		return issueLoopPR{}, err
 	}
@@ -601,7 +615,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 		return issueLoopPR{}, err
 	}
 	defer func() {
-		if runErr != nil && agent.activePane != "" && keepAgentTask(ctx, ex, fmt.Sprintf("Issue #%d", number), pane, dir, l.out) {
+		if runErr != nil && (!errors.Is(runErr, errLoopStopped) || lastDispatch == issueImplementation) && agent.activePane != "" && keepAgentTask(ctx, ex, fmt.Sprintf("Issue #%d", number), pane, dir, l.out) {
 			fmt.Fprintln(l.out, l.options.recoveryStep("Check the pane and linked PR before restarting issue-loop. Do not redispatch while the agent may be working."))
 			return
 		}
@@ -629,11 +643,16 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	}
 	started := time.Now().UTC().Format(time.RFC3339)
 	timingFor(ctx).beginIssue(number)
+	loopStatus(ctx, fmt.Sprintf("Issue #%d, preparing delivery to pane %s", number, pane))
 	if err := sendAgentTask(ctx, ex, pane, dir, "issue", prompt, "", l.options, l.out, nil, false); err != nil {
 		return issueLoopPR{}, err
 	}
+	startedLoopItem(ctx, fmt.Sprintf("Issue #%d, waiting for verified Draft and agent exit in pane %s", number, pane))
 	lastDispatch = issueImplementation
 	pr, err = l.waitForDraftPR(ctx, number, agent, pane, blocker)
+	if errors.Is(err, errLoopStopped) && stopState(ctx).inspect == "" {
+		return pr, stopForInspection(ctx, fmt.Sprintf("Issue #%d: publication unconfirmed. Inspect pane %s and branch %s.", number, pane, issueLoopBranch(number)))
+	}
 	if err != nil {
 		var d deferredTrackingIssue
 		if errors.As(err, &d) {
@@ -969,7 +988,10 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, agent *manag
 			}
 			delay = nextGitHubRetry(delay, l.options.PollInterval)
 			fmt.Fprintf(l.out, "Issue #%d: %s; retrying in %s.\n", number, reason, delay)
-			if err := waitPRPoll(ctx, delay); err != nil {
+			if err := waitUntilStop(ctx, delay); err != nil {
+				if errors.Is(err, errLoopStopped) {
+					return issueLoopPR{}, stopForInspection(ctx, fmt.Sprintf("Issue #%d: cannot verify the Draft link. Inspect pane %s and branch %s.", number, pane, issueLoopBranch(number)))
+				}
 				return issueLoopPR{}, fmt.Errorf("waiting for a Draft PR: %w", err)
 			}
 			continue
@@ -1021,6 +1043,9 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, agent *manag
 		}
 		if stopped != nil {
 			fmt.Fprintf(l.out, "Issue #%d: checking the Draft link again after %v.\n", number, stopped)
+		}
+		if watch.inputKey != "" && stopRequested(ctx) {
+			return pr, stopForInspection(ctx, fmt.Sprintf("Issue #%d: respond in pane %s before continuing.", number, pane))
 		}
 		if err := waitPRPoll(ctx, l.options.PollInterval); err != nil {
 			return pr, fmt.Errorf("waiting for a Draft PR: %w", err)

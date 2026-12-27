@@ -354,7 +354,7 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
-	for _, mode := range []string{"native", "native-superseded-ci", "generic", "blocked", "repair", "draft-review-base", "draft-review-base-issue", "draft-review-moved", "draft-review-moved-issue", "draft-review-moved-stale", "draft-review-repair", "draft-review-repeat", "draft-review-limit", "draft-review-late", "draft-review-late-issue", "draft-review-interrupted", "draft-review-interrupted-issue", "draft-review-interrupted-received", "draft-review-interrupted-received-issue", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery", "superseded-ci-head", "superseded-ci-base"} {
+	for _, mode := range []string{"native", "native-superseded-ci", "generic", "blocked", "repair", "draft-review-base", "draft-review-base-issue", "draft-review-moved", "draft-review-moved-issue", "draft-review-moved-stale", "draft-review-repair", "draft-review-stop", "draft-review-stop-issue", "draft-review-repeat", "draft-review-limit", "draft-review-late", "draft-review-late-issue", "draft-review-interrupted", "draft-review-interrupted-issue", "draft-review-interrupted-received", "draft-review-interrupted-received-issue", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery", "superseded-ci-head", "superseded-ci-base"} {
 		t.Run(mode, func(t *testing.T) { testLivePRLoopManagedAgents(t, mode) })
 	}
 }
@@ -913,7 +913,7 @@ while True:
 	args := append([]string{"333", "334", "--repo", "owner/repo", "--draft-agent", draftAgent,
 		"--ready-agent", readyAgent, "--isolated-checkout", "--wait-draft-ci", "--stable-polls", "1", "--poll-interval", "40ms", "--submit-delay", "30ms"},
 		promptArgs...)
-	var out bytes.Buffer
+	var out interruptOutput
 	run := func(args []string) error {
 		command := newPRLoopCommand()
 		if strings.HasSuffix(mode, "-issue") {
@@ -932,6 +932,20 @@ while True:
 		} else if strings.HasPrefix(mode, "draft-review-moved") {
 			// All three cases need a fresh verification task for the moved version.
 			args = append(args, "--max-actions", "3")
+		}
+		if strings.HasPrefix(mode, "draft-review-stop") {
+			out.trigger = "confirm receipt of the generic PR task."
+			if err := run(args); err != nil {
+				t.Fatalf("stop: %v\n%s", err, out.String())
+			}
+			rerun := "Rerun: tmux-ai pr-loop 333 "
+			if strings.HasSuffix(mode, "-issue") {
+				rerun = "Rerun: tmux-ai issue-loop 12 "
+			}
+			if !strings.Contains(out.String(), rerun) || !strings.Contains(out.String(), " --observe") || strings.Contains(out.String(), "merged; stopped") {
+				t.Fatalf("unexpected handoff:\n%s", out.String())
+			}
+			args = append(args, "--observe")
 		}
 		err := runWithLateReceipt(t, mode, state, args, &ctx, run)
 		// Issue #106: independent reviews open in the PR's session.
@@ -970,7 +984,7 @@ while True:
 			if interrupted := strings.Contains(mode, "interrupted"); resumed != interrupted || !strings.Contains(mode, "received") && !extended {
 				t.Fatalf("unexpected receipt wait: extended=%t resumed=%t\n%s", extended, resumed, &out)
 			}
-		case "draft-review-repair", "draft-review-moved", "draft-review-moved-issue", "draft-review-moved-stale":
+		case "draft-review-stop", "draft-review-stop-issue", "draft-review-repair", "draft-review-moved", "draft-review-moved-issue", "draft-review-moved-stale":
 			want = append(want, "ready:start:pr-333", "ready:$review 333")
 			if err != nil || !strings.Contains(out.String(), "merged; stopped") {
 				t.Fatalf("repaired Draft did not merge: %v\n%s", err, &out)

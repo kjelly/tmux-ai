@@ -114,6 +114,10 @@ func (r *prReadyReviews) run(ctx context.Context) error {
 		return err
 	}
 	for i, command := range r.options.ReviewCommands {
+		if err := stopBeforeWork(ctx); err != nil {
+			return err
+		}
+		startedLoopItem(ctx, fmt.Sprintf("PR #%d, waiting for review command %d", r.options.Number, i+1))
 		fmt.Fprintf(r.out, "PR #%d review command %d/%d started for %s.\n", r.options.Number, i+1, len(r.options.ReviewCommands), view.Head)
 		if err := r.runCommand(ctx, command, repo); err != nil {
 			return fmt.Errorf("review command %d: %w", i+1, err)

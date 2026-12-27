@@ -192,7 +192,7 @@ func (l *issueLoop) openTrackingRelationsWithRetry(ctx context.Context, number i
 		}
 		delay = nextGitHubRetry(delay, l.retryInterval())
 		fmt.Fprintf(l.out, "Tracking issue #%d (%s): %s; retrying in %s.\n", number, relation, reason, delay)
-		if err := waitPRPoll(ctx, delay); err != nil {
+		if err := waitUntilStop(ctx, delay); err != nil {
 			return nil, err
 		}
 	}
@@ -299,6 +299,9 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 	progressed := false
 
 	for {
+		if err := stopBeforeWork(ctx); err != nil {
+			return err
+		}
 		status, err := l.queryWithRetry(ctx, number)
 		if err != nil {
 			return err
@@ -379,6 +382,9 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 			nextChild := 0
 			var childStatus issueLoopStatus
 			for _, sub := range candidates {
+				if err := stopBeforeWork(ctx); err != nil {
+					return err
+				}
 				child, err := l.queryWithRetry(ctx, sub)
 				var deps []string
 				if err == nil && child.Issue.State != "CLOSED" {
@@ -443,6 +449,9 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 				}
 				if childTracking {
 					err := l.processTracking(ctx, nextChild, append(slices.Clone(ancestors), nextChild), managed, tr)
+					if errors.Is(err, errLoopStopped) {
+						return err
+					}
 					if ctx.Err() != nil {
 						return ctx.Err()
 					}
@@ -469,6 +478,9 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 				obs := tr.observe
 				tr.observe = false
 				paused, err := tr.runLeaf(ctx, nextChild, obs, nil)
+				if errors.Is(err, errLoopStopped) {
+					return err
+				}
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
@@ -573,7 +585,13 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 			}
 		}
 
+		if err := stopBeforeWork(ctx); err != nil {
+			return err
+		}
 		result, err := l.verifyTrackingAcceptance(ctx, status, managed)
+		if errors.Is(err, errLoopStopped) {
+			return err
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -641,6 +659,9 @@ func (l *issueLoop) processTracking(ctx context.Context, number int, ancestors [
 			obs := tr.observe
 			tr.observe = false
 			paused, err := tr.runLeaf(ctx, number, obs, &status)
+			if errors.Is(err, errLoopStopped) {
+				return err
+			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}

@@ -24,6 +24,8 @@ import (
 	"github.com/llmore/tmux-ai/internal/tmux"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+
+	"github.com/llmore/tmux-ai/internal/procgroup"
 )
 
 // A repair push moves the PR HEAD while the Draft task is still running. The
@@ -280,10 +282,10 @@ Bare window numbers select windows in the session containing $TMUX_PANE.`,
 					return err
 				}
 			}
-			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-			defer stop()
 			out := cmd.OutOrStdout()
 			if background {
+				ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+				defer stop()
 				return submitLoopJob(ctx, out, cmd.Name(), runOptions, numbers, issueAgent)
 			}
 			if !runOptions.DryRun {
@@ -297,8 +299,7 @@ Bare window numbers select windows in the session containing $TMUX_PANE.`,
 			}
 			runOptions.retry = &loopRetry{done: make(map[int]bool)}
 			out = newLoopOutput(out)
-			err = executeLoop(ctx, out, runOptions, numbers, issues, issueAgent)
-			err = runOptions.retry.failure(cmd, numbers, err)
+			err = foregroundLoop(cmd, out, runOptions, numbers, issues, issueAgent)
 			finishLoopTitle(out, err)
 			return err
 		},
@@ -322,7 +323,10 @@ Repeat --review-command and --extra-review to add reviewers before the Ready pro
 Use --dry-run to query GitHub and show the plan without launching agents.`
 		command.Example = "  tmux-ai issue-loop 12 15 -R owner/repo -A codex -i pi -n"
 	}
+	command.Example += "\n  tmux-ai " + command.Name() + " 12 15 -A codex  # Ctrl+C once, then follow Rerun"
 	command.Long += `
+In the foreground, Ctrl+C requests a stop at the next recoverable handoff.
+Ctrl+C again forces cancellation and may interrupt agents or leave writes unconfirmed.
 For built-in GitHub Draft tasks, draft-candidate begin pins the pushed HEAD and live base
 before verification. Submit results with draft-candidate submit. Use --observe to resume
 the same handoff without dispatching again. Task files are read-back copies. Never
@@ -453,6 +457,7 @@ func executeLoop(ctx context.Context, out io.Writer, options prLoopOptions, numb
 }
 
 func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issues *issueLoop, out io.Writer) (runErr error) {
+	var keepSlot bool
 	var deferred deferredIssueBatch
 	if p := options.jobProgress; p != nil {
 		deferred = p.DeferredIssues
@@ -466,7 +471,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	// it; one that is cancelled or fails keeps it while an agent it
 	// dispatched may still be working. This runs after the cleanup below.
 	defer func() {
-		if runErr != nil {
+		if runErr != nil && (!errors.Is(runErr, errLoopStopped) || keepSlot) {
 			options.admission.abandon()
 		} else {
 			options.admission.release()
@@ -526,6 +531,36 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				runErr = errors.Join(runErr, err)
 			}
 		}
+		if errors.Is(runErr, errLoopStopped) {
+			if options.Observe && options.admission != nil && options.admission.resume && options.admission.record.Dispatched && genericTask == nil && stopState(ctx).inspect == "" && !options.retry.done[currentItem] {
+				stopForInspection(ctx, "Existing agent ownership retained. Check its pane and handoff before takeover.")
+			}
+			if stopState(ctx).inspect != "" {
+				keepSlot = true
+				genericTask.keepForLiveAgent(ctx, ex, runErr, out)
+				return
+			}
+			if genericTask != nil && genericTask.phase == prDraft && !genericTask.readyAccepted && genericTask.resumeReceipt != "" {
+				keepSlot = true
+				if err := genericTask.verifyStopPane(ctx, ex, options); err != nil {
+					stopForInspection(ctx, fmt.Sprintf("Saved Draft task %s. Cannot confirm pane %s (%v). Do not redispatch while it may be working.", genericTask.dir, genericTask.pane, err))
+					return
+				}
+				options.retry.resume = currentItem
+				fmt.Fprintf(out, "PR #%d: kept Draft task %s and pane %s for takeover.\n", genericTask.number, genericTask.dir, genericTask.pane)
+				return
+			}
+			if managed != nil {
+				if err := managed.finishPR(ctx); err != nil {
+					keepSlot = true
+					runErr = err
+					return
+				}
+				managed.cleanupCheckout(ctx)
+			}
+			genericTask.cleanup(out)
+			return
+		}
 		if genericTask.canResumeDraftAfter(ctx, runErr) {
 			if options.retry != nil {
 				options.retry.resume = currentItem
@@ -578,6 +613,10 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	}
 	runPR := func(ctx context.Context, item, number, index int, observe, hasNextIssue, inTracking bool) (bool, error) {
 		currentItem = item
+		if err := stopBeforeWork(ctx); err != nil && !observe {
+			return false, err
+		}
+		loopStatus(ctx, fmt.Sprintf("PR #%d, checking current phase before dispatch", number))
 		runOptions.Observe = observe
 		if pausedForPerson(ctx, options, number, out) {
 			if managed != nil && managed.sessionAnchor != "" {
@@ -845,10 +884,16 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 						genericTask = next
 						return nil
 					}); err != nil {
-						if errors.Is(err, errPRSubmitRejected) && rollbackReceipt != nil {
+						if errors.Is(err, errPRSubmitRejected) && (rollbackReceipt != nil || errors.Is(err, errLoopStopped)) {
 							genericTask = previous
+							if rollbackReceipt == nil {
+								return err
+							}
 							restored, rollbackErr := rollbackReceipt(previous)
 							if rollbackErr != nil {
+								if errors.Is(err, errLoopStopped) {
+									return fmt.Errorf("restore previous Draft handoff: %w", rollbackErr)
+								}
 								err = errors.Join(err, fmt.Errorf("roll back unsent Draft handoff: %w", rollbackErr))
 							} else if restored && previous == nil {
 								if options.retry != nil {
@@ -932,11 +977,15 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					return "", err
 				}
 				if genericTask != nil {
+					startedLoopItem(ctx, fmt.Sprintf("PR #%d, observing Draft pane %s", number, genericTask.pane))
 					timingFor(ctx).resume(genericTask.dispatch)
 				}
 			}
 			if phase == prDraft && draftGate != nil && genericTask.draftApprovalSuperseded(draftGate.lastDraftEvent) {
 				return "GitHub reports a new return to Draft after the previous Ready approval. Verify the new Draft assignment and submit a fresh Ready candidate.", nil
+			}
+			if genericTask != nil && genericTask.phase == prDraft && genericTask.resumeReceipt != "" && stopRequested(ctx) {
+				return "", errLoopStopped
 			}
 			if err := genericTask.checkBlocker(ctx, number, phase, out); err != nil {
 				return "", err
@@ -1170,12 +1219,22 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			handBack = guard.beforeDraft
 		}
 		wait := func(ctx context.Context, delay time.Duration) error {
+			if genericTask != nil && genericTask.phase == prDraft && genericTask.resumeReceipt != "" {
+				return waitUntilStop(ctx, genericTask.repairPollDelay(delay))
+			}
 			return waitPRPoll(ctx, genericTask.repairPollDelay(delay))
 		}
 		waitingForDraftCI := func() bool {
 			return managed != nil && managed.draftCI != nil && managed.draftCI.handoff != nil
 		}
 		err := runPRLoop(ctx, runOptions, query, send, reviewReady, checkPane, handBack, waitingForDraftCI, wait, time.Now, out)
+		if errors.Is(err, errLoopStopped) {
+			watch.resetSystemOne()
+			if guard != nil {
+				guard.clearCIAdvice()
+			}
+			return false, errLoopStopped
+		}
 		var blocked bool
 		if err != nil {
 			err = handlePRStop(ctx, runOptions, err, hasNextIssue, out)
@@ -1214,6 +1273,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			return false, fmt.Errorf("PR #%d [%d/%d]: %w", number, index+1, len(numbers), err)
 		}
 		// The item succeeded even if closing or resetting its panes fails.
+		loopStatus(ctx, fmt.Sprintf("PR #%d, finishing pane cleanup", number))
 		if !blocked {
 			options.retry.complete(item)
 		}
@@ -1241,9 +1301,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				return false, fmt.Errorf("after PR #%d: %w", number, err)
 			}
 		}
+		genericTask.cleanup(out)
+		genericTask = nil
 		if blocked {
-			genericTask.cleanup(out)
-			genericTask = nil
 			if !inTracking && index+1 < len(numbers) {
 				fmt.Fprintf(out, "Issue #%d -> PR #%d left to a person. Continuing with Issue #%d.\n", item, number, numbers[index+1])
 			} else {
@@ -1254,6 +1314,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		return false, nil
 	}
 	for index := 0; ; index++ {
+		if err := stopBeforeWork(ctx); err != nil {
+			return err
+		}
 		if index == len(numbers) {
 			if issues == nil {
 				break
@@ -1261,6 +1324,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			options.admission.release()
 			next, err := issues.nextDependencyRound(ctx, deferred, attemptedSubIssues)
 			if err != nil {
+				return err
+			}
+			if err := stopBeforeWork(ctx); err != nil {
 				return err
 			}
 			if len(next) == 0 {
@@ -1274,6 +1340,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		if issues != nil {
 			claim, label = fmt.Sprintf("issue#%d", item), fmt.Sprintf("Issue #%d", item)
 		}
+		selectLoopItem(ctx, item, label)
 		if options.admission != nil {
 			options.admission.resume = options.Observe && index == 0
 		}
@@ -1297,6 +1364,10 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				return err
 			}
 		}
+		if err := stopBeforeWork(ctx); err != nil {
+			return err
+		}
+		loopStatus(ctx, label+", checking current state before dispatch")
 		ctx := withLoopTiming(ctx, out, runOptions.DryRun)
 		number := item
 		if managed != nil {
@@ -1356,6 +1427,10 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 						if managed != nil {
 							managed.issueDispatch = nil
 						}
+						if err := stopBeforeWork(ctx); err != nil {
+							return false, err
+						}
+						loopStatus(ctx, fmt.Sprintf("Issue #%d, checking sub-issue #%d before dispatch", item, child))
 						ctx = withLoopTiming(ctx, out, runOptions.DryRun)
 						resolved, err := issues.resolve(ctx, child, managed, obs, parent)
 						if err != nil {
@@ -1869,6 +1944,9 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 						fmt.Fprintf(out, "PR %s#%d: observing %s; initial command skipped.\n", o.Repo, o.Number, phase)
 						o.Observe = false
 					} else {
+						if err := stopBeforeWork(ctx); err != nil {
+							return err
+						}
 						if handBack != nil && !o.DryRun && phase == prDraft && (dispatched == prReady || dispatched == prQueued) {
 							retry, err := handBack(ctx)
 							if err != nil {
@@ -1928,6 +2006,9 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 							}
 							return nil
 						}
+						if err := stopBeforeWork(ctx); err != nil {
+							return err
+						}
 						if err := send(ctx, phase, text); err != nil {
 							if errors.Is(err, errPRBranchPreparation) || errors.Is(err, errPRAgentStartup) || errors.Is(err, errIssuePRHandoff) || errors.Is(err, errPRReadyReviews) || errors.Is(err, errPRRepairDelivery) || errors.As(err, new(*reviewEscalation)) || errors.As(err, new(*personPause)) {
 								return err
@@ -1939,6 +2020,7 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 					if o.DryRun {
 						return nil
 					}
+					startedLoopItem(ctx, fmt.Sprintf("PR #%d, waiting for %s agent handoff", o.Number, phase))
 					dispatched, phaseStarted = phase, now()
 					fmt.Fprintln(out, "Waiting for PR state to change.")
 				}
@@ -2006,6 +2088,15 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 			fmt.Fprintf(out, "PR #%d: %s; retrying in %s.\n", o.Number, retryReason, pollDelay)
 		}
 		timing.poll()
+		if stopState(ctx) != nil && (dispatched == "" || dispatched == prQueued || retryReason != "" || keepCIHandoff) {
+			if err := waitUntilStop(ctx, pollDelay); err != nil {
+				if errors.Is(err, errLoopStopped) && dispatched != "" && dispatched != prQueued && !(o.GenericPrompts && dispatched == prDraft) {
+					return stopForInspection(ctx, fmt.Sprintf("PR #%d: %s agent outcome unconfirmed during external wait. Check its pane before retrying.", o.Number, dispatched))
+				}
+				return err
+			}
+			continue
+		}
 		if err := wait(ctx, pollDelay); err != nil {
 			return err
 		}
@@ -2180,6 +2271,9 @@ func submitPRPrompt(ctx context.Context, ex tmux.Executor, pane string, req loop
 	if err != nil {
 		return err
 	}
+	if req.Prompt != prNewSessionCommand && stopRequested(ctx) {
+		return errLoopStopped
+	}
 	if state.runSocket != "" {
 		if beforeEnter != nil {
 			if state.PID != pid || foreground != pid {
@@ -2193,6 +2287,9 @@ func submitPRPrompt(ctx context.Context, ex tmux.Executor, pane string, req loop
 				}
 				return err
 			}
+		}
+		if stopRequested(ctx) {
+			return errors.Join(errPRSubmitRejected, errLoopStopped)
 		}
 		_, err := state.runRequest(ctx, req)
 		return err
@@ -2220,6 +2317,10 @@ func submitPRPrompt(ctx context.Context, ex tmux.Executor, pane string, req loop
 	if !after.Known || after.Dead || after.InMode || after.Command != state.Command {
 		return fmt.Errorf("pane %s changed during delivery; Enter was not sent", pane)
 	}
+	if req.Prompt != prNewSessionCommand && stopRequested(ctx) {
+		stopState(ctx).unsent = pane
+		return errLoopStopped
+	}
 	if beforeEnter == nil {
 		_, err = ex.ExecContext(ctx, "send-keys", "-t", pane, "Enter")
 		return err
@@ -2233,6 +2334,10 @@ func submitPRPrompt(ctx context.Context, ex tmux.Executor, pane string, req loop
 	}
 	if currentForeground != foreground {
 		return fmt.Errorf("%w: pane %s foreground process changed before Enter", errPRSubmitRejected, pane)
+	}
+	if stopRequested(ctx) {
+		stopState(ctx).unsent = pane
+		return errors.Join(errPRSubmitRejected, errLoopStopped)
 	}
 	if err := submitRecordedPRPrompt(ctx, ex, pane, pid, state.Command); err != nil {
 		return err
@@ -2261,6 +2366,7 @@ func submitPRPrompt(ctx context.Context, ex tmux.Executor, pane string, req loop
 
 func paneForegroundGroup(ctx context.Context, panePID int) (int, error) {
 	command := exec.CommandContext(ctx, "ps", "-o", "tpgid=", "-p", strconv.Itoa(panePID))
+	procgroup.Isolate(command)
 	command.WaitDelay = 100 * time.Millisecond
 	output, err := command.Output()
 	if err != nil {

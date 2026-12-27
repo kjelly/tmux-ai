@@ -18,6 +18,8 @@ import (
 	"unicode"
 
 	"github.com/llmore/tmux-ai/internal/tmux"
+
+	"github.com/llmore/tmux-ai/internal/procgroup"
 )
 
 const (
@@ -905,7 +907,14 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	}
 	dispute := draftDispute(data)
 	timing.enter(fmt.Sprintf("review HEAD=%s base=%s", candidate.Head, candidate.Base))
+	if err := stopBeforeWork(ctx); err != nil {
+		return false, err
+	}
+	loopStatus(ctx, fmt.Sprintf("PR #%d, waiting for independent review and its saved verdict", g.number))
 	result, err := review(ctx, candidate, findings+history+disputeNotice(dispute))
+	if errors.Is(err, errLoopStopped) {
+		return false, err
+	}
 	if timing != nil {
 		started := timing.since
 		timing.enter("verification")
@@ -1046,6 +1055,10 @@ func (g *draftReadyGate) finishDraftReview(ctx context.Context, task *genericPRT
 			return false, errors.New(findingsChangedReason(g.number))
 		}
 	}
+	if round.FindingsDigest != "" && task.resumeReceipt != "" && stopRequested(ctx) {
+		return false, errLoopStopped
+	}
+	loopStatus(ctx, fmt.Sprintf("PR #%d, confirming the Ready transition", g.number))
 	approval := draftReadyApproval{draftReadyCandidate: candidate, Findings: digest, DraftEvent: draftEvent, AwaitingReadyVerification: true}
 	if err := g.markReady(ctx, approval); err != nil {
 		return false, err
@@ -1091,6 +1104,13 @@ func (g *draftReadyGate) markReady(ctx context.Context, approval draftReadyAppro
 		// A different Draft event can appear before the outstanding Ready
 		// mutation is applied. Keep polling while GitHub still reports Draft.
 		if queryErr == nil && revision.phase != prDraft {
+			// A lost response can still be reconciled by this request's
+			// read-back. Require the exact reviewed direct transition. A
+			// later runner cannot attribute an external change to this call.
+			if updateErr != nil && stopRequested(ctx) && revision.phase == prReady && !revision.showsQueue() &&
+				revision.draftEvent == approval.DraftEvent && revision.head == approval.Head && revision.base == approval.Base {
+				approval.ReadyRequestConfirmed = true
+			}
 			if err := g.confirmReadyTransition(verifyCtx, revision, approval); err != nil {
 				return errors.Join(updateErr, err)
 			}
@@ -1159,6 +1179,7 @@ func (githubForge) checks(ctx context.Context, prURL string, required bool) ([]d
 		args = append(args, "--required")
 	}
 	cmd := exec.CommandContext(ctx, "gh", args...)
+	procgroup.Isolate(cmd)
 	cmd.Env = append(os.Environ(), "GH_PROMPT_DISABLED=1")
 	cmd.WaitDelay = 2 * time.Second
 	data, err := cmd.Output()

@@ -325,6 +325,11 @@ func (a *managedPRAgents) waitRunExit(ctx context.Context, pane string) error {
 // Cancel only helpers this runner launched, using the socket and PID pinned
 // at startup. Never kill a pane that may have been replaced in the meantime.
 func (a *managedPRAgents) cancelTimedOutRuns(ctx context.Context, cause error) {
+	// During a graceful stop an expired phase still ends the wait. Leave
+	// the agent and its lease available for inspection unless forced.
+	if ctx.Err() == nil && stopRequested(ctx) {
+		return
+	}
 	if cause == nil || ctx.Err() == nil && !errors.Is(cause, context.DeadlineExceeded) {
 		return
 	}

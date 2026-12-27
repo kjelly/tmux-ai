@@ -43,6 +43,11 @@ func executeLocal(ctx context.Context, out io.Writer, o prLoopOptions, numbers [
 	}
 	r := localRunner{s: s, o: o, out: out, issueAgent: issueAgent}
 	for i, n := range numbers {
+		if err := stopBeforeWork(ctx); err != nil {
+			return err
+		}
+		selectLoopItem(ctx, n, fmt.Sprintf("local item #%d", n))
+		startedLoopItem(ctx, fmt.Sprintf("local item #%d, waiting for completion", n))
 		if issues {
 			err = r.runIssue(ctx, n)
 		} else {
@@ -231,6 +236,9 @@ func (r *localRunner) changed(ctx context.Context, c localforge.Claim, current l
 }
 
 func (r *localRunner) dispatch(ctx context.Context, task localTask, rev *localforge.Revision) error {
+	if err := stopBeforeWork(ctx); err != nil {
+		return err
+	}
 	ctx, cancel := r.phase(ctx)
 	defer cancel()
 	dir := filepath.Join(filepath.Dir(r.s.Repo.BareDir), "receipts")

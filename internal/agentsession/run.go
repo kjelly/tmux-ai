@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/llmore/tmux-ai/internal/procgroup"
 )
 
 const PromptPlaceholder = "{prompt}"
@@ -200,6 +202,7 @@ func (rec *Record) sessionArgs(reopen bool, argv ...string) []string {
 func (rec *Record) nativeCommand(ctx context.Context, argv ...string) *exec.Cmd {
 	args := rec.sessionArgs(false, argv...)
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	procgroup.Isolate(cmd)
 	if filepath.Base(args[0]) == "direnv" {
 		cmd.Dir = rec.WorkDir
 	}
