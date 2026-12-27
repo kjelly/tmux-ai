@@ -16,12 +16,14 @@ import (
 const reportedRefs = `#[1-9][0-9]*(?:\s*(?:,|、| and )\s*#[1-9][0-9]*)*`
 
 var (
-	blockedByLine    = regexp.MustCompile(`(?i)^(?:[-*+]\s+)?blocked by:?\s+(#[1-9][0-9]*(?:\s*,\s*#[1-9][0-9]*)*)\.?$`)
-	prerequisiteLine = regexp.MustCompile(`^(?:拆自 #[1-9][0-9]*。\s*)?前置 PR 須先合併（(#[1-9][0-9]*(?:、#[1-9][0-9]*)*)）。?$`)
-	reportLine       = regexp.MustCompile(`(?i)^(?:[-*+]\s+|[0-9]+\.\s+)?(?:blocked by|depends on|requires?|prerequisites?|must (?:be )?merge[d]?|wait for|前置條件|前置|依賴)[:：]?\s*(` + reportedRefs + `)(?: before implementation)?[.。]?$`)
-	tableRefs        = regexp.MustCompile(`(?i)^` + reportedRefs + `$`)
-	tableSeparator   = regexp.MustCompile(`^:?-+:?$`)
-	localIssueRef    = regexp.MustCompile(`(?:^|[^[:alnum:]_./-])#([1-9][0-9]*)\b`)
+	blockedByLine      = regexp.MustCompile(`(?i)^(?:[-*+]\s+)?blocked by:?\s+(#[1-9][0-9]*(?:\s*,\s*#[1-9][0-9]*)*)\.?$`)
+	prerequisiteLine   = regexp.MustCompile(`^(?:拆自 #[1-9][0-9]*。\s*)?前置 PR 須先合併（(#[1-9][0-9]*(?:、#[1-9][0-9]*)*)）。?$`)
+	dependencyLanguage = regexp.MustCompile(`(?i)\b(?:blocked by|depends on|requires?|prerequisites?|must (?:be )?merge[d]?|wait for)\b|前置|須先合併|必須先|依賴|合併後`)
+	parenthetical      = regexp.MustCompile(`[(（]([^()（）]*)[)）]`)
+	sentenceEnd        = regexp.MustCompile(`[;；。]|\.\s`)
+	tableRefs          = regexp.MustCompile(`(?i)^` + reportedRefs + `$`)
+	tableSeparator     = regexp.MustCompile(`^:?-+:?$`)
+	localIssueRef      = regexp.MustCompile(`(?:^|[^[:alnum:]_./-])#([1-9][0-9]*)\b`)
 )
 
 func issueProse(body string) []string {
@@ -138,6 +140,53 @@ func tablePrerequisites(number int, lines []string, row int) []int {
 	return nil
 }
 
+// Take references only from sentences that state a dependency. An aside such as
+// "(see #12)" stands alone, while "(#11, #12)" belongs to its sentence.
+func prosePrerequisites(quote string) []int {
+	var asides []string
+	text := parenthetical.ReplaceAllStringFunc(quote, func(s string) string {
+		inner := strings.TrimSpace(parenthetical.FindStringSubmatch(s)[1])
+		if tableRefs.MatchString(inner) {
+			return s
+		}
+		asides = append(asides, inner)
+		return " "
+	})
+	var ids []int
+	for _, sentence := range append(sentenceEnd.Split(text, -1), asides...) {
+		if dependencyLanguage.MatchString(sentence) {
+			ids = append(ids, issueRefs(sentence)...)
+		}
+	}
+	return ids
+}
+
+func quotedPrerequisites(number int, lines []string, quote string) ([]int, error) {
+	found := false
+	for i, line := range lines {
+		if !strings.Contains(line, quote) || strings.Contains(line, "`") {
+			continue
+		}
+		found = true
+		var ids []int
+		if !strings.Contains(line, "|") {
+			ids = prosePrerequisites(quote)
+		} else if line == quote {
+			ids = tablePrerequisites(number, lines, i)
+		}
+		// A quote cut inside #110 must not verify #11.
+		all := issueRefs(line)
+		ids = slices.DeleteFunc(ids, func(n int) bool { return !slices.Contains(all, n) })
+		if len(ids) > 0 {
+			return ids, nil
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("dependency evidence does not match issue #%d prose", number)
+	}
+	return nil, fmt.Errorf("no explicit local prerequisites for #%d in quoted line", number)
+}
+
 func (r dependencyReport) validate(number int, lines []string) error {
 	if r.Status != "blocked" || r.Reason != "dependency" || len(r.BlockedBy) == 0 || strings.TrimSpace(r.Evidence) == "" {
 		return errors.New("incomplete dependency report")
@@ -145,20 +194,12 @@ func (r dependencyReport) validate(number int, lines []string) error {
 	var refs []int
 	for raw := range strings.SplitSeq(strings.TrimSpace(r.Evidence), "\n") {
 		quote := strings.TrimSpace(raw)
-		i := slices.Index(lines, quote)
-		if i < 0 || quote == "" {
-			return fmt.Errorf("dependency evidence does not match issue #%d prose", number)
+		if quote == "" {
+			continue
 		}
-		var ids []int
-		if m := reportLine.FindStringSubmatch(quote); m != nil {
-			ids = issueRefs(m[1])
-		} else if m := prerequisiteLine.FindStringSubmatch(quote); m != nil {
-			ids = issueRefs(m[1])
-		} else {
-			ids = tablePrerequisites(number, lines, i)
-		}
-		if len(ids) == 0 {
-			return fmt.Errorf("no explicit local prerequisites for #%d in quoted line", number)
+		ids, err := quotedPrerequisites(number, lines, quote)
+		if err != nil {
+			return err
 		}
 		refs = append(refs, ids...)
 	}
