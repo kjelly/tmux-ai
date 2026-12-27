@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/llmore/tmux-ai/internal/ansi"
+
+	"github.com/llmore/tmux-ai/internal/procgroup"
 )
 
 type PaneInfo struct {
@@ -99,6 +101,7 @@ func (e *executorImpl) ExecContext(ctx context.Context, args ...string) (string,
 		return e.command(args...)
 	}
 	cmd := exec.CommandContext(ctx, "tmux", args...)
+	procgroup.Isolate(cmd)
 	if ctx.Done() != nil {
 		cmd.WaitDelay = 100 * time.Millisecond
 	}

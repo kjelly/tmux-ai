@@ -18,6 +18,8 @@ import (
 	"unicode"
 
 	"github.com/llmore/tmux-ai/internal/tmux"
+
+	"github.com/llmore/tmux-ai/internal/procgroup"
 )
 
 const (
@@ -1177,6 +1179,7 @@ func (githubForge) checks(ctx context.Context, prURL string, required bool) ([]d
 		args = append(args, "--required")
 	}
 	cmd := exec.CommandContext(ctx, "gh", args...)
+	procgroup.Isolate(cmd)
 	cmd.Env = append(os.Environ(), "GH_PROMPT_DISABLED=1")
 	cmd.WaitDelay = 2 * time.Second
 	data, err := cmd.Output()

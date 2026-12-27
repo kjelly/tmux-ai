@@ -8,10 +8,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/llmore/tmux-ai/internal/localforge"
 	"github.com/llmore/tmux-ai/internal/tmux"
 )
 
@@ -252,6 +255,42 @@ func TestForegroundInterruptBackoff(t *testing.T) {
 			err := cmd.ExecuteContext(ctx)
 			if err != nil || !strings.Contains(out.String(), "Rerun: tmux-ai "+cmd.Name()+" 7 9 ") || len(f.reads) != 1 || f.reads[0] != 7 {
 				t.Fatalf("reads=%v err=%v output=%s", f.reads, err, out.String())
+			}
+		})
+	}
+}
+
+// A terminal delivers Ctrl+C to the runner's whole process group. Helpers must
+// not be in it, or the first interrupt kills a check, write or pane probe.
+func TestForegroundHelpersLeaveTerminalGroup(t *testing.T) {
+	ctx, _, finish := listenForLoopStop(t.Context(), io.Discard, "pr-loop", 17)
+	defer finish()
+	for name, run := range map[string]func(){
+		"gh":   func() { _, _ = (githubForge{}).checks(ctx, "https://github.com/o/r/pull/1", true) },
+		"ps":   func() { _, _ = paneForegroundGroup(ctx, os.Getpid()) },
+		"ps-2": func() { _, _ = draftPaneProcess(ctx, fmt.Sprintf("s\n%%1\n%d", os.Getpid())) },
+		"tmux": func() { _, _ = tmux.NewExecutor().ExecContext(ctx, "list-panes") },
+		"git":  func() { _, _ = localforge.Open(ctx, t.TempDir()) },
+		"git-2": func() {
+			_, _ = runPRCheckoutCommand(ctx, "", "git", "status")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			group := filepath.Join(dir, "group")
+			tool, _, _ := strings.Cut(name, "-")
+			script := "#!/bin/sh\nPATH=/usr/bin:/bin ps -o pgid= -p $$ > '" + group + "'\nexit 1\n"
+			if err := os.WriteFile(filepath.Join(dir, tool), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			run()
+			data, err := os.ReadFile(group)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.TrimSpace(string(data)); got == "" || got == strconv.Itoa(syscall.Getpgrp()) {
+				t.Fatalf("%s runs in terminal group %q", tool, got)
 			}
 		})
 	}

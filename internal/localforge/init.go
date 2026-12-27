@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/llmore/tmux-ai/internal/procgroup"
 )
 
 const storageName = "tmux-ai-forge"
@@ -33,6 +35,7 @@ func gitOutput(ctx context.Context, dir string, args ...string) (string, error) 
 
 func gitInput(ctx context.Context, dir, input string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
+	procgroup.Isolate(cmd)
 	cmd.Stdin = strings.NewReader(input)
 	cmd.Dir = dir
 	// A caller's Git environment must never redirect writes from the private bare repo.

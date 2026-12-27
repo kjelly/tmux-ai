@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+
+	"github.com/llmore/tmux-ai/internal/procgroup"
 )
 
 // codexAdapter configures the launched Codex TUI's notifier, which reports
@@ -432,7 +434,9 @@ func (codexAdapter) Archive(ctx context.Context, rec *Record, s Session) (Archiv
 		return Archive{}, err
 	}
 	if active != "" {
-		out, err := exec.CommandContext(ctx, codexExecutable(rec), "archive", s.ID).CombinedOutput()
+		cmd := exec.CommandContext(ctx, codexExecutable(rec), "archive", s.ID)
+		procgroup.Isolate(cmd)
+		out, err := cmd.CombinedOutput()
 		if err != nil {
 			if ctx.Err() != nil {
 				return Archive{}, fmt.Errorf("codex archive: %w", ctx.Err())

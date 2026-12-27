@@ -24,6 +24,8 @@ import (
 	"github.com/llmore/tmux-ai/internal/tmux"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+
+	"github.com/llmore/tmux-ai/internal/procgroup"
 )
 
 // A repair push moves the PR HEAD while the Draft task is still running. The
@@ -2364,6 +2366,7 @@ func submitPRPrompt(ctx context.Context, ex tmux.Executor, pane string, req loop
 
 func paneForegroundGroup(ctx context.Context, panePID int) (int, error) {
 	command := exec.CommandContext(ctx, "ps", "-o", "tpgid=", "-p", strconv.Itoa(panePID))
+	procgroup.Isolate(command)
 	command.WaitDelay = 100 * time.Millisecond
 	output, err := command.Output()
 	if err != nil {

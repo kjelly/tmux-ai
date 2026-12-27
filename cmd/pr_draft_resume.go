@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/llmore/tmux-ai/internal/tmux"
+
+	"github.com/llmore/tmux-ai/internal/procgroup"
 )
 
 type draftTaskReceipt struct {
@@ -163,6 +165,7 @@ func draftPaneProcess(ctx context.Context, identity string) (string, error) {
 		return "", fmt.Errorf("invalid pane process ID in %q", identity)
 	}
 	command := exec.CommandContext(ctx, "ps", "-o", "lstart=,args=", "-p", strconv.Itoa(pid))
+	procgroup.Isolate(command)
 	command.WaitDelay = 100 * time.Millisecond
 	output, err := command.Output()
 	if err != nil {
