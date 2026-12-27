@@ -1919,6 +1919,7 @@ func (githubForge) workflow(ctx context.Context, repo string, number int) (prWor
 // reports whether the Draft state must be confirmed again.
 func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send prCommandSender, reviewReady func(context.Context) error, checkPane func(context.Context, prPhase) (string, error), handBack func(context.Context) (bool, error), waitingForDraftCI func() bool, wait func(context.Context, time.Duration) error, now func() time.Time, out io.Writer) error {
 	timing := timingFor(ctx)
+	defer timing.clear()
 	var dispatched, candidate prPhase
 	var phaseStarted time.Time
 	phaseTimeoutError := func() error {

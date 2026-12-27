@@ -646,6 +646,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	}
 	started := time.Now().UTC().Format(time.RFC3339)
 	timingFor(ctx).beginIssue(number)
+	defer timingFor(ctx).clear()
 	loopStatus(ctx, fmt.Sprintf("Issue #%d, preparing delivery to pane %s", number, pane))
 	if err := sendAgentTask(ctx, ex, pane, dir, "issue", prompt, "", l.options, l.out, nil, false); err != nil {
 		return issueLoopPR{}, err

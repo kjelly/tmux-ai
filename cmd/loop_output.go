@@ -210,3 +210,68 @@ func finishLoopTitle(out io.Writer, err error) {
 	o.writeTitle(&b, loopFailure, line)
 	io.WriteString(o.out, b.String())
 }
+
+// Foreground events (including stop notices) and the transient timer share
+// one lock. Write cursor movements directly to the terminal so they never
+// change the line formatter's partial-line or title state.
+type foregroundOutput struct {
+	mu               sync.Mutex
+	out              io.Writer
+	terminal         io.Writer
+	width            func() int
+	status           string
+	visible, partial bool
+}
+
+func newForegroundOutput(out io.Writer) *foregroundOutput {
+	w := &foregroundOutput{out: out}
+	if styled, ok := out.(*loopOutput); ok {
+		out = styled.out
+	}
+	if f, ok := out.(*os.File); ok && os.Getenv("TERM") != "dumb" && term.IsTerminal(int(f.Fd())) {
+		w.terminal = f
+		w.width = func() int {
+			width, _, _ := term.GetSize(int(f.Fd()))
+			return width
+		}
+	}
+	return w
+}
+
+func (w *foregroundOutput) clearTiming() {
+	if w.visible {
+		io.WriteString(w.terminal, "\r\x1b[2K")
+		w.visible = false
+	}
+}
+
+func (w *foregroundOutput) drawTiming() {
+	if w.status == "" || w.partial {
+		return
+	}
+	// The timer is ASCII. Leave the last column unused to avoid wrapping.
+	if n := w.width() - 1; n > 0 {
+		io.WriteString(w.terminal, w.status[:min(n, len(w.status))])
+		w.visible = true
+	}
+}
+
+func (w *foregroundOutput) showTiming(status string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.clearTiming()
+	w.status = status
+	w.drawTiming()
+}
+
+func (w *foregroundOutput) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.clearTiming()
+	n, err := w.out.Write(p)
+	if n > 0 && !(n == 1 && p[0] == '\a') {
+		w.partial = p[n-1] != '\n'
+	}
+	w.drawTiming()
+	return n, err
+}

@@ -33,17 +33,6 @@ type loopStop struct {
 	unsent  string
 }
 
-type foregroundOutput struct {
-	mu  sync.Mutex
-	out io.Writer
-}
-
-func (w *foregroundOutput) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.out.Write(p)
-}
-
 func foregroundLoop(cmd *cobra.Command, out io.Writer, o prLoopOptions, numbers []int, issues bool, agent string) error {
 	ctx, w, finish := listenForLoopStop(cmd.Context(), out, cmd.Name(), numbers[0])
 	err := executeLoop(ctx, w, o, numbers, issues, agent)
@@ -98,7 +87,7 @@ func listenForLoopStop(parent context.Context, out io.Writer, name string, first
 
 	done := make(chan struct{})
 	joined := make(chan struct{})
-	w := &foregroundOutput{out: out}
+	w := newForegroundOutput(out)
 	go func() {
 		defer close(joined)
 		for {
@@ -122,6 +111,7 @@ func listenForLoopStop(parent context.Context, out io.Writer, name string, first
 		signal.Stop(signals)
 		close(done)
 		<-joined
+		w.showTiming("")
 		cancel()
 	}
 }
