@@ -785,6 +785,19 @@ tmux-ai loop failures --since 30d --repo owner/name --json
 - 審查分為明確退回（`rejected`）、中止（`aborted`）、版本變動（`revision_changed`）及新增發現（`findings_changed`）。舊格式先按既有規則轉換，無明確退回證據的 `needs_fix` 單列。後續通過仍保留前面的事件。`repeats` 計同份紀錄中同一 PR 相鄰兩輪同類事件的次數，不能從相同檔名或 `repeated` 推斷根因。
 - 從本輪結果到下一輪結果的間隔可能含人工處理與停機。例如 10:00、10:10 退回，10:40 通過，退回有 2 筆有效樣本（`samples`），連退 1 次，共 2,400 秒。若中止 1 次後隔 3,600 秒才有結果，退回次數居首，中止間隔居首。期間內沒有下一輪或時間倒置計入 `unknown`。任務結果不計輪次間隔。
 
+### `loop timeline` — 按時間追查單一 PR
+
+```bash
+tmux-ai loop timeline --pr 196
+tmux-ai loop timeline --pr 196 --repo owner/name --json
+```
+
+離線唯讀，使用本機保存的背景任務、agent 啟動紀錄與審查輪次。跨 repo 同號時請用 `--repo` 選擇。來源不明的舊紀錄不串接，查無資料時顯示 `no_data`。
+
+- 事件依 UTC 時間排序，並標明來源、輪次、HEAD、live base 和結果。沒有獨立時間戳的 Draft 交接、合併結果或舊紀錄列在末尾，不能從列表位置推算發生時間。只有背景結果明記 `merged` 才顯示已合併。
+- `interval_seconds` 計算相鄰已知派工與審查結果之間的秒數，可能包含人工處理。例如 10:00 退回、10:05 再派工、10:35 通過，分別顯示 300 和 1800 秒。啟動 agent 與開始審查不切斷間隔。累計 CI 等待以 `ci_wait_ms` 附在該輪結果。
+- 同一回執跨輪沿用只列一次派工。接管前未觀測的時間標示 `unobserved`，不推算跨停機的工作時間。前景執行、歷史裁切或紀錄缺漏都可能使時間軸不完整。
+
 ---
 
 ### `stats` — 比較模型的 Draft 審查結果

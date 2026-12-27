@@ -178,14 +178,14 @@ func readLoopHistory() (loopHistory, error) {
 				continue
 			}
 			normalizeReviewRound(&r.reviewRound)
+			repo, _ := reviewRepoFromPRURL(r.PRURL, r.PR)
+			r.repo = historyRepo(repo)
 			r.at, err = time.Parse(time.RFC3339, r.Time)
 			if err != nil || r.PR <= 0 || r.Outcome == "" {
 				h.invalid++
 				r.at = time.Time{}
 				continue
 			}
-			repo, _ := reviewRepoFromPRURL(r.PRURL, r.PR)
-			r.repo = historyRepo(repo)
 		}
 		h.ledgers = append(h.ledgers, ledger)
 	}

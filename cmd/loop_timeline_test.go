@@ -1,0 +1,131 @@
+package cmd
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/llmore/tmux-ai/internal/agentsession"
+)
+
+func runTimeline(t *testing.T, args ...string) string {
+	t.Helper()
+	c := newLoopEntryCommand()
+	var out bytes.Buffer
+	c.SetOut(&out)
+	c.SetErr(&out)
+	c.SetArgs(append([]string{"timeline", "--pr", "196"}, args...))
+	if err := c.Execute(); err != nil {
+		t.Fatal(err, &out)
+	}
+	if strings.Contains(out.String(), "SECRET") {
+		t.Fatal("private data in report")
+	}
+	return out.String()
+}
+
+func TestLoopTimelineEmpty(t *testing.T) {
+	taskTestState(t)
+	t.Setenv("PATH", t.TempDir())
+	if out := runTimeline(t); !strings.Contains(out, "no_data") {
+		t.Fatal(out)
+	}
+}
+
+func timelineLedger(t *testing.T, name string, rows ...reviewRound) {
+	t.Helper()
+	root, err := draftReadyRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, name)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveLoopJSON(filepath.Join(dir, reviewRoundsFile), rows); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoopTimelineHandoff(t *testing.T) {
+	dir := taskTestState(t)
+	const id = "0000000000000001"
+	saveTaskJob(t, dir, id, jobDone, "issue-loop", []int{7}, &loopProgress{Results: map[int]loopItemResult{7: {PR: 196, Reason: "merged"}}})
+	a, err := agentsession.Create("SECRET", "/SECRET", "SECRET")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.JobID, a.Item, a.Phase = id, 7, "issue"
+	a.StartedAt = time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
+	if err := a.Save(); err != nil {
+		t.Fatal(err)
+	}
+	i := &issueDispatch{Number: 7, Head: "aaa", Started: "2026-01-01T09:01:00Z", SubmittedHead: "bbb"}
+	first := reviewRound{PR: 196, PRURL: "https://github.com/owner/repo/pull/196", Round: 1, Head: "ccc", Base: "abc", Outcome: reviewNeedsFix, ReviewerRejected: true, Reason: "SECRET", Time: "2026-01-01T10:00:00Z", Timing: &reviewTiming{CIWaitMS: 12345}, Dispatch: &draftDispatch{Started: "2026-01-01T09:30:00Z", Head: "bbb", Base: "abc", Issue: i}}
+	second := first
+	second.Round, second.Time, second.Outcome, second.Head = 2, "2026-01-01T10:35:00Z", reviewPassed, "ddd"
+	second.Dispatch = &draftDispatch{Started: "2026-01-01T10:05:00Z", Head: "ccc", Base: "abc", Issue: i}
+	second.Timing = &reviewTiming{ReviewStarted: "2026-01-01T10:30:00Z"}
+	timelineLedger(t, "SECRET", first, second)
+	t.Setenv("PATH", t.TempDir())
+	out := runTimeline(t)
+	for _, want := range []string{"issue_launch", "draft_found", "interval_seconds=300", "interval_seconds=1800", "ci_wait_ms=12345", "result=merged", "head=ddd base=abc", "result=needs_fix"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %s in %s", want, out)
+		}
+	}
+	var r timelineReport
+	data := runTimeline(t, "--json")
+	if err := json.Unmarshal([]byte(data), &r); err != nil {
+		t.Fatal(err)
+	}
+	var events []string
+	for _, e := range r.Events {
+		events = append(events, e.Event)
+	}
+	if strings.Join(events, ",") != "issue_launch,issue_dispatch,draft_dispatch,review,draft_dispatch,review_started,review,draft_found,task" || *r.Events[4].Gap != 300 || *r.Events[6].Gap != 1800 || *r.Events[3].CI != 12345 {
+		t.Fatal(data)
+	}
+}
+
+func TestLoopTimelineDirect(t *testing.T) {
+	dir := taskTestState(t)
+	saveTaskJob(t, dir, "0000000000000002", jobDone, "pr-loop", []int{196}, &loopProgress{Results: map[int]loopItemResult{196: {Reason: "complete"}}})
+	row := reviewRound{PR: 196, PRURL: "https://github.com/owner/repo/pull/196", Round: 5, Time: "2026-01-01T10:00:00Z", Outcome: reviewAborted, Dispatch: &draftDispatch{Started: "2026-01-01T09:05:00Z"}}
+	next := row
+	next.Round, next.Time, next.Outcome = 6, "2026-01-01T11:00:00Z", reviewPassed
+	next.Timing = &reviewTiming{Resumed: true, ObservedFrom: "2026-01-01T10:55:00Z"}
+	old := row
+	old.Round, old.Time, old.Dispatch, old.Outcome = 8, "", nil, reviewRevisionChanged
+	timelineLedger(t, "direct", row, next, old)
+	t.Setenv("PATH", t.TempDir())
+	out := runTimeline(t)
+	if strings.Count(out, "draft_dispatch") != 1 || strings.Contains(out, "issue") || strings.Contains(out, "merged") || strings.Contains(out, "interval_seconds=3600") {
+		t.Fatal(out)
+	}
+	for _, want := range []string{"unobserved=true", "trimmed", "Unknown times", "revision_changed", "missing dispatch", "result=passed"} {
+		if !strings.Contains(out, want) {
+			t.Fatal(out)
+		}
+	}
+	other := row
+	other.PRURL, other.Head = "https://github.com/other/repo/pull/196", "badbad"
+	timelineLedger(t, "other", other)
+	other.PRURL = ""
+	timelineLedger(t, "legacy", other)
+	c := newLoopEntryCommand()
+	c.SetArgs([]string{"timeline", "--pr", "196"})
+	c.SetErr(&bytes.Buffer{})
+	c.SetOut(&bytes.Buffer{})
+	if err := c.Execute(); err == nil || !strings.Contains(err.Error(), "--repo") {
+		t.Fatal(err)
+	}
+	data := runTimeline(t, "--repo", "Owner/Repo", "--json")
+	if strings.Contains(data, "badbad") || !strings.Contains(data, "unknown repository") || !strings.Contains(data, "passed") {
+		t.Fatal(data)
+	}
+}
