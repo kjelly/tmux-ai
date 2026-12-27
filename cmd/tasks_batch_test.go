@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/llmore/tmux-ai/internal/tmux"
 )
 
 func TestTasksBatchResults(t *testing.T) {
@@ -171,6 +173,37 @@ echo '{"number":8,"state":"MERGED","labels":[]}'
 	}
 	if p.Results[7] != first || taskByNumber(t, report, 7).State != taskBlocked || taskByNumber(t, report, 8).State != taskDone {
 		t.Fatalf("retry: %+v", report.Tasks)
+	}
+}
+
+// Once the label is gone, a resumed item is working again. Its saved pause must
+// not hide that.
+func TestTasksResumedItemDropsItsPause(t *testing.T) {
+	dir := taskTestState(t)
+	const id = "0000000000000214"
+	p := runTaskRunner(t, dir, id, []int{7}, nil)
+	if !p.Results[7].Paused {
+		t.Fatalf("results = %+v", p.Results)
+	}
+	fakeLabelGH(t, "")
+	dispatched := false
+	opts := prLoopOptions{Repo: "github.com/owner/repo", NeedsHumanLabel: "needs-human", jobProgress: &p}
+	opts.saveJobProgress = func() error {
+		// The first save starts the item; the second follows the label check.
+		if dispatched {
+			return context.Canceled
+		}
+		dispatched = true
+		return nil
+	}
+	var out bytes.Buffer
+	if err := runPRBatch(t.Context(), opts, []int{7}, nil, &out); !errors.Is(err, context.Canceled) {
+		t.Fatalf("resume: %v\n%s", err, &out)
+	}
+	job := loopJob{ID: id, State: jobRunning, Spec: loopJobSpec{Kind: "pr-loop", Numbers: []int{7}, Options: opts}}
+	task := projectJobTasks(t.Context(), tmux.NewFakeExecutor(), job, p, nil)[0]
+	if task.State != taskRunning || task.Next != "" {
+		t.Fatalf("resumed task = %+v", task)
 	}
 }
 

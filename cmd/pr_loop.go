@@ -642,6 +642,12 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		}
 		if p := options.jobProgress; p != nil {
 			p.PR = number
+			// The label is gone, so the item is working again. A merged result
+			// stays: the merge is final.
+			if p.Results[p.Item].Paused {
+				delete(p.Results, p.Item)
+				p.Phase = "checking GitHub"
+			}
 			if err := options.saveJobProgress(); err != nil {
 				return false, err
 			}
