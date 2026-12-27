@@ -795,7 +795,7 @@ func TestIssueLoopTrackingHufuAndResume(t *testing.T) {
 		transient string
 	}{
 		{name: "parent-own-pr", numbers: []int{208}},
-		{name: "agent-dependency", numbers: []int{207, 205}},
+		{name: "agent-dependency", numbers: []int{207, 265, 11, 12}},
 		{name: "hufu-default", numbers: []int{206, 207, 265}},
 		{name: "dedup-and-existing-pr", numbers: []int{207, 250, 265}, preOpenPR: true},
 		{name: "job-resume-during-child", numbers: []int{206, 207, 265}, preOpenPR: true, resumeJob: true},
@@ -888,7 +888,8 @@ func runHufuEndToEndScenario(t *testing.T, numbers []int, preOpenPR, resumeJob b
 	}
 	st := ghState{
 		Issues: map[string]string{
-			"205": "OPEN",
+			"11":  "OPEN",
+			"12":  "OPEN",
 			"206": "OPEN",
 			"207": "OPEN",
 			"208": "OPEN",
@@ -908,9 +909,10 @@ func runHufuEndToEndScenario(t *testing.T, numbers []int, preOpenPR, resumeJob b
 		Arm:         transient,
 		FailGraphql: map[string]int{},
 	}
-	agentDependency := slices.Equal(numbers, []int{207, 205})
+	agentDependency := slices.Equal(numbers, []int{207, 265, 11, 12})
 	t.Setenv("HUFU_REPORT_DEP", "")
 	if agentDependency {
+		st.FailGraphql["12"] = 1
 		t.Setenv("HUFU_REPORT_DEP", "1")
 	}
 	if preOpenPR {
@@ -996,7 +998,7 @@ with open(lock_path, "w") as lf:
         print(json.dumps({"data": {"node": {
             "issue": {
                 "number": n, "url": f"{repo}/issues/{n}", "state": state, "title": f"issue {n}",
-                "body": "Implement the final PR here after #244." if n == 208 else ("Requires #205." if n == 250 and os.getenv("HUFU_REPORT_DEP") else ""),
+                "body": "Implement the final PR here after #244." if n == 208 else ("Requires #11\nRequires #12" if n == 250 and os.getenv("HUFU_REPORT_DEP") else ""),
                 "labels": {"nodes": labels}, "subIssues": {"totalCount": len(subs)},
                 "closedByPullRequestsReferences": {"totalCount": len(pr_nodes), "nodes": pr_nodes},
                 "timelineItems": {"nodes": timeline},
@@ -1079,12 +1081,12 @@ if role == "issue":
     receipt = pathlib.Path(json.loads(task.split("create the empty directory ", 1)[1].split(" to confirm receipt", 1)[0]))
     receipt.mkdir()
     num = int(re.search(r'/issues/(\d+)', task).group(1))
-    if num == 250 and os.getenv("HUFU_REPORT_DEP") and json.loads(state_path.read_text())["issues"]["205"] == "OPEN":
+    if num == 250 and os.getenv("HUFU_REPORT_DEP") and json.loads(state_path.read_text())["issues"]["11"] == "OPEN":
         assert '"blocked_by"' in task
         update(lambda s:s["events"].append("blocked:250"))
         report = pathlib.Path(m.group(1)).parent / "blocked.txt"
         tmp = report.with_suffix(".tmp")
-        tmp.write_text(json.dumps(dict(status="blocked", reason="dependency", blocked_by=[205], evidence="Requires #205.")))
+        tmp.write_text(json.dumps(dict(status="blocked", reason="dependency", blocked_by=[11,12], evidence="Requires #11\nRequires #12")))
         tmp.replace(report)
         input("> ")
         sys.exit(0)
@@ -1211,8 +1213,8 @@ elif role == "ready":
 		t.Fatal(err)
 	}
 	if agentDependency {
-		want := []string{"blocked:250", "implement:205", "draft:205", "merge:205", "implement:250", "draft:250", "merge:250", "accept:207", "close:207"}
-		if !slices.Equal(st.Events, want) {
+		want := []string{"blocked:250", "implement:265", "draft:265", "merge:265", "implement:11", "draft:11", "merge:11", "implement:12", "draft:12", "merge:12", "implement:250", "draft:250", "merge:250", "accept:207", "close:207"}
+		if !slices.Equal(st.Events, want) || !strings.Contains(out.String(), "retrying in") {
 			t.Fatalf("events=%v want=%v\n%s", st.Events, want, &out)
 		}
 		return

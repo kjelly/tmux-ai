@@ -243,6 +243,18 @@ func TestIssueDependenciesAgent(t *testing.T) {
 			t.Fatalf("dependency: %v", err)
 		}
 	}
+	// A quoted number that is not an issue defers only this item, as on dispatch.
+	body := f.issues[250].body
+	f.issues[250].body = "Requires #205\nRequires #9999"
+	if err := os.WriteFile(file, []byte(`{"status":"blocked","reason":"dependency","blocked_by":[205,9999],"evidence":"Requires #205\nRequires #9999"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := l.waitForDraftPR(ctx, 250, &managedPRAgents{}, "pane", file)
+	var unknown deferredTrackingIssue
+	if !errors.As(err, &unknown) || !strings.Contains(unknown.reason, "prerequisite #9999 is not an issue") {
+		t.Fatalf("unknown prerequisite: %v", err)
+	}
+	f.issues[250].body = body
 	l.options.DryRun = true
 	if _, err := l.resolve(ctx, 250, nil, false, nil); err == nil {
 		t.Fatal("repeated dispatch while still blocked")
@@ -306,5 +318,112 @@ func TestIssueDependenciesProgress(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "retrying in") {
 		t.Fatal(out.String())
+	}
+}
+
+func TestIssueDependenciesSeparateLines(t *testing.T) {
+	f := hufuDependencies()
+	f.issues[250].body = "Requires #11\nRequires #12"
+	f.issues[11] = &trackingTestIssue{state: "OPEN"}
+	f.issues[12] = &trackingTestIssue{state: "OPEN"}
+	ctx := context.WithValue(t.Context(), forgeContextKey{}, f)
+	var out bytes.Buffer
+	l, _ := newTestIssueLoop(f, &out, "codex")
+	file := filepath.Join(t.TempDir(), "blocked.txt")
+	if err := os.WriteFile(file, []byte(`{"status":"blocked","reason":"dependency","blocked_by":[11,12],"evidence":"Requires #11\nRequires #12"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := l.waitForDraftPR(ctx, 250, &managedPRAgents{}, "pane", file)
+	var d deferredTrackingIssue
+	if !errors.As(err, &d) || !slices.Equal(d.deps, []int{11, 12}) {
+		t.Fatalf("dependency: %v", err)
+	}
+}
+
+func TestDependencyEvidence(t *testing.T) {
+	const row = "| #250 | #11, #12 | #99 |"
+	const other = "| #251 | #13 | #14 |"
+	const table = "| Issue | Prerequisites | Related |\n| --- | :--- | ---: |\n" + other + "\n" + row
+	for _, tc := range []struct {
+		name, body, quote string
+		ids               []int
+		valid             bool
+	}{
+		{"single", "Requires #11, #12.", "Requires #11, #12.", []int{12, 11}, true},
+		{"list", "- Requires #11\r\n- Related #99\r\n- Depends on #12", "- Requires #11\n- Depends on #12", []int{11, 12}, true},
+		{"table", table, row, []int{11, 12}, true},
+		{"other column", table, row, []int{11, 99}, false},
+		{"other row", table, row + "\n" + other, []int{11, 13}, false},
+		{"missing header", row, row, []int{11}, false},
+		{"sentence", "Adds the UI. This requires #11 to be merged first.", "This requires #11 to be merged first.", []int{11}, true},
+		{"reference first", "#11 必須先合併。", "#11 必須先合併。", []int{11}, true},
+		{"annotated", "Blocked by #11 (API) and #12 (DB)", "Blocked by #11 (API) and #12 (DB)", []int{11, 12}, true},
+		{"parenthesized", "拆自 #99。前置 PR 須先合併（#11、#12）。", "拆自 #99。前置 PR 須先合併（#11、#12）。", []int{11, 12}, true},
+		{"split parent", "拆自 #99。前置 PR 須先合併（#11、#12）。", "拆自 #99。前置 PR 須先合併（#11、#12）。", []int{11, 99}, false},
+		{"blank between", "Requires #11\n\nRequires #12", "Requires #11\n\nRequires #12", []int{11, 12}, true},
+		{"aside", "Requires #11 (see #12)", "Requires #11 (see #12)", []int{11}, true},
+		{"other sentence", "Requires #11. Related #12.", "Requires #11. Related #12.", []int{11, 12}, false},
+		{"row fragment", "| #251 | Requires #13 |", "Requires #13", []int{13}, false},
+		{"related", "Requires #11 (see #12)", "Requires #11 (see #12)", []int{11, 12}, false},
+		{"truncated", "Requires #110", "Requires #11", []int{11}, false},
+		{"missing quote", "Requires #11\nRequires #12", "Requires #11", []int{11, 12}, false},
+		{"foreign", "Requires org/repo#11", "Requires org/repo#11", []int{11}, false},
+		{"quote", "> Requires #11", "Requires #11", []int{11}, false},
+		{"code", "```\nRequires #11\n```", "Requires #11", []int{11}, false},
+		{"inline", "Requires `#11`", "Requires `#11`", []int{11}, false},
+		{"self", "Requires #250", "Requires #250", []int{250}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := dependencyReport{Status: "blocked", Reason: "dependency", BlockedBy: tc.ids, Evidence: tc.quote}
+			if err := r.validate(250, issueProse(tc.body)); (err == nil) != tc.valid {
+				t.Fatalf("validate = %v, want valid=%v", err, tc.valid)
+			}
+		})
+	}
+}
+
+func TestDependencyRetryAndResume(t *testing.T) {
+	f := hufuDependencies()
+	f.issues[250].body = "Requires #205\nRequires #246"
+	ctx := context.WithValue(t.Context(), forgeContextKey{}, f)
+	var out bytes.Buffer
+	l, _ := newTestIssueLoop(f, &out, "codex")
+	status, err := l.queryOnce(ctx, 250)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte(`{"status":"blocked","reason":"dependency","blocked_by":[205,246],"evidence":"Requires #205\nRequires #246"}`)
+	// The original poll saw both lines, but the next successful read won't.
+	f.issues[250].body = "Requires #205"
+	f.transientLeft["issue:246"] = 1
+	detail, err := l.agentDependency(ctx, status, data)
+	if err != nil || !strings.Contains(detail, "does not match") || len(l.dependencies.Reports) != 0 || !slices.Equal(f.issueCalls, []int{250, 205, 250}) {
+		t.Fatalf("stale report: %q %v reads=%v", detail, err, f.issueCalls)
+	}
+	f.issues[250].body = status.Issue.Body
+	_, err = l.agentDependency(ctx, status, data)
+	var d deferredTrackingIssue
+	if !errors.As(err, &d) {
+		t.Fatal(err)
+	}
+	resumed, _ := newTestIssueLoop(f, &out, "codex")
+	resumed.prepareDependencies(prLoopOptions{jobProgress: &loopProgress{Dependencies: &l.dependencies}})
+	f.issues[205].state = "CLOSED"
+	open, err := resumed.openDependencies(ctx, status)
+	if err != nil || !slices.Equal(open, []string{f.repo.URL + "/issues/246"}) {
+		t.Fatalf("resumed: %v %v", open, err)
+	}
+	f.issues[250].body = "No dependencies"
+	f.transientLeft["issue:246"] = 1
+	open, err = resumed.openDependencies(ctx, status)
+	if err != nil || len(open) != 0 {
+		t.Fatalf("stale after retry: %v %v", open, err)
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	f.transientLeft["issue:205"] = 1
+	if _, err := l.agentDependency(cancelled, status, data); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel: %v", err)
 	}
 }

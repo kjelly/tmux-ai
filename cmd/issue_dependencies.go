@@ -13,10 +13,16 @@ import (
 
 // Only complete declarations can add work. In particular a parent reference,
 // an example, or a qualified owner/repo#123 must not start a local issue.
+const reportedRefs = `#[1-9][0-9]*(?:\s*(?:,|、| and )\s*#[1-9][0-9]*)*`
+
 var (
 	blockedByLine      = regexp.MustCompile(`(?i)^(?:[-*+]\s+)?blocked by:?\s+(#[1-9][0-9]*(?:\s*,\s*#[1-9][0-9]*)*)\.?$`)
 	prerequisiteLine   = regexp.MustCompile(`^(?:拆自 #[1-9][0-9]*。\s*)?前置 PR 須先合併（(#[1-9][0-9]*(?:、#[1-9][0-9]*)*)）。?$`)
 	dependencyLanguage = regexp.MustCompile(`(?i)\b(?:blocked by|depends on|requires?|prerequisites?|must (?:be )?merge[d]?|wait for)\b|前置|須先合併|必須先|依賴|合併後`)
+	parenthetical      = regexp.MustCompile(`[(（]([^()（）]*)[)）]`)
+	sentenceEnd        = regexp.MustCompile(`[;；。]|\.\s`)
+	tableRefs          = regexp.MustCompile(`(?i)^` + reportedRefs + `$`)
+	tableSeparator     = regexp.MustCompile(`^:?-+:?$`)
 	localIssueRef      = regexp.MustCompile(`(?:^|[^[:alnum:]_./-])#([1-9][0-9]*)\b`)
 )
 
@@ -25,6 +31,8 @@ func issueProse(body string) []string {
 	fence := ""
 	comment := false
 	for raw := range strings.SplitSeq(body, "\n") {
+		// Keep excluded lines as boundaries between Markdown table rows.
+		lines = append(lines, "")
 		line := strings.TrimSpace(raw)
 		if fence != "" {
 			if strings.HasPrefix(line, fence) && strings.Trim(line, fence[:1]) == "" {
@@ -43,7 +51,7 @@ func issueProse(body string) []string {
 		if strings.HasPrefix(raw, "    ") || strings.HasPrefix(raw, "\t") || strings.HasPrefix(line, ">") {
 			continue
 		}
-		lines = append(lines, line)
+		lines[len(lines)-1] = line
 	}
 	return lines
 }
@@ -79,47 +87,184 @@ type dependencyReport struct {
 	Evidence  string `json:"evidence"`
 }
 
-// Require the original text and a complete, unqualified reference for every
-// reported issue. Revalidate this again on retries and after job resumption.
-func (r dependencyReport) matches(number int, lines []string) bool {
-	if r.Status != "blocked" || r.Reason != "dependency" || len(r.BlockedBy) == 0 || !dependencyLanguage.MatchString(r.Evidence) {
-		return false
+func tableCells(line string) []string {
+	if !strings.Contains(line, "|") || strings.ContainsAny(line, "\\`") {
+		return nil
 	}
-	refs := issueRefs(r.Evidence)
-	for _, n := range r.BlockedBy {
-		if n == number || !slices.Contains(refs, n) {
-			return false
-		}
+	cells := strings.Split(strings.TrimSuffix(strings.TrimPrefix(line, "|"), "|"), "|")
+	for i := range cells {
+		cells[i] = strings.TrimSpace(cells[i])
 	}
-	for _, line := range lines {
-		if strings.Contains(line, r.Evidence) && !strings.Contains(line, "`") {
-			all := issueRefs(line)
-			if !slices.ContainsFunc(r.BlockedBy, func(n int) bool { return !slices.Contains(all, n) }) {
-				return true
-			}
-		}
-	}
-	return false
+	return cells
 }
 
-func (l *issueLoop) agentDependency(ctx context.Context, status issueLoopStatus, data []byte) error {
+// Bind a quoted row to its own table header and the issue being implemented.
+func tablePrerequisites(number int, lines []string, row int) []int {
+	cells := tableCells(lines[row])
+	if len(cells) < 2 {
+		return nil
+	}
+	start := row
+	for start > 0 && len(tableCells(lines[start-1])) == len(cells) {
+		start--
+	}
+	if row < start+2 {
+		return nil
+	}
+	for _, sep := range tableCells(lines[start+1]) {
+		if !tableSeparator.MatchString(sep) {
+			return nil
+		}
+	}
+	item, deps := -1, -1
+	for i, header := range tableCells(lines[start]) {
+		switch strings.ToLower(header) {
+		case "issue", "item", "項目", "議題":
+			if item >= 0 {
+				return nil
+			}
+			item = i
+		case "requires", "blocked by", "depends on", "prerequisite", "prerequisites", "dependencies", "前置 issue", "前置", "前置條件", "依賴":
+			if deps >= 0 {
+				return nil
+			}
+			deps = i
+		}
+	}
+	if item < 0 || deps < 0 || cells[item] != fmt.Sprintf("#%d", number) {
+		return nil
+	}
+	if tableRefs.MatchString(cells[deps]) {
+		return issueRefs(cells[deps])
+	}
+	return nil
+}
+
+// Take references only from sentences that state a dependency. An aside such as
+// "(see #12)" stands alone, while "(#11, #12)" belongs to its sentence.
+func prosePrerequisites(quote string) []int {
+	var asides []string
+	text := parenthetical.ReplaceAllStringFunc(quote, func(s string) string {
+		inner := strings.TrimSpace(parenthetical.FindStringSubmatch(s)[1])
+		if tableRefs.MatchString(inner) {
+			return s
+		}
+		asides = append(asides, inner)
+		return " "
+	})
+	var ids []int
+	for _, sentence := range append(sentenceEnd.Split(text, -1), asides...) {
+		if dependencyLanguage.MatchString(sentence) {
+			ids = append(ids, issueRefs(sentence)...)
+		}
+	}
+	return ids
+}
+
+func quotedPrerequisites(number int, lines []string, quote string) ([]int, error) {
+	found := false
+	for i, line := range lines {
+		if !strings.Contains(line, quote) || strings.Contains(line, "`") {
+			continue
+		}
+		found = true
+		var ids []int
+		if !strings.Contains(line, "|") {
+			ids = prosePrerequisites(quote)
+		} else if line == quote {
+			ids = tablePrerequisites(number, lines, i)
+		}
+		// A quote cut inside #110 must not verify #11.
+		all := issueRefs(line)
+		ids = slices.DeleteFunc(ids, func(n int) bool { return !slices.Contains(all, n) })
+		if len(ids) > 0 {
+			return ids, nil
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("dependency evidence does not match issue #%d prose", number)
+	}
+	return nil, fmt.Errorf("no explicit local prerequisites for #%d in quoted line", number)
+}
+
+func (r dependencyReport) validate(number int, lines []string) error {
+	if r.Status != "blocked" || r.Reason != "dependency" || len(r.BlockedBy) == 0 || strings.TrimSpace(r.Evidence) == "" {
+		return errors.New("incomplete dependency report")
+	}
+	var refs []int
+	for raw := range strings.SplitSeq(strings.TrimSpace(r.Evidence), "\n") {
+		quote := strings.TrimSpace(raw)
+		if quote == "" {
+			continue
+		}
+		ids, err := quotedPrerequisites(number, lines, quote)
+		if err != nil {
+			return err
+		}
+		refs = append(refs, ids...)
+	}
+	for _, n := range r.BlockedBy {
+		if n == number || !slices.Contains(refs, n) {
+			return fmt.Errorf("#%d is not a verified prerequisite of #%d", n, number)
+		}
+	}
+	return nil
+}
+
+func (l *issueLoop) agentDependency(ctx context.Context, status issueLoopStatus, data []byte) (string, error) {
 	var r dependencyReport
 	n := status.Issue.Number
-	if json.Unmarshal(data, &r) != nil || !r.matches(n, issueProse(status.Issue.Body)) {
-		return nil
+	if err := json.Unmarshal(data, &r); err != nil {
+		if strings.HasPrefix(strings.TrimSpace(string(data)), "{") {
+			return "invalid dependency JSON", nil
+		}
+		return "", nil
 	}
-	open, err := l.openReferences(ctx, n, r.BlockedBy, nil)
+	var invalid error
+	open, err := l.retryDependencyRead(ctx, status, func(ctx context.Context, current issueLoopStatus) ([]string, error) {
+		invalid = r.validate(n, issueProse(current.Issue.Body))
+		if invalid != nil {
+			return nil, nil
+		}
+		return l.openReferences(ctx, n, r.BlockedBy, nil)
+	})
 	if err != nil {
-		return err
+		return "", err
+	}
+	if invalid != nil {
+		return invalid.Error(), nil
 	}
 	if len(open) == 0 {
-		return nil
+		return "no reported prerequisite is open", nil
 	}
 	if l.dependencies.Reports == nil {
 		l.dependencies.Reports = make(map[int]dependencyReport)
 	}
 	l.dependencies.Reports[n] = r
-	return l.waitForDependencies(open, true)
+	return "", l.waitForDependencies(open, true)
+}
+
+// Retry the entire read so a later prerequisite failure cannot preserve stale
+// evidence or earlier open states. Never replay the agent handoff.
+func (l *issueLoop) retryDependencyRead(ctx context.Context, status issueLoopStatus, read func(context.Context, issueLoopStatus) ([]string, error)) ([]string, error) {
+	if l.options.PhaseTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, l.options.PhaseTimeout)
+		defer cancel()
+	}
+	n := status.Issue.Number
+	first := true
+	return retryGitHubRead(ctx, l.out, fmt.Sprintf("Issue #%d prerequisites", n), l.retryInterval(), func() ([]string, error) {
+		if !first {
+			fresh, err := l.queryOnce(ctx, n)
+			if err != nil {
+				return nil, err
+			}
+			status = fresh
+		}
+		first = false
+		return read(ctx, status)
+	})
 }
 
 func (l *issueLoop) openReferences(ctx context.Context, number int, refs []int, urls []string) ([]string, error) {
@@ -133,7 +278,7 @@ func (l *issueLoop) openReferences(ctx context.Context, number int, refs []int, 
 		if slices.Contains(urls, url) {
 			continue
 		}
-		s, err := l.queryWithRetry(ctx, n)
+		s, err := l.queryOnce(ctx, n)
 		if err != nil {
 			// A declared prerequisite that GitHub does not return as an Issue,
 			// such as a pull request or a number that does not exist, can never
@@ -160,17 +305,19 @@ func (l *issueLoop) openReferences(ctx context.Context, number int, refs []int, 
 }
 
 func (l *issueLoop) openDependencies(ctx context.Context, status issueLoopStatus) ([]string, error) {
-	n := status.Issue.Number
-	urls, err := l.openTrackingRelationsWithRetry(ctx, n, "dependencies/blocked_by")
-	if err != nil {
-		return nil, err
-	}
-	lines := issueProse(status.Issue.Body)
-	refs := declaredDependencies(lines)
-	if report, ok := l.dependencies.Reports[n]; ok && report.matches(n, lines) {
-		refs = append(refs, report.BlockedBy...)
-	}
-	return l.openReferences(ctx, n, refs, filterSimulatedIssues(urls, l.repo, l.simulatedDone))
+	return l.retryDependencyRead(ctx, status, func(ctx context.Context, status issueLoopStatus) ([]string, error) {
+		n := status.Issue.Number
+		urls, err := l.openTrackingRelations(ctx, n, "dependencies/blocked_by")
+		if err != nil {
+			return nil, err
+		}
+		lines := issueProse(status.Issue.Body)
+		refs := declaredDependencies(lines)
+		if report, ok := l.dependencies.Reports[n]; ok && report.validate(n, lines) == nil {
+			refs = append(refs, report.BlockedBy...)
+		}
+		return l.openReferences(ctx, n, refs, filterSimulatedIssues(urls, l.repo, l.simulatedDone))
+	})
 }
 
 func (l *issueLoop) waitForDependencies(urls []string, plain bool) deferredTrackingIssue {

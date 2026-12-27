@@ -1830,7 +1830,36 @@ GitHub 的 `issue-loop` 會合併原生 `blocked by` 關係與 Issue 內文的�
 
 實作 agent 若發現其他明確的前置要求，可在原本的 `blocked.txt` 回報
 `{"status":"blocked","reason":"dependency","blocked_by":[205],"evidence":"Requires #205."}`。
-runner 核對原文引句、編號和 GitHub 現況後，會等依賴解除再派工。無法核對的回報和舊版純文字會沿用一般阻塞處理。
+如果正文分行列出前置條件，請逐行照錄，包含清單符號，並在 JSON 的 `evidence` 中用 `\n` 分隔。例如正文為
+
+```markdown
+- Requires #11
+- Requires #12
+```
+
+兩項都還開啟時，agent 可回報
+
+```json
+{"status":"blocked","reason":"dependency","blocked_by":[11,12],"evidence":"- Requires #11\n- Requires #12"}
+```
+
+簡單的 Markdown 表格也可以作為證據。例如實作 #250 時，只引用該列的完整原文。
+
+```markdown
+| Issue | 前置條件 | 相關討論 |
+| --- | --- | --- |
+| #250 | #11, #12 | #99 |
+| #251 | #13 | #14 |
+```
+
+```json
+{"status":"blocked","reason":"dependency","blocked_by":[11,12],"evidence":"| #250 | #11, #12 | #99 |"}
+```
+
+項目欄須單獨寫本單編號，前置欄（例如 `前置條件`、`Requires`、`Blocked by`）只列本地編號。
+#99 和另一列的 #13 都不能用來延後 #250。runner 逐一核對引句和編號，只等待 GitHub 上仍開啟的前置單，
+同批獨立項目照常執行。重試查詢或恢復工作時會重新核對正文與狀態。引句不符、編號無法核對或資料不全時，
+runner 會說明原因，沿用一般阻塞處理，不會據此追加工作。舊版純文字仍是一般阻塞。
 預覽不啟動 agent，因此只看得到 GitHub 關係、支援的內文格式與已保存的回報。
 
 `--include-dependencies` 會遞迴加入同一 repository 的未完成前置項目，可能啟動實作並合併額外 PR。
