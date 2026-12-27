@@ -1751,6 +1751,10 @@ runner 在獨立的 tmux session 要求 SA 只讀分析，將預期行為、責�
 runner 將原本的 session 改為 PR 的共用名稱。若該 PR 已有 session，runner 會把實作 agent
 的 window 移進去。實作 agent 收尾後，同一次執行接著跑
 [`pr-loop`](#pr-loop--依-pr-狀態派工) 的流程，包含 Draft、Ready 與 merge train。
+等待收尾時，runner 會列出 Issue、Draft PR、pane、等待原因及從確認 Draft 起的經過時間。
+互動式 agent 若出現需要人工回應的提示，請到該 pane 處理。狀態不變時約每分鐘摘要一次。
+最近輸出時間無法確認時顯示未知，畫面安靜不代表程序已結束。
+
 派送各階段指令前會重新核對關聯。候選 PR 來自 Issue 的關閉連結，或同一 repository 中
 `tmux-ai/issue-N` 分支的 PR；不要求 PR 寫 `Closes #N`，一支 PR 也可以同時關閉清單中的多個 Issue。
 PR 合併或收到已核實的關閉建議後，runner 會處理下一個 Issue。關閉建議保留 Issue

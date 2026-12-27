@@ -38,6 +38,8 @@ type managedPRAgents struct {
 	panes            map[prPhase]string
 	activePane       string
 	runPanes         map[string]paneState
+	panePIDs         map[string]int
+	handoff          agentWait
 	draftCI          *prDraftCI
 	// launches maps each managed pane to its native session record.
 	launches map[string]*agentsession.Record
@@ -931,6 +933,12 @@ func (a *managedPRAgents) waitForStartupMode(ctx context.Context, pane string, r
 				return fmt.Errorf("pane %s: %w", pane, err)
 			}
 			if ready {
+				if state.HasPID {
+					if a.panePIDs == nil {
+						a.panePIDs = make(map[string]int)
+					}
+					a.panePIDs[pane] = state.PID
+				}
 				return nil
 			}
 		} else {
@@ -947,10 +955,15 @@ func (a *managedPRAgents) waitForActiveAgent(ctx context.Context) error {
 	if _, ok := a.runPanes[a.activePane]; ok {
 		return a.waitRunExit(ctx, a.activePane)
 	}
-	if readPaneStateContext(ctx, a.executor, a.activePane).Dead {
+	w := a.newAgentWait(a.activePane)
+	initial := readPaneStateContext(ctx, a.executor, a.activePane)
+	if w.pid == 0 {
+		w.pid = initial.PID
+	}
+	if initial.Dead && (!initial.HasPID || initial.PID == w.pid) {
 		return nil
 	}
-	return waitForPRPaneScreen(ctx, a.executor, a.activePane, a.options.PollInterval, a.options.PhaseTimeout,
+	return waitForPaneScreen(ctx, &w, a.executor, a.activePane, a.options.PollInterval, a.options.PhaseTimeout,
 		"return to its input prompt", a.out, func(screen string) (bool, error) {
 			if stopRequested(ctx) {
 				if activity, _ := inspectPRPaneScreen(screen); activity == prPaneNeedsInput {
@@ -982,6 +995,8 @@ func (a *managedPRAgents) finishPR(ctx context.Context) error {
 	}
 	a.sessionName = ""
 	a.runPanes = nil
+	a.panePIDs = nil
+	a.handoff = agentWait{}
 	a.prURL, a.session, a.activePane, a.panes, a.launches = "", "", "", nil, nil
 	a.clearDraftCI()
 	return nil
