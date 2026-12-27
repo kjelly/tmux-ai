@@ -354,15 +354,47 @@ func TestLivePRLoopLaunchesManagedAgents(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live PR loop tests")
 	}
+	for _, scenario := range []string{"empty", "syntax", "type", "invalid", "pass", "block", "head", "base", "assignment", "pause", "cancel", "timeout"} {
+		for _, suffix := range []string{"", "-issue"} {
+			mode := "draft-review-json-" + scenario + suffix
+			t.Run(mode, func(t *testing.T) { testLivePRLoopManagedAgents(t, mode) })
+		}
+	}
 	for _, mode := range []string{"native", "native-superseded-ci", "generic", "blocked", "repair", "draft-review-base", "draft-review-base-issue", "draft-review-moved", "draft-review-moved-issue", "draft-review-moved-stale", "draft-review-repair", "draft-review-stop", "draft-review-stop-issue", "draft-review-repeat", "draft-review-limit", "draft-review-late", "draft-review-late-issue", "draft-review-interrupted", "draft-review-interrupted-issue", "draft-review-interrupted-received", "draft-review-interrupted-received-issue", "recommend-close", "manual-merge", "late-receipt", "superseded-ci", "superseded-ci-during-delivery", "superseded-ci-head", "superseded-ci-base"} {
 		t.Run(mode, func(t *testing.T) { testLivePRLoopManagedAgents(t, mode) })
 	}
 }
 
+// Synchronize the fake reviewer with the runner's first rejected file.
+type verdictTestOutput struct {
+	io.Writer
+	rejected func()
+}
+
+func (w verdictTestOutput) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if bytes.Contains(p, []byte("allowing verdict retry")) {
+		w.rejected()
+	}
+	return n, err
+}
+
 func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	t.Helper()
+	scenario := strings.TrimSuffix(strings.TrimPrefix(mode, "draft-review-json-"), "-issue")
+	jsonReview := strings.HasPrefix(mode, "draft-review-json-")
 	ex := useIsolatedPRTestTmux(t)
-	t.Setenv("TMPDIR", t.TempDir())
+	if jsonReview {
+		setupLoopRunTest(t)
+		root, err := os.MkdirTemp("", "review-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(root) })
+		t.Setenv("TMPDIR", root)
+	} else {
+		t.Setenv("TMPDIR", t.TempDir())
+	}
 	dir := fakePRGH(t)
 	repo := initPRCheckoutRepository(t, filepath.Join(dir, "repo"))
 	checkoutGit(t, repo, "branch", "pr-334")
@@ -408,6 +440,9 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 		t.Fatal(err)
 	}
 	const checksAndMergeTrain = `case "$*" in
+  'pr view 333 --json labels --repo '*)
+    if [ -f "$TMUXAI_TEST_PR_STATE.pause" ]; then echo '{"labels":[{"name":"needs-human"}]}'; else echo '{"labels":[]}'; fi
+    exit 0 ;;
   *issues/12/dependencies/blocked_by*) echo "[]"; exit 0 ;;
 esac
 if [ "$1 $2" = "api graphql" ] && [ "${TMUXAI_TEST_PR_LOOP_MODE##*-}" = issue ]; then
@@ -569,6 +604,12 @@ view.update(isInMergeQueue=False, headRefOid=os.environ["TMUXAI_TEST_PR_HEAD"],
             baseRef={"target": {"oid": "b" * 40}}, labels={"nodes": view.get("labels", [])},
             draftTransitions={"nodes": [{"id": "draft-assignment"}] if view.get("enteredDraft") else []},
             timelineItems={"nodes": [], "pageInfo": {"hasPreviousPage": False}})
+if path.with_suffix(".head").exists():
+    view["headRefOid"] = "e" * 40
+if path.with_suffix(".base").exists():
+    view["baseRef"]["target"]["oid"] = "e" * 40
+if path.with_suffix(".assignment").exists():
+    view["draftTransitions"]["nodes"] = [{"id":"new-draft-assignment"}]
 # A repair push during the Draft task moves the PR HEAD.
 pushed = path.with_suffix(".pushed-head")
 if pushed.exists():
@@ -630,7 +671,14 @@ fi
 	}
 	agentPath := filepath.Join(dir, "fake agent.py")
 	const agent = `import json, os, pathlib, re, shlex, subprocess, sys, time
-flag, role, first, log, repo, mode = sys.argv[1:]
+flag, role, first, log, repo, mode = sys.argv[1:7]
+oneshot = role == "review"
+if oneshot:
+    role = "ready"
+    lock = pathlib.Path(first + ".running")
+    lock.mkdir()
+    import atexit
+    atexit.register(lock.rmdir)
 native = mode.startswith("native")
 assert flag == "--dangerously-skip-permissions"
 if role == "draft":
@@ -648,9 +696,11 @@ def log_line(message):
 started = False
 count = 0
 while True:
-    prompt = input("❯\u00a0Try \"fix typecheck errors\" " if role == "draft" else "> ")
+    if oneshot and started:
+        break
+    prompt = sys.argv[-1] if oneshot else input("❯\u00a0Try \"fix typecheck errors\" " if role == "draft" else "> ")
     if not native:
-        assert len(prompt) < 500
+        assert oneshot or len(prompt) < 500
         pointer = prompt
         task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0]))
         # A recorded Draft task appears only after the runner confirms Enter
@@ -686,7 +736,24 @@ while True:
                 attempts = pathlib.Path(first + ".draft-reviews")
                 previous = int(attempts.read_text()) if attempts.exists() else 0
                 attempts.write_text(str(previous + 1))
-                if mode.startswith("draft-review-base"):
+                if mode.startswith("draft-review-json-"):
+                    started = True
+                    case = mode.removesuffix("-issue").removeprefix("draft-review-json-")
+                    approved = case != "block" or previous > 0
+                    if previous == 0 and case not in ("pass", "block") or case == "invalid" and previous == 1:
+                        temp.write_text({"syntax": '{"reason":"secret', "type": '{"approved":"secret"}'}.get(case, ""))
+                        temp.replace(verdict)
+                        if case in ("syntax", "type"):
+                            while not pathlib.Path(first + ".rejected").exists():
+                                time.sleep(0.02)
+                        else:
+                            log_line("draft-review")
+                            if case in ("head", "base", "assignment", "pause"):
+                                pathlib.Path(first + "." + case).touch()
+                            if case == "timeout":
+                                time.sleep(15)
+                            continue
+                elif mode.startswith("draft-review-base"):
                     assert base == ("b" if previous == 0 else "e") * 40
                 else:
                     if previous > 0:
@@ -894,6 +961,13 @@ while True:
 	agentArgs := " " + shellQuote(state) + " " + shellQuote(logPath) + " " + shellQuote(repo) + " " + mode
 	draftAgent := "TMUXAI_TEST_AGENT_MODE='draft mode' " + agentCommand + "draft" + agentArgs
 	readyAgent := agentCommand + "ready" + agentArgs
+	if jsonReview {
+		reviewer := filepath.Join(dir, "opencode")
+		if err := os.WriteFile(reviewer, []byte("#!/bin/sh\nexec "+agentCommand+"review"+agentArgs+" \"$@\"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		promptArgs = append(promptArgs, "--reviewer-agent", reviewer+" run {prompt}")
+	}
 	sessionName := func(number int) string {
 		t.Helper()
 		target, err := prSessionIdentity(fmt.Sprintf("https://github.com/owner/repo/pull/%d", number), number)
@@ -923,6 +997,16 @@ while True:
 		command.SetContext(ctx)
 		command.SetArgs(args)
 		command.SetOut(&out)
+		if jsonReview {
+			command.SetOut(verdictTestOutput{&out, func() {
+				if scenario == "cancel" {
+					cancel()
+				}
+				if err := os.WriteFile(state+".rejected", nil, 0600); err != nil {
+					t.Error(err)
+				}
+			}})
+		}
 		return command.Execute()
 	}
 	if draftReviewRetry {
@@ -947,13 +1031,80 @@ while True:
 			}
 			args = append(args, "--observe")
 		}
+		revisionChange := scenario == "head" || scenario == "base" || scenario == "assignment"
+		if revisionChange {
+			args = append(args, "--max-actions", "1")
+		}
+		if scenario == "timeout" {
+			args = append(args, "--phase-timeout", "5s")
+		}
 		err := runWithLateReceipt(t, mode, state, args, &ctx, run)
 		// Issue #106: independent reviews open in the PR's session.
 		if strings.Contains(out.String(), "Review #333 tmux session") || !strings.Contains(out.String(), "PR #333 tmux session") {
 			t.Fatalf("independent review opened its own tmux session:\n%s", &out)
 		}
 		want := []string{"draft:start:pr-333", "draft:/repair 333 turn 1", "ready:draft-review"}
-		if mode != "draft-review-limit" {
+		if jsonReview {
+			gate, gateErr := newDraftReadyGate("https://github.com/owner/repo/pull/333", 333)
+			if gateErr != nil {
+				t.Fatal(gateErr)
+			}
+			rounds, readErr := gate.reviewRounds()
+			if readErr != nil || len(rounds) == 0 || strings.Contains(out.String(), "secret") {
+				t.Fatalf("rounds %+v: %v, run %v\n%s", rounds, readErr, err, &out)
+			}
+			if scenario != "pass" && scenario != "block" {
+				summary := map[string]string{"syntax": "JSON syntax error at byte", "type": "wrong JSON type for approved"}[scenario]
+				if summary == "" {
+					summary = "empty verdict"
+				}
+				if len(rounds[0].VerdictErrors) == 0 || !strings.HasPrefix(rounds[0].VerdictErrors[0], summary) || !strings.Contains(out.String(), summary) || strings.Contains(fmt.Sprint(rounds[0].VerdictErrors), "secret") {
+					t.Fatalf("diagnostic %+v: %v\n%s", rounds, err, &out)
+				}
+			}
+			if revisionChange || scenario == "pause" || scenario == "cancel" || scenario == "timeout" {
+				expected := reviewAborted
+				if revisionChange {
+					expected = reviewRevisionChanged
+				}
+				log, logErr := os.ReadFile(logPath)
+				if logErr != nil || strings.TrimSpace(string(log)) != strings.Join(want, "\n") || len(rounds) != 1 || rounds[0].Outcome != expected || blockingCount(rounds) != 0 ||
+					scenario == "cancel" && !errors.Is(err, context.Canceled) ||
+					scenario == "timeout" && !errors.Is(err, context.DeadlineExceeded) ||
+					scenario == "pause" && !strings.Contains(out.String(), "needs-human") {
+					t.Fatalf("stopped review %+v: %v, log %s\n%s", rounds, err, log, &out)
+				}
+				return
+			}
+			if scenario != "pass" && scenario != "block" && rounds[0].VerdictRetries != 1 {
+				t.Fatalf("retry count: %+v", rounds)
+			}
+			if scenario == "empty" || scenario == "invalid" {
+				want = append(want, "ready:draft-review")
+			}
+			if scenario == "invalid" {
+				if err == nil || len(rounds) != 1 || len(rounds[0].VerdictErrors) != 2 || rounds[0].Outcome != reviewAborted || blockingCount(rounds) != 0 || !strings.Contains(rounds[0].Next, "--observe") {
+					t.Fatalf("abort %+v %v\n%s", rounds, err, &out)
+				}
+				err = run(append(args, "--observe"))
+				want = append(want, "ready:draft-review")
+				rounds, readErr = gate.reviewRounds()
+			}
+			if scenario == "block" {
+				if rounds[0].Outcome != reviewNeedsFix {
+					t.Fatalf("expected rejection: %+v", rounds)
+				}
+				want = append(want, "draft:/repair 333 turn 2", "ready:draft-review")
+			}
+			wantRounds := 1
+			if scenario == "block" || scenario == "invalid" {
+				wantRounds = 2
+			}
+			if err != nil || readErr != nil || len(rounds) != wantRounds || rounds[len(rounds)-1].Outcome != reviewPassed || !strings.Contains(out.String(), "merged; stopped") {
+				t.Fatalf("review %+v %v %v\n%s", rounds, err, readErr, &out)
+			}
+			want = append(want, "ready:start:pr-333", "ready:$review 333")
+		} else if mode != "draft-review-limit" {
 			want = append(want, "draft:/repair 333 turn 2", "ready:draft-review")
 		}
 		switch mode {

@@ -57,6 +57,10 @@ type reviewRound struct {
 	Head          string         `json:"head_sha"`
 	Base          string         `json:"base_sha"`
 	DraftEvent    string         `json:"draft_event,omitempty"`
+	// Only runner-generated summaries of malformed submissions are saved.
+	VerdictRetries int      `json:"verdict_retries,omitempty"`
+	VerdictErrors  []string `json:"verdict_errors,omitempty"`
+
 	// ReportedChecks and ReportedCoverageChecks are the checks the reviewer
 	// listed. They are the reviewer's claim, not evidence the runner verified.
 	ReportedChecks         []string `json:"reported_checks,omitempty"`

@@ -3660,6 +3660,25 @@ exit 1
 	})
 }
 
+func TestDraftVerdictAtomicReplacement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "verdict.json")
+	var previous os.FileInfo
+	// Two identical empty submissions are distinct, even though repeated
+	// polls of either file must not consume another attempt.
+	for submission := 1; submission <= 2; submission++ {
+		if err := atomicReplaceFile(path, nil); err != nil {
+			t.Fatal(err)
+		}
+		data, err := readNewTaskReport(path, maxReportSize, &previous)
+		if err != nil || data == nil || len(data) != 0 {
+			t.Fatalf("empty submission %d = %#v, %v", submission, data, err)
+		}
+		if data, err = readNewTaskReport(path, maxReportSize, &previous); err != nil || data != nil {
+			t.Fatalf("reread submission %d = %#v, %v", submission, data, err)
+		}
+	}
+}
+
 // An older reviewer may still send "checks"; the runner ignores it and reads
 // GitHub's checks itself.
 func TestDraftReadyVerdictJSON(t *testing.T) {
