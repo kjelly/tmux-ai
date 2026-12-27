@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 )
 
@@ -11,6 +12,7 @@ import (
 // Its clock and output never participate in deadlines or handoff decisions.
 type loopTiming struct {
 	out                io.Writer
+	display            *foregroundOutput
 	item               string
 	now                func() time.Time
 	start, since, last time.Time
@@ -23,7 +25,11 @@ func withLoopTiming(ctx context.Context, out io.Writer, dryRun bool) context.Con
 	if dryRun {
 		return ctx
 	}
-	return context.WithValue(ctx, timingKey{}, &loopTiming{out: out, now: time.Now})
+	t := &loopTiming{out: out, now: time.Now}
+	if w, ok := out.(*foregroundOutput); ok && w.terminal != nil {
+		t.display = w
+	}
+	return context.WithValue(ctx, timingKey{}, t)
 }
 
 func (t *loopTiming) beginIssue(number int) {
@@ -66,8 +72,19 @@ func (t *loopTiming) poll() {
 	if t == nil || t.stage == "" {
 		return
 	}
-	if at := t.now(); at.Sub(t.last) >= time.Minute {
+	at := t.now()
+	if t.display != nil {
+		// The full review revision is in the permanent stage records.
+		stage, _, _ := strings.Cut(t.stage, " HEAD=")
+		t.display.showTiming(fmt.Sprintf("%s %s | %s | total=%s", stage, elapsed(t.since, at), t.item, elapsed(t.start, at)))
+	} else if at.Sub(t.last) >= 10*time.Minute {
 		t.report("current", at)
+	}
+}
+
+func (t *loopTiming) clear() {
+	if t != nil && t.display != nil {
+		t.display.showTiming("")
 	}
 }
 
@@ -75,6 +92,7 @@ func (t *loopTiming) enter(stage string) {
 	if t == nil || stage == t.stage {
 		return
 	}
+	t.clear()
 	at := t.now()
 	if t.stage != "" {
 		t.report("finished", at)
@@ -92,6 +110,7 @@ func (t *loopTiming) resume(d *draftDispatch) {
 		return
 	}
 	at := t.now()
+	t.clear()
 	t.start, t.since = time.Time{}, time.Time{}
 	if d != nil {
 		t.start, _ = time.Parse(time.RFC3339, d.Started)
