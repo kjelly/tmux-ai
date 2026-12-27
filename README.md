@@ -756,6 +756,22 @@ tmux-ai tasks show 0123456789abcdef/138
 
 ---
 
+### `loop stats` — 查看兩個 loop 的完成率、重試與階段耗時
+
+```bash
+tmux-ai loop stats --since 30d
+tmux-ai loop stats --since 48h --repo owner/name --json
+```
+
+預設查最近 30 天，包含起點與現在。只讀本機背景 job、進度、日誌及審查紀錄，不連線、不查看 pane。文字與 JSON 使用相同數值。
+
+- **任務**以背景 job 和項目編號計數，排除 dry-run。Issue 交接 PR 仍算一項。完成率為 `done / (done + failed)`，例如完成兩項、失敗一項、執行中一項，結果為 2/3。只有失敗當下的項目算失敗，轉人工、取消、排隊及無法確認結果的項目均不進分母。loop server 已結束時，仍記為執行中的 job 與 `tasks` 一樣視為中斷。無分母時顯示 unknown（JSON 為 null）。
+- **期間**依 job 結果或最後進度檔修改時間估算，同批共用時間，搬移檔案可能影響篩選。前景沒有完整任務歷史。只有同一 job 日誌重複出現同一項目的批次標題才計入 `task_retries`，單一 PR 等沒有標題的重跑可能漏計。
+- **審查**依每輪結果時間獨立篩選，含無法連回任務的輪次。每份紀錄最多保留 50 輪。`verdict_retries` 是結論補交次數。審查通過不代表合併。以 repo 和 PR 號碼識別不同 PR，缺來源的輪次只計入全域輪數。指定 repo 時排除來源不明的任務和輪次，另列未知來源數量。
+- **階段**的 CI 等待與獨立審查每輪各取一筆，其他階段取入選 job 日誌中各段已結束的計時，含追蹤 Issue 的子 Issue。缺日誌無法還原段數。以秒列有效筆數、中位數、P90（排序後取第 ⌈0.9 × 筆數⌉ 筆）及未知筆數。例如 CI 等待 10 秒、30 秒和一筆未知，中位數為 20 秒，P90 為 30 秒。並行時段可能重疊，不加總為工時。
+
+---
+
 ### `stats` — 比較模型的 Draft 審查結果
 
 ```bash
@@ -1218,7 +1234,7 @@ PR #40 timing: finished ready elapsed=2m0s total=24m0s
 `total` 從 Issue 派工算到目前或觀測到合併。直接接手 PR 時從開始追蹤 PR 起算。
 並行工作只算一次。用 `--observe` 恢復 Draft 時，沿用回執中的 Issue 或 Draft 派工時間，
 包含停機時間。無法還原的階段耗時、缺漏或異常的時間顯示 `unknown`。
-計時只出現在 runner 輸出，既有審查紀錄沒有 reviewer 開始時間。runner 不從 pane 存活時間推算本機測試耗時。
+完整階段計時見 runner 輸出，較新的審查紀錄另有 CI 等待及獨立審查計時。runner 不從 pane 存活時間推算本機測試耗時。
 
 Draft 獨立 reviewer 應先驗證暫存檔的 JSON 和欄位型別，再原子改名為 `verdict.json`。
 遇到空檔、JSON 語法錯誤或欄位型別解碼失敗時，每輪最多補交一次，沿用原階段期限。

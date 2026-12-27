@@ -56,21 +56,9 @@ func newStatsCommand() *cobra.Command {
 		Use: "stats", Short: "Summarize local Draft reviews by configured Issue, Draft and reviewer model",
 		Args: cobra.NoArgs, Annotations: map[string]string{noLLMAnnotation: "true"},
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			var cutoff time.Time
-			if since != "" {
-				d, err := time.ParseDuration(since)
-				if days, ok := strings.CutSuffix(since, "d"); ok {
-					var n uint64
-					n, err = strconv.ParseUint(days, 10, 32)
-					if n > uint64(math.MaxInt64/(24*time.Hour)) {
-						return fmt.Errorf("invalid --since %q", since)
-					}
-					d = time.Duration(n) * 24 * time.Hour
-				}
-				if err != nil || d <= 0 {
-					return fmt.Errorf("invalid --since %q", since)
-				}
-				cutoff = time.Now().Add(-d)
+			cutoff, err := statsCutoff(since, time.Now())
+			if err != nil {
+				return err
 			}
 			root, err := draftReadyRoot()
 			if err != nil {
@@ -192,4 +180,24 @@ func readModelStats(root string, cutoff time.Time, warnings io.Writer) ([]modelS
 		return a.Issue < b.Issue
 	})
 	return rows, nil
+}
+
+func statsCutoff(since string, now time.Time) (time.Time, error) {
+	var cutoff time.Time
+	if since != "" {
+		d, err := time.ParseDuration(since)
+		if days, ok := strings.CutSuffix(since, "d"); ok {
+			var n uint64
+			n, err = strconv.ParseUint(days, 10, 32)
+			if n > uint64(math.MaxInt64/(24*time.Hour)) {
+				return time.Time{}, fmt.Errorf("invalid --since %q", since)
+			}
+			d = time.Duration(n) * 24 * time.Hour
+		}
+		if err != nil || d <= 0 {
+			return time.Time{}, fmt.Errorf("invalid --since %q", since)
+		}
+		cutoff = now.Add(-d)
+	}
+	return cutoff, nil
 }

@@ -128,7 +128,7 @@ func (g *draftReadyGate) reviewRoundsPath() string {
 	return filepath.Join(g.dir, reviewRoundsFile)
 }
 
-func (g *draftReadyGate) reviewRounds() ([]reviewRound, error) {
+func (g *draftReadyGate) reviewData() ([]byte, error) {
 	path := g.reviewRoundsPath()
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
@@ -144,19 +144,31 @@ func (g *draftReadyGate) reviewRounds() ([]reviewRound, error) {
 	if err != nil {
 		return nil, err
 	}
+	return data, nil
+}
+
+func (g *draftReadyGate) reviewRounds() ([]reviewRound, error) {
+	data, err := g.reviewData()
+	if err != nil || data == nil {
+		return nil, err
+	}
 	var rounds []reviewRound
 	if err := json.Unmarshal(data, &rounds); err != nil {
-		return nil, fmt.Errorf("invalid review round record %q: %w", path, err)
+		return nil, fmt.Errorf("invalid review round record %q: %w", g.reviewRoundsPath(), err)
 	}
+	for i := range rounds {
+		normalizeReviewRound(&rounds[i])
+	}
+	return rounds, nil
+}
+
+func normalizeReviewRound(r *reviewRound) {
 	// Before findings_changed existed, an approval invalidated by a newer
 	// finding was saved as needs_fix with this exact reason. It never
 	// rejected the candidate, so read it as findings_changed.
-	for i, r := range rounds {
-		if r.Outcome == reviewNeedsFix && !r.ReviewerRejected && r.Reason == findingsChangedReason(r.PR) {
-			rounds[i].Outcome = reviewFindingsChanged
-		}
+	if r.Outcome == reviewNeedsFix && !r.ReviewerRejected && r.Reason == findingsChangedReason(r.PR) {
+		r.Outcome = reviewFindingsChanged
 	}
-	return rounds, nil
 }
 
 // findingsChangedReason is the reason saved for an approval that a newer

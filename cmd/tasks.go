@@ -367,6 +367,40 @@ func projectJobTasks(ctx context.Context, ex tmux.Executor, job loopJob, progres
 	if len(job.Spec.Numbers) == 0 {
 		return nil
 	}
+	// All items share the same resume action, including those waiting behind
+	// the current item. Check the Ready pane at most once per job.
+	var resume string
+	switch job.State {
+	case jobStopped, jobInterrupted, jobFailed:
+		resume = jobResumeHint(ctx, ex, &job, progress)
+	}
+	tasks, active := savedJobTasks(job, progress, resume)
+	for i := range tasks {
+		t := &tasks[i]
+		if i == active && progress.Pane != "" {
+			observeTaskPane(ctx, ex, t, progress)
+		}
+		if job.Spec.Options.Forge == "local" {
+			t.Repo = "local:" + job.Spec.Options.ForgeRepoID
+		} else {
+			attachTaskPR(t)
+		}
+		for _, rec := range launches {
+			if rec.JobID == job.ID && rec.Item == t.Number {
+				t.Attempts = append(t.Attempts, taskAttemptOf(rec))
+				if t.Pane != nil && t.Pane.Status == taskPaneLive && matchesTaskLaunch(rec, progress.Pane, progress.Identity) {
+					t.Agent = rec.Agent
+				}
+			}
+		}
+		sortTaskAttempts(t)
+	}
+	return tasks
+}
+
+// savedJobTasks projects only the persisted batch, without probing panes or reading PR evidence.
+func savedJobTasks(job loopJob, progress loopProgress, resume string) ([]taskView, int) {
+	active := -1
 	kind := "pr"
 	if job.Spec.Kind == "issue-loop" {
 		kind = "issue"
@@ -376,13 +410,6 @@ func projectJobTasks(ctx context.Context, ex tmux.Executor, job loopJob, progres
 		numbers = slices.Concat(numbers, progress.Dependencies.Extra)
 	}
 	current := min(max(progress.Index, 0), len(numbers)-1)
-	// All items share the same resume action, including those waiting behind
-	// the current item. Check the Ready pane at most once per job.
-	var resume string
-	switch job.State {
-	case jobStopped, jobInterrupted, jobFailed:
-		resume = jobResumeHint(ctx, ex, &job, progress)
-	}
 	var tasks []taskView
 	for i, number := range numbers {
 		// A retry reuses the original task identity. Show its latest position.
@@ -418,33 +445,17 @@ func projectJobTasks(ctx context.Context, ex tmux.Executor, job loopJob, progres
 			t.Next = "check the issue or its blockers, then run it again"
 		}
 		if i == current && progress.Item == number {
+			active = len(tasks)
 			if !confirmed {
 				if kind == "issue" {
 					t.PR = progress.PR
 				}
 				t.Phase = progress.Phase
 			}
-			if progress.Pane != "" {
-				observeTaskPane(ctx, ex, &t, progress)
-			}
 		}
-		if job.Spec.Options.Forge == "local" {
-			t.Repo = "local:" + job.Spec.Options.ForgeRepoID
-		} else {
-			attachTaskPR(&t)
-		}
-		for _, rec := range launches {
-			if rec.JobID == job.ID && rec.Item == number {
-				t.Attempts = append(t.Attempts, taskAttemptOf(rec))
-				if t.Pane != nil && t.Pane.Status == taskPaneLive && matchesTaskLaunch(rec, progress.Pane, progress.Identity) {
-					t.Agent = rec.Agent
-				}
-			}
-		}
-		sortTaskAttempts(&t)
 		tasks = append(tasks, t)
 	}
-	return tasks
+	return tasks, active
 }
 
 // projectCurrentTask sets the state of the item the job is on.

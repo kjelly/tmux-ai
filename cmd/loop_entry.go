@@ -108,5 +108,6 @@ pr-loop directly.`,
 			flags.AddFlag(f)
 		}
 	})
+	command.AddCommand(newLoopStatsCommand())
 	return command
 }
