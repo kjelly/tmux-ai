@@ -244,7 +244,16 @@ func TestDraftCandidateReviewChanges(t *testing.T) {
 				change()
 			}
 			called := false
-			ok, err := gate.accept(t.Context(), task, func(_ context.Context, c draftReadyCandidate, _ string) (draftReadyReview, error) {
+			ctx := withLoopTiming(t.Context(), io.Discard, false)
+			timer := timingFor(ctx)
+			at := time.Unix(1000, 0)
+			timer.now = func() time.Time { return at }
+			timer.beginPR(17)
+			timer.resume(nil)
+			timer.enter("CI wait")
+			at = at.Add(time.Minute)
+			ok, err := gate.accept(ctx, task, func(_ context.Context, c draftReadyCandidate, _ string) (draftReadyReview, error) {
+				at = at.Add(2 * time.Minute)
 				called = true
 				change()
 				return draftReadyReview{draftReadyCandidate: c, Approved: &called, Reason: "approved"}, nil
@@ -259,6 +268,12 @@ func TestDraftCandidateReviewChanges(t *testing.T) {
 			rounds, err := gate.reviewRounds()
 			if err != nil || blockingCount(rounds) != 0 || (!during && len(rounds) != 0) || (during && (len(rounds) != 1 || rounds[0].Outcome != reviewRevisionChanged)) {
 				t.Fatalf("rounds=%+v err=%v", rounds, err)
+			}
+			if during {
+				got := rounds[0].Timing
+				if got == nil || !got.Resumed || got.CIWaitMS != 60000 || got.ReviewMS != 120000 {
+					t.Fatalf("saved timing = %+v", got)
+				}
 			}
 			if a, err := gate.readApproval(); a != nil || err != nil {
 				t.Fatalf("approval=%v err=%v", a, err)

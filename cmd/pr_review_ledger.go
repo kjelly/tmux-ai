@@ -47,6 +47,7 @@ const (
 )
 
 type reviewRound struct {
+	Timing        *reviewTiming  `json:"timing,omitempty"`
 	reviewElapsed string         // live output only
 	PRURL         string         `json:"pr_url,omitempty"`
 	Dispatch      *draftDispatch `json:"dispatch,omitempty"`
