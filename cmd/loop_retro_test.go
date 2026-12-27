@@ -165,3 +165,30 @@ func TestLoopRetroParallelTakeovers(t *testing.T) {
 		t.Fatal(s)
 	}
 }
+
+// An uninterrupted runner observes from the previous review's return, before
+// that round is saved, so it has a measured zero gap rather than an unknown one.
+func TestLoopRetroContinuousObservation(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	start := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	at := start.Add(-10 * time.Minute)
+	timer := loopTiming{out: &bytes.Buffer{}, now: func() time.Time { return at }}
+	timer.beginPR(1)
+	timer.enter("review")
+	at = start.Add(-3 * time.Minute)
+	timer.finishReview()
+	at = start.Add(5 * time.Minute)
+	timer.enter("CI wait")
+	at = at.Add(time.Minute)
+	timer.enter("review")
+	at = at.Add(2 * time.Minute)
+	end := failureRound("a/b", 1, at, reviewPassed)
+	end.Timing = timer.finishReview()
+	saveFailureLedger(t, "a", failureRound("a/b", 1, start, reviewNeedsFix), end)
+	s := readRetroTest(t, historyWindow{start, at, ""})
+	for name, want := range map[string]float64{"unobserved": 0, "ci_wait": 60, "review": 120} {
+		if d := s.Stages[name]; d.Samples != 1 || *d.Total != want {
+			t.Fatal(name, d)
+		}
+	}
+}

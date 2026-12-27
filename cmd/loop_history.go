@@ -77,7 +77,7 @@ type historyRound struct {
 		ReviewMS      *int64 `json:"review_ms"`
 		ObservedFrom  string `json:"observed_from"`
 		ReviewStarted string `json:"review_started"`
-		Resumed       *bool   `json:"resumed"`
+		Resumed       *bool  `json:"resumed"`
 	} `json:"timing"`
 	repo string
 	at   time.Time

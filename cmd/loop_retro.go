@@ -179,8 +179,8 @@ func (c *retroCase) measure(start time.Time, next historyRound) {
 	if review == nil || review.Before(*observed) || review.Before(start) || !review.Before(limit) {
 		return
 	}
-	if !observed.Before(start) && !observed.After(end) {
-		c.Unobserved = new(observed.Sub(start).Seconds())
+	if !observed.After(end) {
+		c.Unobserved = new(max(0, observed.Sub(start)).Seconds())
 	}
 	if ms := t.CIWaitMS; ms != nil && *ms >= 0 && *ms <= review.Sub(*observed).Milliseconds() && *ms <= review.Sub(start).Milliseconds() {
 		c.CI = new(float64(*ms) / 1000)
