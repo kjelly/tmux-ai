@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/llmore/tmux-ai/internal/agentsession"
 	"github.com/spf13/cobra"
 )
 
@@ -144,9 +143,9 @@ func buildTimeline(h loopHistory, pr int, repo string) (timelineReport, error) {
 		return r, nil
 	}
 
-	launches, err := agentsession.List()
-	if err != nil {
-		r.Notes = append(r.Notes, "Agent history unavailable.")
+	launches, unreadable, err := loadLaunchRecords()
+	if err != nil || len(unreadable) > 0 {
+		r.Notes = append(r.Notes, "Agent history unavailable or incomplete.")
 	}
 	// A handoff and a merge are confirmed states without per-item timestamps.
 	handoffs := map[int]bool{}

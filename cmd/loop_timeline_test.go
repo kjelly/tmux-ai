@@ -72,8 +72,18 @@ func TestLoopTimelineHandoff(t *testing.T) {
 	second.Timing = &reviewTiming{ReviewStarted: "2026-01-01T10:30:00Z"}
 	timelineLedger(t, "SECRET", first, second)
 	t.Setenv("PATH", t.TempDir())
+	if out := runTimeline(t); strings.Contains(out, "Agent history") {
+		t.Fatal(out)
+	}
+	damaged := filepath.Join(filepath.Dir(a.Dir()), "20260101T100000-00000000")
+	if err := os.Mkdir(damaged, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(damaged, "record.json"), []byte("SECRET"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	out := runTimeline(t)
-	for _, want := range []string{"issue_launch", "draft_found", "interval_seconds=300", "interval_seconds=1800", "ci_wait_ms=12345", "result=merged", "head=ddd base=abc", "result=needs_fix"} {
+	for _, want := range []string{"Agent history unavailable or incomplete.", "issue_launch", "draft_found", "interval_seconds=300", "interval_seconds=1800", "ci_wait_ms=12345", "result=merged", "head=ddd base=abc", "result=needs_fix"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %s in %s", want, out)
 		}
