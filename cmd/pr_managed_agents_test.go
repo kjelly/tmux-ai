@@ -397,6 +397,10 @@ func testLivePRLoopManagedAgents(t *testing.T, mode string) {
 	}
 	dir := fakePRGH(t)
 	repo := initPRCheckoutRepository(t, filepath.Join(dir, "repo"))
+	if jsonReview && (scenario == "pass" || scenario == "block") {
+		addProjectGuidance(t, repo, scenario == "block")
+		checkoutGit(t, repo, "branch", "-f", "pr-333", "HEAD")
+	}
 	checkoutGit(t, repo, "branch", "pr-334")
 	checkoutGit(t, repo, "update-ref", "refs/pull/333/head", "pr-333")
 	checkoutGit(t, repo, "update-ref", "refs/pull/334/head", "pr-334")
@@ -725,7 +729,12 @@ while True:
                 time.sleep(0.02)
             print("\033[2J\033[H", end="", flush=True)
         receipt.mkdir()
+        assert "Skill or workflow for your assigned stage" in prompt and "stop where this task says to stop" in prompt
+        if mode.startswith(("draft-review-json-pass", "draft-review-json-block")):
+            assert pathlib.Path("AGENTS.md").exists()
+            assert pathlib.Path("stages.md").exists() == mode.startswith("draft-review-json-block")
         if prompt.startswith("Independently review Draft PR "):
+            assert "Do not modify files in the checkout or change GitHub state" in prompt
             assert "Do not query branch protection settings" in prompt and "repository rules" not in prompt
             assert "do not reject only because your environment cannot run" in prompt and '"checks"' not in prompt
             head, base = re.findall(r"[a-f0-9]{40}", prompt)[:2]
@@ -807,6 +816,7 @@ while True:
         if not native:
             assert prompt.startswith(f"Handle Draft PR #{number} at {url} ")
             assert "Only the runner may mark it Ready" in prompt
+            assert "submit the Ready candidate" in prompt
         else:
             assert prompt.startswith(f"/repair {number} ")
         if mode == "repair":
@@ -899,7 +909,7 @@ while True:
     else:
         if not native:
             assert prompt.startswith(f"Review Ready PR #{number} at {url} ")
-            assert "--match-head-commit" in prompt
+            assert "When the PR qualifies, merge it" in prompt and "--match-head-commit" in prompt
             if mode == "blocked":
                 blocker = pathlib.Path(json.loads(prompt.split("atomically write ", 1)[1].split(" as ", 1)[0]))
                 tmp = blocker.with_suffix(".tmp")

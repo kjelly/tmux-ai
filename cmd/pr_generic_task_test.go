@@ -801,6 +801,38 @@ func TestAgentTaskPutsReceiptFirst(t *testing.T) {
 	}
 }
 
+func addProjectGuidance(t *testing.T, repo string, skills bool) {
+	t.Helper()
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		checkoutGit(t, repo, "add", name)
+	}
+	guide := "Check the diff against the issue."
+	if skills {
+		guide += " For each stage follow the Skill in stages.md."
+		write("stages.md", "Implement the issue and open a Draft. Fix findings and submit a candidate. Review independently. Merge when Ready.")
+	}
+	write("AGENTS.md", guide)
+	checkoutGit(t, repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "Add project guidance")
+}
+
+func TestBuiltInProjectSkills(t *testing.T) {
+	for name, prompt := range map[string]string{
+		"issue": (githubForge{}).implementationPrompt(issueLoopRepository{}, "url", 12, "blocked", false),
+		"draft": genericDraftPRPrompt, "review": draftReviewRules,
+		"ready": genericReadyPRPrompt, "label ready": genericLabelReadyPRPrompt,
+		"supplemental review": supplementalReviewRules,
+	} {
+		if !strings.Contains(prompt, "find, read and follow") || !strings.Contains(prompt, "Skill or workflow for your assigned stage") ||
+			!strings.Contains(prompt, "stop where this task says to stop") {
+			t.Errorf("%s lacks stage-specific guidance or its stopping rule", name)
+		}
+	}
+}
+
 // Agents must not treat unreadable branch protection settings as missing
 // evidence: a token without admin access gets 403 there, and the runner reads
 // the base branch's required checks itself.
