@@ -606,6 +606,9 @@ func testLiveIssueLoop(t *testing.T, mode string) {
 	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	source := initPRCheckoutRepository(t, filepath.Join(dir, "source"))
+	if mode == "success" || mode == "agent-blocker" {
+		addProjectGuidance(t, source, mode == "agent-blocker")
+	}
 	if strings.HasPrefix(mode, "stop-") {
 		checkoutGit(t, source, "branch", "tmux-ai/issue-15")
 		checkoutGit(t, source, "update-ref", "refs/pull/41/head", "HEAD")
@@ -818,6 +821,11 @@ elif role == "issue":
     task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0])).read_text()
     assert "https://github.com/owner/repo/issues/12" in task and "Closes #12" in task
     assert "what the PR does not do and its known limitations" in task, task
+    assert "Skill or workflow for your assigned stage" in task and "stop where this task says to stop" in task
+    assert "Leave it in Draft" in task and "Do not close the issue, mark the PR ready, merge it" in task
+    if mode in ("success", "agent-blocker"):
+        assert pathlib.Path("AGENTS.md").exists()
+        assert pathlib.Path("stages.md").exists() == (mode == "agent-blocker")
     if mode in ("success-plan", "success-invalid-plan"):
         assert not pathlib.Path((root / "sa-report").read_text()).parent.exists()
         assert "tmux-ai-review-" not in subprocess.check_output(["tmux", "list-sessions", "-F", "#{session_name}"], text=True)
@@ -856,6 +864,13 @@ elif role == "issue":
     (root / "issue-agent-finished").touch(exist_ok=False)
 elif role == "draft" and mode == "agent-blocker":
     task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0])).parent
+    # Recorded Draft tasks are published only after Enter is confirmed.
+    deadline = time.monotonic() + 5
+    while not (task / "prompt.txt").exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    body = (task / "prompt.txt").read_text()
+    assert "Skill or workflow for your assigned stage" in body and "Keep the PR in Draft" in body
     (root / "draft-task").write_text(str(task))
     (task / "received").mkdir()
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
