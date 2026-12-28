@@ -716,7 +716,7 @@ esac
 		}
 		t.Setenv("PATH", psDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 		agents := &managedPRAgents{executor: ex, options: prLoopOptions{WaitDraftCI: true}, out: io.Discard,
-			draftModel: "original", issueDispatch: &issueDispatch{Number: 12, Model: "author"},
+			draftModel: "original", issueDispatch: &issueDispatch{Number: 12, Model: "author", Skills: reportSkills(t, t.TempDir(), `["issue-test"]`)},
 			checkout: t.TempDir(), session: "$42", panes: map[prPhase]string{prDraft: task.pane}, checkoutSequence: 3,
 			draftCI: &prDraftCI{dir: ciDir}}
 		t.Cleanup(agents.clearDraftCI)
@@ -1175,6 +1175,7 @@ esac
 		if err != nil {
 			t.Fatal(err)
 		}
+		draftSkills := reportSkills(t, task.dir, `["draft-resume"]`)
 		restoredAgents := &managedPRAgents{executor: ex}
 		resumed, err := restarted.resumeDraftTask(ctx, ex, task.pane, restoredAgents, testPRLoopOptions(), io.Discard)
 		if err != nil {
@@ -1204,6 +1205,14 @@ esac
 		ok, err := restarted.accept(ctx, resumed, review, io.Discard)
 		if err != nil || !ok {
 			t.Fatalf("ready handoff from resumed task: %v, %v", ok, err)
+		}
+		rounds, err := restarted.reviewRounds()
+		if err != nil || len(rounds) == 0 {
+			t.Fatalf("no review: %v", err)
+		}
+		d := rounds[len(rounds)-1].Dispatch
+		if d == nil || d.Skills == nil || d.Skills.ID != draftSkills.ID || !slices.Equal(d.Skills.Names, draftSkills.Names) || d.Issue == nil || d.Issue.Skills == nil || !slices.Equal(d.Issue.Skills.Names, []string{"issue-test"}) {
+			t.Fatalf("lost dispatch reports on resume: %+v", d)
 		}
 	})
 	const advanced = "cccccccccccccccccccccccccccccccccccccccc"

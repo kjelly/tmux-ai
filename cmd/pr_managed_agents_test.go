@@ -730,6 +730,15 @@ while True:
             print("\033[2J\033[H", end="", flush=True)
         receipt.mkdir()
         assert "Skill or workflow for your assigned stage" in prompt and "stop where this task says to stop" in prompt
+        if mode.startswith("draft-review-base") and (prompt.startswith("Independently review Draft PR ") or role == "draft"):
+            assert "skills.json" in prompt
+            report = task.with_name("skills.json")
+            if role == "ready":
+                report.write_text('["review-test"]')
+            elif count == 0:
+                report.write_text('["draft-test","draft-test"]')
+            else:
+                report.mkdir() # unreadable report must not affect the second dispatch
         if mode.startswith(("draft-review-json-pass", "draft-review-json-block")):
             assert pathlib.Path("AGENTS.md").exists()
             assert pathlib.Path("stages.md").exists() == mode.startswith("draft-review-json-block")
@@ -1132,6 +1141,10 @@ while True:
 				rounds[1].Outcome != reviewPassed || rounds[1].Base != strings.Repeat("e", 40) ||
 				rounds[0].Head != rounds[1].Head || rounds[0].Submission == rounds[1].Submission {
 				t.Fatalf("unexpected reviews after base change: %+v, err %v", rounds, err)
+			}
+			data, err := gate.reviewData()
+			if err != nil || strings.Count(string(data), `"draft-test"`) != 1 || strings.Count(string(data), `"review-test"`) != 2 {
+				t.Fatalf("dispatch reports after base change: %s, err %v", data, err)
 			}
 			want = append(want, "ready:start:pr-333", "ready:$review 333")
 		case "draft-review-late", "draft-review-late-issue", "draft-review-interrupted", "draft-review-interrupted-issue",

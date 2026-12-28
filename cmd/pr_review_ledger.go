@@ -47,17 +47,18 @@ const (
 )
 
 type reviewRound struct {
-	Timing        *reviewTiming  `json:"timing,omitempty"`
-	reviewElapsed string         // live output only
-	PRURL         string         `json:"pr_url,omitempty"`
-	Dispatch      *draftDispatch `json:"dispatch,omitempty"`
-	ReviewerModel string         `json:"reviewer_model,omitempty"`
-	Round         int            `json:"round"`
-	Time          string         `json:"time"`
-	PR            int            `json:"pr"`
-	Head          string         `json:"head_sha"`
-	Base          string         `json:"base_sha"`
-	DraftEvent    string         `json:"draft_event,omitempty"`
+	ReviewerSkills *dispatchSkills `json:"reviewer_skills,omitempty"`
+	Timing         *reviewTiming   `json:"timing,omitempty"`
+	reviewElapsed  string          // live output only
+	PRURL          string          `json:"pr_url,omitempty"`
+	Dispatch       *draftDispatch  `json:"dispatch,omitempty"`
+	ReviewerModel  string          `json:"reviewer_model,omitempty"`
+	Round          int             `json:"round"`
+	Time           string          `json:"time"`
+	PR             int             `json:"pr"`
+	Head           string          `json:"head_sha"`
+	Base           string          `json:"base_sha"`
+	DraftEvent     string          `json:"draft_event,omitempty"`
 	// Only runner-generated summaries of malformed submissions are saved.
 	VerdictRetries int      `json:"verdict_retries,omitempty"`
 	VerdictErrors  []string `json:"verdict_errors,omitempty"`
@@ -235,6 +236,17 @@ func (g *draftReadyGate) recordReviewRound(round reviewRound, out io.Writer) err
 	data, err := json.MarshalIndent(rounds, "", "  ")
 	if err != nil {
 		return err
+	}
+	// Never let optional reports push the ledger past its read limit.
+	if len(data)+1 > maxReviewRoundsSize {
+		for i := range rounds {
+			rounds[i].ReviewerSkills = nil
+			rounds[i].Dispatch = rounds[i].Dispatch.withoutSkills()
+		}
+		data, err = json.MarshalIndent(rounds, "", "  ")
+		if err != nil {
+			return err
+		}
 	}
 	if err := atomicReplaceFile(g.reviewRoundsPath(), append(data, '\n')); err != nil {
 		return err

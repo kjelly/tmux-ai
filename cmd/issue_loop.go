@@ -648,7 +648,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	timingFor(ctx).beginIssue(number)
 	defer timingFor(ctx).clear()
 	loopStatus(ctx, fmt.Sprintf("Issue #%d, preparing delivery to pane %s", number, pane))
-	if err := sendAgentTask(ctx, ex, pane, dir, "issue", prompt, "", l.options, l.out, nil, false); err != nil {
+	if err := sendAgentTask(ctx, ex, pane, dir, "issue", prompt+skillReportNotice, "", l.options, l.out, nil, false); err != nil {
 		return issueLoopPR{}, err
 	}
 	startedLoopItem(ctx, fmt.Sprintf("Issue #%d, waiting for verified Draft and agent exit in pane %s", number, pane))
@@ -676,7 +676,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	if err := agent.finishPR(ctx); err != nil {
 		return pr, fmt.Errorf("finish issue agent before handing off: %w", err)
 	}
-	managed.issueDispatch = &issueDispatch{Number: number, Model: agentsession.ConfiguredModel(l.agent), Started: started,
+	managed.issueDispatch = &issueDispatch{Skills: readDispatchSkills(dir), Number: number, Model: agentsession.ConfiguredModel(l.agent), Started: started,
 		Head: resume.Head, SubmittedHead: pr.HeadRefOid}
 	agent.cleanupCheckout(ctx)
 	return pr, nil
