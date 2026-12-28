@@ -39,7 +39,8 @@ type draftReadyCandidate struct {
 }
 
 type draftReadyReview struct {
-	retry verdictRetry
+	skills *dispatchSkills
+	retry  verdictRetry
 	draftReadyCandidate
 	Approved *bool  `json:"approved"`
 	Reason   string `json:"reason"`
@@ -872,6 +873,11 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 		return false, err
 	}
 	round := reviewRound{PRURL: g.url, Dispatch: task.dispatch, ReviewerModel: g.reviewerModel, Head: candidate.Head, Base: candidate.Base, DraftEvent: draftEvent, Submission: submission}
+	if task.dispatch != nil {
+		dispatch := *task.dispatch
+		dispatch.Skills = readDispatchSkills(task.dir)
+		round.Dispatch = &dispatch
+	}
 	// end records how this round ended and returns err unchanged when the
 	// record is saved.
 	end := func(outcome reviewOutcome, reason, missing, next string, err error) error {
@@ -913,6 +919,7 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	}
 	loopStatus(ctx, fmt.Sprintf("PR #%d, waiting for independent review and its saved verdict", g.number))
 	result, err := review(ctx, candidate, findings+history+disputeNotice(dispute))
+	round.ReviewerSkills = result.skills
 	round.VerdictErrors, round.VerdictRetries = result.retry.failures, result.retry.count
 	if errors.Is(err, errLoopStopped) {
 		return false, err
@@ -1388,7 +1395,7 @@ func (retry *verdictRetry) runDraftReadyReview(ctx context.Context, ex tmux.Exec
 		"Write a temporary file in the destination directory, validate its JSON and field types before renaming it, and correct any invalid submission by atomic replacement before returning. Atomically write %q as {\"pr\":%d,\"head_sha\":%q,\"base_sha\":%q,\"approved\":true or false,\"reason\":\"single-line verdict with evidence or concrete finding\",\"severity\":\"blocker, major or minor\",\"scope\":\"regression, in_scope or edge_case\"}; severity and scope are required when approved is false and classify the most serious finding. "+
 		"Reject when a saved finding is still blocking under these rules or you find a blocking defect in the change; report a finding the rules above leave to a follow-up with approved false and its classification, so tmux-ai records it as a follow-up without holding the Draft. Return to your prompt after reporting. Saved findings:%s",
 		prURL, candidate.Head, candidate.Base, path, candidate.PR, candidate.Head, candidate.Base, findings)
-	if err := sendAgentTask(ctx, ex, pane, dir, "Draft acceptance review", prompt, "", options, out, beforeEnter, false); err != nil {
+	if err := sendAgentTask(ctx, ex, pane, dir, "Draft acceptance review", prompt+skillReportNotice, "", options, out, beforeEnter, false); err != nil {
 		return result, err
 	}
 	fmt.Fprintf(out, "PR #%d: pane %s confirmed receipt; waiting for the independent Draft review verdict.\n", candidate.PR, pane)
@@ -1419,6 +1426,7 @@ func (retry *verdictRetry) runDraftReadyReview(ctx context.Context, ex tmux.Exec
 		return data, nil
 	}
 	_, err = waitForReport(ctx, ex, pane, "independent reviewer", options, read)
+	result.skills = readDispatchSkills(dir)
 	if errors.Is(err, errAgentWithoutReport) && previous != nil && retry.count == 0 {
 		return result, errReviewerStopped
 	}

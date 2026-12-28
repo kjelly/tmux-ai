@@ -813,6 +813,20 @@ tmux-ai loop timeline --pr 196 --repo owner/name --json
 - `interval_seconds` 計算相鄰已知派工與審查結果之間的秒數，可能包含人工處理。例如 10:00 退回、10:05 再派工、10:35 通過，分別顯示 300 和 1800 秒。啟動 agent 與開始審查不切斷間隔。累計 CI 等待以 `ci_wait_ms` 附在該輪結果。
 - 同一回執跨輪沿用只列一次派工。接管前未觀測的時間標示 `unobserved`，不推算跨停機的工作時間。前景執行、歷史裁切或紀錄缺漏都可能使時間軸不完整。
 
+#### 查詢 agent 自述的 Skill
+
+先用上面的指令找出 PR 的 `issue_dispatch`、`draft_dispatch` 或 `review` 事件，再用派工識別碼查特定階段。例如查 PR #196 的某次 Draft 派工時，將 `ID` 換成該行的 `dispatch_id`。
+
+```bash
+tmux-ai loop timeline --pr 196 --repo owner/name --json |
+  jq '.events[] | select(.event == "draft_dispatch" and .dispatch_id == "ID") |
+      {round, head_sha, base_sha, agent_skill_report, agent_reported_skills}'
+```
+
+`agent_skill_report=reported` 表示 agent 自述採用清單中的 Skill，`[]` 表示明確回報未使用。這不能證明 agent 已讀取或完整遵循 Skill。舊紀錄、未回報或解析失敗顯示 `unknown`。不需要原生對話封存。
+
+Issue 實作、Draft 和獨立審查 agent 可在交接前，在本次 `prompt.txt` 旁以原子改名寫入選填的 `skills.json`，例如 `["go-review","tdd"]`。檔案最多 4096 bytes，最多 12 個名稱，重複名稱只列一次。每個名稱限 1 到 64 個 ASCII 英數字或 `._-`，開頭須為英數字。請勿填入路徑、內文或私密資料。runner 不等待回報，僅隨既有審查紀錄保存。未進入審查的任務、過晚的回報或超過紀錄容量的資料可能查不到。
+
 ---
 
 ### `stats` — 比較模型的 Draft 審查結果

@@ -46,17 +46,32 @@ func newTimelineCommand() *cobra.Command {
 }
 
 type timelineEvent struct {
-	At         *time.Time `json:"time,omitempty"`
-	Source     string     `json:"source"`
-	Event      string     `json:"event"`
-	Issue      int        `json:"issue,omitempty"`
-	Round      int        `json:"round,omitempty"`
-	Head       string     `json:"head_sha,omitempty"`
-	Base       string     `json:"base_sha,omitempty"`
-	Result     string     `json:"result,omitempty"`
-	CI         *int64     `json:"ci_wait_ms,omitempty"`
-	Gap        *float64   `json:"interval_seconds,omitempty"`
-	Unobserved bool       `json:"unobserved,omitempty"`
+	DispatchID  string     `json:"dispatch_id,omitempty"`
+	SkillStatus string     `json:"agent_skill_report,omitempty"`
+	Skills      *[]string  `json:"agent_reported_skills,omitempty"`
+	At          *time.Time `json:"time,omitempty"`
+	Source      string     `json:"source"`
+	Event       string     `json:"event"`
+	Issue       int        `json:"issue,omitempty"`
+	Round       int        `json:"round,omitempty"`
+	Head        string     `json:"head_sha,omitempty"`
+	Base        string     `json:"base_sha,omitempty"`
+	Result      string     `json:"result,omitempty"`
+	CI          *int64     `json:"ci_wait_ms,omitempty"`
+	Gap         *float64   `json:"interval_seconds,omitempty"`
+	Unobserved  bool       `json:"unobserved,omitempty"`
+}
+
+func (e timelineEvent) withSkills(s *dispatchSkills) timelineEvent {
+	e.SkillStatus = "unknown"
+	if s != nil {
+		e.DispatchID = s.ID
+		if s.Names != nil {
+			e.SkillStatus = "reported"
+			e.Skills = &s.Names
+		}
+	}
+	return e
 }
 
 type timelineReport struct {
@@ -182,7 +197,7 @@ func buildTimeline(h loopHistory, pr int, repo string) (timelineReport, error) {
 				}
 				// Launch time alone does not establish prompt delivery.
 				if !a.DispatchedAt.IsZero() && !receipts[a.Phase+"_dispatch"] {
-					r.Events = append(r.Events, timelineEvent{Source: "agent-sessions", Event: a.Phase + "_dispatch", At: timelineTime(a.DispatchedAt), Issue: issue})
+					r.Events = append(r.Events, timelineEvent{Source: "agent-sessions", Event: a.Phase + "_dispatch", At: timelineTime(a.DispatchedAt), Issue: issue}.withSkills(nil))
 				}
 				r.Events = append(r.Events, timelineEvent{Source: "agent-sessions", Event: a.Phase + "_launch", At: timelineTime(a.StartedAt), Issue: issue})
 			}
@@ -202,8 +217,8 @@ func buildTimeline(h loopHistory, pr int, repo string) (timelineReport, error) {
 
 func (r *timelineReport) addRounds(rows []historyRound, handoffs map[int]bool) {
 	const source = "review-rounds"
-	seen := map[[3]string]bool{}
-	issues := map[issueDispatch]bool{}
+	seen := map[[4]string]bool{}
+	issues := map[[4]string]bool{}
 	last := 0
 	for _, row := range rows {
 		if row.PR != r.PR || row.repo != r.Repo {
@@ -217,23 +232,28 @@ func (r *timelineReport) addRounds(rows []historyRound, handoffs map[int]bool) {
 		}
 		last = row.Round
 		if d := row.Dispatch; d != nil {
-			if i := d.Issue; i != nil && i.Number > 0 && !issues[*i] {
-				issues[*i] = true
-				r.Events = append(r.Events, timelineEvent{Source: source, Event: "issue_dispatch", Issue: i.Number, At: parseTimelineTime(i.Started), Head: timelineVersion(i.Head)})
+			if i := d.Issue; i != nil && i.Number > 0 {
+				e := timelineEvent{Source: source, Event: "issue_dispatch", Issue: i.Number, At: parseTimelineTime(i.Started), Head: timelineVersion(i.Head)}.withSkills(i.Skills)
+				key := [4]string{fmt.Sprint(i.Number), e.DispatchID, i.Started, i.Head}
+				if !issues[key] {
+					issues[key] = true
+					r.Events = append(r.Events, e)
+				}
 				if !handoffs[i.Number] {
 					r.Events = append(r.Events, timelineEvent{Source: source, Event: "draft_found", Issue: i.Number, Head: timelineVersion(i.SubmittedHead)})
 					handoffs[i.Number] = true
 				}
 			}
-			key := [3]string{d.Started, d.Head, d.Base}
+			e := timelineEvent{Source: source, Event: "draft_dispatch", Round: row.Round, At: parseTimelineTime(d.Started), Head: timelineVersion(d.Head), Base: timelineVersion(d.Base)}.withSkills(d.Skills)
+			key := [4]string{e.DispatchID, d.Started, d.Head, d.Base}
 			if !seen[key] {
 				seen[key] = true
-				r.Events = append(r.Events, timelineEvent{Source: source, Event: "draft_dispatch", Round: row.Round, At: parseTimelineTime(d.Started), Head: timelineVersion(d.Head), Base: timelineVersion(d.Base)})
+				r.Events = append(r.Events, e)
 			}
 		} else {
 			r.Notes = append(r.Notes, fmt.Sprintf("Round %d missing dispatch.", row.Round))
 		}
-		e := timelineEvent{Source: source, Event: "review", Round: row.Round, At: timelineTime(row.at), Head: timelineVersion(row.Head), Base: timelineVersion(row.Base), Result: "unknown"}
+		e := timelineEvent{Source: source, Event: "review", Round: row.Round, At: timelineTime(row.at), Head: timelineVersion(row.Head), Base: timelineVersion(row.Base), Result: "unknown"}.withSkills(row.ReviewerSkills)
 		switch row.Outcome {
 		case reviewPassed, reviewNeedsFix, reviewFindingsChanged, reviewRevisionChanged, reviewAborted:
 			e.Result = string(row.Outcome)
@@ -315,6 +335,12 @@ func (r timelineReport) write(out io.Writer) error {
 			fmt.Fprintf(&b, " round=%d", e.Round)
 		}
 		fmt.Fprintf(&b, " head=%s base=%s result=%s", orDash(e.Head), orDash(e.Base), orDash(e.Result))
+		if e.SkillStatus != "" {
+			fmt.Fprintf(&b, " dispatch_id=%s agent_skill_report=%s", orDash(e.DispatchID), e.SkillStatus)
+			if e.Skills != nil {
+				fmt.Fprintf(&b, " agent_reported_skills=[%s]", strings.Join(*e.Skills, ","))
+			}
+		}
 		if e.CI != nil {
 			fmt.Fprintf(&b, " ci_wait_ms=%d", *e.CI)
 		}
