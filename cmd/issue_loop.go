@@ -554,7 +554,7 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 			agent.cancelTimedOutRuns(ctx, runErr)
 			options := l.options
 			options.Number = result.Number
-			l.advisor.recovery(ctx, options, number, lastDispatch, nil, agent, runErr)
+			l.advisor.recovery(ctx, l.out, options, number, lastDispatch, nil, agent, runErr)
 		}
 	}()
 	if err := stopBeforeWork(ctx); err != nil {
@@ -975,7 +975,10 @@ func (l *issueLoop) prepareBranch(ctx context.Context, agent *managedPRAgents, n
 	return err
 }
 
-type issueAgentBlocker struct{ error }
+type issueAgentBlocker struct {
+	error
+	reason string
+}
 
 func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, agent *managedPRAgents, pane, blocker string) (issueLoopPR, error) {
 	if l.options.PhaseTimeout > 0 {
@@ -1042,7 +1045,7 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, agent *manag
 			if detail != "" {
 				detail = " (" + detail + ")"
 			}
-			return pr, &issueAgentBlocker{fmt.Errorf("issue agent in pane %s reported a blocker: %q%s", pane, reason, detail)}
+			return pr, &issueAgentBlocker{fmt.Errorf("issue agent in pane %s reported a blocker: %q%s", pane, reason, detail), reason}
 		}
 		if stopped != nil {
 			return pr, fmt.Errorf("%w; no linked Draft confirmed for %s. Check pane %s, uncommitted changes and the remote branch for an existing PR before any new work; %s", stopped, issueLoopBranch(number), pane, l.options.recoveryStep("once the agent has stopped and GitHub is current, rerun issue-loop to reconcile"))

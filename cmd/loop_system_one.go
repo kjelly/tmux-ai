@@ -432,13 +432,17 @@ func (a *loopSystemOne) issue(ctx context.Context, repo string, status issueLoop
 	return advice.text
 }
 
-func (a *loopSystemOne) recovery(ctx context.Context, o prLoopOptions, issue int, phase prPhase, task *genericPRTask, managed *managedPRAgents, runErr error) {
-	if a == nil {
-		return
-	}
+func (a *loopSystemOne) recovery(ctx context.Context, out io.Writer, o prLoopOptions, issue int, phase prPhase, task *genericPRTask, managed *managedPRAgents, runErr error) {
 	label := fmt.Sprintf("PR #%d recovery:", o.Number)
 	if issue > 0 {
 		label = fmt.Sprintf("Issue #%d recovery:", issue)
+	}
+	if reason := resourceBlocker(runErr); reason != "" && ctx.Err() == nil {
+		printResourceRecovery(ctx, out, label, reason)
+		return
+	}
+	if a == nil {
+		return
 	}
 	canObserve := task.canResumeDraftAfter(ctx, runErr)
 	if ctx.Err() != nil {

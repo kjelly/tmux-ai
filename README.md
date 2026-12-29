@@ -1807,6 +1807,8 @@ tmux-ai issue-loop 12 15 19 -R owner/repo -i codex -d claude -r codex
 
 #### Agent 退出或 runner 中斷後怎麼接續
 
+若 agent 明確回報暫存空間或記憶體不足，兩個 loop 的恢復提示會保留原文，另列 runner 的觀測時間、暫存根目錄（沿用 `TMPDIR`）、所在檔案系統容量、可用位元組及可用 RAM。讀數來自 GNU `stat` 和 `free`，查不到時顯示 `unknown`。請核對專案門檻，先確認檔案擁有者和使用中的程序，再依提示查占用。讀數回升不會自動重試，單獨的 `signal: killed` 也無法判定記憶體不足。
+
 先用 `tmux-ai tasks` 找到原 pane 和背景工作 ID，檢查畫面、工作樹及 GitHub。若還有 runner 或 agent 在工作，或無法確認身分，先等候或排除查詢問題，避免重送 Enter 或另開 agent。保留原本的工作目錄、tmux server、`TMPDIR` 和 `XDG_STATE_HOME`。
 
 - **Issue #12 已推送，還沒看到 Draft**　檢查 `git status`、`git log -1` 和 GitHub 上的 `tmux-ai/issue-12`。runner 在偵測到退出後會再查一次關聯，仍查不到就停止。GitHub 可能延遲顯示，先核對分支上的 PR 和 `Closes #12`。確認原工作已停止、未提交內容已處理後，重跑原命令，例如 `tmux-ai issue-loop 12 --repo owner/repo --agent codex`。已有關聯 PR 就接續該 PR，只有推送完成時則從建立 Draft 接續。

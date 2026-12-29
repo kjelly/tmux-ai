@@ -216,7 +216,7 @@ esac`)
 	if guidance := a.issue(context.Background(), "owner/repo", status); guidance != "" {
 		t.Fatalf("guidance on model failure = %q", guidance)
 	}
-	a.recovery(context.Background(), prLoopOptions{}, 7, issueImplementation, nil, nil, errors.New("runner failed"))
+	a.recovery(context.Background(), &output, prLoopOptions{}, 7, issueImplementation, nil, nil, errors.New("runner failed"))
 	if !strings.Contains(output.String(), "Issue #7 recovery: Inspect the last active agent and checkout") {
 		t.Fatalf("recovery guidance = %q", output.String())
 	}
