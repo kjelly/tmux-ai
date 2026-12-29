@@ -375,8 +375,12 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 		data, err := json.Marshal(receipt)
 		// Optional attribution must not make a previously readable handoff
 		// exceed the report limit (e.g. a long saved process command line).
+		if len(data) > maxReportSize && dispatch.Issue != nil && len(dispatch.Issue.Validation) > 0 {
+			receipt.Dispatch = dispatch.withoutValidation()
+			data, err = json.Marshal(receipt)
+		}
 		if len(data) > maxReportSize && dispatch.Issue != nil && dispatch.Issue.Skills != nil {
-			receipt.Dispatch = dispatch.withoutSkills()
+			receipt.Dispatch = receipt.Dispatch.withoutSkills()
 			data, err = json.Marshal(receipt)
 		}
 		if len(data) > maxReportSize {

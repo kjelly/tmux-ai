@@ -876,6 +876,7 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	if task.dispatch != nil {
 		dispatch := *task.dispatch
 		dispatch.Skills = readDispatchSkills(task.dir)
+		dispatch.Validation = readValidation(task.dir)
 		round.Dispatch = &dispatch
 	}
 	// end records how this round ended and returns err unchanged when the
