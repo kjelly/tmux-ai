@@ -839,9 +839,23 @@ tmux-ai loop timeline --pr 196 --repo owner/name --json |
       {stage: $stage, run_id, duration_seconds, exit_code, source, possible_duplicate_of}'
 ```
 
+只統計已完成交接的派工，可用以下查詢。每筆派工只計一次，即使有多筆檢查。
+
+```bash
+tmux-ai loop timeline --pr 196 --repo owner/name --json |
+  jq '[.events[] | select(.handoff_status == "completed")] |
+      {with_details: map(select(.validation_status == "reported")) | length,
+       without_details: map(select(.validation_status == "unknown")) | length}'
+```
+
+`issue_dispatch` 和 `draft_dispatch` 分別列出交接進度與明細狀態。
+
+- `handoff_status=completed` 表示已有 Issue 交給 Draft 的回執，或 Draft 派工已記入審查輪次。`pending` 表示 Draft 已收件但尚未看到對應輪次，即使已有部分明細也不列入上面的統計。只有 agent 啟動紀錄時，交接進度為 `unknown`。
+- `validation_status=reported` 表示有可用的 agent 自述明細。缺檔、超限、無有效資料、只有重複的 run_id 或舊版未記錄時顯示 `unknown`，無法判斷是否驗證、耗時或成敗。
+
 例如 Issue 執行 60 秒，Draft 再執行 90 秒，兩筆各列耗時。相同 repo 與 PR 內，兩次乾淨執行的 HEAD、live base、命令、範圍和環境都相同時，後一筆以 `possible_duplicate_of` 指向第一筆。相同 `run_id` 只列一次。可能平行的耗時不相加，沒有紀錄時也不以階段時間推算。每筆的版本是執行時的自述，可能與派工時不同。
 
-Issue 和 Draft agent 可在交接前於 `prompt.txt` 旁以原子改名寫入 `validation.json`，限 4096 bytes、最多六筆的 JSON 陣列。每筆包含新產生的 `run_id`（32 位小寫十六進位）、`head_sha` 和 `base_sha`（完整 40 位小寫 SHA）、`clean`（布林值）、`duration_seconds`（非負秒數）、`exit_code`（整數）。`check`、`scope`、`environment` 分別填命令、目標範圍、工具鏈與平台設定的 SHA-256 小寫十六進位摘要。請勿填入憑證、原始命令或輸出。只引用舊回執時不回報新執行。
+內建提示附有選用的 Python 3 函式。每次實際完成檢查後呼叫一次，沿用同一份檔案中的舊 ID。Issue agent 在結束任務前、Draft agent 在 `draft-candidate submit` 前，可於 `prompt.txt` 旁以原子改名寫入 `validation.json`，限 4096 bytes、最多六筆的 JSON 陣列。每筆包含新產生的 `run_id`（32 位小寫十六進位）、`head_sha` 和 `base_sha`（完整 40 位小寫 SHA）、`clean`（布林值）、`duration_seconds`（非負秒數）、`exit_code`（整數）。`check`、`scope`、`environment` 分別填命令、目標範圍、工具鏈與平台設定的 SHA-256 小寫十六進位摘要。請勿填入憑證、原始命令或輸出。只引用舊回執時不回報新執行。
 
 `source=agent_reported` 是 agent 自述。摘要的輸入格式不同可能漏掉重複執行。缺欄、遲交或超過交接與審查紀錄容量時可能查不到。通過審查的 `runner_verified_checks` 另列 runner 在 GitHub 核實的檢查數。時間線不執行命令，也不影響送審與合併。
 

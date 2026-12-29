@@ -170,7 +170,7 @@ func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt
 			prompt = strings.Replace(prompt, draftPushInstruction, "commit locally and hand off the commit as described below", 1)
 			prompt += fmt.Sprintf(` No agent push or PR edit. For each local repair (including retained commits), atomically write {"sha":"<full git rev-parse HEAD>"} to %q. Wait for the runner to remove that request and verify GitHub shows that SHA before CI or candidate verification. Keep the checkout unchanged while waiting.`, filepath.Join(t.dir, "publish.json"))
 		}
-		prompt += t.readyCandidateInstructions() + skillReportNotice + validationNotice
+		prompt += skillReportNotice + validationNotice("Finish reporting before draft-candidate submit.") + t.readyCandidateInstructions()
 		note = " Use draft-candidate begin and submit for this prompt.txt only."
 	}
 	if t.phase == prReady && !t.baseRefreshOnly && options.ReadyToMergeLabel != "" {

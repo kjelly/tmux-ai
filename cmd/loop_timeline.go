@@ -52,8 +52,12 @@ func newTimelineCommand() *cobra.Command {
 }
 
 type timelineEvent struct {
-	Return      *readyReturnDetails `json:"ready_return,omitempty"`
-	runs        validationReport
+	Return *readyReturnDetails `json:"ready_return,omitempty"`
+	runs   validationReport
+
+	HandoffStatus    string `json:"handoff_status,omitempty"`
+	ValidationStatus string `json:"validation_status,omitempty"`
+
 	Validation  []timelineValidation `json:"validation,omitempty"`
 	Verified    int                  `json:"runner_verified_checks,omitempty"`
 	Attempt     string               `json:"attempt,omitempty"`
@@ -603,6 +607,9 @@ func (r timelineReport) write(out io.Writer) error {
 			if e.Skills != nil {
 				fmt.Fprintf(&b, " agent_reported_skills=[%s]", strings.Join(*e.Skills, ","))
 			}
+		}
+		if e.ValidationStatus != "" {
+			fmt.Fprintf(&b, " handoff_status=%s validation_status=%s", e.HandoffStatus, e.ValidationStatus)
 		}
 		if e.Verified > 0 {
 			fmt.Fprintf(&b, " runner_verified_checks=%d", e.Verified)

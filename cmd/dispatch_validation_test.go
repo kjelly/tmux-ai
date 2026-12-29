@@ -3,6 +3,7 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -85,11 +86,34 @@ func TestTimelineValidationReusedReceipt(t *testing.T) {
 		return reviewRound{PR: 196, PRURL: "https://github.com/owner/repo/pull/196", Round: n, Dispatch: &draftDispatch{
 			Skills: &dispatchSkills{ID: strings.Repeat("9", 32)}, Validation: validationFile(t, data)}}
 	}
-	timelineLedger(t, "reused", round(1, "["+first+"]"), round(2, "["+first+","+second+"]"))
+	timelineLedger(t, "reused", round(1, "["+first+"]"), round(2, "["+first+","+second+"]"), round(3, "["+first+","+second+"]"))
 	out := runTimeline(t)
 	if strings.Count(out, "draft_dispatch") != 1 || strings.Count(out, "duration_seconds=60") != 1 || strings.Count(out, "duration_seconds=90") != 1 ||
 		strings.Count(out, "possible_duplicate_of="+strings.Repeat("1", 32)) != 1 {
 		t.Fatal(out)
+	}
+}
+
+func TestTimelineValidationUnknown(t *testing.T) {
+	taskTestState(t)
+	run := validationFixture("1", 60, 0)
+	for _, data := range []string{"", "not JSON", strings.Repeat(" ", 4096) + "[" + run + "]", "[{}]"} {
+		dir := t.TempDir()
+		if data != "" {
+			if err := atomicReplaceFile(filepath.Join(dir, "validation.json"), []byte(data)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		d := &draftDispatch{Issue: &issueDispatch{Number: 7}, Validation: readValidation(dir)}
+		timelineLedger(t, "missing", reviewRound{PR: 196, PRURL: "https://github.com/owner/repo/pull/196", Round: 1, Dispatch: d})
+		out := runTimeline(t, "--json")
+		if strings.Count(out, `"handoff_status":"completed"`) != 2 || strings.Count(out, `"validation_status":"unknown"`) != 2 || strings.Contains(out, `"validation":`) {
+			t.Fatal(out)
+		}
+		out = runTimeline(t)
+		if strings.Count(out, "handoff_status=completed validation_status=unknown") != 2 || strings.Contains(out, "duration_seconds") || strings.Contains(out, "exit_code") {
+			t.Fatal(out)
+		}
 	}
 }
 
@@ -106,4 +130,36 @@ func TestValidationOptional(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"head_sha":"aaa","validation":"SECRET"}`), &d); err != nil || d.Head != "aaa" || len(d.Validation) != 0 {
 		t.Fatal(d, err)
 	}
+}
+
+func checkValidationHandoff(t *testing.T, marker, pr, stage string, seconds, exit int) {
+	t.Helper()
+	dir, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(string(dir)); !os.IsNotExist(err) {
+		t.Fatalf("task still present: %s (%v)", dir, err)
+	}
+	args := []string{"--pr", pr, "--repo", "owner/repo"}
+	raw, err := timelineQuery(t, append(args, "--json")...)
+	var report timelineReport
+	if err != nil || json.Unmarshal([]byte(raw), &report) != nil || strings.Contains(raw, "SECRET") {
+		t.Fatal(err, raw)
+	}
+	for _, e := range report.Events {
+		if e.Event != stage || len(e.Validation) != 1 {
+			continue
+		}
+		run := e.Validation[0]
+		if e.HandoffStatus != "completed" || e.ValidationStatus != "reported" || run.Source != "agent_reported" || !validationSHA.MatchString(run.Head) || run.Base != strings.Repeat("b", 40) || *run.Seconds != float64(seconds) || *run.Exit != exit {
+			t.Fatal(raw)
+		}
+		out, err := timelineQuery(t, args...)
+		if err != nil || strings.Contains(out, "SECRET") || !strings.Contains(out, "source=agent_reported head_sha="+run.Head+" base_sha="+run.Base) || !strings.Contains(out, fmt.Sprintf("duration_seconds=%d exit_code=%d", seconds, exit)) {
+			t.Fatal(err, out)
+		}
+		return
+	}
+	t.Fatal(raw)
 }

@@ -6,9 +6,28 @@ import (
 	"regexp"
 )
 
-const validationNotice = `
+func validationNotice(deadline string) string {
+	return `
 
-Optional local validation telemetry only. Before handing off, atomically rename validation.json beside prompt.txt (4096 bytes maximum, JSON array of up to 6 executions made in this task). For each actual run supply run_id (fresh random 32 lowercase hex digits), head_sha and base_sha (full HEAD and live base at execution), clean (boolean), check, scope and environment (each a lowercase SHA-256 hex digest of the exact command, target scope and relevant toolchain/platform configuration respectively), duration_seconds (number) and exit_code (integer). Never include credentials, command text or output. Omit reused evidence and skip if unavailable. Do not run or skip checks for this report.`
+Optional agent-reported validation. ` + deadline + ` After each actual local check, atomically replace validation.json beside this prompt.txt (JSON array, up to 6 runs, 4096 bytes max). Preserve earlier run_id values. Use a fresh random 32-digit lowercase hex ID per execution. Omit reused evidence. Skip on failure or missing data. Never include credentials, raw commands or output. Do not run or skip checks for this report.
+Python 3 example, call once per new execution with this prompt path, 40-digit lowercase hex HEAD and live base SHAs at execution, clean working tree boolean, exact command, target scope, toolchain/platform configuration (three strings hashed locally with SHA-256), elapsed nonnegative seconds and integer exit code.
+` + validationExample
+}
+
+const validationExample = `def record(prompt, head, base, clean, command, scope, environment, seconds, exit_code):
+    import hashlib, json, pathlib, secrets
+    path = pathlib.Path(prompt).with_name("validation.json")
+    runs = json.loads(path.read_bytes()) if path.exists() else []
+    digest = lambda s: hashlib.sha256(s.encode()).hexdigest()
+    runs.append(dict(run_id=secrets.token_hex(16), head_sha=head, base_sha=base, clean=clean,
+                     check=digest(command), scope=digest(scope), environment=digest(environment),
+                     duration_seconds=seconds, exit_code=exit_code))
+    data = json.dumps(runs, separators=(",", ":")).encode()
+    if len(runs) <= 6 and len(data) <= 4096:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(path)
+`
 
 type validationKey struct {
 	Head        string `json:"head_sha"`
@@ -93,6 +112,16 @@ func (r *timelineReport) linkValidation() {
 			if e.Event != stage {
 				continue
 			}
+			// Only receipts show a handoff. A launch alone may be historical.
+			switch {
+			case e.Source == "review-rounds" || e.Source == "active-draft" && stage == "issue_dispatch":
+				e.HandoffStatus = "completed"
+			case e.Source == "active-draft":
+				e.HandoffStatus = "pending"
+			default:
+				e.HandoffStatus = "unknown"
+			}
+			e.ValidationStatus = "unknown"
 			for _, run := range e.runs {
 				if seen[run.ID] {
 					continue
@@ -105,6 +134,7 @@ func (r *timelineReport) linkValidation() {
 						first[run.validationKey] = run.ID
 					}
 				}
+				e.ValidationStatus = "reported"
 				e.Validation = append(e.Validation, entry)
 			}
 		}
