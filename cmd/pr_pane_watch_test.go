@@ -1372,7 +1372,7 @@ func TestSystemOneLocalActivity(t *testing.T) {
 			proc["100/task/101/children"] = &fstest.MapFile{Data: []byte("102")}
 			process(102, 100, "private.test", 1, 2)
 			var out strings.Builder
-			w := prPaneWatch{executor: ex, out: &out, proc: proc, alertInput: phase == issueImplementation, diagnoseAfter: time.Second}
+			w := prPaneWatch{executor: ex, out: &out, proc: proc, alertInput: phase == issueImplementation}
 			t.Cleanup(w.resetSystemOne)
 			poll := func(sec int64) string {
 				t.Helper()
@@ -1389,6 +1389,7 @@ func TestSystemOneLocalActivity(t *testing.T) {
 			if got := poll(1); len(w.tests) != 0 || strings.Contains(got, "/proc") {
 				t.Fatal(got)
 			}
+			w.diagnoseAfter = time.Second
 			w.systemOne = func(ctx context.Context, input prPaneEvidence) (prPaneDiagnosis, error) {
 				data, _ := json.Marshal(input)
 				if strings.Contains(string(data), "private") || strings.Contains(string(data), "/proc") {

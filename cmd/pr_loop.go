@@ -390,7 +390,7 @@ edit ready.json. A changed version requires fresh verification and independent r
 	flags.IntVarP(&options.MaxReviewRounds, "max-review-rounds", "m", 6, "Consecutive blocking independent Draft reviews before the runner stops for a person (0 disables)")
 	flags.StringVar(&options.NeedsHumanLabel, "needs-human-label", defaultNeedsHumanLabel, "Label and comment on a PR the runner stops for a person, and skip PRs with this label until it is removed (empty disables)")
 	flags.BoolVarP(&options.WatchPane, "watch", "w", false, "Report visible activity in the active agent pane and alert when it may need attention")
-	flags.DurationVar(&options.DiagnoseIdleAfter, "diagnose-idle-after", 0, "Idle interval for Ollama diagnostics (loop.diagnose_idle_after, 1m with System One, 0 disables)")
+	flags.DurationVar(&options.DiagnoseIdleAfter, "diagnose-idle-after", 0, "Idle interval for local Linux and Ollama diagnostics (loop.diagnose_idle_after, 1m with System One, 0 disables)")
 	flags.StringVar(&options.SystemOneModel, "system-one-model", "", "Ollama decision model for workflow advice and idle diagnostics (loop.system_one_model, empty disables System One)")
 	flags.StringVar(&legacySystemOneModel, "diagnose-systemone-model", "", "Legacy pane-only System One model")
 	_ = flags.MarkHidden("diagnose-systemone-model")

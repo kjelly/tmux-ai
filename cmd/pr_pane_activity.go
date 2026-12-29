@@ -11,7 +11,7 @@ import (
 )
 
 // Local observations never enter prPaneEvidence (the model request).
-type paneTestProcess struct {
+type paneProcess struct {
 	agentPID, agentStart, pid, start string
 }
 
@@ -20,13 +20,42 @@ type paneTestSample struct {
 	sampled, active time.Time
 }
 
+type paneProcesses struct {
+	agentPID, agentStart string
+	children             map[string]paneProcess
+	tests                map[paneProcess]uint64
+}
+
+func readPaneProcess(proc fs.FS, pid string) (string, []string) {
+	data, err := fs.ReadFile(proc, pid+"/stat")
+	if err != nil {
+		return "", nil
+	}
+	// comm can contain spaces and parentheses. Fields after it start at 3.
+	stat := string(data)
+	end := strings.LastIndexByte(stat, ')')
+	if !strings.HasPrefix(stat, pid+" (") || end < len(pid)+2 {
+		return "", nil
+	}
+	f := strings.Fields(stat[end+1:])
+	if len(f) < 20 || f[0] == "Z" {
+		return "", nil
+	}
+	if _, err := strconv.ParseUint(f[19], 10, 64); err != nil {
+		return "", nil
+	}
+	return stat[len(pid)+2 : end], f
+}
+
 // Follow only the pane's foreground agent and its descendants. Linux lists
 // children per thread. Bound traversal so a large build cannot monopolize a poll.
-func paneTestTicks(ctx context.Context, proc fs.FS, state paneState) map[paneTestProcess]uint64 {
+func samplePaneProcesses(ctx context.Context, proc fs.FS, state paneState) paneProcesses {
+	var result paneProcesses
 	if state.PID <= 0 {
-		return nil
+		return result
 	}
-	ticks := make(map[paneTestProcess]uint64)
+	result.tests = make(map[paneProcess]uint64)
+	result.children = make(map[string]paneProcess)
 	budget := 256
 	var visit func(string, string, string, string)
 	visit = func(pid, parent, agentPID, agentStart string) {
@@ -34,34 +63,27 @@ func paneTestTicks(ctx context.Context, proc fs.FS, state paneState) map[paneTes
 			return
 		}
 		budget--
-		data, err := fs.ReadFile(proc, pid+"/stat")
-		if err != nil {
-			return
-		}
-		// comm can contain spaces and parentheses. Fields after it start at 3.
-		stat := string(data)
-		end := strings.LastIndexByte(stat, ')')
-		if !strings.HasPrefix(stat, pid+" (") || end < len(pid)+2 {
-			return
-		}
-		name := stat[len(pid)+2 : end]
-		f := strings.Fields(stat[end+1:])
-		if len(f) < 20 || f[0] == "Z" || parent != "" && f[1] != parent {
+		name, f := readPaneProcess(proc, pid)
+		if f == nil || parent != "" && f[1] != parent {
 			return
 		}
 		if agentStart == "" {
 			if name == state.Command && f[2] == f[5] && f[5] != "0" {
 				agentPID, agentStart = pid, f[19]
+				result.agentPID, result.agentStart = agentPID, agentStart
 			} else if parent != "" {
 				return
 			}
-		} else if strings.HasSuffix(name, ".test") || name == "pytest" {
-			user, e1 := strconv.ParseUint(f[11], 10, 64)
-			system, e2 := strconv.ParseUint(f[12], 10, 64)
-			if e1 == nil && e2 == nil {
-				ticks[paneTestProcess{agentPID, agentStart, pid, f[19]}] = user + system
+		} else {
+			id := paneProcess{agentPID, agentStart, pid, f[19]}
+			result.children[pid] = id
+			if strings.HasSuffix(name, ".test") || name == "pytest" {
+				user, e1 := strconv.ParseUint(f[11], 10, 64)
+				system, e2 := strconv.ParseUint(f[12], 10, 64)
+				if e1 == nil && e2 == nil {
+					result.tests[id] = user + system
+				}
 			}
-			return
 		}
 		threads, _ := fs.ReadDir(proc, pid+"/task")
 		for _, thread := range threads {
@@ -79,16 +101,18 @@ func paneTestTicks(ctx context.Context, proc fs.FS, state paneState) map[paneTes
 		}
 	}
 	visit(strconv.Itoa(state.PID), "", "", "")
-	return ticks
+	return result
 }
 
-func (w *prPaneWatch) observeTests(ctx context.Context, state paneState, screen string, now time.Time) {
+func (w *prPaneWatch) observeProcesses(ctx context.Context, state paneState, screen string, now time.Time) {
 	proc := w.proc
 	if proc == nil {
 		proc = os.DirFS("/proc")
 	}
-	current := paneTestTicks(ctx, proc, state)
-	next := make(map[paneTestProcess]paneTestSample, len(current))
+	processes := samplePaneProcesses(ctx, proc, state)
+	w.observeLocks(ctx, proc, processes, now)
+	current := processes.tests
+	next := make(map[paneProcess]paneTestSample, len(current))
 	var latest time.Time
 	for id, cpu := range current {
 		prev, ok := w.tests[id]

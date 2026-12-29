@@ -1708,6 +1708,10 @@ tmux-ai pr-loop 333 --draft claude --ready codex \
 但會標註「the screen changed during the diagnosis; it describes the screen from Ns ago」，表示它描述的是 N 秒前的畫面。
 連續的 `waiting` 只提示一次，信心值或計時器改變不會重印。等待原因是模型推測，runner 另外列出可核對的訊號。
 
+在 Linux 上，兩個 loop 的閒置時間設為正值（例如 `--diagnose-idle-after 45s`）就會啟用下列本機觀測，不需要 Ollama 回應。設為 `0` 會停用閒置診斷，人工輸入提醒仍照常運作。原有的模型查詢只使用畫面資料，不會附上程序或鎖表資料。
+
+- runner 每次讀取最多 256 KiB 的 `/proc/locks`。連續兩次核對到前景 agent 的同一子程序等待同一個 FLOCK 和持有者，且畫面已達閒置門檻時，會顯示等待模式、等待者與持有者 PID、首次觀測時間和經過時間。持有者變更後重新確認，持續等待不重複提示。鎖表中看不到等待時會立即重讀，兩次都確認消失才提示一次結束。表格截斷或身分無法核對時，無法判定是否解除。
+- 單一子程序等待時，其他測試仍可能執行。等待結束也無法判定驗證結果。只追蹤走訪預算內可見的程序，不對應其他 runner 的 PR 或 issue。
 - 兩個 loop 在 Linux 上從 pane 前景 agent 的程序樹比對 `/proc` 中的 `*.test` 或 `pytest`。同一程序在一分鐘內兩次取樣間的 CPU 用量增加時，顯示觀測時間。這只能確認有活動，不能判定測試進度或結果。訊號過期、程序退出或無法讀取時不沿用舊活動。這些資料只在本機使用。
 - 只有 Claude 畫面底部顯示背景 shell 或 monitor 時，標示為未核實。程序名稱截短、脫離程序樹或兩次輪詢之間已結束的工作可能無法辨識。
 - runner 接手 Draft CI 時，直接顯示 `waiting for CI` 和交接的 HEAD。

@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 	"unicode"
@@ -253,7 +254,8 @@ type prPaneWatch struct {
 	unavailable  int
 
 	proc            fs.FS
-	tests           map[paneTestProcess]paneTestSample
+	tests           map[paneProcess]paneTestSample
+	locks           map[lockWait]lockObservation
 	lastEvidence    string
 	waitingReported bool
 	systemOneFrame  string
@@ -340,7 +342,8 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		w.report(phase, paneID, prPaneInMode)
 		return nil
 	}
-	if w.quiet && !w.alertInput && w.diagnose == nil && w.systemOne == nil && !stopRequested(ctx) {
+	local := runtime.GOOS == "linux" && w.diagnoseAfter > 0
+	if !local && w.quiet && !w.alertInput && w.diagnose == nil && w.systemOne == nil && !stopRequested(ctx) {
 		return nil
 	}
 	screen, err := w.executor.CaptureScreenCleanContext(ctx, paneID)
@@ -359,12 +362,12 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 	changed := w.haveCapture && output != "" && output != w.lastOutput
 	if !w.haveCapture || output != w.lastOutput || activity != w.lastActivity || w.systemOne != nil && w.systemOneFrame == "" {
 		w.lastProgress, w.diagnosed = now, false
+		if activity != w.lastActivity {
+			w.tests, w.lastEvidence = nil, ""
+			w.waitingReported = false
+		}
 		if w.systemOne != nil {
 			w.cancelSystemOneRequest()
-			if activity != w.lastActivity {
-				w.tests, w.lastEvidence = nil, ""
-				w.waitingReported = false
-			}
 			w.systemOneFrame = boundedPRPaneScreen(screen)
 		}
 	}
@@ -377,8 +380,12 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		activity = prPaneReturnedToPrompt
 	}
 	w.report(phase, paneID, activity)
+	if activity == prPaneNeedsInput {
+		w.locks = nil
+	} else if local || w.systemOne != nil {
+		w.observeProcesses(ctx, state, screen, now)
+	}
 	if w.systemOne != nil && activity != prPaneNeedsInput {
-		w.observeTests(ctx, state, screen, now)
 		w.pollSystemOne(ctx, state, screen, now, activity)
 	}
 	if w.alertInput {
@@ -403,6 +410,7 @@ type prSystemOneResult struct {
 }
 
 func (w *prPaneWatch) resetSystemOne() {
+	w.locks = nil
 	w.tests, w.lastEvidence = nil, ""
 	w.cancelSystemOneRequest()
 	w.waitingReported = false
