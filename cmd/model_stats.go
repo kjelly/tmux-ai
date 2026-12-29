@@ -19,21 +19,23 @@ import (
 // Dispatch metadata is observational. The candidate and review verdict still
 // come from the verified handoff, never from these model labels.
 type issueDispatch struct {
-	Skills        *dispatchSkills `json:"skills,omitempty"`
-	Number        int             `json:"number"`
-	Model         string          `json:"model,omitempty"`
-	Started       string          `json:"started"`
-	Head          string          `json:"head_sha"`
-	SubmittedHead string          `json:"submitted_head_sha,omitempty"`
+	Validation    validationReport `json:"validation,omitempty"`
+	Skills        *dispatchSkills  `json:"skills,omitempty"`
+	Number        int              `json:"number"`
+	Model         string           `json:"model,omitempty"`
+	Started       string           `json:"started"`
+	Head          string           `json:"head_sha"`
+	SubmittedHead string           `json:"submitted_head_sha,omitempty"`
 }
 
 type draftDispatch struct {
-	Skills  *dispatchSkills `json:"skills,omitempty"`
-	Model   string          `json:"model,omitempty"`
-	Started string          `json:"started"`
-	Head    string          `json:"head_sha"`
-	Base    string          `json:"base_sha"`
-	Issue   *issueDispatch  `json:"issue,omitempty"`
+	Validation validationReport `json:"validation,omitempty"`
+	Skills     *dispatchSkills  `json:"skills,omitempty"`
+	Model      string           `json:"model,omitempty"`
+	Started    string           `json:"started"`
+	Head       string           `json:"head_sha"`
+	Base       string           `json:"base_sha"`
+	Issue      *issueDispatch   `json:"issue,omitempty"`
 }
 
 type modelStats struct {

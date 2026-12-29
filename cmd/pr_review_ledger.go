@@ -237,7 +237,16 @@ func (g *draftReadyGate) recordReviewRound(round reviewRound, out io.Writer) err
 	if err != nil {
 		return err
 	}
-	// Never let optional reports push the ledger past its read limit.
+	// Drop optional validation before sacrificing existing attribution.
+	if len(data)+1 > maxReviewRoundsSize {
+		for i := range rounds {
+			rounds[i].Dispatch = rounds[i].Dispatch.withoutValidation()
+		}
+		data, err = json.MarshalIndent(rounds, "", "  ")
+		if err != nil {
+			return err
+		}
+	}
 	if len(data)+1 > maxReviewRoundsSize {
 		for i := range rounds {
 			rounds[i].ReviewerSkills = nil

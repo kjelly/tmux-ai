@@ -822,6 +822,20 @@ tmux-ai loop timeline --pr 196 --repo owner/name --json
 - `interval_seconds` 計算相鄰已知派工與審查結果之間的秒數，可能包含人工處理。例如 10:00 退回、10:05 再派工、10:35 通過，分別顯示 300 和 1800 秒。啟動 agent 與開始審查不切斷間隔。累計 CI 等待以 `ci_wait_ms` 附在該輪結果。
 - 同一回執跨輪沿用只列一次派工。接管前未觀測的時間標示 `unobserved`，不推算跨停機的工作時間。歷史裁切、暫存目錄清除或紀錄缺漏都可能使時間軸不完整。
 
+#### 核對 Issue 和 Draft 的本機驗證
+
+```bash
+tmux-ai loop timeline --pr 196 --repo owner/name --json |
+  jq '.events[] | .event as $stage | .validation[]? |
+      {stage: $stage, run_id, duration_seconds, exit_code, source, possible_duplicate_of}'
+```
+
+例如 Issue 執行 60 秒，Draft 再執行 90 秒，兩筆各列耗時。相同 repo 與 PR 內，兩次乾淨執行的 HEAD、live base、命令、範圍和環境都相同時，後一筆以 `possible_duplicate_of` 指向第一筆。相同 `run_id` 只列一次。可能平行的耗時不相加，沒有紀錄時也不以階段時間推算。每筆的版本是執行時的自述，可能與派工時不同。
+
+Issue 和 Draft agent 可在交接前於 `prompt.txt` 旁以原子改名寫入 `validation.json`，限 4096 bytes、最多六筆的 JSON 陣列。每筆包含新產生的 `run_id`（32 位小寫十六進位）、`head_sha` 和 `base_sha`（完整 40 位小寫 SHA）、`clean`（布林值）、`duration_seconds`（非負秒數）、`exit_code`（整數）。`check`、`scope`、`environment` 分別填命令、目標範圍、工具鏈與平台設定的 SHA-256 小寫十六進位摘要。請勿填入憑證、原始命令或輸出。只引用舊回執時不回報新執行。
+
+`source=agent_reported` 是 agent 自述。摘要的輸入格式不同可能漏掉重複執行。缺欄、遲交或超過交接與審查紀錄容量時可能查不到。通過審查的 `runner_verified_checks` 另列 runner 在 GitHub 核實的檢查數。時間線不執行命令，也不影響送審與合併。
+
 #### 查詢 agent 自述的 Skill
 
 先用上面的指令找出 PR 的 `issue_dispatch`、`draft_dispatch` 或 `review` 事件，再用派工識別碼查特定階段。例如查 PR #196 的某次 Draft 派工時，將 `ID` 換成該行的 `dispatch_id`。

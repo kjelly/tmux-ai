@@ -52,23 +52,26 @@ func newTimelineCommand() *cobra.Command {
 }
 
 type timelineEvent struct {
-	Attempt     string     `json:"attempt,omitempty"`
-	PR          int        `json:"pr,omitempty"`
-	Recovery    string     `json:"recovery,omitempty"`
-	DispatchID  string     `json:"dispatch_id,omitempty"`
-	SkillStatus string     `json:"agent_skill_report,omitempty"`
-	Skills      *[]string  `json:"agent_reported_skills,omitempty"`
-	At          *time.Time `json:"time,omitempty"`
-	Source      string     `json:"source"`
-	Event       string     `json:"event"`
-	Issue       int        `json:"issue,omitempty"`
-	Round       int        `json:"round,omitempty"`
-	Head        string     `json:"head_sha,omitempty"`
-	Base        string     `json:"base_sha,omitempty"`
-	Result      string     `json:"result,omitempty"`
-	CI          *int64     `json:"ci_wait_ms,omitempty"`
-	Gap         *float64   `json:"interval_seconds,omitempty"`
-	Unobserved  bool       `json:"unobserved,omitempty"`
+	runs        validationReport
+	Validation  []timelineValidation `json:"validation,omitempty"`
+	Verified    int                  `json:"runner_verified_checks,omitempty"`
+	Attempt     string               `json:"attempt,omitempty"`
+	PR          int                  `json:"pr,omitempty"`
+	Recovery    string               `json:"recovery,omitempty"`
+	DispatchID  string               `json:"dispatch_id,omitempty"`
+	SkillStatus string               `json:"agent_skill_report,omitempty"`
+	Skills      *[]string            `json:"agent_reported_skills,omitempty"`
+	At          *time.Time           `json:"time,omitempty"`
+	Source      string               `json:"source"`
+	Event       string               `json:"event"`
+	Issue       int                  `json:"issue,omitempty"`
+	Round       int                  `json:"round,omitempty"`
+	Head        string               `json:"head_sha,omitempty"`
+	Base        string               `json:"base_sha,omitempty"`
+	Result      string               `json:"result,omitempty"`
+	CI          *int64               `json:"ci_wait_ms,omitempty"`
+	Gap         *float64             `json:"interval_seconds,omitempty"`
+	Unobserved  bool                 `json:"unobserved,omitempty"`
 }
 
 func (e timelineEvent) withSkills(s *dispatchSkills) timelineEvent {
@@ -422,6 +425,7 @@ func (r *timelineReport) addActiveDraft(handoffs map[int]bool) {
 	}
 	if received {
 		d.Skills = readDispatchSkills(receipt.Dir)
+		d.Validation = readValidation(receipt.Dir)
 		e = e.withSkills(d.Skills)
 	}
 	r.addDispatch(d, 0, e.Source, handoffs, received)
@@ -445,14 +449,14 @@ func (r *timelineReport) addDispatch(d *draftDispatch, round int, source string,
 		r.Events = append(r.Events, e)
 	}
 	if i := d.Issue; i != nil && i.Number > 0 && (r.Issue == 0 || i.Number == r.Issue) {
-		add(timelineEvent{Source: source, Event: "issue_dispatch", Issue: i.Number, At: parseTimelineTime(i.Started), Head: timelineVersion(i.Head)}.withSkills(i.Skills))
+		add(timelineEvent{runs: i.Validation, Source: source, Event: "issue_dispatch", Issue: i.Number, At: parseTimelineTime(i.Started), Head: timelineVersion(i.Head)}.withSkills(i.Skills))
 		if !handoffs[i.Number] {
 			r.Events = append(r.Events, timelineEvent{Source: source, Event: "draft_found", Issue: i.Number, Head: timelineVersion(i.SubmittedHead)})
 			handoffs[i.Number] = true
 		}
 	}
 	if confirmed {
-		add(timelineEvent{Source: source, Event: "draft_dispatch", Round: round, At: parseTimelineTime(d.Started), Head: timelineVersion(d.Head), Base: timelineVersion(d.Base)}.withSkills(d.Skills))
+		add(timelineEvent{runs: d.Validation, Source: source, Event: "draft_dispatch", Round: round, At: parseTimelineTime(d.Started), Head: timelineVersion(d.Head), Base: timelineVersion(d.Base)}.withSkills(d.Skills))
 	}
 }
 
@@ -477,6 +481,9 @@ func (r *timelineReport) addRounds(rows []historyRound, handoffs map[int]bool) {
 			r.Notes = append(r.Notes, fmt.Sprintf("Round %d missing dispatch.", row.Round))
 		}
 		e := timelineEvent{Source: source, Event: "review", Round: row.Round, At: timelineTime(row.at), Head: timelineVersion(row.Head), Base: timelineVersion(row.Base), Result: "unknown"}.withSkills(row.ReviewerSkills)
+		if row.Outcome == reviewPassed {
+			e.Verified = len(row.VerifiedChecks) + len(row.VerifiedCoverageChecks)
+		}
 		switch row.Outcome {
 		case reviewPassed, reviewNeedsFix, reviewFindingsChanged, reviewRevisionChanged, reviewAborted:
 			e.Result = string(row.Outcome)
@@ -499,6 +506,7 @@ func (r *timelineReport) addRounds(rows []historyRound, handoffs map[int]bool) {
 
 func (r *timelineReport) finish() {
 	r.Status = "ok"
+	r.linkValidation()
 	slices.SortStableFunc(r.Events, func(a, b timelineEvent) int {
 		if a.At == nil && b.At == nil {
 			return 0
@@ -579,6 +587,15 @@ func (r timelineReport) write(out io.Writer) error {
 			fmt.Fprintf(&b, " dispatch_id=%s agent_skill_report=%s", orDash(e.DispatchID), e.SkillStatus)
 			if e.Skills != nil {
 				fmt.Fprintf(&b, " agent_reported_skills=[%s]", strings.Join(*e.Skills, ","))
+			}
+		}
+		if e.Verified > 0 {
+			fmt.Fprintf(&b, " runner_verified_checks=%d", e.Verified)
+		}
+		for _, run := range e.Validation {
+			fmt.Fprintf(&b, " validation run_id=%s source=%s head_sha=%s base_sha=%s clean=%t check=%s scope=%s environment=%s duration_seconds=%v exit_code=%d", run.ID, run.Source, run.Head, run.Base, *run.Clean, run.Check, run.Scope, run.Environment, *run.Seconds, *run.Exit)
+			if run.Duplicate != "" {
+				fmt.Fprintf(&b, " possible_duplicate_of=%s", run.Duplicate)
 			}
 		}
 		if e.CI != nil {
