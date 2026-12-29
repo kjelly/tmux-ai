@@ -1,0 +1,149 @@
+package cmd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"regexp"
+	"runtime"
+	"strings"
+	"time"
+)
+
+type lockWait struct {
+	waiter            paneProcess
+	deviceInode, mode string
+}
+
+type lockHolder struct{ pid, start string }
+
+type lockObservation struct {
+	since               time.Time
+	candidate, reported lockHolder
+}
+
+// Linux groups blocked requests under a holder. The row number is valid
+// only within this read. FLOCK covers the entire file.
+var flockRow = regexp.MustCompile(`^([0-9]+):\s+(->\s+)?FLOCK\s+ADVISORY\s+(READ|WRITE)\s+([1-9][0-9]*)\s+([0-9a-fA-F]+:[0-9a-fA-F]+:[0-9]+)\s+0\s+EOF$`)
+
+const maxLockBytes = 256 << 10
+
+type lockSample struct {
+	waits   map[lockWait]lockHolder
+	blocked map[string]bool
+}
+
+func sampleLocks(ctx context.Context, proc fs.FS, tree paneProcesses) *lockSample {
+	file, err := proc.Open("locks")
+	if err != nil {
+		return nil
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxLockBytes+1))
+	if err != nil || len(data) > maxLockBytes || len(data) > 0 && data[len(data)-1] != '\n' {
+		return nil
+	}
+	sample := &lockSample{waits: make(map[lockWait]lockHolder), blocked: make(map[string]bool)}
+	var group, holderPID, holderMode, fileID string
+	for line := range strings.Lines(string(data)) {
+		if ctx.Err() != nil {
+			return nil
+		}
+		row := flockRow.FindStringSubmatch(strings.TrimSpace(line))
+		if row == nil {
+			if strings.Contains(line, "FLOCK") {
+				return nil
+			}
+			group = ""
+			continue
+		}
+		number, arrow, mode, pid, object := row[1], row[2], row[3], row[4], row[5]
+		if arrow == "" {
+			group, holderPID, holderMode, fileID = number, pid, mode, object
+			continue
+		}
+		sample.blocked[pid] = true
+		waiter, ok := tree.children[pid]
+		if !ok {
+			continue
+		}
+		if group != number || fileID != object || holderPID == pid || holderMode == "READ" && mode == "READ" {
+			return nil
+		}
+		_, fields := readPaneProcess(proc, holderPID)
+		_, child := readPaneProcess(proc, waiter.pid)
+		if fields == nil || child == nil || child[19] != waiter.start {
+			return nil
+		}
+		sample.waits[lockWait{waiter, object, mode}] = lockHolder{holderPID, fields[19]}
+	}
+	return sample
+}
+
+func (w *prPaneWatch) observeLocks(ctx context.Context, proc fs.FS, tree paneProcesses, now time.Time) {
+	if runtime.GOOS != "linux" || w.diagnoseAfter <= 0 || ctx.Err() != nil {
+		return
+	}
+	var current map[lockWait]lockHolder
+	var sample *lockSample
+	if tree.agentPID != "" {
+		sample = sampleLocks(ctx, proc, tree)
+		if sample != nil {
+			current = sample.waits
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if w.locks == nil {
+		w.locks = make(map[lockWait]lockObservation)
+	}
+	idle := now.Sub(w.lastProgress) >= w.diagnoseAfter
+	for key, prev := range w.locks {
+		id := key.waiter
+		if tree.agentPID != "" && (tree.agentPID != id.agentPID || tree.agentStart != id.agentStart) {
+			delete(w.locks, key)
+			continue
+		}
+		if _, ok := current[key]; ok {
+			continue
+		}
+		// An incomplete sample breaks confirmation but cannot end a reported wait.
+		child, found := tree.children[id.pid]
+		if sample != nil && !found && !sample.blocked[id.pid] {
+			// A process can finish between polls. A failed tree walk alone
+			// cannot distinguish that from a process we could not inspect.
+			_, err := fs.Stat(proc, id.pid+"/stat")
+			if errors.Is(err, fs.ErrNotExist) {
+				child = id
+			}
+		}
+		if sample == nil || child.pid == "" {
+			if prev.reported.pid == "" {
+				delete(w.locks, key)
+			} else {
+				prev.candidate = lockHolder{}
+				w.locks[key] = prev
+			}
+			continue
+		}
+		if prev.reported.pid != "" && child == id {
+			fmt.Fprintf(w.out, "%s pane %s: FLOCK wait ended for waiter PID %s (observed for %s).\n", w.label(w.phase), w.pane, id.pid, now.Sub(prev.since).Round(time.Second))
+		}
+		delete(w.locks, key)
+	}
+	for key, holder := range current {
+		obs, ok := w.locks[key]
+		if !ok {
+			obs.since = now
+		}
+		if idle && obs.candidate == holder && obs.reported != holder {
+			fmt.Fprintf(w.out, "%s pane %s: FLOCK %s waiter PID %s, holder PID %s, first observed %s (%s ago).\n", w.label(w.phase), w.pane, key.mode, key.waiter.pid, holder.pid, obs.since.Format(time.RFC3339), now.Sub(obs.since).Round(time.Second))
+			obs.reported = holder
+		}
+		obs.candidate = holder
+		w.locks[key] = obs
+	}
+}
