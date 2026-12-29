@@ -194,7 +194,7 @@ func (a *managedPRAgents) pollDraftCI(ctx context.Context, number int, draftEven
 		timingFor(ctx).enter("CI wait")
 		ci.handoff = handoff
 		ci.queryErrors = 0
-		fmt.Fprintf(a.out, "PR #%d: waiting for %d CI checks at HEAD %.12s.\n", number, len(handoff.Checks), handoff.Head)
+		fmt.Fprintf(a.out, "PR #%d: waiting for CI (Draft handoff, HEAD %.12s, checks=%d).\n", number, handoff.Head, len(handoff.Checks))
 	}
 	if draftEvent == nil {
 		draftEvent = ci.draftEvent

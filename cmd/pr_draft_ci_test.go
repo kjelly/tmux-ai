@@ -257,8 +257,11 @@ func TestPollDraftCIResultUsesCurrentTaskFile(t *testing.T) {
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	head, base := strings.Repeat("a", 40), strings.Repeat("b", 40)
 	page := fmt.Sprintf(`{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":%q,"baseRef":{"target":{"oid":%q}},"commits":{"nodes":[{"commit":{"oid":%q,"statusCheckRollup":{"contexts":{"nodes":[{"__typename":"StatusContext","context":"build","state":"SUCCESS"}]}}}}]}}}}}`, head, base, head)
-	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/sh\nprintf '%s' '"+page+"'\n"), 0o700); err != nil {
-		t.Fatal(err)
+	setCI := func(response string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/sh\nprintf '%s' '"+response+"'\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	handoffPath := filepath.Join(dir, "handoff.json")
 	writeRequest := func(request string) {
@@ -279,10 +282,21 @@ func TestPollDraftCIResultUsesCurrentTaskFile(t *testing.T) {
 	timer.enter("draft")
 	// No tmux executor is installed. Publishing CI must be independent of
 	// whichever process is reading the pane when the request completes.
+	var notices bytes.Buffer
 	agents := &managedPRAgents{
 		draftCI: &prDraftCI{dir: dir, prURL: "https://github.com/owner/repo/pull/333"},
-		out:     io.Discard,
+		out:     &notices,
 	}
+	setCI(strings.Replace(page, "SUCCESS", "PENDING", 1))
+	for range 2 {
+		if waiting, err := agents.pollDraftCI(ctx, 333, nil, nil); err != nil || !waiting {
+			t.Fatalf("pending CI: waiting=%v err=%v", waiting, err)
+		}
+	}
+	if strings.Count(notices.String(), "waiting for CI (Draft handoff, HEAD aaaaaaaaaaaa, checks=1)") != 1 {
+		t.Fatal(notices.String())
+	}
+	setCI(page)
 	waiting, err := agents.pollDraftCI(ctx, 333, nil, func(context.Context, *prDraftCIHandoff) error {
 		at = at.Add(4 * time.Minute)
 		writeRequest(replacement)

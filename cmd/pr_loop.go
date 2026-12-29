@@ -802,6 +802,8 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			})
 			return verdict, err
 		}
+		watch := prPaneWatch{executor: ex, number: number, out: out, quiet: !runOptions.WatchPane,
+			diagnoseAfter: runOptions.DiagnoseIdleAfter, diagnose: diagnose, systemOne: systemOne, systemOneContext: ctx}
 		send := func(ctx context.Context, phase prPhase, text string) (sendErr error) {
 			// Every Draft task, first dispatch, repair or rerun alike, passes
 			// here: a PR that used its review rounds goes to a person before an
@@ -818,6 +820,8 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					genericTask.refreshCandidate = true
 				}
 				if sendErr == nil {
+					// A repair can reuse the same pane, PID and screen.
+					watch.resetSystemOne()
 					lastDispatch = phase
 					if rejection != nil {
 						retriedReviews[*rejection] = true
@@ -1013,8 +1017,6 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 
 		resetPanes := managed == nil && index+1 < len(numbers) && !runOptions.DryRun
 		prActive := false
-		watch := prPaneWatch{executor: ex, number: number, out: out, quiet: !runOptions.WatchPane,
-			diagnoseAfter: runOptions.DiagnoseIdleAfter, diagnose: diagnose, systemOne: systemOne, systemOneContext: ctx}
 		var guard *prDraftHandBack
 		checkPane := func(ctx context.Context, phase prPhase) (string, error) {
 			if guard != nil {

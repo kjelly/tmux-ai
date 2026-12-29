@@ -1697,7 +1697,11 @@ tmux-ai pr-loop 333 --draft claude --ready codex \
 並附上模型信心值。查詢在背景執行，最多等 30 秒。畫面有新進展、切換 pane 或階段後，
 舊查詢會捨棄。查詢期間畫面若只有輸入框文字、計時器或側欄這類不算進展的內容改變，結果仍會印出，
 但會標註「the screen changed during the diagnosis; it describes the screen from Ns ago」，表示它描述的是 N 秒前的畫面。
-連續的 `waiting` 只提示一次並標明原因未知，不因信心值或計時器改變而重印。執行狀態改變或出現其他診斷結果後，會再次提示。
+連續的 `waiting` 只提示一次，信心值或計時器改變不會重印。等待原因是模型推測，runner 另外列出可核對的訊號。
+
+- 兩個 loop 在 Linux 上從 pane 前景 agent 的程序樹比對 `/proc` 中的 `*.test` 或 `pytest`。同一程序在一分鐘內兩次取樣間的 CPU 用量增加時，顯示觀測時間。這只能確認有活動，不能判定測試進度或結果。訊號過期、程序退出或無法讀取時不沿用舊活動。這些資料只在本機使用。
+- 只有 Claude 畫面底部顯示背景 shell 或 monitor 時，標示為未核實。程序名稱截短、脫離程序樹或兩次輪詢之間已結束的工作可能無法辨識。
+- runner 接手 Draft CI 時，直接顯示 `waiting for CI` 和交接的 HEAD。
 
 `issue-loop` 等待 Draft PR 時，若 agent pane 停在需要人工回應的提示（權限確認、選單、登入），
 runner 會輸出一次 `Issue #N pane %P needs human input ("提示文字"); respond in the pane…` 並響鈴，
