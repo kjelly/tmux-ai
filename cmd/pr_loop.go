@@ -1309,7 +1309,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		}
 		watch.resetSystemOne()
 		if err != nil {
-			advisor.recovery(ctx, runOptions, 0, lastDispatch, genericTask, managed, err)
+			advisor.recovery(ctx, out, runOptions, 0, lastDispatch, genericTask, managed, err)
 		}
 		if guard != nil {
 			if err != nil && ctx.Err() == nil {
@@ -1350,7 +1350,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		}
 		if managed != nil {
 			if err := managed.finishPR(ctx); err != nil {
-				advisor.recovery(ctx, runOptions, 0, lastDispatch, genericTask, managed, err)
+				advisor.recovery(ctx, out, runOptions, 0, lastDispatch, genericTask, managed, err)
 				if inTracking {
 					return false, err
 				}
