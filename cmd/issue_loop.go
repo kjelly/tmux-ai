@@ -651,7 +651,8 @@ func (l *issueLoop) implement(ctx context.Context, number int, issueURL string, 
 	timingFor(ctx).beginIssue(number)
 	defer timingFor(ctx).clear()
 	loopStatus(ctx, fmt.Sprintf("Issue #%d, preparing delivery to pane %s", number, pane))
-	if err := sendAgentTask(ctx, ex, pane, dir, "issue", prompt+skillReportNotice+validationNotice, "", l.options, l.out, nil, false); err != nil {
+	prompt += skillReportNotice + validationNotice("Finish reporting before returning from the Issue task.")
+	if err := sendAgentTask(ctx, ex, pane, dir, "issue", prompt, "", l.options, l.out, nil, false); err != nil {
 		return issueLoopPR{}, err
 	}
 	startedLoopItem(ctx, fmt.Sprintf("Issue #%d, waiting for verified Draft and agent exit in pane %s", number, pane))

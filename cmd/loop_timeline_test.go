@@ -194,12 +194,13 @@ func TestLoopTimelineBeforeReview(t *testing.T) {
 			}
 		}
 	}
+	checkTimelineFormats(t, []string{"--pr", "196"}, []string{"handoff_status", "pending", "completed", "validation_status", "unknown"}, []string{"duration_seconds", "exit_code"})
 	// The first review can be saved while the active handoff still exists.
 	d.Skills = readDispatchSkills(task)
 	row := reviewRound{PR: 196, PRURL: "https://github.com/owner/repo/pull/196", Round: 1, Outcome: reviewNeedsFix, Time: now.Add(2 * time.Minute).Format(time.RFC3339), Dispatch: d}
 	timelineLedger(t, "overlap", row)
 	out := runTimeline(t, "--json")
-	if strings.Count(out, "draft_dispatch") != 1 || strings.Count(out, "issue_dispatch") != 1 || !strings.Contains(out, "draft_received") {
+	if strings.Count(out, `"handoff_status":"completed"`) != 2 || strings.Count(out, "draft_dispatch") != 1 || strings.Count(out, "issue_dispatch") != 1 || !strings.Contains(out, "draft_received") {
 		t.Fatal(out)
 	}
 }
@@ -327,7 +328,7 @@ func TestLoopTimelineSubmitDelay(t *testing.T) {
 	for _, args := range [][]string{{"--issue", "416"}, {"--pr", "196"}} {
 		out, err := timelineQuery(t, args...)
 		// The first attempt has no receipt, so its dispatch stays visible.
-		if err != nil || strings.Count(out, "issue_dispatch") != 2 || strings.Count(out, "draft_dispatch") != 1 {
+		if err != nil || strings.Count(out, "issue_dispatch") != 2 || strings.Count(out, "draft_dispatch") != 1 || strings.Count(out, "handoff_status=unknown validation_status=unknown") != 1 {
 			t.Fatal(err, out)
 		}
 	}

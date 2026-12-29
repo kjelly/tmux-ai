@@ -780,6 +780,8 @@ else:
 import json, os, pathlib, subprocess, sys, time
 root = pathlib.Path(sys.argv[1])
 role = sys.argv[2]
+import inspect
+`+validationExample+`
 mode = os.environ["ISSUE_TEST_MODE"]
 current = (root / "current").resolve()
 if mode == "success-current":
@@ -859,6 +861,15 @@ elif role == "issue":
         assert time.monotonic() < deadline
         time.sleep(0.02)
     assert subprocess.check_output(["tmux", "list-sessions", "-F", "#{session_name}"], text=True).strip() == pr_session
+    if mode == "agent-blocker":
+        assert "before returning from the Issue task" in task
+        assert "validation.json" in task and "Never include credentials, raw commands or output" in task
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        (root / "issue-task").write_text(str(receipt.parent))
+        assert inspect.getsource(record) in task
+        check = ["git", "diff", "--check"]
+        result = subprocess.run(check)
+        record(receipt.parent / "prompt.txt", head, "b"*40, True, " ".join(check), "cmd SECRET", "linux", 17, result.returncode)
     record_session(role)
     subprocess.run(["clear"], check=True)
     (root / "issue-agent-finished").touch(exist_ok=False)
@@ -871,6 +882,9 @@ elif role == "draft" and mode == "agent-blocker":
         time.sleep(0.01)
     body = (task / "prompt.txt").read_text()
     assert "Skill or workflow for your assigned stage" in body and "Keep the PR in Draft" in body
+    # Preserve the real handoff for replay after the blocker retires it.
+    active = next((root / "state").rglob("active-draft.json"))
+    (root / "snapshot").write_bytes(active.read_bytes())
     (root / "draft-task").write_text(str(task))
     (task / "received").mkdir()
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -973,6 +987,18 @@ input("> ")
 			!strings.Contains(out.String(), "Issue #15 was resolved by merged PR #41") {
 			t.Fatalf("expected a labeled blocker followed by Issue #15: %v\n%s", err, &out)
 		}
+		gate, err := newDraftReadyGate("https://github.com/owner/repo/pull/40", 40)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := os.ReadFile(filepath.Join(dir, "snapshot"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := atomicReplaceFile(filepath.Join(gate.dir, "active-draft.json"), snapshot); err != nil {
+			t.Fatal(err)
+		}
+		checkValidationHandoff(t, filepath.Join(dir, "issue-task"), "40", "issue_dispatch", 17, 0)
 		return
 	}
 	if !strings.HasPrefix(mode, "success") && mode != "merged-without-closing" {

@@ -676,6 +676,8 @@ fi
 	agentPath := filepath.Join(dir, "fake agent.py")
 	const agent = `import json, os, pathlib, re, shlex, subprocess, sys, time
 flag, role, first, log, repo, mode = sys.argv[1:7]
+import inspect
+` + validationExample + `
 oneshot = role == "review"
 if oneshot:
     role = "ready"
@@ -737,6 +739,13 @@ while True:
                 report.write_text('["review-test"]')
             elif count == 0:
                 report.write_text('["draft-test","draft-test"]')
+                assert "before draft-candidate submit" in prompt
+                assert "validation.json" in prompt and "Never include credentials, raw commands or output" in prompt
+                pathlib.Path(first + ".draft-task").write_text(str(task.parent))
+                assert inspect.getsource(record) in prompt
+                check = ["git", "rev-parse", "--verify", "--quiet", "refs/heads/SECRET"]
+                result = subprocess.run(check)
+                record(task, published_head, "b"*40, True, " ".join(check), "all", "linux", 21, result.returncode)
             else:
                 report.mkdir() # unreadable report must not affect the second dispatch
         if mode.startswith(("draft-review-json-pass", "draft-review-json-block")):
@@ -1146,6 +1155,7 @@ while True:
 			if err != nil || strings.Count(string(data), `"draft-test"`) != 1 || strings.Count(string(data), `"review-test"`) != 2 {
 				t.Fatalf("dispatch reports after base change: %s, err %v", data, err)
 			}
+			checkValidationHandoff(t, state+".draft-task", "333", "draft_dispatch", 21, 1)
 			want = append(want, "ready:start:pr-333", "ready:$review 333")
 		case "draft-review-late", "draft-review-late-issue", "draft-review-interrupted", "draft-review-interrupted-issue",
 			"draft-review-interrupted-received", "draft-review-interrupted-received-issue":
