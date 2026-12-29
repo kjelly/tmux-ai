@@ -1,30 +1,36 @@
 package cmd
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/llmore/tmux-ai/internal/agentsession"
 	"github.com/spf13/cobra"
 )
 
 func newTimelineCommand() *cobra.Command {
-	c := loopCommand("timeline", "Show local dispatches, reviews and handoffs for one PR offline")
+	c := loopCommand("timeline", "Show local dispatches, reviews and handoffs for one issue or PR offline")
 	c.Args = cobra.NoArgs
-	var pr int
+	var pr, issue int
 	var repo string
 	var jsonOutput bool
-	c.Flags().IntVar(&pr, "pr", 0, "Pull request number (required)")
+	c.Flags().IntVar(&pr, "pr", 0, "Pull request number")
+	c.Flags().IntVar(&issue, "issue", 0, "Issue number")
 	c.Flags().StringVar(&repo, "repo", "", "GitHub repository (owner/name)")
 	c.Flags().BoolVar(&jsonOutput, "json", false, "Print report as JSON")
 	c.PersistentPreRunE = func(*cobra.Command, []string) error { return nil }
 	c.RunE = func(cmd *cobra.Command, _ []string) error {
-		if pr <= 0 {
-			return fmt.Errorf("expected a positive --pr number")
+		if cmd.Flags().Changed("pr") == cmd.Flags().Changed("issue") || pr < 0 || issue < 0 || (pr == 0 && issue == 0) {
+			return fmt.Errorf("specify exactly one positive --pr or --issue number")
 		}
 		if repo != "" && (strings.Count(repo, "/") != 1 || !failureRepoPattern.MatchString(historyRepo(repo))) {
 			return fmt.Errorf("expected --repo owner/name")
@@ -33,7 +39,7 @@ func newTimelineCommand() *cobra.Command {
 		if err != nil {
 			return fmt.Errorf("cannot locate local loop history")
 		}
-		report, err := buildTimeline(h, pr, historyRepo(repo))
+		report, err := buildTimeline(h, pr, issue, historyRepo(repo))
 		if err != nil {
 			return err
 		}
@@ -46,6 +52,9 @@ func newTimelineCommand() *cobra.Command {
 }
 
 type timelineEvent struct {
+	Attempt     string     `json:"attempt,omitempty"`
+	PR          int        `json:"pr,omitempty"`
+	Recovery    string     `json:"recovery,omitempty"`
 	DispatchID  string     `json:"dispatch_id,omitempty"`
 	SkillStatus string     `json:"agent_skill_report,omitempty"`
 	Skills      *[]string  `json:"agent_reported_skills,omitempty"`
@@ -75,7 +84,8 @@ func (e timelineEvent) withSkills(s *dispatchSkills) timelineEvent {
 }
 
 type timelineReport struct {
-	PR     int             `json:"pr"`
+	PR     int             `json:"pr,omitempty"`
+	Issue  int             `json:"issue,omitempty"`
 	Repo   string          `json:"repo,omitempty"`
 	Status string          `json:"status"`
 	Events []timelineEvent `json:"events"`
@@ -104,21 +114,36 @@ func timelineVersion(s string) string {
 	return ""
 }
 
-func buildTimeline(h loopHistory, pr int, repo string) (timelineReport, error) {
-	r := timelineReport{PR: pr, Repo: repo, Status: "no_data", Events: []timelineEvent{}}
-	// Resolve identity before joining any sources. A number alone is never a key.
+func buildTimeline(h loopHistory, pr, issue int, repo string) (timelineReport, error) {
+	r := timelineReport{PR: pr, Issue: issue, Repo: repo, Status: "no_data", Events: []timelineEvent{}}
+	// Resolve the requested identity first. Only expand an unambiguous link.
 	repos := map[string]bool{}
+	links := map[string]map[int]bool{}
 	unknown := false
-	consider := func(source string) {
+	consider := func(source string, i, p int) {
+		if pr > 0 && p != pr || issue > 0 && i != issue {
+			return
+		}
 		if !failureRepoPattern.MatchString(source) {
 			unknown = true
 			return
 		}
 		repos[source] = true
+		if i > 0 && p > 0 {
+			if links[source] == nil {
+				links[source] = map[int]bool{}
+			}
+			if issue > 0 {
+				links[source][p] = true
+			} else {
+				links[source][i] = true
+			}
+		}
 	}
 	type item struct {
-		j historyJob
-		t taskView
+		j     historyJob
+		t     taskView
+		issue int
 	}
 	var items []item
 	for _, j := range h.jobs {
@@ -127,22 +152,29 @@ func buildTimeline(h loopHistory, pr int, repo string) (timelineReport, error) {
 		}
 		tasks, _ := savedJobTasks(j.job, j.progress, "")
 		for _, t := range tasks {
-			if t.PR == pr {
-				consider(j.repo)
-				items = append(items, item{j, t})
+			i := 0
+			if t.Kind == "issue" {
+				i = t.Number
 			}
+			consider(j.repo, i, t.PR)
+			items = append(items, item{j, t, i})
 		}
+	}
+	for _, f := range h.foreground {
+		consider(f.Repo, f.Issue, f.PR)
 	}
 	for _, ledger := range h.ledgers {
 		for _, row := range ledger {
-			if row.PR == pr {
-				consider(row.repo)
+			i := 0
+			if d := row.Dispatch; d != nil && d.Issue != nil {
+				i = d.Issue.Number
 			}
+			consider(row.repo, i, row.PR)
 		}
 	}
 	if repo == "" {
 		if len(repos) > 1 {
-			return r, fmt.Errorf("PR #%d occurs in multiple repositories; select one with --repo owner/name", pr)
+			return r, fmt.Errorf("number #%d occurs in multiple repositories; select one with --repo owner/name", max(pr, issue))
 		}
 		for name := range repos {
 			r.Repo = name
@@ -154,71 +186,252 @@ func buildTimeline(h loopHistory, pr int, repo string) (timelineReport, error) {
 	if h.invalid > 0 {
 		r.Notes = append(r.Notes, "Unreadable or incomplete history.")
 	}
+	// A PR URL also identifies an active receipt before any job or round was saved.
+	if pr > 0 && r.Repo != "" && !repos[r.Repo] {
+		r.addActiveDraft(map[int]bool{})
+		if len(r.Events) > 0 {
+			r.finish()
+		}
+		return r, nil
+	}
 	if !repos[r.Repo] {
 		return r, nil
 	}
-
+	linkedIssue := issue
+	if candidates := links[r.Repo]; len(candidates) > 1 {
+		r.Notes = append(r.Notes, "Multiple candidates. No inferred handoff; other history is unobserved.")
+		if issue > 0 {
+			for _, n := range slices.Sorted(maps.Keys(candidates)) {
+				r.Events = append(r.Events, timelineEvent{Source: "history", Event: "candidate", Issue: issue, PR: n, Unobserved: true})
+			}
+		}
+	} else {
+		for n := range candidates {
+			if issue > 0 {
+				r.PR = n
+			} else {
+				linkedIssue = n
+			}
+		}
+	}
+	matches := func(i, p int) bool {
+		if i > 0 && issue > 0 {
+			return i == issue
+		}
+		return r.PR > 0 && p == r.PR || linkedIssue > 0 && i == linkedIssue && p == 0
+	}
+	handoffs := map[int]bool{}
+	if r.PR > 0 {
+		for _, ledger := range h.ledgers {
+			r.addRounds(ledger, handoffs)
+		}
+		r.addActiveDraft(handoffs)
+		if issue == 0 && len(links[r.Repo]) == 0 && len(handoffs) == 1 {
+			for n := range handoffs {
+				linkedIssue = n
+			}
+		}
+	}
 	launches, unreadable, err := loadLaunchRecords()
 	if err != nil || len(unreadable) > 0 {
 		r.Notes = append(r.Notes, "Agent history unavailable or incomplete.")
 	}
-	// A handoff and a merge are confirmed states without per-item timestamps.
-	handoffs := map[int]bool{}
-	for _, ledger := range h.ledgers {
-		r.addRounds(ledger, handoffs)
-	}
-	receipts := map[string]bool{}
-	for _, e := range r.Events {
-		if e.Event == "issue_dispatch" || e.Event == "draft_dispatch" {
-			receipts[e.Event] = true
-		}
-	}
 	for _, it := range items {
-		j, t := it.j, it.t
-		if j.repo != r.Repo {
+		j, t, i := it.j, it.t, it.issue
+		if j.repo != r.Repo || !matches(i, t.PR) {
 			continue
 		}
-		issue := 0
-		if t.Kind == "issue" {
-			issue = t.Number
-			if !handoffs[issue] {
-				r.Events = append(r.Events, timelineEvent{Source: "issue-loop", Event: "draft_found", Issue: issue})
-				handoffs[issue] = true
+		if i > 0 && t.PR > 0 && !handoffs[i] && r.PR > 0 {
+			r.Events = append(r.Events, timelineEvent{Source: "issue-loop", Event: "draft_found", Issue: i, PR: t.PR})
+			handoffs[i] = true
+		}
+		r.addLaunches(launches, j.job.ID, t.Number, i)
+		outcome := t.State
+		if result, ok := j.progress.Results[t.Number]; ok {
+			if result.Paused {
+				outcome = "paused"
+			} else if t.PR > 0 && result.Reason == string(prMerged) {
+				outcome = "merged"
 			}
 		}
-		for _, a := range launches {
-			if a.JobID != j.job.ID || a.Item != t.Number {
-				continue
-			}
-			switch prPhase(a.Phase) {
-			case issueImplementation, prDraft, prReady:
-				if a.Phase == "issue" && issue == 0 {
-					continue
-				}
-				// Launch time alone does not establish prompt delivery.
-				if !a.DispatchedAt.IsZero() && !receipts[a.Phase+"_dispatch"] {
-					r.Events = append(r.Events, timelineEvent{Source: "agent-sessions", Event: a.Phase + "_dispatch", At: timelineTime(a.DispatchedAt), Issue: issue}.withSkills(nil))
-				}
-				r.Events = append(r.Events, timelineEvent{Source: "agent-sessions", Event: a.Phase + "_launch", At: timelineTime(a.StartedAt), Issue: issue})
-			}
+		e := timelineEvent{Source: j.job.Spec.Kind, Event: "task", Issue: i, PR: t.PR, Attempt: j.job.ID, Result: outcome}
+		if outcome == taskCancelled || outcome == taskBlocked || outcome == "paused" {
+			e.Unobserved = true
+			e.Recovery = "Inspect tmux-ai jobs logs " + j.job.ID + " and the retained pane before resuming."
+			r.addAgentExit(j, t, i)
 		}
-		result, ok := j.progress.Results[t.Number]
-		outcome := "recorded"
-		if ok && !result.Paused && result.Reason == string(prMerged) {
-			outcome = "merged"
-		} else if ok && result.Paused {
-			outcome = "paused"
-		}
-		r.Events = append(r.Events, timelineEvent{Source: j.job.Spec.Kind, Event: "task", Issue: issue, Result: outcome})
+		r.Events = append(r.Events, e)
 	}
+	r.addForeground(h.foreground, matches, handoffs, linkedIssue)
 	r.finish()
 	return r, nil
 }
 
+func (r *timelineReport) addLaunches(launches []*agentsession.Record, jobID string, number, i int) {
+	for _, a := range launches {
+		if a.JobID != jobID || a.Item != number {
+			continue
+		}
+		switch prPhase(a.Phase) {
+		case issueImplementation, prDraft, prReady:
+			if a.Phase == "issue" && i == 0 {
+				continue
+			}
+			e := timelineEvent{Source: "agent-sessions", Event: a.Phase + "_launch", At: timelineTime(a.StartedAt), Issue: i, Attempt: jobID}
+			r.Events = append(r.Events, e)
+			if !a.DispatchedAt.IsZero() {
+				e.At = timelineTime(a.DispatchedAt)
+				e.Event = a.Phase + "_dispatch"
+				if !slices.ContainsFunc(r.Events, func(other timelineEvent) bool {
+					return other.Event == e.Event && other.At != nil && other.At.Unix() == e.At.Unix() && (e.Event != "issue_dispatch" || other.Issue == i) && other.Source != "agent-sessions"
+				}) {
+					r.Events = append(r.Events, e.withSkills(nil))
+				}
+			}
+		}
+	}
+}
+
+func (r *timelineReport) addForeground(items []foregroundItem, matches func(int, int) bool, handoffs map[int]bool, linkedIssue int) {
+	for _, f := range items {
+		if f.Repo != r.Repo || !matches(f.Issue, f.PR) {
+			continue
+		}
+		e := timelineEvent{Source: "foreground", Event: "runner_started", Attempt: f.Token, At: timelineTime(f.Started), Issue: f.Issue, PR: f.PR}
+		r.Events = append(r.Events, e)
+		if f.Issue > 0 && f.PR > 0 && !handoffs[f.Issue] && r.PR > 0 {
+			r.Events = append(r.Events, timelineEvent{Source: "foreground", Event: "draft_found", Issue: f.Issue, PR: f.PR})
+			handoffs[f.Issue] = true
+		}
+		for _, stage := range f.Stages {
+			if slices.Contains(statsStages, stage.Name) {
+				e.Event, e.At, e.Result = "stage", timelineTime(stage.At), stage.Name
+				r.Events = append(r.Events, e)
+			}
+		}
+		e.Event, e.At, e.Result = "runner", timelineTime(f.Updated), f.State
+		if f.PR > 0 && f.State == taskDone && f.Reason == "merged" {
+			e.Result = "merged"
+			// A later direct PR run confirmed the result outside the stopped issue runner.
+			if f.Issue == 0 && linkedIssue > 0 && f.PR == r.PR && slices.ContainsFunc(items, func(prev foregroundItem) bool {
+				return prev.Repo == f.Repo && prev.Issue == linkedIssue && prev.PR == f.PR && prev.Token != f.Token &&
+					(prev.State == taskCancelled || prev.State == taskBlocked || prev.State == jobFailed) && prev.Updated.Before(f.Started)
+			}) {
+				e.Event = "external_takeover"
+				e.Unobserved = true
+			}
+		}
+		if f.Reason == "agent_exit" {
+			r.Events = append(r.Events, timelineEvent{Source: "foreground", Event: "agent_exit", Result: "exited", Issue: f.Issue, PR: f.PR, Attempt: f.Token})
+		}
+		if f.State != taskDone && f.State != taskRunning {
+			e.Unobserved = true
+			e.Recovery = "Inspect the retained pane and checkout before resuming."
+			if f.Issue > 0 {
+				e.Recovery += " Check branch " + issueLoopBranch(f.Issue) + "."
+			}
+		}
+		r.Events = append(r.Events, e)
+	}
+}
+
+var timelineAgentExit = regexp.MustCompile(`(?:^|: )non-interactive agent: (signal: killed|exit status [0-9]+)$`)
+
+// The diagnostic belongs to the job item, not the runner's exit status.
+// Never print arbitrary log text or infer why a process was killed.
+func (r *timelineReport) addAgentExit(j historyJob, t taskView, issue int) {
+	info, err := os.Lstat(j.logPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	file, err := os.Open(j.logPath)
+	if err != nil {
+		return
+	}
+	defer file.Close()
+	selected := len(j.job.Spec.Numbers) == 1 && j.progress.Dependencies == nil
+	scan := bufio.NewScanner(file)
+	for scan.Scan() {
+		line := scan.Text()
+		if m := itemHeading.FindStringSubmatch(line); m != nil {
+			selected = m[2] == fmt.Sprint(t.Number) && (m[1] == "Issue") == (t.Kind == "issue")
+		}
+		if match := timelineAgentExit.FindStringSubmatch(line); selected && match != nil {
+			result := strings.TrimPrefix(match[1], "signal: ")
+			r.Events = append(r.Events, timelineEvent{Source: "job-log", Event: "agent_exit", Issue: issue, PR: t.PR, Attempt: j.job.ID, Result: result})
+			return
+		}
+	}
+}
+
+func (r *timelineReport) addActiveDraft(handoffs map[int]bool) {
+	gate, err := newDraftReadyGate(fmt.Sprintf("https://%s/pull/%d", r.Repo, r.PR), r.PR)
+	if err != nil {
+		return
+	}
+	data, err := readGenericPRReport(filepath.Join(gate.dir, "active-draft.json"))
+	var receipt draftTaskReceipt
+	if err != nil || data == nil || json.Unmarshal(data, &receipt) != nil || receipt.Dir == "" {
+		return
+	}
+	e := timelineEvent{Source: "active-draft", Event: "draft_pending", Unobserved: true, Recovery: "Inspect the saved Draft task and pane before using --observe."}
+	received := false
+	if validDraftTempDir(receipt.Dir, "tmux-ai-pr-task-") {
+		if info, err := os.Lstat(filepath.Join(receipt.Dir, "received")); err == nil && info.IsDir() {
+			received = true
+			e.Event, e.Unobserved = "draft_received", false
+			e.At = timelineTime(info.ModTime())
+		}
+	}
+	d := receipt.Dispatch
+	if d == nil {
+		d = &draftDispatch{}
+	}
+	if d.Started == "" && !receipt.Submitted.IsZero() {
+		d.Started = receipt.Submitted.UTC().Format(time.RFC3339Nano)
+	}
+	if !received {
+		e.At = timelineTime(receipt.Submitted)
+	}
+	if received {
+		d.Skills = readDispatchSkills(receipt.Dir)
+		e = e.withSkills(d.Skills)
+	}
+	r.addDispatch(d, 0, e.Source, handoffs, received)
+	r.Events = append(r.Events, e)
+}
+
+func (r *timelineReport) addDispatch(d *draftDispatch, round int, source string, handoffs map[int]bool, confirmed bool) {
+	add := func(e timelineEvent) {
+		for _, old := range r.Events {
+			if old.Event != e.Event || old.Issue != e.Issue {
+				continue
+			}
+			if old.DispatchID != "" && e.DispatchID != "" {
+				if old.DispatchID == e.DispatchID {
+					return
+				}
+			} else if old.Head == e.Head && old.Base == e.Base && old.At != nil && e.At != nil && old.At.Equal(*e.At) {
+				return
+			}
+		}
+		r.Events = append(r.Events, e)
+	}
+	if i := d.Issue; i != nil && i.Number > 0 && (r.Issue == 0 || i.Number == r.Issue) {
+		add(timelineEvent{Source: source, Event: "issue_dispatch", Issue: i.Number, At: parseTimelineTime(i.Started), Head: timelineVersion(i.Head)}.withSkills(i.Skills))
+		if !handoffs[i.Number] {
+			r.Events = append(r.Events, timelineEvent{Source: source, Event: "draft_found", Issue: i.Number, Head: timelineVersion(i.SubmittedHead)})
+			handoffs[i.Number] = true
+		}
+	}
+	if confirmed {
+		add(timelineEvent{Source: source, Event: "draft_dispatch", Round: round, At: parseTimelineTime(d.Started), Head: timelineVersion(d.Head), Base: timelineVersion(d.Base)}.withSkills(d.Skills))
+	}
+}
+
 func (r *timelineReport) addRounds(rows []historyRound, handoffs map[int]bool) {
 	const source = "review-rounds"
-	seen := map[[4]string]bool{}
-	issues := map[[4]string]bool{}
+
 	last := 0
 	for _, row := range rows {
 		if row.PR != r.PR || row.repo != r.Repo {
@@ -232,24 +445,7 @@ func (r *timelineReport) addRounds(rows []historyRound, handoffs map[int]bool) {
 		}
 		last = row.Round
 		if d := row.Dispatch; d != nil {
-			if i := d.Issue; i != nil && i.Number > 0 {
-				e := timelineEvent{Source: source, Event: "issue_dispatch", Issue: i.Number, At: parseTimelineTime(i.Started), Head: timelineVersion(i.Head)}.withSkills(i.Skills)
-				key := [4]string{fmt.Sprint(i.Number), e.DispatchID, i.Started, i.Head}
-				if !issues[key] {
-					issues[key] = true
-					r.Events = append(r.Events, e)
-				}
-				if !handoffs[i.Number] {
-					r.Events = append(r.Events, timelineEvent{Source: source, Event: "draft_found", Issue: i.Number, Head: timelineVersion(i.SubmittedHead)})
-					handoffs[i.Number] = true
-				}
-			}
-			e := timelineEvent{Source: source, Event: "draft_dispatch", Round: row.Round, At: parseTimelineTime(d.Started), Head: timelineVersion(d.Head), Base: timelineVersion(d.Base)}.withSkills(d.Skills)
-			key := [4]string{e.DispatchID, d.Started, d.Head, d.Base}
-			if !seen[key] {
-				seen[key] = true
-				r.Events = append(r.Events, e)
-			}
+			r.addDispatch(d, row.Round, source, handoffs, true)
 		} else {
 			r.Notes = append(r.Notes, fmt.Sprintf("Round %d missing dispatch.", row.Round))
 		}
@@ -321,13 +517,30 @@ func (r *timelineReport) finish() {
 
 func (r timelineReport) write(out io.Writer) error {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s #%d %s\n", r.Repo, r.PR, r.Status)
+	if r.Issue > 0 {
+		fmt.Fprintf(&b, "%s issue #%d %s", r.Repo, r.Issue, r.Status)
+		if r.PR > 0 {
+			fmt.Fprintf(&b, " pr=%d", r.PR)
+		}
+		b.WriteByte('\n')
+	} else {
+		fmt.Fprintf(&b, "%s #%d %s\n", r.Repo, r.PR, r.Status)
+	}
 	for _, e := range r.Events {
 		at := "unknown"
 		if e.At != nil {
 			at = e.At.Format(time.RFC3339Nano)
 		}
 		fmt.Fprintf(&b, "%s %s %s", at, e.Source, e.Event)
+		if e.Attempt != "" {
+			fmt.Fprintf(&b, " attempt=%s", e.Attempt)
+		}
+		if e.PR > 0 {
+			fmt.Fprintf(&b, " pr=%d", e.PR)
+		}
+		if e.Recovery != "" {
+			fmt.Fprintf(&b, " recovery=%q", e.Recovery)
+		}
 		if e.Issue > 0 {
 			fmt.Fprintf(&b, " issue=%d", e.Issue)
 		}

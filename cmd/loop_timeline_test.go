@@ -139,3 +139,161 @@ func TestLoopTimelineDirect(t *testing.T) {
 		t.Fatal(data)
 	}
 }
+
+func timelineQuery(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	c := newLoopEntryCommand()
+	var out bytes.Buffer
+	c.SetOut(&out)
+	c.SetErr(&out)
+	c.SetArgs(append([]string{"timeline"}, args...))
+	err := c.Execute()
+	if strings.Contains(out.String(), "SECRET") {
+		t.Fatal("private data in report")
+	}
+	return out.String(), err
+}
+
+func TestLoopTimelineBeforeReview(t *testing.T) {
+	dir := taskTestState(t)
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("TMPDIR", t.TempDir())
+	now := time.Now().UTC()
+	f := foregroundItem{Token: "0000000000000001", Repo: "github.com/owner/repo", Issue: 416, PR: 196, Started: now, State: taskCancelled, dir: filepath.Join(dir, "foreground")}
+	if err := os.Mkdir(f.dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.save(now.Add(time.Minute))
+	g, _ := newDraftReadyGate("https://github.com/owner/repo/pull/196", 196)
+	if err := os.MkdirAll(g.dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	task := filepath.Join(os.TempDir(), "tmux-ai-pr-task-123")
+	if err := os.Mkdir(task, 0700); err != nil {
+		t.Fatal(err)
+	}
+	d := &draftDispatch{Started: now.Format(time.RFC3339), Head: "abc", Issue: &issueDispatch{Number: 416, Started: now.Add(-time.Minute).Format(time.RFC3339)}}
+	if err := saveLoopJSON(filepath.Join(g.dir, "active-draft.json"), draftTaskReceipt{Dir: task, Dispatch: d, Submitted: now, Pane: "SECRET"}); err != nil {
+		t.Fatal(err)
+	}
+	if out := runTimeline(t); !strings.Contains(out, "draft_pending") || strings.Contains(out, "draft_received") {
+		t.Fatal(out)
+	}
+	if err := os.Mkdir(filepath.Join(task, "received"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"--issue", "416"}, {"--pr", "196"}} {
+		for _, suffix := range []string{"", "--json"} {
+			query := append([]string{}, args...)
+			if suffix != "" {
+				query = append(query, suffix)
+			}
+			out, err := timelineQuery(t, query...)
+			if err != nil || strings.Count(out, "draft_dispatch") != 1 || strings.Count(out, "issue_dispatch") != 1 || !strings.Contains(out, "draft_received") {
+				t.Fatal(err, out)
+			}
+		}
+	}
+	// The first review can be saved while the active handoff still exists.
+	d.Skills = readDispatchSkills(task)
+	row := reviewRound{PR: 196, PRURL: "https://github.com/owner/repo/pull/196", Round: 1, Outcome: reviewNeedsFix, Time: now.Add(2 * time.Minute).Format(time.RFC3339), Dispatch: d}
+	timelineLedger(t, "overlap", row)
+	out := runTimeline(t, "--json")
+	if strings.Count(out, "draft_dispatch") != 1 || strings.Count(out, "issue_dispatch") != 1 || !strings.Contains(out, "draft_received") {
+		t.Fatal(out)
+	}
+}
+
+func checkTimelineFormats(t *testing.T, args, want, absent []string) {
+	t.Helper()
+	for _, asJSON := range []bool{false, true} {
+		if asJSON {
+			args = append(args, "--json")
+		}
+		out, err := timelineQuery(t, args...)
+		if err != nil || asJSON && !json.Valid([]byte(out)) {
+			t.Fatal(err, out)
+		}
+		for _, v := range want {
+			if !strings.Contains(out, v) {
+				t.Errorf("missing %q: %s", v, out)
+			}
+		}
+		for _, v := range absent {
+			if strings.Contains(out, v) {
+				t.Errorf("unexpected %q: %s", v, out)
+			}
+		}
+	}
+}
+
+func TestLoopTimelineIssueAttempts(t *testing.T) {
+	dir := taskTestState(t)
+	t.Setenv("PATH", t.TempDir())
+	const first = "0000000000000001"
+	const second = "0000000000000002"
+	saveTaskJob(t, dir, first, jobFailed, "issue-loop", []int{416}, &loopProgress{Item: 416})
+	saveTaskJob(t, dir, second, jobStopped, "issue-loop", []int{416}, &loopProgress{Item: 416})
+	if err := os.WriteFile(loopJobPath(dir, second, ".log"), []byte("[1/1] Issue #416\nSECRET: non-interactive agent: signal: killed\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--issue", "416", "--repo", "owner/repo"}
+	checkTimelineFormats(t, args, []string{first, second, "blocked", "cancelled", "agent_exit", "killed", "unobserved", "jobs logs"}, []string{"OOM", "operator", "merged", "draft_found", "external_takeover"})
+	out, err := timelineQuery(t, "--issue", "416", "--json")
+	var r timelineReport
+	if err != nil || json.Unmarshal([]byte(out), &r) != nil || r.PR != 0 || len(r.Events) != 3 || r.Events[1].Attempt != second || r.Events[1].Event != "agent_exit" || r.Events[2].Result != "cancelled" {
+		t.Fatal(err, out)
+	}
+}
+
+func TestLoopTimelineExternalResult(t *testing.T) {
+	dir := filepath.Join(taskTestState(t), "foreground")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	now := time.Now().UTC()
+	f := foregroundItem{Repo: "github.com/owner/repo", Token: "0000000000000001", Issue: 416, PR: 196, Started: now, State: taskCancelled, dir: dir}
+	f.save(now.Add(time.Minute))
+	f.Issue, f.Token, f.Started, f.State = 0, "0000000000000002", now.Add(2*time.Minute), taskDone
+	f.save(now.Add(3 * time.Minute))
+	args := []string{"--issue", "416"}
+	checkTimelineFormats(t, args, []string{"cancelled", "unobserved", "tmux-ai/issue-416"}, []string{"external_takeover", "merged"})
+	f.Reason = "merged"
+	f.save(now.Add(4 * time.Minute))
+	checkTimelineFormats(t, args, []string{"cancelled", "external_takeover", "merged", "unobserved"}, nil)
+	f.PR, f.Token = 197, "0000000000000003"
+	f.save(now.Add(5 * time.Minute))
+	checkTimelineFormats(t, []string{"--pr", "197"}, []string{"merged"}, []string{"issue", "external_takeover"})
+}
+
+func TestLoopTimelineIssueIdentity(t *testing.T) {
+	taskTestState(t)
+	t.Setenv("PATH", t.TempDir())
+	args := []string{"--issue", "416"}
+	checkTimelineFormats(t, args, []string{"no_data"}, nil)
+	row := reviewRound{PR: 196, Round: 1, Time: "2026-01-01T10:00:00Z", Outcome: reviewPassed, Dispatch: &draftDispatch{Started: "2026-01-01T09:00:00Z", Issue: &issueDispatch{Number: 416, Started: "2026-01-01T08:00:00Z"}}}
+	timelineLedger(t, "legacy", row)
+	checkTimelineFormats(t, args, []string{"unknown repository", "no_data"}, []string{"review", "passed"})
+	row.PRURL = "https://github.com/owner/repo/pull/196"
+	timelineLedger(t, "one", row)
+	checkTimelineFormats(t, args, []string{"issue_dispatch", "passed", "196"}, nil)
+	row.PRURL = "https://github.com/other/repo/pull/196"
+	row.Head = "badbad"
+	timelineLedger(t, "two", row)
+	for _, invalid := range [][]string{args, {}, {"--pr", "196", "--issue", "416"}, {"--pr", "0", "--issue", "416"}, {"--issue", "-1"}} {
+		for _, jsonMode := range []bool{false, true} {
+			if jsonMode {
+				invalid = append(invalid, "--json")
+			}
+			if out, err := timelineQuery(t, invalid...); err == nil {
+				t.Fatal(invalid, out)
+			}
+		}
+	}
+	args = append(args, "--repo", "Owner/Repo")
+	checkTimelineFormats(t, args, []string{"passed"}, []string{"badbad"})
+	row.PR, row.PRURL = 197, "https://github.com/owner/repo/pull/197"
+	timelineLedger(t, "three", row)
+	checkTimelineFormats(t, args, []string{"Multiple candidates", "196", "197", "unobserved"}, []string{"passed", "badbad", "merged"})
+}
