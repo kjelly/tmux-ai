@@ -49,7 +49,7 @@ func TestLoopRetroIntervals(t *testing.T) {
 
 func readRetroTest(t *testing.T, w historyWindow) retroReport {
 	t.Helper()
-	h, err := readReviewHistory()
+	h, err := readLoopHistory()
 	if err != nil {
 		t.Fatal(err)
 	}

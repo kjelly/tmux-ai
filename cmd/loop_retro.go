@@ -11,6 +11,7 @@ import (
 )
 
 type retroReport struct {
+	Returns     []readyReturn             `json:"ready_returns"`
 	Rounds      int                       `json:"rounds"`
 	Outcomes    map[string]int            `json:"outcomes"`
 	UnknownRepo int                       `json:"unknown_repo_rounds"`
@@ -192,9 +193,10 @@ func (c *retroCase) measure(start time.Time, next historyRound) {
 
 func summarizeRetro(h loopHistory, w historyWindow) retroReport {
 	s := retroReport{
+		Returns: h.readyReturns(w),
 		Invalid: h.invalid, Outcomes: map[string]int{}, Cases: []retroCase{},
 		Stages: map[string]*retroDuration{"to_dispatch": {}, "after_dispatch": {}, "unobserved": {}, "ci_wait": {}, "review": {}},
-		Note:   "Local reviewed rounds only (up to 50 per ledger). No pre-review failures, downtime causes or post-merge regressions. Wall intervals may overlap and include human work or downtime. Stage observations overlap dispatch splits. Repeated rejection does not establish a shared cause.",
+		Note:   "Ready returns are separate from local reviewed rounds (up to 50 per ledger). No pre-review failures, downtime causes or post-merge regressions. Wall intervals may overlap and include human work or downtime. Stage observations overlap dispatch splits. Repeated rejection does not establish a shared cause.",
 	}
 	for l, ledger := range h.ledgers {
 		included := false
@@ -294,6 +296,7 @@ func (s retroReport) write(out io.Writer) error {
 		fmt.Fprintln(&b, c.ID, c.Round, c.Next, c.Class, c.Version, c.Escalated, resumed, statsValue(c.Interval), statsValue(c.ToDispatch), statsValue(c.AfterDispatch), statsValue(c.Unobserved), statsValue(c.CI), statsValue(c.Review))
 	}
 	fmt.Fprintln(&b, s.Note)
+	writeReadyReturns(&b, s.Returns)
 	_, err := io.WriteString(out, b.String())
 	return err
 }

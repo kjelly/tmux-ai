@@ -56,6 +56,7 @@ type loopItemResult struct {
 }
 
 type loopProgress struct {
+	Returns []readyReturn `json:",omitempty"`
 	// Latest confirmed outcome by job item, independent of the resume cursor.
 	Results               map[int]loopItemResult `json:",omitempty"`
 	Index, Item, PR       int

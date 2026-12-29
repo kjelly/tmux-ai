@@ -796,13 +796,22 @@ tmux-ai loop retro
 tmux-ai loop retro --since 30d --repo owner/name --json
 ```
 
-只讀本機兩個 loop 的 `review-rounds.json`。預設統計最近 30 天，母數包含一次通過、缺派工資料的輪次。
+審查輪次取自本機兩個 loop 的 `review-rounds.json`。Ready 退回另讀前景歷史與背景工作進度。預設統計最近 30 天，母數包含一次通過、缺派工資料的輪次。
 先在同一檔案依原順序配對相鄰的同 repo、同 PR 輪次，再依起始結果時間篩選。沒有 URL 的舊紀錄只納入全域及未知來源計數，以報表內檔案序號識別。每檔最多保留 50 輪，首輪編號大於 1 的檔案計入 `trimmed_ledgers`。損毀檔案或無效輪次計入 `invalid_records`。
 
 - 只有 `reviewer_rejected=true` 的 `needs_fix` 算明確退回。依下一輪結果及本輪審查者提供的嚴重性／範圍分別統計，按次數遞減排列，`time_rank` 按有效間隔總秒數由長至短排名。列出樣本數、未知數、中位秒數與 HEAD／live base 變化。下一輪也是明確退回就算一次連退，相同檔名或 `repeated` 無法證明根因相同。末輪沒有後續結果列未知。
 - 案例列出 PR 和起始輪次。例如 10:00 退回、10:05 派工、10:35 再退回、11:00 通過，連退間隔為 2,100 秒（派工前 300、派工後 1,800），退回轉通過為 1,500 秒。只有下一輪 `dispatch.started` 落在兩次結果之間才拆分。
 - `escalated` 表示本輪轉人工，`resumed` 表示下一輪從接管開始觀測。從退回到下一輪觀測起點的空檔列為 `unobserved`，同一 runner 連續觀測時為 0，重新接管只看最後保留的觀測。CI 等待及獨立審查只取下一輪實測值，與派工前後的間隔可能重疊。缺值、倒置或接管跨越前次結果時，無法判定的耗時顯示 unknown（JSON 為 null）。
 - 並行的牆鐘間隔可重疊，包含人工與停機，不能換算為可省工時。僅涵蓋已送審輪次，無法還原未送審失敗、完整停機原因或合併後回歸。
+
+#### Ready 退回 Draft
+
+`loop timeline` 的 `ready_return` 和 `loop failures`、`loop retro` 的 `ready_returns` 共用同一筆 runner 紀錄。Issue 交接後也只記一次。退回不增加審查輪數、拒絕次數、失敗排名或輪次間隔。例如兩輪都通過，中間因 base 前進退回一次，仍是兩次 passed、零次 rejected。
+
+- `ready_agent` 表示已確認 Ready 的修復交接。專門要求更新 base 驗收的任務，或原因以 `base_changed:` 開頭且同 HEAD 的新舊 base 確實不同，列為 `base_changed`。其他修復列為 `repair`，即使同期 base 有變化。只顯示分類，不輸出 agent 原文。
+- `revision / head_changed` 表示 Draft 的 HEAD 與原驗收不同。可用時列出原 HEAD、base 和退回時觀測的 live HEAD、base。缺少證據時列為 `runner / unknown`。舊紀錄不從相鄰階段推算退回，也不從合併先後猜測是哪個 PR 推進了 base。
+- 起點是 runner 確認交接並進入 Draft 的時間，包含從 `merge-queue` 標籤等待階段退回。`to_ready_seconds` 算到同一次執行下次進入 Ready，`to_merged_seconds` 算到 runner 記下 merged，包含可能的 Issue 關閉等待。09:46:11 退回、10:12:55 重回 Ready、10:16:54 記下 merged，分別是 1,604 秒和 1,843 秒。兩段牆鐘時間重疊，可能含人工等待或停機。未觀測到終點或中斷後由其他執行接手時，缺值顯示 unknown（JSON 為 null）。
+- failures 和 retro 依退回時間套用 `--since`，保留同次執行已知的終點。兩者沿用 `--repo`，failures 也沿用 `--checkout`。timeline 依既有 Issue／PR 關聯查詢。
 
 ### `loop timeline` — 按時間追查單一 Issue 或 PR
 

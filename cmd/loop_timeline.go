@@ -52,6 +52,7 @@ func newTimelineCommand() *cobra.Command {
 }
 
 type timelineEvent struct {
+	Return      *readyReturnDetails `json:"ready_return,omitempty"`
 	runs        validationReport
 	Validation  []timelineValidation `json:"validation,omitempty"`
 	Verified    int                  `json:"runner_verified_checks,omitempty"`
@@ -230,6 +231,14 @@ func buildTimeline(h loopHistory, pr, issue int, repo string) (timelineReport, e
 			return i == issue
 		}
 		return r.PR > 0 && p == r.PR || linkedIssue > 0 && i == linkedIssue && p == 0
+	}
+	for _, e := range h.readyReturns(historyWindow{repo: r.Repo}) {
+		if e.Repo == r.Repo && matches(e.Issue, e.PR) {
+			r.Events = append(r.Events, timelineEvent{
+				Event: "ready_return", At: timelineTime(e.At), Source: e.Source,
+				Issue: e.Issue, PR: e.PR, Head: e.Head, Base: e.Base, Return: &e.readyReturnDetails,
+			})
+		}
 	}
 	handoffs := map[int]bool{}
 	if r.PR > 0 {
@@ -586,6 +595,9 @@ func (r timelineReport) write(out io.Writer) error {
 			fmt.Fprintf(&b, " round=%d", e.Round)
 		}
 		fmt.Fprintf(&b, " head=%s base=%s result=%s", orDash(e.Head), orDash(e.Base), orDash(e.Result))
+		if e.Return != nil {
+			e.Return.write(&b)
+		}
 		if e.SkillStatus != "" {
 			fmt.Fprintf(&b, " dispatch_id=%s agent_skill_report=%s", orDash(e.DispatchID), e.SkillStatus)
 			if e.Skills != nil {

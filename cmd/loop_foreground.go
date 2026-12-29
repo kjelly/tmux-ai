@@ -23,6 +23,7 @@ type foregroundStage struct {
 }
 
 type foregroundItem struct {
+	Returns               []readyReturn `json:",omitempty"`
 	Run, Token, Namespace string
 	Repo, Checkout        string
 	Issue, PR             int
@@ -114,11 +115,15 @@ func (f *foregroundItem) transition(stage string, at time.Time) {
 }
 
 func (f *foregroundItem) finish(state, reason string) {
+	f.finishAt(state, reason, time.Now())
+}
+
+func (f *foregroundItem) finishAt(state, reason string, at time.Time) {
 	if f == nil || f.State != taskRunning {
 		return
 	}
 	f.State, f.Reason = state, reason
-	f.transition("", time.Now())
+	f.transition("", at)
 	trimForeground(f.dir, foregroundLimit)
 }
 

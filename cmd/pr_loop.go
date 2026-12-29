@@ -1948,6 +1948,10 @@ func (githubForge) workflow(ctx context.Context, repo string, number int) (prWor
 func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send prCommandSender, reviewReady func(context.Context) error, checkPane func(context.Context, prPhase) (string, error), handBack func(context.Context) (bool, error), waitingForDraftCI func() bool, wait func(context.Context, time.Duration) error, now func() time.Time, out io.Writer) error {
 	timing := timingFor(ctx)
 	defer timing.clear()
+	if timing != nil {
+		timing.pendingReturn = readyReturn{}
+		timing.returnCount = 0
+	}
 	var dispatched, candidate prPhase
 	var phaseStarted time.Time
 	phaseTimeoutError := func() error {
@@ -2009,7 +2013,9 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 			case prMerged:
 				timing.enter("")
 				if timing != nil {
-					timing.history.finish(taskDone, "merged")
+					at := timing.now()
+					timing.recordPhase(o, phase, dispatched, at)
+					timing.history.finishAt(taskDone, "merged", at)
 				}
 				fmt.Fprintf(out, "PR %s#%d: merged; stopped.\n", o.Repo, o.Number)
 				return nil
@@ -2056,7 +2062,11 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 						if actions >= o.MaxActions {
 							return fmt.Errorf("reached --max-actions=%d before merge", o.MaxActions)
 						}
-						timing.enter(string(phase))
+						if timing != nil {
+							at := timing.now()
+							timing.recordPhase(o, phase, dispatched, at)
+							timing.enterAt(string(phase), at)
+						}
 						if phase == prReady {
 							if o.DryRun {
 								showPRReviewPlan(o, out)

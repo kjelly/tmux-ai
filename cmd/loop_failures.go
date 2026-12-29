@@ -23,6 +23,7 @@ type failureRow struct {
 }
 
 type failureReport struct {
+	Returns  []readyReturn `json:"ready_returns"`
 	Failures []*failureRow `json:"failures"`
 	Invalid  int           `json:"invalid_records"`
 	Note     string        `json:"note"`
@@ -45,7 +46,7 @@ func reviewFailure(r historyRound) string {
 var failureRepoPattern = regexp.MustCompile(`^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9_.-]+/[a-z0-9_.-]+$`)
 
 func summarizeLoopFailures(h loopHistory, w historyWindow) failureReport {
-	report := failureReport{Failures: []*failureRow{}, Invalid: h.invalid, Note: "Task outcomes and review events overlap. Intervals may include human work and downtime."}
+	report := failureReport{Returns: h.readyReturns(w), Failures: []*failureRow{}, Invalid: h.invalid, Note: "Task outcomes and review events overlap. Intervals may include human work and downtime."}
 	type key struct {
 		category string
 		unlinked bool
@@ -161,6 +162,7 @@ func (r failureReport) write(out io.Writer) error {
 		fmt.Fprintf(&b, "%s %t %d %d %d %g %d %d %s %s\n", f.Category, f.Unlinked, f.Events, f.Affected, f.Repeats, f.Seconds, f.Samples, f.Unknown, rank, strings.Join(f.Cases, ","))
 	}
 	fmt.Fprintf(&b, "invalid_records=%d\n%s\n", r.Invalid, r.Note)
+	writeReadyReturns(&b, r.Returns)
 	_, err := io.WriteString(out, b.String())
 	return err
 }
