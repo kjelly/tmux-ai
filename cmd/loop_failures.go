@@ -76,7 +76,7 @@ func summarizeLoopFailures(h loopHistory, w historyWindow) failureReport {
 		}
 		category := f.Reason
 		switch category {
-		case "agent_blocked", "agent_exit", "human", "deferred", "cancelled", "interrupted", "failed":
+		case inputError, "agent_blocked", "agent_exit", "human", "deferred", "cancelled", "interrupted", "failed":
 		default:
 			category = "unknown"
 		}
@@ -98,7 +98,7 @@ func summarizeLoopFailures(h loopHistory, w historyWindow) failureReport {
 			result, confirmed := j.progress.Results[t.Number]
 			switch {
 			case !confirmed && j.failedItem(i, active, t.Number):
-				add("failed", t.ID, j.repo == "")
+				add(j.failureCategory(), t.ID, j.repo == "")
 			case result.Paused || (!confirmed && j.job.State == jobDone && i == active && strings.HasPrefix(t.Phase, "left to a person")):
 				add("human", t.ID, j.repo == "")
 			}

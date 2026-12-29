@@ -166,8 +166,11 @@ func buildTimeline(h loopHistory, pr, issue int, repo string) (timelineReport, e
 		if j.job.Spec.Options.Forge == "local" {
 			continue
 		}
-		tasks, _ := savedJobTasks(j.job, j.progress, "")
-		for _, t := range tasks {
+		tasks, active := savedJobTasks(j.job, j.progress, "")
+		for index, t := range tasks {
+			if _, ok := j.progress.Results[t.Number]; !ok && j.progress.Phase == inputError && j.failedItem(index, active, t.Number) {
+				t.State = inputError
+			}
 			i := 0
 			if t.Kind == "issue" {
 				i = t.Number
@@ -352,7 +355,7 @@ func (r *timelineReport) addForeground(items []foregroundItem, matches func(int,
 				r.Events = append(r.Events, e)
 			}
 		}
-		e.Event, e.At, e.Result = "runner", timelineTime(f.Updated), f.State
+		e.Event, e.At, e.Result = "runner", timelineTime(f.Updated), f.outcome()
 		if f.PR > 0 && f.State == taskDone && f.Reason == "merged" {
 			e.Result = "merged"
 			// A later direct PR run confirmed the result outside the stopped issue runner.
@@ -367,7 +370,7 @@ func (r *timelineReport) addForeground(items []foregroundItem, matches func(int,
 		if f.Reason == "agent_exit" {
 			r.Events = append(r.Events, timelineEvent{Source: "foreground", Event: "agent_exit", Result: "exited", Issue: f.Issue, PR: f.PR, Attempt: f.Token})
 		}
-		if f.State != taskDone && f.State != taskRunning {
+		if e.Result != inputError && f.State != taskDone && f.State != taskRunning {
 			e.Unobserved = true
 			e.Recovery = "Inspect the retained pane and checkout before resuming."
 			if f.Issue > 0 {

@@ -388,7 +388,7 @@ func (s *loopServer) finish(id string, interrupted bool, runErr error) error {
 		if err != nil {
 			return err
 		}
-		next.Hold = next.State != jobDone && !job.Spec.Options.DryRun && p.Item != 0
+		next.Hold = next.State != jobDone && p.Phase != inputError && !job.Spec.Options.DryRun && p.Item != 0
 		if next.State == jobFailed && p.Phase == loopPhaseBatchDeferred {
 			next.Detail = deferredIssueBatch(p.DeferredIssues).Error()
 			next.Hold = false

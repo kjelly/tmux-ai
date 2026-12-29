@@ -64,7 +64,7 @@ func summarizeLoopHistory(h loopHistory, w historyWindow) loopStats {
 	for _, name := range statsStages {
 		s.Stages[name] = &stageStats{}
 	}
-	for _, state := range []string{taskDone, jobFailed, taskRunning, taskQueued, taskBlocked, taskCancelled, "unknown"} {
+	for _, state := range []string{taskDone, jobFailed, inputError, taskRunning, taskQueued, taskBlocked, taskCancelled, "unknown"} {
 		s.Tasks[state] = 0
 	}
 	total := 0
@@ -79,7 +79,7 @@ func summarizeLoopHistory(h loopHistory, w historyWindow) loopStats {
 			continue
 		}
 		total++
-		s.Tasks[f.State]++
+		s.Tasks[f.outcome()]++
 		for _, stage := range f.Stages {
 			// Unfiltered CI and review samples belong to the independent ledger.
 			if !h.byCheckout && (stage.Name == "review" || stage.Name == "ci_wait") {
@@ -108,7 +108,7 @@ func summarizeLoopHistory(h loopHistory, w historyWindow) loopStats {
 				state = "unknown"
 				s.Invalid++
 			} else if !confirmed && j.failedItem(i, active, t.Number) {
-				state = jobFailed
+				state = j.failureCategory()
 			} else if !confirmed && j.job.State == jobDone && state == taskBlocked && !strings.HasPrefix(t.Phase, "left to a person") && !slices.Contains(j.progress.DeferredIssues, t.Number) {
 				state = "unknown"
 			}

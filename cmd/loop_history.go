@@ -217,6 +217,20 @@ func (h loopHistory) readLedgers() (loopHistory, error) {
 	return h, nil
 }
 
+func (f foregroundItem) outcome() string {
+	if f.State == jobFailed && f.Reason == inputError {
+		return inputError
+	}
+	return f.State
+}
+
+func (j historyJob) failureCategory() string {
+	if j.progress.Phase == inputError {
+		return inputError
+	}
+	return jobFailed
+}
+
 func (j historyJob) failedItem(i, active, number int) bool {
 	return j.job.State == jobFailed && i == active && j.progress.Phase != loopPhaseBatchDeferred && !slices.Contains(j.progress.DeferredIssues, number)
 }

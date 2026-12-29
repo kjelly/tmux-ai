@@ -134,6 +134,8 @@ func (f *foregroundItem) stop(err error) {
 	var blocker *prAgentBlocker
 	var human personStop
 	switch {
+	case isWrongTarget(err):
+		f.finish(jobFailed, inputError)
 	case errors.Is(err, context.Canceled), errors.Is(err, errLoopStopped):
 		f.finish(taskCancelled, "cancelled")
 	case errors.As(err, &blocker), errors.As(err, new(*issueAgentBlocker)):

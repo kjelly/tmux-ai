@@ -85,6 +85,9 @@ func (r *loopRetry) failure(cmd *cobra.Command, numbers []int, err error) error 
 	if err == nil {
 		return nil
 	}
+	if isWrongTarget(err) {
+		return err
+	}
 	var remaining []int
 	for _, n := range numbers {
 		if !r.done[n] {
