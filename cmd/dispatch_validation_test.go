@@ -77,6 +77,22 @@ func TestTimelineValidationDirectDraft(t *testing.T) {
 	}
 }
 
+// A receipt reused after an aborted review can gain runs the first round lacked.
+func TestTimelineValidationReusedReceipt(t *testing.T) {
+	taskTestState(t)
+	first, second := validationFixture("1", 60, 0), validationFixture("2", 90, 0)
+	round := func(n int, data string) reviewRound {
+		return reviewRound{PR: 196, PRURL: "https://github.com/owner/repo/pull/196", Round: n, Dispatch: &draftDispatch{
+			Skills: &dispatchSkills{ID: strings.Repeat("9", 32)}, Validation: validationFile(t, data)}}
+	}
+	timelineLedger(t, "reused", round(1, "["+first+"]"), round(2, "["+first+","+second+"]"))
+	out := runTimeline(t)
+	if strings.Count(out, "draft_dispatch") != 1 || strings.Count(out, "duration_seconds=60") != 1 || strings.Count(out, "duration_seconds=90") != 1 ||
+		strings.Count(out, "possible_duplicate_of="+strings.Repeat("1", 32)) != 1 {
+		t.Fatal(out)
+	}
+}
+
 func TestValidationOptional(t *testing.T) {
 	run := validationFixture("1", 60, 0)
 	for _, bad := range []string{"{}", strings.Repeat(" ", 4096) + "[" + run + "]", "[" + strings.Repeat(run+",", 6) + run + "]",

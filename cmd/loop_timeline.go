@@ -434,15 +434,18 @@ func (r *timelineReport) addActiveDraft(handoffs map[int]bool) {
 
 func (r *timelineReport) addDispatch(d *draftDispatch, round int, source string, handoffs map[int]bool, confirmed bool) {
 	add := func(e timelineEvent) {
-		for _, old := range r.Events {
+		for i := range r.Events {
+			old := &r.Events[i]
 			if old.Event != e.Event || old.Issue != e.Issue {
 				continue
 			}
+			same := old.Head == e.Head && old.Base == e.Base && old.At != nil && e.At != nil && old.At.Equal(*e.At)
 			if old.DispatchID != "" && e.DispatchID != "" {
-				if old.DispatchID == e.DispatchID {
-					return
-				}
-			} else if old.Head == e.Head && old.Base == e.Base && old.At != nil && e.At != nil && old.At.Equal(*e.At) {
+				same = old.DispatchID == e.DispatchID
+			}
+			if same {
+				// A reused receipt may have gained runs. linkValidation drops repeats.
+				old.runs = slices.Concat(old.runs, e.runs)
 				return
 			}
 		}
