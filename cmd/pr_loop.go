@@ -517,6 +517,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		issues.options.receiptDiagnoser = runOptions.receiptDiagnoser
 	}
 	var currentItem int
+	var history *foregroundItem
+	runID := newAdmissionToken()
+	defer func() { history.stop(runErr) }()
 	var genericTask *genericPRTask
 	var managed *managedPRAgents
 	if runOptions.launchAgents() {
@@ -618,7 +621,17 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		}
 		loopStatus(ctx, fmt.Sprintf("PR #%d, checking current phase before dispatch", number))
 		runOptions.Observe = observe
+		if !inTracking {
+			history.link(number)
+		}
 		saveOutcome := func(paused bool) error {
+			if !inTracking {
+				if paused {
+					history.finish(taskBlocked, "human")
+				} else {
+					history.finish(taskDone, "complete")
+				}
+			}
 			p := options.jobProgress
 			if p == nil || inTracking {
 				return nil
@@ -1290,6 +1303,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		if err != nil {
 			err = handlePRStop(ctx, runOptions, err, hasNextIssue, out)
 			blocked = err == nil
+			if blocked && !inTracking {
+				history.finish(taskBlocked, "agent_blocked")
+			}
 		}
 		watch.resetSystemOne()
 		if err != nil {
@@ -1424,6 +1440,10 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		}
 		loopStatus(ctx, label+", checking current state before dispatch")
 		ctx := withLoopTiming(ctx, out, runOptions.DryRun)
+		if t := timingFor(ctx); t != nil {
+			history = options.admission.startHistory(runID, item, issues != nil)
+			t.history = history
+		}
 		number := item
 		if managed != nil {
 			managed.issueDispatch = nil
@@ -1448,6 +1468,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				continue
 			}
 			if reason := attemptedSubIssues[item]; reason != "" {
+				history.finish("unknown", "skipped")
 				fmt.Fprintf(out, "Issue #%d was already attempted under a tracking issue (%s); skipping.\n", item, reason)
 				if p := options.jobProgress; p != nil {
 					p.Phase = "no PR work needed"
@@ -1522,6 +1543,11 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				p.DeferredIssues = deferred
 			}
 			if resolved == 0 {
+				if isDeferred {
+					history.finish(taskBlocked, "deferred")
+				} else {
+					history.finish(taskDone, "complete")
+				}
 				if !isDeferred {
 					options.retry.complete(item)
 				}
@@ -1980,6 +2006,9 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 			switch phase {
 			case prMerged:
 				timing.enter("")
+				if timing != nil {
+					timing.history.finish(taskDone, "merged")
+				}
 				fmt.Fprintf(out, "PR %s#%d: merged; stopped.\n", o.Repo, o.Number)
 				return nil
 			case prQueued:

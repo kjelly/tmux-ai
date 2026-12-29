@@ -438,6 +438,9 @@ func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRA
 		return 0, err
 	}
 	if pr.State == "MERGED" {
+		if t := timingFor(ctx); t != nil {
+			t.history.link(pr.Number)
+		}
 		if p := l.options.jobProgress; p != nil && p.Item == number {
 			p.PR = pr.Number
 		}
@@ -972,6 +975,8 @@ func (l *issueLoop) prepareBranch(ctx context.Context, agent *managedPRAgents, n
 	return err
 }
 
+type issueAgentBlocker struct{ error }
+
 func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, agent *managedPRAgents, pane, blocker string) (issueLoopPR, error) {
 	if l.options.PhaseTimeout > 0 {
 		var cancel context.CancelFunc
@@ -1019,6 +1024,9 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, agent *manag
 				pr.HeadRefName != issueLoopBranch(number) || pr.BaseRefName != l.repo.Default.Name {
 				return pr, fmt.Errorf("expected a Draft PR from %s into %s, got %s", issueLoopBranch(number), l.repo.Default.Name, pr.URL)
 			}
+			if t := timingFor(ctx); t != nil {
+				t.history.link(pr.Number)
+			}
 			timingFor(ctx).enter("handoff")
 			return pr, nil
 		}
@@ -1034,7 +1042,7 @@ func (l *issueLoop) waitForDraftPR(ctx context.Context, number int, agent *manag
 			if detail != "" {
 				detail = " (" + detail + ")"
 			}
-			return pr, fmt.Errorf("issue agent in pane %s reported a blocker: %q%s", pane, reason, detail)
+			return pr, &issueAgentBlocker{fmt.Errorf("issue agent in pane %s reported a blocker: %q%s", pane, reason, detail)}
 		}
 		if stopped != nil {
 			return pr, fmt.Errorf("%w; no linked Draft confirmed for %s. Check pane %s, uncommitted changes and the remote branch for an existing PR before any new work; %s", stopped, issueLoopBranch(number), pane, l.options.recoveryStep("once the agent has stopped and GitHub is current, rerun issue-loop to reconcile"))
