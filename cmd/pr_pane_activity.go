@@ -112,22 +112,7 @@ func (w *prPaneWatch) observeProcesses(ctx context.Context, state paneState, scr
 	processes := samplePaneProcesses(ctx, proc, state)
 	w.observeLocks(ctx, proc, processes, now)
 	current := processes.tests
-	next := make(map[paneProcess]paneTestSample, len(current))
-	var latest time.Time
-	for id, cpu := range current {
-		prev, ok := w.tests[id]
-		sample := paneTestSample{ticks: cpu, sampled: now}
-		if ok && now.After(prev.sampled) && now.Sub(prev.sampled) <= time.Minute {
-			sample.active = prev.active
-			if cpu > prev.ticks {
-				sample.active = now
-			}
-		}
-		next[id] = sample
-		if sample.active.After(latest) {
-			latest = sample.active
-		}
-	}
+	next, latest := sampleTestCPU(w.tests, current, now)
 	w.tests = next
 	if now.Sub(w.lastProgress) < w.diagnoseAfter || ctx.Err() != nil {
 		return
@@ -155,4 +140,24 @@ func (w *prPaneWatch) observeProcesses(ctx context.Context, state paneState, scr
 		fmt.Fprintf(w.out, "%s pane %s: %s.\n", w.label(w.phase), w.pane, detail)
 	}
 	w.lastEvidence = message
+}
+
+func sampleTestCPU(previous map[paneProcess]paneTestSample, current map[paneProcess]uint64, now time.Time) (map[paneProcess]paneTestSample, time.Time) {
+	next := make(map[paneProcess]paneTestSample, len(current))
+	var latest time.Time
+	for id, cpu := range current {
+		prev, ok := previous[id]
+		sample := paneTestSample{ticks: cpu, sampled: now}
+		if ok && now.After(prev.sampled) && now.Sub(prev.sampled) <= time.Minute {
+			sample.active = prev.active
+			if cpu > prev.ticks {
+				sample.active = now
+			}
+		}
+		next[id] = sample
+		if sample.active.After(latest) {
+			latest = sample.active
+		}
+	}
+	return next, latest
 }

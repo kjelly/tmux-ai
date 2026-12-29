@@ -177,6 +177,11 @@ sys.stdin.read()
 			w.observeLocks(ctx, proc, tree, time.Now())
 		}
 	}
+	for key := range w.locks {
+		if !ownsFlock(ctx, proc, holder, key.deviceInode, nil) {
+			t.Fatal("holder descriptor did not match /proc/locks")
+		}
+	}
 	release.Close()
 	acquired(next)
 	w.observeLocks(ctx, proc, tree, time.Now())
