@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/llmore/tmux-ai/internal/ollama"
@@ -1317,6 +1320,132 @@ func TestSystemOneWaitingTransitions(t *testing.T) {
 				}
 			case <-time.After(time.Second):
 				t.Fatal("obsolete request was not canceled")
+			}
+		})
+	}
+}
+
+func TestSystemOneBackgroundFooter(t *testing.T) {
+	for _, phase := range []prPhase{issueImplementation, prDraft} {
+		t.Run(string(phase), func(t *testing.T) {
+			ex := tmux.NewFakeExecutor()
+			ex.ExecResult["display-message -p -t %1 "+paneStateFormat] = "0|0||claude"
+			ex.Captures["%1"] = "─────────────────────\n❯\n─────────────────────\n⏵⏵ auto mode on · 1 shell"
+			var out strings.Builder
+			w := prPaneWatch{executor: ex, out: &out, quiet: true, alertInput: phase == issueImplementation, diagnoseAfter: time.Second,
+				systemOne: func(context.Context, prPaneEvidence) (prPaneDiagnosis, error) {
+					return prPaneDiagnosis{State: "waiting", Summary: "model confidence 49%"}, nil
+				}}
+			t.Cleanup(w.resetSystemOne)
+			for i := range 4 {
+				if err := w.poll(t.Context(), phase, "%1", time.Unix(int64(i), 0)); err != nil {
+					t.Fatal(err)
+				}
+				if w.systemOneResult != nil {
+					awaitPaneDiagnosis(t, &w)
+				}
+			}
+			if strings.Count(out.String(), "unverified") != 1 || !strings.Contains(out.String(), "model confidence 49%") || strings.Contains(out.String(), "CPU") {
+				t.Fatal(out.String())
+			}
+		})
+	}
+}
+
+type deniedPaneProc struct{}
+
+func (deniedPaneProc) Open(string) (fs.File, error) { return nil, fs.ErrPermission }
+
+func TestSystemOneLocalActivity(t *testing.T) {
+	for _, phase := range []prPhase{issueImplementation, prDraft} {
+		t.Run(string(phase), func(t *testing.T) {
+			ex := tmux.NewFakeExecutor()
+			const target = "display-message -p -t %1 " + paneStateFormat
+			const meta = "0|0||claude\t1\t995\t0\t0\t120\t40\t0\t"
+			ex.ExecResult[target] = meta + "100"
+			ex.Captures["%1"] = "still"
+			proc := fstest.MapFS{}
+			process := func(pid, parent int, name string, cpu, start int) {
+				proc[fmt.Sprintf("%d/stat", pid)] = &fstest.MapFile{Data: fmt.Appendf(nil, "%d (%s) S %d 100 100 1 100 0 0 0 0 0 %d 0 0 0 0 0 0 0 %d", pid, name, parent, cpu, start)}
+			}
+			process(100, 1, "claude", 0, 1)
+			proc["100/task/101/children"] = &fstest.MapFile{Data: []byte("102")}
+			process(102, 100, "private.test", 1, 2)
+			var out strings.Builder
+			w := prPaneWatch{executor: ex, out: &out, proc: proc, alertInput: phase == issueImplementation, diagnoseAfter: time.Second}
+			t.Cleanup(w.resetSystemOne)
+			poll := func(sec int64) string {
+				t.Helper()
+				out.Reset()
+				if err := w.poll(t.Context(), phase, "%1", time.Unix(sec, 0)); err != nil {
+					t.Fatal(err)
+				}
+				if w.systemOneResult != nil {
+					awaitPaneDiagnosis(t, &w)
+				}
+				return out.String()
+			}
+			poll(0)
+			if got := poll(1); len(w.tests) != 0 || strings.Contains(got, "/proc") {
+				t.Fatal(got)
+			}
+			w.systemOne = func(ctx context.Context, input prPaneEvidence) (prPaneDiagnosis, error) {
+				data, _ := json.Marshal(input)
+				if strings.Contains(string(data), "private") || strings.Contains(string(data), "/proc") {
+					t.Error(string(data))
+				}
+				return prPaneDiagnosis{}, context.DeadlineExceeded
+			}
+			poll(2)
+			process(102, 100, "private.test", 2, 2)
+			const active = "CPU activity observed via /proc at "
+			if got := poll(3); !strings.Contains(got, active) || strings.Contains(got, "private") {
+				t.Fatal(got)
+			}
+			if got := poll(4); !strings.Contains(got, "diagnostic unavailable: context deadline exceeded") || strings.Contains(got, active) {
+				t.Fatal(got)
+			}
+			if got := poll(65); !strings.Contains(got, "no recent CPU") {
+				t.Fatal(got)
+			}
+			process(102, 100, "private.test", 5, 2)
+			if got := poll(66); !strings.Contains(got, active) {
+				t.Fatal(got)
+			}
+			process(102, 100, "private.test", 8, 4)
+			if got := poll(67); !strings.Contains(got, "no recent CPU") {
+				t.Fatal(got)
+			}
+			process(102, 100, "private.test", 9, 4)
+			poll(68)
+			delete(proc, "102/stat")
+			if got := poll(69); !strings.Contains(got, "no current background") {
+				t.Fatal(got)
+			}
+			process(102, 100, "private.test", 10, 4)
+			if got := poll(70); !strings.Contains(got, "no recent CPU") {
+				t.Fatal(got)
+			}
+			process(102, 100, "private.test", 11, 4)
+			poll(71)
+			w.proc = deniedPaneProc{}
+			if got := poll(72); !strings.Contains(got, "no current background") || len(w.tests) != 0 {
+				t.Fatal(got)
+			}
+			w.proc = proc
+			poll(73)
+			process(102, 100, "private.test", 12, 4)
+			poll(74)
+			ex.ExecResult[target] = meta + "200"
+			if got := poll(75); len(w.tests) != 0 || strings.Contains(got, active) {
+				t.Fatal(got)
+			}
+			ex.Captures["%1"] = "Do you want to proceed?"
+			if len(ex.SendKeysCalls)+len(ex.SendLinesCalls) != 0 {
+				t.Fatal("diagnostics sent pane input")
+			}
+			if got := poll(76); !strings.Contains(got, "\a") {
+				t.Fatal(got)
 			}
 		})
 	}

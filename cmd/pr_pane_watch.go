@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"regexp"
 	"strings"
 	"time"
@@ -251,6 +252,9 @@ type prPaneWatch struct {
 	diagnosed    bool
 	unavailable  int
 
+	proc            fs.FS
+	tests           map[paneTestProcess]paneTestSample
+	lastEvidence    string
 	waitingReported bool
 	systemOneFrame  string
 	systemOneCancel context.CancelFunc
@@ -358,6 +362,7 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 		if w.systemOne != nil {
 			w.cancelSystemOneRequest()
 			if activity != w.lastActivity {
+				w.tests, w.lastEvidence = nil, ""
 				w.waitingReported = false
 			}
 			w.systemOneFrame = boundedPRPaneScreen(screen)
@@ -373,6 +378,7 @@ func (w *prPaneWatch) poll(ctx context.Context, phase prPhase, paneID string, no
 	}
 	w.report(phase, paneID, activity)
 	if w.systemOne != nil && activity != prPaneNeedsInput {
+		w.observeTests(ctx, state, screen, now)
 		w.pollSystemOne(ctx, state, screen, now, activity)
 	}
 	if w.alertInput {
@@ -397,6 +403,7 @@ type prSystemOneResult struct {
 }
 
 func (w *prPaneWatch) resetSystemOne() {
+	w.tests, w.lastEvidence = nil, ""
 	w.cancelSystemOneRequest()
 	w.waitingReported = false
 	w.modelInput = ""
@@ -475,7 +482,10 @@ func (w *prPaneWatch) reportSystemOne(result prSystemOneResult, screen string, n
 	}
 	w.waitingReported = d.State == "waiting"
 	if d.State == "waiting" {
-		d.Summary += " (reason unknown)"
+		d.Summary += " (model inference, reason unknown)"
+		if w.lastEvidence == "" {
+			d.Summary += " — no verified background activity"
+		}
 	}
 	fmt.Fprintf(w.out, "%s pane %s: Ollama System One diagnostic (%s): %s%s\n", w.label(w.phase), w.pane, d.State, d.Summary, note)
 }
