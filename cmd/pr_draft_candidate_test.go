@@ -330,19 +330,35 @@ esac
 				number = 16
 			}
 			observe := func() error { return runPRBatch(ctx, options, []int{number}, issues, &out) }
+			// A scope decision on the same revision still needs a fresh review.
+			for _, baseResult := range []string{"missing", "failed"} {
+				r := reviewRound{Head: pushedHead, Base: liveTip, Outcome: reviewNeedsFix, ReviewerRejected: true,
+					Reason: "[#250 case 2 HEAD=failed base=" + baseResult + "] incomplete run"}
+				if err := gate.recordReviewRound(r, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
 			for range 2 {
 				if err := observe(); !errors.Is(err, errDraftHandoff) {
 					t.Fatalf("%s: %v", out.String(), err)
 				}
 			}
+			if strings.Count(out.String(), "Repeated acceptance gap #250 case 2") != 2 {
+				t.Fatalf("missing comparison on resume: %s", &out)
+			}
 			for _, action := range []string{"begin", "submit"} {
-				if err := gate.draftCandidate(ctx, task.dir, action, "passed", "", io.Discard); err != nil {
+				if err := gate.draftCandidate(ctx, task.dir, action, "maintainer recorded partial delivery", "", io.Discard); err != nil {
 					t.Fatal(err)
 				}
 			}
 			// Model a stop between rejection and repair. A repeated observer must
 			// reach the action limit without invoking a reviewer or sending any input.
-			_, err := gate.accept(ctx, task, func(_ context.Context, c draftReadyCandidate, _ string) (draftReadyReview, error) {
+			reviews := 0
+			_, err := gate.accept(ctx, task, func(_ context.Context, c draftReadyCandidate, findings string) (draftReadyReview, error) {
+				reviews++
+				if !strings.Contains(findings, "Repeated acceptance gap #250 case 2") || !strings.Contains(findings, "maintainer recorded partial delivery") {
+					t.Fatalf("missing review context: %s", findings)
+				}
 				return draftReadyReview{draftReadyCandidate: c, Approved: new(bool), Reason: "regression"}, nil
 			}, io.Discard)
 			if !errors.As(err, new(*draftReadyRejection)) {
@@ -353,7 +369,7 @@ esac
 					t.Fatalf("%s: %v", out.String(), err)
 				}
 			}
-			if rounds, err := gate.reviewRounds(); err != nil || len(rounds) != 1 || strings.Count(out.String(), "already rejected") != 2 {
+			if rounds, err := gate.reviewRounds(); err != nil || len(rounds) != 3 || reviews != 1 || strings.Count(out.String(), "already rejected") != 2 {
 				t.Fatalf("rounds=%v err=%v out=%s", rounds, err, &out)
 			}
 			if b, err := os.ReadFile(filepath.Join(os.TempDir(), "unexpected")); !os.IsNotExist(err) {

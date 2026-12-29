@@ -2756,7 +2756,7 @@ esac
 		out, err = round(t, func(context.Context, draftReadyCandidate, string) (draftReadyReview, error) {
 			return draftReadyReview{}, interrupted
 		})
-		if !errors.Is(err, interrupted) || !strings.Contains(out, "review rounds 2 and 3 failed the same way (aborted); check the shared handoff flow") {
+		if !errors.Is(err, interrupted) || !strings.Contains(out, "review rounds 2 and 3 both ended with aborted; check the shared handoff flow") {
 			t.Fatalf("repeated failure not reported: %v\n%s", err, out)
 		}
 		// Round 4: the target branch moves while the reviewer works.
