@@ -15,11 +15,19 @@ import (
 )
 
 // Only classify an accepted agent report. A process exit or query error
-// alone says nothing about the machine's available resources.
-var resourceShortage = regexp.MustCompile(`(?i)no space left|\b(enospc|enomem|oom)\b|out of memory|cannot allocate memory|` +
+// alone says nothing about the machine's available resources. A resource name
+// needs an adjacent shortage or a size comparison: paths such as /tmp/test.log
+// also appear in unrelated reports.
+const (
+	resourceName  = `(?:/tmp(?:[^/\w]|$)|\b(?:tmpdir|tmpfs|disk|space|memory|ram)\b|空間|記憶體|内存)`
+	resourceSize  = `\d[\d.,]*\s*[kmgt]i?b\b`
+	resourceUnder = `(?:below|less than|<|低於|未達|不足|不到|少於)`
+)
+
+var resourceShortage = regexp.MustCompile(`(?i)no space left|\b(?:enospc|enomem|oom)\b|out of (?:disk |temporary )?(?:space|memory)\b|cannot allocate memory|` +
 	`(?:insufficient|low|not enough) (?:available |free |temporary |temp |disk |tmpfs |/tmp )*(?:space|memory|ram)\b|` +
-	`(?:/tmp|tmpdir|tmpfs|disk space|free space|memory|\bram\b).{0,64}(?:below|less than|too low|insufficient|\bfull\b|<)|` +
-	`(?:空間|記憶體|内存|ram|/tmp|tmpdir|tmpfs).{0,48}(?:不足|低於|不夠|已滿|耗盡|未達)`)
+	resourceName + ` ?(?:(?:is|was) )?(?:too low|insufficient|full\b|嚴重不足|不足|不夠|已滿|耗盡)|` +
+	resourceName + `.{0,64}(?:` + resourceUnder + `.{0,24}` + resourceSize + `|` + resourceSize + `.{0,24}` + resourceUnder + `)`)
 
 func resourceBlocker(err error) string {
 	var issue *issueAgentBlocker

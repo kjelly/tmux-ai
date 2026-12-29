@@ -106,3 +106,29 @@ func TestResourceRecoveryReadings(t *testing.T) {
 		})
 	}
 }
+
+func TestResourceShortageNeedsExplicitReport(t *testing.T) {
+	for reason, want := range map[string]bool{
+		"8 GiB tmpfs 剩約 1.99 GiB，未達專案的 2 GiB 門檻":          true,
+		"/tmp 剩 1.99 GiB，低於專案門檻":                          true,
+		"/tmp 空間不足，低於 2 GiB":                              true,
+		"可用記憶體不足":                                         true,
+		"/tmp 已滿":                                         true,
+		"/tmp has 1.99 GiB free, below the project limit": true,
+		"free space is below the 2 GiB minimum":           true,
+		"insufficient temporary space":                    true,
+		"write failed: no space left on device":           true,
+		"RAM is too low":                                  true,
+		"tmpfs is full":                                   true,
+		"缺少必要的 param，測試覆蓋不足":                              false,
+		"/tmp/clone 的 GitHub 權限不足":                        false,
+		"test output is in /tmp/test.log, details below":  false,
+		"TMPDIR=/tmp go test ./... : full suite fails":    false,
+		"in-memory store regression blocks the full test": false,
+		"signal: killed":                                  false,
+	} {
+		if got := resourceBlocker(&issueAgentBlocker{reason: reason}) != ""; got != want {
+			t.Errorf("resource shortage %q = %v, want %v", reason, got, want)
+		}
+	}
+}
