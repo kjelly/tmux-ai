@@ -263,11 +263,14 @@ func (g *draftReadyGate) recordReviewRound(round reviewRound, out io.Writer) err
 			fmt.Fprintf(out, "PR #%d: review round %d %s at HEAD %.12s, base %.12s; recorded in %s.\n",
 				g.number, round.Round, round.Outcome, round.Head, round.Base, g.reviewRoundsPath())
 		}
+		if comparison := rejectionComparison(rounds); comparison != "" {
+			fmt.Fprintln(out, comparison)
+		}
 		if len(sharedCode) > 0 {
 			fmt.Fprintf(out, "PR #%d: review rounds %d and %d found defects in the same code (%s); check whether the approach or its scope must change before another case-by-case repair.\n",
 				g.number, round.Round-1, round.Round, strings.Join(sharedCode, ", "))
 		} else if round.Repeated {
-			fmt.Fprintf(out, "PR #%d: review rounds %d and %d failed the same way (%s); check the shared handoff flow before choosing the next fix scope.\n",
+			fmt.Fprintf(out, "PR #%d: review rounds %d and %d both ended with %s; check the shared handoff flow before choosing the next fix scope.\n",
 				g.number, round.Round-1, round.Round, round.Outcome)
 		}
 	}
@@ -356,7 +359,7 @@ func (g *draftReadyGate) reviewHistory(head, base string, limit int) (string, er
 		history.WriteString("\n- ")
 		history.WriteString(round.summary(head, base))
 	}
-	return history.String(), nil
+	return history.String() + rejectionComparison(rounds), nil
 }
 
 // showReviewHistory prints the saved rounds once per runner against the first

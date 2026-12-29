@@ -55,6 +55,8 @@ const reviewSeverityNotice = "Judge the change against what its linked issue ask
 	"and by scope: regression (worse than the live base), in_scope (an expected outcome of the linked issue is not met), " +
 	"or edge_case (beyond what the linked issue asks, or only for constructed inputs). " +
 	preexistingProblemNotice +
+	"When rejecting an unmet acceptance case identifiable in the linked issue, optionally start reason with [#N case K HEAD=failed base=missing] replacing N with the issue number and K with the one-based position in its acceptance list. " +
+	"Use passed, failed or missing for each run of that case. Omit the prefix if uncertain. Describe distinct failure points separately without private output. " +
 	"tmux-ai holds the Draft only for blocker findings and for major findings whose scope is regression or in_scope; " +
 	"it records other findings as follow-ups without holding the Draft. "
 
@@ -226,6 +228,43 @@ func sameCodeRounds(streak []reviewRound) int {
 	return n
 }
 
+// Only echo bounded identifiers and result words. The rest of the finding
+// may contain private output. File overlap is a separate scope heuristic.
+var acceptanceReport = regexp.MustCompile(`^\[(#[1-9][0-9]{0,9} case [1-9][0-9]{0,3}) HEAD=(passed|failed|missing) base=(passed|failed|missing)\]( |$)`)
+
+func rejectionComparison(rounds []reviewRound) string {
+	if len(rounds) < 2 {
+		return ""
+	}
+	pair := rounds[len(rounds)-2:]
+	var summary strings.Builder
+	var id, priorBase string
+	for _, r := range pair {
+		if r.Outcome != reviewNeedsFix || !r.ReviewerRejected || r.PR != pair[0].PR ||
+			!genericPRSHA.MatchString(r.Head) || !genericPRSHA.MatchString(r.Base) {
+			return ""
+		}
+		m := acceptanceReport.FindStringSubmatch(r.Reason)
+		if m == nil || m[2] == "passed" {
+			return ""
+		}
+		if id == "" {
+			id, priorBase = m[1], m[3]
+			fmt.Fprintf(&summary, "\n\nRepeated acceptance gap %s (runner verified no checks in these rejected rounds):", id)
+		} else if id != m[1] {
+			return ""
+		}
+		fmt.Fprintf(&summary, "\n- round %d HEAD %.12s, live base %.12s: reviewer reported HEAD=%s base=%s", r.Round, r.Head, r.Base, m[2], m[3])
+		if m[3] == "missing" {
+			summary.WriteString(" (live base comparison missing)")
+		} else if priorBase == "missing" {
+			summary.WriteString(" (live base result added)")
+		}
+	}
+	summary.WriteString("\nA passing candidate run is still missing. Do not infer a common cause. Consider clarifying delivery scope with the maintainer. Independent review still applies.")
+	return summary.String()
+}
+
 // repairHint asks the Draft agent to reconsider its approach when the last
 // two blocking findings named the same files, and requires a scope decision
 // when scopeCheckRounds of them did.
@@ -234,13 +273,14 @@ func (g *draftReadyGate) repairHint() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	comparison := rejectionComparison(rounds)
 	streak := blockingStreak(rounds)
 	same := sameCodeRounds(streak)
 	if same < 2 {
-		return "", nil
+		return comparison, nil
 	}
 	shared := sharedFindingFiles(streak[len(streak)-2].Reason, streak[len(streak)-1].Reason)
-	hint := fmt.Sprintf("\n\nThe last %d independent reviews each found a new defect in the same code (%s). ", same, strings.Join(shared, ", "))
+	hint := comparison + fmt.Sprintf("\n\nThe last %d independent reviews each found a new defect in the same code (%s). ", same, strings.Join(shared, ", "))
 	if same == scopeCheckRounds {
 		last := streak[len(streak)-1]
 		if plan := last.Redesign; plan != nil {
