@@ -815,7 +815,7 @@ tmux-ai loop timeline --pr 196 --repo owner/name --json
 `--issue` 和 `--pr` 擇一，可加 `--json`。查詢只讀本機前景與背景任務、agent 啟動紀錄、Draft 交接檔和審查輪次，不連 GitHub、不操作 pane，也不重新派工。跨 repo 同號時請用 `--repo` 選擇。來源不明的舊紀錄不串接，查無資料時顯示 `no_data`。
 
 - 尚無 PR 時可用 `--issue` 查看每次嘗試的 `attempt`、runner 最後狀態與 `recovery` 線索。前景以項目 token、背景以 job ID 辨識。agent 退出另列 `agent_exit`，`killed` 無法判定原因或操作者。缺少後續證據時，`unobserved` 表示之後的情況未觀測。
-- 本機有唯一關聯時可從兩端追查。Issue 有多個 PR 候選時列出號碼，請改用 `--pr` 分別查詢。首審前請沿用原本的 `TMPDIR` 和 `XDG_STATE_HOME`。交接檔在送出前就會保存，只有找到對應的 `received` 目錄才顯示 `draft_received`，缺少收件證據時顯示 `draft_pending`。檢查交接與 pane 後再決定是否使用 `--observe`。
+- 本機有唯一關聯時可從兩端追查。Issue 有多個 PR 候選時列出號碼，請改用 `--pr` 分別查詢。此時 `--pr` 會略去無法歸屬的無 PR 嘗試，可用 `--issue` 查看。首審前請沿用原本的 `TMPDIR` 和 `XDG_STATE_HOME`。交接檔在送出前就會保存，只有找到對應的 `received` 目錄才顯示 `draft_received`，缺少收件證據時顯示 `draft_pending`。檢查交接與 pane 後再決定是否使用 `--observe`。
 - `external_takeover` 表示前景 Issue runner 停止後，另一個直接執行的前景 PR runner 對同一個已關聯的 PR 記下 `merged`。原嘗試保留停止結果。這無法證明是誰完成合併，也無法看到只在 GitHub 上發生的接手。
 
 - 事件依 UTC 時間排序，並標明來源、輪次、HEAD、live base 和結果。沒有獨立時間戳的 Draft 交接、合併結果或舊紀錄列在末尾，不能從列表位置推算發生時間。只有本機結果明記 `merged` 才顯示已合併。

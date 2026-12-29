@@ -297,3 +297,50 @@ func TestLoopTimelineIssueIdentity(t *testing.T) {
 	timelineLedger(t, "three", row)
 	checkTimelineFormats(t, args, []string{"Multiple candidates", "196", "197", "unobserved"}, []string{"passed", "badbad", "merged"})
 }
+
+// Codex is marked before the paste, the receipt is stamped just before Enter.
+func TestLoopTimelineSubmitDelay(t *testing.T) {
+	dir := taskTestState(t)
+	t.Setenv("PATH", t.TempDir())
+	at := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
+	launch := func(job, phase string, started time.Time) {
+		t.Helper()
+		a, err := agentsession.Create("codex", "/SECRET", "SECRET")
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.JobID, a.Item, a.Phase, a.StartedAt, a.DispatchedAt = job, 416, phase, started, started.Add(30*time.Second)
+		if err := a.Save(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const first = "0000000000000001"
+	const second = "0000000000000002"
+	saveTaskJob(t, dir, first, jobFailed, "issue-loop", []int{416}, &loopProgress{Item: 416})
+	saveTaskJob(t, dir, second, jobDone, "issue-loop", []int{416}, &loopProgress{Results: map[int]loopItemResult{416: {PR: 196, Reason: "complete"}}})
+	launch(first, "issue", at)
+	launch(second, "issue", at.Add(time.Hour))
+	launch(second, "draft", at.Add(2*time.Hour))
+	stamp := func(d time.Duration) string { return at.Add(d + 33*time.Second).Format(time.RFC3339) }
+	timelineLedger(t, "delay", reviewRound{PR: 196, PRURL: "https://github.com/owner/repo/pull/196", Round: 1, Time: stamp(3 * time.Hour), Outcome: reviewPassed,
+		Dispatch: &draftDispatch{Started: stamp(2 * time.Hour), Issue: &issueDispatch{Number: 416, Started: stamp(time.Hour)}}})
+	for _, args := range [][]string{{"--issue", "416"}, {"--pr", "196"}} {
+		out, err := timelineQuery(t, args...)
+		// The first attempt has no receipt, so its dispatch stays visible.
+		if err != nil || strings.Count(out, "issue_dispatch") != 2 || strings.Count(out, "draft_dispatch") != 1 {
+			t.Fatal(err, out)
+		}
+	}
+}
+
+func TestLoopTimelineSharedIssueAttempt(t *testing.T) {
+	dir := taskTestState(t)
+	t.Setenv("PATH", t.TempDir())
+	const unlinked = "0000000000000001"
+	saveTaskJob(t, dir, unlinked, jobFailed, "issue-loop", []int{416}, &loopProgress{Item: 416})
+	saveTaskJob(t, dir, "0000000000000002", jobDone, "issue-loop", []int{416}, &loopProgress{Results: map[int]loopItemResult{416: {PR: 196, Reason: "complete"}}})
+	args := []string{"--pr", "196"}
+	checkTimelineFormats(t, args, []string{unlinked, "0000000000000002"}, nil)
+	saveTaskJob(t, dir, "0000000000000003", jobDone, "issue-loop", []int{416}, &loopProgress{Results: map[int]loopItemResult{416: {PR: 197, Reason: "complete"}}})
+	checkTimelineFormats(t, args, []string{"0000000000000002", "Multiple candidates"}, []string{unlinked, "0000000000000003"})
+}

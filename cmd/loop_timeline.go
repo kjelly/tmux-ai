@@ -119,8 +119,16 @@ func buildTimeline(h loopHistory, pr, issue int, repo string) (timelineReport, e
 	// Resolve the requested identity first. Only expand an unambiguous link.
 	repos := map[string]bool{}
 	links := map[string]map[int]bool{}
+	issuePRs := map[string]map[int]bool{}
 	unknown := false
 	consider := func(source string, i, p int) {
+		if i > 0 && p > 0 {
+			key := fmt.Sprintf("%s#%d", source, i)
+			if issuePRs[key] == nil {
+				issuePRs[key] = map[int]bool{}
+			}
+			issuePRs[key][p] = true
+		}
 		if pr > 0 && p != pr || issue > 0 && i != issue {
 			return
 		}
@@ -232,6 +240,12 @@ func buildTimeline(h loopHistory, pr, issue int, repo string) (timelineReport, e
 			}
 		}
 	}
+	// An attempt without a PR cannot be assigned when its issue has several.
+	if issue == 0 && len(issuePRs[fmt.Sprintf("%s#%d", r.Repo, linkedIssue)]) > 1 {
+		r.Notes = append(r.Notes, fmt.Sprintf("Multiple candidates for issue #%d. Attempts without a PR are omitted; use --issue.", linkedIssue))
+		inner := matches
+		matches = func(i, p int) bool { return p > 0 && inner(i, p) }
+	}
 	launches, unreadable, err := loadLaunchRecords()
 	if err != nil || len(unreadable) > 0 {
 		r.Notes = append(r.Notes, "Agent history unavailable or incomplete.")
@@ -282,14 +296,27 @@ func (r *timelineReport) addLaunches(launches []*agentsession.Record, jobID stri
 			if !a.DispatchedAt.IsZero() {
 				e.At = timelineTime(a.DispatchedAt)
 				e.Event = a.Phase + "_dispatch"
-				if !slices.ContainsFunc(r.Events, func(other timelineEvent) bool {
-					return other.Event == e.Event && other.At != nil && other.At.Unix() == e.At.Unix() && (e.Event != "issue_dispatch" || other.Issue == i) && other.Source != "agent-sessions"
-				}) {
+				if !r.hasReceipt(launches, a, e) {
 					r.Events = append(r.Events, e.withSkills(nil))
 				}
 			}
 		}
 	}
+}
+
+// hasReceipt reports whether a saved receipt already lists this dispatch. The
+// launch is marked before the paste and the receipt is stamped later, in whole
+// seconds, so the receipt belongs to the last launch started before it.
+func (r *timelineReport) hasReceipt(launches []*agentsession.Record, a *agentsession.Record, e timelineEvent) bool {
+	return slices.ContainsFunc(r.Events, func(receipt timelineEvent) bool {
+		return receipt.Source != "agent-sessions" && receipt.Event == e.Event && receipt.At != nil &&
+			(e.Event != "issue_dispatch" || receipt.Issue == e.Issue) &&
+			!receipt.At.Before(a.DispatchedAt.Truncate(time.Second)) &&
+			!slices.ContainsFunc(launches, func(next *agentsession.Record) bool {
+				return next.Phase == a.Phase && (next.Item == a.Item || next.Item == r.PR) &&
+					next.StartedAt.After(a.DispatchedAt) && !next.StartedAt.After(*receipt.At)
+			})
+	})
 }
 
 func (r *timelineReport) addForeground(items []foregroundItem, matches func(int, int) bool, handoffs map[int]bool, linkedIssue int) {
