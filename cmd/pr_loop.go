@@ -1258,6 +1258,8 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 				}
 				return phase, err
 			}
+		} else {
+			query = checkInitialPRTarget(runOptions, query)
 		}
 		var handBack func(context.Context) (bool, error)
 		if !runOptions.DryRun {
@@ -1310,7 +1312,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 		}
 		watch.resetSystemOne()
-		if err != nil {
+		if err != nil && !isWrongTarget(err) {
 			advisor.recovery(ctx, out, runOptions, 0, lastDispatch, genericTask, managed, err)
 		}
 		if guard != nil {
@@ -1483,7 +1485,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			var tracking bool
 			var err error
 			if !runOptions.deferTracking() {
-				status, err := issues.queryWithRetry(ctx, item)
+				status, err := issues.queryIssueStatus(ctx, item, true)
 				if err != nil {
 					return fmt.Errorf("Issue #%d [%d/%d]: %w", item, index+1, len(numbers), err)
 				}

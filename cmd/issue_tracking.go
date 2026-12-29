@@ -161,13 +161,21 @@ func (l *issueLoop) retryInterval() time.Duration {
 }
 
 func (l *issueLoop) queryWithRetry(ctx context.Context, number int) (issueLoopStatus, error) {
+	return l.queryIssueStatus(ctx, number, false)
+}
+
+func (l *issueLoop) queryIssueStatus(ctx context.Context, number int, batchInput bool) (issueLoopStatus, error) {
 	if l.options.PhaseTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, l.options.PhaseTimeout)
 		defer cancel()
 	}
 	return retryGitHubRead(ctx, l.out, fmt.Sprintf("Issue #%d", number), l.retryInterval(), func() (issueLoopStatus, error) {
-		return l.queryOnce(ctx, number)
+		status, err := l.queryOnce(ctx, number)
+		if batchInput && errors.Is(err, errIssueNotFound) {
+			err = diagnoseLoopTarget(ctx, l.options, number, true, err)
+		}
+		return status, err
 	})
 }
 

@@ -204,7 +204,7 @@ func (githubForge) issue(ctx context.Context, repo issueLoopRepository, number i
 		// gh exits non-zero with GitHub's NOT_FOUND on stderr when the number
 		// is a pull request or does not exist. That is the same answer as a
 		// null node below, so one bad declaration cannot abort the batch.
-		if exitNotFoundIssue(err, number) {
+		if kind, _ := classifyGitHubQuery(err); kind == githubOtherFailure && exitNotFoundIssue(err, number) {
 			return issueLoopStatus{}, fmt.Errorf("query GitHub issue #%d: %w", number, errIssueNotFound)
 		}
 		return issueLoopStatus{}, fmt.Errorf("query GitHub issue #%d: %w", number, err)
@@ -421,7 +421,7 @@ func (l *issueLoop) waitForIssueClosure(ctx context.Context, issue, number int) 
 // resolve runs for just the current batch item. Zero means that no PR work is
 // needed, either because the issue was resolved or this is a creation preview.
 func (l *issueLoop) resolve(ctx context.Context, number int, managed *managedPRAgents, observe bool, parent *issueLoopStatus) (int, error) {
-	status, err := l.queryWithRetry(ctx, number)
+	status, err := l.queryIssueStatus(ctx, number, parent == nil && l.options.deferTracking())
 	if err != nil {
 		return 0, err
 	}
