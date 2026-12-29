@@ -11,6 +11,9 @@ import (
 // One observer per item, driven synchronously by the runner's existing polls.
 // Its clock and output never participate in deadlines or handoff decisions.
 type loopTiming struct {
+	pendingReturn      readyReturn
+	returnCount        int
+	issueNumber        int
 	history            *foregroundItem
 	out                io.Writer
 	display            *foregroundOutput
@@ -41,6 +44,7 @@ func (t *loopTiming) beginIssue(number int) {
 	if t == nil {
 		return
 	}
+	t.issueNumber = number
 	t.item = fmt.Sprintf("Issue #%d", number)
 	t.start = t.now()
 	t.enter("issue")
@@ -98,8 +102,14 @@ func (t *loopTiming) enter(stage string) {
 	if t == nil || stage == t.stage {
 		return
 	}
+	t.enterAt(stage, t.now())
+}
+
+func (t *loopTiming) enterAt(stage string, at time.Time) {
+	if t.stage == stage {
+		return
+	}
 	t.clear()
-	at := t.now()
 	if t.stage != "" {
 		if at.Before(t.since) {
 			t.invalidInterval = true

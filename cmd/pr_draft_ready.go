@@ -556,6 +556,7 @@ func (g *draftReadyGate) pollDraftState(ctx context.Context, readyDispatched, wa
 		}
 		return revision.phase, g.verifyQueue(revision)
 	case prDraft:
+		timingFor(ctx).observeDraftReturn(approval, revision)
 		if (previous != prDraft || previousDraft != revision.draftEvent) && (!pending || approval.DraftEvent != revision.draftEvent) {
 			if err := g.beginDraft(); err != nil {
 				return "", err

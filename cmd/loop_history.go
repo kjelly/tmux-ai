@@ -167,10 +167,6 @@ func readLoopHistory() (loopHistory, error) {
 	return h.readLedgers()
 }
 
-func readReviewHistory() (loopHistory, error) {
-	return loopHistory{}.readLedgers()
-}
-
 func (h loopHistory) readLedgers() (loopHistory, error) {
 	root, err := draftReadyRoot()
 	if err != nil {
