@@ -68,6 +68,28 @@ func summarizeLoopHistory(h loopHistory, w historyWindow) loopStats {
 		s.Tasks[state] = 0
 	}
 	total := 0
+	for _, f := range h.foreground {
+		if !w.includes(f.Updated) {
+			continue
+		}
+		if f.Repo == "" {
+			s.UnknownJobs++
+		}
+		if !f.matches(w) {
+			continue
+		}
+		total++
+		s.Tasks[f.State]++
+		for _, stage := range f.Stages {
+			// Unfiltered CI and review samples belong to the independent ledger.
+			if !h.byCheckout && (stage.Name == "review" || stage.Name == "ci_wait") {
+				continue
+			}
+			if stats := s.Stages[stage.Name]; stats != nil {
+				stats.add(stage.MS)
+			}
+		}
+	}
 	for _, j := range h.jobs {
 		if !w.includes(j.updated) {
 			continue
@@ -142,9 +164,9 @@ func summarizeLoopHistory(h loopHistory, w historyWindow) loopStats {
 	if s.Invalid > 0 {
 		s.Notes = append(s.Notes, "Skipped unreadable, corrupt or incomplete records.")
 	}
-	s.Notes = append(s.Notes, "Tasks use background job result or progress file times (shared by batch). Foreground history is incomplete. Only done and failed decide completion.",
+	s.Notes = append(s.Notes, "Tasks use foreground event times or background job file times (shared by batch). Only done and failed decide completion.",
 		"Reviews use result time independently. Unlinked reviews do not imply tasks or merges. Unknown sources are global only and excluded from distinct PRs.",
-		"Retries require repeated item headings. CI wait and review use rounds. Other stages use recorded log intervals only. Missing logs and fields limit coverage.")
+		"Retries require repeated job headings. Checkout filters exclude review ledgers and use foreground CI and review intervals. Missing records limit coverage.")
 	return s
 }
 

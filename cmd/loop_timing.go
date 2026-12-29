@@ -11,6 +11,7 @@ import (
 // One observer per item, driven synchronously by the runner's existing polls.
 // Its clock and output never participate in deadlines or handoff decisions.
 type loopTiming struct {
+	history            *foregroundItem
 	out                io.Writer
 	display            *foregroundOutput
 	item               string
@@ -107,6 +108,7 @@ func (t *loopTiming) enter(stage string) {
 		}
 		t.report("finished", at)
 	}
+	t.history.transition(stage, at)
 	t.stage, t.since = stage, at
 	if stage != "" {
 		t.report("current", at)
@@ -137,6 +139,7 @@ func (t *loopTiming) resume(d *draftDispatch) {
 		}
 	}
 	t.stage = "draft (resumed)"
+	t.history.transition(t.stage, at)
 	t.report("current", at)
 }
 

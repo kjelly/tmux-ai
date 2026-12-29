@@ -16,7 +16,10 @@ import (
 func newHistoryCommand[T interface{ write(io.Writer) error }](name, description string, read func() (loopHistory, error), summarize func(loopHistory, historyWindow) T) *cobra.Command {
 	c := loopCommand(name, description)
 	c.Args = cobra.NoArgs
-	var since, repo string
+	var since, repo, checkout string
+	if name != "retro" {
+		c.Flags().StringVar(&checkout, "checkout", "", "Only include tasks launched from this checkout directory")
+	}
 	var asJSON bool
 	c.Flags().StringVar(&since, "since", "30d", "Include results within this duration (e.g. 30d or 48h)")
 	c.Flags().StringVar(&repo, "repo", "", "Only include this GitHub repository (owner/name)")
@@ -34,6 +37,13 @@ func newHistoryCommand[T interface{ write(io.Writer) error }](name, description 
 		h, err := read()
 		if err != nil {
 			return fmt.Errorf("cannot locate local loop history")
+		}
+		if checkout != "" {
+			path, err := filepath.Abs(checkout)
+			if err != nil {
+				return err
+			}
+			h.filterCheckout(path)
 		}
 		report := summarize(h, historyWindow{from, now, historyRepo(repo)})
 		if asJSON {
@@ -83,10 +93,20 @@ type historyRound struct {
 	at   time.Time
 }
 
+func (h *loopHistory) filterCheckout(path string) {
+	h.foreground = slices.DeleteFunc(h.foreground, func(f foregroundItem) bool { return f.Checkout != path })
+	h.jobs = slices.DeleteFunc(h.jobs, func(j historyJob) bool { return j.job.Spec.Dir != path })
+	// Review ledgers have no checkout identity.
+	h.ledgers = nil
+	h.byCheckout = true
+}
+
 type loopHistory struct {
-	jobs    []historyJob
-	ledgers [][]historyRound
-	invalid int
+	foreground []foregroundItem
+	byCheckout bool
+	jobs       []historyJob
+	ledgers    [][]historyRound
+	invalid    int
 }
 
 func readLoopHistory() (loopHistory, error) {
@@ -99,6 +119,7 @@ func readLoopHistory() (loopHistory, error) {
 	if err != nil && !os.IsNotExist(err) {
 		h.invalid++
 	}
+	h.readForeground(server)
 	serverUp, _ := taskLockHeld(filepath.Join(server, "server.lock"))
 	for _, entry := range entries {
 		id, ok := strings.CutSuffix(entry.Name(), ".job.json")

@@ -69,6 +69,25 @@ func summarizeLoopFailures(h loopHistory, w historyWindow) failureReport {
 		}
 		return row
 	}
+	for _, f := range h.foreground {
+		if !f.matches(w) || f.State == taskRunning || f.State == taskDone {
+			continue
+		}
+		category := f.Reason
+		switch category {
+		case "agent_blocked", "agent_exit", "human", "deferred", "cancelled", "interrupted", "failed":
+		default:
+			category = "unknown"
+		}
+		id := "fg/" + f.Token
+		if f.Issue > 0 {
+			id += fmt.Sprintf("/issue/%d", f.Issue)
+		}
+		if f.PR > 0 {
+			id += fmt.Sprintf("/pull/%d", f.PR)
+		}
+		add(category, id, f.Repo == "")
+	}
 	for _, j := range h.jobs {
 		if !w.includes(j.updated) || w.repo != "" && j.repo != w.repo {
 			continue

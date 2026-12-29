@@ -55,9 +55,10 @@ type admissionRecord struct {
 type admissionPane struct{ ID, Identity string }
 
 type loopAdmission struct {
-	dir, repo string
-	limit     int
-	jobID     string
+	dir, repo   string
+	historyRepo string
+	limit       int
+	jobID       string
 	// resume is set for an item run with --observe, which takes the earlier
 	// runner's agent back: it replaces that runner's lease for the same item
 	// instead of waiting behind it. takeOver holds the item's claims.
@@ -86,7 +87,7 @@ func newLoopAdmission(stateDir string, repo issueLoopRepository, limit int, jobI
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("admission control is unavailable: %w", err)
 	}
-	return &loopAdmission{dir: dir, repo: repo.path, limit: limit, jobID: jobID, probe: probeAdmissionPane}, nil
+	return &loopAdmission{dir: dir, repo: repo.path, historyRepo: historyRepo(repo.selector()), limit: limit, jobID: jobID, probe: probeAdmissionPane}, nil
 }
 
 // probeAdmissionPane reports whether the agent in a recorded pane may still be
