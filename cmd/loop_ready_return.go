@@ -78,7 +78,7 @@ func (t *loopTiming) recordPhase(o prLoopOptions, phase, previous prPhase, at ti
 	}
 	switch phase {
 	case prDraft:
-		if previous != prReady {
+		if previous != prReady && previous != prQueued {
 			return
 		}
 		e := t.pendingReturn

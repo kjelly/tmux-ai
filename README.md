@@ -810,7 +810,7 @@ tmux-ai loop retro --since 30d --repo owner/name --json
 
 - `ready_agent` 表示已確認 Ready 的修復交接。專門要求更新 base 驗收的任務，或原因以 `base_changed:` 開頭且同 HEAD 的新舊 base 確實不同，列為 `base_changed`。其他修復列為 `repair`，即使同期 base 有變化。只顯示分類，不輸出 agent 原文。
 - `revision / head_changed` 表示 Draft 的 HEAD 與原驗收不同。可用時列出原 HEAD、base 和退回時觀測的 live HEAD、base。缺少證據時列為 `runner / unknown`。舊紀錄不從相鄰階段推算退回，也不從合併先後猜測是哪個 PR 推進了 base。
-- 起點是 runner 確認交接並進入 Draft 的時間。`to_ready_seconds` 算到同一次執行下次進入 Ready，`to_merged_seconds` 算到 runner 記下 merged，包含可能的 Issue 關閉等待。09:46:11 退回、10:12:55 重回 Ready、10:16:54 記下 merged，分別是 1,604 秒和 1,843 秒。兩段牆鐘時間重疊，可能含人工等待或停機。未觀測到終點或中斷後由其他執行接手時，缺值顯示 unknown（JSON 為 null）。
+- 起點是 runner 確認交接並進入 Draft 的時間，包含從 `merge-queue` 標籤等待階段退回。`to_ready_seconds` 算到同一次執行下次進入 Ready，`to_merged_seconds` 算到 runner 記下 merged，包含可能的 Issue 關閉等待。09:46:11 退回、10:12:55 重回 Ready、10:16:54 記下 merged，分別是 1,604 秒和 1,843 秒。兩段牆鐘時間重疊，可能含人工等待或停機。未觀測到終點或中斷後由其他執行接手時，缺值顯示 unknown（JSON 為 null）。
 - failures 和 retro 依退回時間套用 `--since`，保留同次執行已知的終點。兩者沿用 `--repo`，failures 也沿用 `--checkout`。timeline 依既有 Issue／PR 關聯查詢。
 
 ### `loop timeline` — 按時間追查單一 Issue 或 PR

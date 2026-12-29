@@ -174,3 +174,29 @@ func TestReadyReturnLegacyAndFirstPass(t *testing.T) {
 		t.Fatal("inferred return from legacy stages or normal merge")
 	}
 }
+
+// A labeled merge train can also hand an accepted PR back to Draft.
+func TestReadyReturnFromMergeTrain(t *testing.T) {
+	at := time.Now().UTC()
+	o := testPRLoopOptions()
+	o.StablePolls = 1
+	o.jobProgress = &loopProgress{}
+	ctx := withLoopTiming(t.Context(), io.Discard, false)
+	timingFor(ctx).now = func() time.Time { return at }
+	phases := []prPhase{prReady, prQueued, prDraft, prReady, prMerged}
+	query := func(context.Context, string, int) (prPhase, error) {
+		p := phases[0]
+		phases = phases[1:]
+		at = at.Add(time.Second)
+		return p, nil
+	}
+	send := func(context.Context, prPhase, string) error { return nil }
+	wait := func(context.Context, time.Duration) error { return nil }
+	if err := runPRLoop(ctx, o, query, send, nil, nil, nil, nil, wait, time.Now, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	rows := o.jobProgress.Returns
+	if len(rows) != 1 || rows[0].Ready == nil || *rows[0].Ready != 1 || rows[0].Merged == nil || *rows[0].Merged != 2 {
+		t.Fatalf("%+v", rows)
+	}
+}
