@@ -22,6 +22,9 @@ type lockHolder struct{ pid, start string }
 type lockObservation struct {
 	since               time.Time
 	candidate, reported lockHolder
+	task                relatedTask
+	tests               map[paneProcess]paneTestSample
+	active              bool
 }
 
 // Linux groups blocked requests under a holder. The row number is valid
@@ -125,6 +128,7 @@ func (w *prPaneWatch) observeLocks(ctx context.Context, proc fs.FS, tree panePro
 				delete(w.locks, key)
 			} else {
 				prev.candidate = lockHolder{}
+				prev.tests = nil
 				w.locks[key] = prev
 			}
 			continue
@@ -139,6 +143,7 @@ func (w *prPaneWatch) observeLocks(ctx context.Context, proc fs.FS, tree panePro
 			}
 			if again == nil || waiting {
 				prev.candidate = lockHolder{}
+				prev.tests = nil
 				w.locks[key] = prev
 				continue
 			}
@@ -146,14 +151,39 @@ func (w *prPaneWatch) observeLocks(ctx context.Context, proc fs.FS, tree panePro
 		}
 		delete(w.locks, key)
 	}
+	if len(current) == 0 {
+		return
+	}
+	// All confirmed waits share one lookup deadline per poll.
+	lookup, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
 	for key, holder := range current {
 		obs, ok := w.locks[key]
 		if !ok {
 			obs.since = now
 		}
-		if idle && obs.candidate == holder && obs.reported != holder {
-			fmt.Fprintf(w.out, "%s pane %s: FLOCK %s waiter PID %s, holder PID %s, first observed %s (%s ago).\n", w.label(w.phase), w.pane, key.mode, key.waiter.pid, holder.pid, obs.since.Format(time.RFC3339), now.Sub(obs.since).Round(time.Second))
-			obs.reported = holder
+		if obs.candidate != holder {
+			obs.tests = nil
+		}
+		if idle && obs.candidate == holder {
+			task, tests := resolveLockTask(lookup, w.executor, proc, key, holder)
+			if ctx.Err() != nil {
+				return
+			}
+			if task != obs.task {
+				obs.tests = nil
+			}
+			samples, latest := sampleTestCPU(obs.tests, tests, now)
+			active := !latest.IsZero() && now.Sub(latest) <= time.Minute
+			if obs.reported != holder || task != obs.task || active != obs.active {
+				fmt.Fprintf(w.out, "%s pane %s: FLOCK %s waiter PID %s, holder PID %s, first observed %s (%s ago).\n", w.label(w.phase), w.pane, key.mode, key.waiter.pid, holder.pid, obs.since.Format(time.RFC3339), now.Sub(obs.since).Round(time.Second))
+				fmt.Fprintf(w.out, "Related task: %s.\n", orDefault(task.label, "unknown"))
+				if active {
+					fmt.Fprintf(w.out, "Background test CPU activity observed at %s UTC.\n", latest.UTC().Format(time.TimeOnly))
+				}
+				obs.reported = holder
+			}
+			obs.task, obs.tests, obs.active = task, samples, active
 		}
 		obs.candidate = holder
 		w.locks[key] = obs

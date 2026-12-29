@@ -1711,7 +1711,15 @@ tmux-ai pr-loop 333 --draft claude --ready codex \
 在 Linux 上，兩個 loop 的閒置時間設為正值（例如 `--diagnose-idle-after 45s`）就會啟用下列本機觀測，不需要 Ollama 回應。設為 `0` 會停用閒置診斷，人工輸入提醒仍照常運作。原有的模型查詢只使用畫面資料，不會附上程序或鎖表資料。
 
 - runner 每次讀取最多 256 KiB 的 `/proc/locks`。連續兩次核對到前景 agent 的同一子程序等待同一個 FLOCK 和持有者，且畫面已達閒置門檻時，會顯示等待模式、等待者與持有者 PID、首次觀測時間和經過時間。持有者變更後重新確認，持續等待不重複提示。鎖表中看不到等待時會立即重讀，兩次都確認消失才提示一次結束。表格截斷或身分無法核對時，無法判定是否解除。
-- 單一子程序等待時，其他測試仍可能執行。等待結束也無法判定驗證結果。只追蹤走訪預算內可見的程序，不對應其他 runner 的 PR 或 issue。
+- 單一子程序等待時，其他測試仍可能執行。等待結束也無法判定驗證結果。對已確認的持有者，runner 會在本機核對開啟的鎖、程序啟動時間、前景 agent 的程序樹、tmux server 與 pane，以及仍持有名額的 runner 和目前任務。只有 Issue 時只列 Issue。外部持有者、繼承後無法核對的檔案描述符、任務身分不唯一或查詢超出預算時，保留 PID 並顯示 `Related task: unknown.`。
+- 例如 PR #430 等待另一個 checkout 的 PR #429 時，可能看到以下訊息。最後一行只在對方 agent 的測試程序有近期 CPU 活動時顯示。沒有這一行也不能判定死鎖。
+
+  ```text
+  PR #430 draft pane %614: FLOCK WRITE waiter PID 2907016, holder PID 2849894, first observed 2026-12-29T11:42:39Z (45s ago).
+  Related task: kjelly/hufu PR #429 (Issue #319), hufu2, pane %613.
+  Background test CPU activity observed at 11:43:24 UTC.
+  ```
+
 - 兩個 loop 在 Linux 上從 pane 前景 agent 的程序樹比對 `/proc` 中的 `*.test` 或 `pytest`。同一程序在一分鐘內兩次取樣間的 CPU 用量增加時，顯示觀測時間。這只能確認有活動，不能判定測試進度或結果。訊號過期、程序退出或無法讀取時不沿用舊活動。這些資料只在本機使用。
 - 只有 Claude 畫面底部顯示背景 shell 或 monitor 時，標示為未核實。程序名稱截短、脫離程序樹或兩次輪詢之間已結束的工作可能無法辨識。
 - runner 接手 Draft CI 時，直接顯示 `waiting for CI` 和交接的 HEAD。
