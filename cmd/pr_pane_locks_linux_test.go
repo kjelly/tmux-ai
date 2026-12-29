@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"strconv"
@@ -181,5 +182,46 @@ sys.stdin.read()
 	w.observeLocks(ctx, proc, tree, time.Now())
 	if !strings.Contains(out.String(), "FLOCK wait ended") {
 		t.Fatal(out.String())
+	}
+}
+
+// lockTables serves one table per read, like a lock table changing between reads.
+type lockTables struct {
+	fstest.MapFS
+	next []string
+}
+
+func (p *lockTables) Open(name string) (fs.File, error) {
+	if name == "locks" {
+		p.MapFS[name] = &fstest.MapFile{Data: []byte(p.next[0])}
+		p.next = p.next[1:]
+	}
+	return p.MapFS.Open(name)
+}
+
+func TestPaneFlockRechecksMissingRow(t *testing.T) {
+	proc := &lockTables{MapFS: fstest.MapFS{}}
+	fakeLockProcess(proc.MapFS, 2907016, 100, "private", 2, 0)
+	fakeLockProcess(proc.MapFS, 2849894, 1, "holder", 3, 0)
+	tree := paneProcesses{agentPID: "100", agentStart: "1", children: map[string]paneProcess{"2907016": {"100", "1", "2907016", "2"}}}
+	var out strings.Builder
+	w := prPaneWatch{out: &out, diagnoseAfter: time.Second}
+	for i, step := range []struct {
+		tables []string
+		want   string
+	}{
+		{[]string{flockPair}, ""},
+		{[]string{flockPair}, "holder PID 2849894"},
+		{[]string{"", flockPair}, ""}, // row skipped by the first read
+		{[]string{"", "158: FLOCK"}, ""},
+		{[]string{flockPair}, ""},
+		{[]string{"", ""}, "FLOCK wait ended"},
+	} {
+		out.Reset()
+		proc.next = step.tables
+		w.observeLocks(t.Context(), proc, tree, time.Unix(int64(i), 0))
+		if got := out.String(); (got == "") != (step.want == "") || !strings.Contains(got, step.want) || len(proc.next) != 0 {
+			t.Fatalf("step %d: %q, unread %d", i, got, len(proc.next))
+		}
 	}
 }

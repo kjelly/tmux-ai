@@ -130,6 +130,18 @@ func (w *prPaneWatch) observeLocks(ctx context.Context, proc fs.FS, tree panePro
 			continue
 		}
 		if prev.reported.pid != "" && child == id {
+			// The kernel lists locks in chunks. A lock released during the
+			// read can hide another row, so read again before ending a wait.
+			again := sampleLocks(ctx, proc, tree)
+			waiting := false
+			if again != nil {
+				_, waiting = again.waits[key]
+			}
+			if again == nil || waiting {
+				prev.candidate = lockHolder{}
+				w.locks[key] = prev
+				continue
+			}
 			fmt.Fprintf(w.out, "%s pane %s: FLOCK wait ended for waiter PID %s (observed for %s).\n", w.label(w.phase), w.pane, id.pid, now.Sub(prev.since).Round(time.Second))
 		}
 		delete(w.locks, key)
