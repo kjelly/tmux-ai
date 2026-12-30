@@ -279,7 +279,7 @@ func (githubForge) preparePR(ctx context.Context, a *managedPRAgents, number int
 	if strings.TrimSpace(string(current)) == "" {
 		return fmt.Errorf("checkout %q has detached HEAD; select a branch before preparing PR #%d", a.checkout, number)
 	}
-	status, err := a.runCheckoutCommand(ctx, "git", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none")
+	status, err := a.prWorktreeStatus(ctx)
 	if err != nil {
 		return err
 	}
@@ -288,7 +288,7 @@ func (githubForge) preparePR(ctx context.Context, a *managedPRAgents, number int
 		return err
 	}
 	if len(status) != 0 {
-		return fmt.Errorf("checkout %q has uncommitted changes; cannot prepare %s", a.checkout, branchRef)
+		return a.dirtyPRCheckout(ctx, target)
 	}
 	worktree, err := prBranchWorktree(ctx, a.checkout, target.HeadRefName)
 	if err != nil {
@@ -394,6 +394,9 @@ func (a *managedPRAgents) prepareReadyHandoff(ctx context.Context, number int) (
 		return target, "", err
 	}
 	local, err := a.cleanPRBranchHead(ctx, target.HeadRefName)
+	if errors.Is(err, errDirtyPRCheckout) {
+		return target, "", a.dirtyPRCheckout(ctx, target)
+	}
 	if err != nil {
 		return target, "", err
 	}
@@ -412,12 +415,12 @@ func (a *managedPRAgents) cleanPRBranchHead(ctx context.Context, branch string) 
 	if current := strings.TrimSpace(string(current)); current != branch {
 		return "", fmt.Errorf("managed checkout %q is on branch %q; expected PR branch %q", a.checkout, current, branch)
 	}
-	status, err := a.runCheckoutCommand(ctx, "git", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none")
+	status, err := a.prWorktreeStatus(ctx)
 	if err != nil {
 		return "", err
 	}
 	if len(status) != 0 {
-		return "", fmt.Errorf("managed checkout %q has uncommitted changes", a.checkout)
+		return "", fmt.Errorf("managed checkout %q: %w", a.checkout, errDirtyPRCheckout)
 	}
 	head, err := a.runCheckoutCommand(ctx, "git", "rev-parse", "HEAD")
 	if err != nil {
@@ -443,14 +446,14 @@ func (a *managedPRAgents) checkPRFastForward(ctx context.Context, target prCheck
 		return err
 	}
 	if fetched != head {
-		return fmt.Errorf("PR head changed during checkout synchronization: expected %s, fetched %s", head, fetched)
+		return a.prCheckoutDiagnosis(ctx, target, local, head, fmt.Errorf("PR head changed during checkout synchronization: expected %s, fetched %s", head, fetched))
 	}
 	if _, err := a.runCheckoutCommand(ctx, "git", "merge-base", "--is-ancestor", local, head); err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && exit.ExitCode() == 1 {
-			return fmt.Errorf("refs/heads/%s at %s in %q is not an ancestor of PR head %s; reconcile the branch before retrying", target.HeadRefName, local, a.checkout, head)
+			return a.prCheckoutDiagnosis(ctx, target, local, head, errNotPRAncestor)
 		}
-		return fmt.Errorf("check local HEAD ancestry: %w", err)
+		return a.prCheckoutDiagnosis(ctx, target, local, head, fmt.Errorf("check local HEAD ancestry: %w", err))
 	}
 	return verifyPRHeadUnchanged(ctx, target.URL, head)
 }
