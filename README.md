@@ -1473,8 +1473,36 @@ PR URL。Runner 核對 GitHub 上的版本和階段後，會輸出建議並繼�
 runner 也會嘗試加上儲存庫中已有的標籤。加標籤失敗時會顯示原因，批次仍可繼續。
 
 使用 `--draft` / `--ready` 時，runner 預設沿用目前工作目錄，只會
-fast-forward 與 PR head 相容的分支。有未提交變更、目標分支含本機獨有提交，或
+fast-forward 與 PR head 相容的分支。有未提交變更、目標分支無法快轉，或
 目標分支已在另一個 worktree 使用時，runner 會停止並回報原因。
+
+**PR 改寫歷史後如何接續**　例如 `pr-loop` 或 `issue-loop` 交接 PR #333 時，
+本機 `topic` 的五筆提交已在新 base 上重放。看到 `histories diverged` 和
+`5 equivalent, 0 unmatched`，表示五筆本機修補都在這次核對的 PR HEAD 找到對應。
+兩棵樹仍可能不同，不能據此覆寫分支。runner 會停在送出新指令之前。
+
+1. 確認舊 agent 已停止寫入。在錯誤訊息指定的 checkout 確認分支和 SHA，
+   用新名稱備份本機分支。分支備份只涵蓋已提交的內容，請另外保存暫存區、
+   未暫存和未追蹤的變更。
+
+   ```bash
+   git status
+   git branch backup/pr-333 topic
+   local_tip=$(git rev-parse refs/heads/backup/pr-333)
+   pr_head=$(gh pr view 333 --repo owner/repo --json headRefOid --jq .headRefOid)
+   git cherry -v "$pr_head" "$local_tip"
+   git diff --stat "$local_tip" "$pr_head"
+   git diff "$local_tip" "$pr_head"
+   ```
+
+2. 核對兩端 SHA 是否仍與提示相符。`git cherry` 的 `-` 表示找到等效修補，
+   `+` 表示尚未找到對應，請保留這些提交並逐筆確認。若比較範圍含 merge、
+   歷史不完整、比較失敗或版本又變動，計數會顯示 `unknown`。先取得完整歷史、
+   重新核對最新版本，並人工檢查合併結果。確認要保留的工作後，自行決定如何對齊。
+3. 對齊後用 `gh pr view 333 --repo owner/repo --json state,isDraft,headRefOid,baseRefName`
+   核對最新 HEAD 和階段。若目標分支是 `main`，用
+   `gh api repos/owner/repo/commits/main --jq .sha` 核對 live base。
+   再依 `Rerun:` 從目前的 PR 或原 issue 接續，重新驗收這一版。舊 HEAD 的審查不沿用。
 
 在同一個 tmux server 上，`pr-loop` 和 `issue-loop` 對同一 repository 的同一支 PR
 共用 session。名稱優先使用啟動 loop 時的目錄名稱，例如在 `tmux-ai-1` 目錄啟動時，
