@@ -76,6 +76,7 @@ type issueLoopPR struct {
 	Number      int
 	URL         string
 	State       string
+	MergedAt    time.Time
 	HeadRefOid  string
 	IsDraft     bool
 	BaseRefName string
@@ -116,7 +117,10 @@ type issueLoopStatus struct {
 		SubIssues struct{ TotalCount int }
 		Linked    issueLoopConnection `json:"closedByPullRequestsReferences"`
 		Events    struct {
-			Nodes []struct{ Closer issueLoopCloser }
+			Nodes []struct {
+				Closer     issueLoopCloser
+				ReopenedAt time.Time
+			}
 		} `json:"timelineItems"`
 	}
 	BranchPRs issueLoopConnection `json:"pullRequests"`
@@ -131,8 +135,9 @@ query($repo: ID!, $issue: Int!, $branch: String!) {
         labels(first: 100) { totalCount nodes { name } }
         subIssues(first: 1) { totalCount }
         closedByPullRequestsReferences(first: 10) { totalCount nodes { ...IssueLoopPR } }
-        timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) {
+        timelineItems(last: 1, itemTypes: [CLOSED_EVENT, REOPENED_EVENT]) {
           nodes {
+            ... on ReopenedEvent { reopenedAt: createdAt }
             ... on ClosedEvent {
               closer {
                 __typename
@@ -151,7 +156,7 @@ query($repo: ID!, $issue: Int!, $branch: String!) {
 }
 
 fragment IssueLoopPR on PullRequest {
-  number url state isDraft baseRefName headRefName headRefOid
+  number url state mergedAt isDraft baseRefName headRefName headRefOid
   baseRepository { id }
   headRepository { id }
   closingIssuesReferences(first: 10) {
@@ -276,6 +281,14 @@ func (l *issueLoop) selectPR(status issueLoopStatus) (issueLoopPR, error) {
 		}) {
 			candidates = append(candidates, pr)
 		}
+	}
+	// Only the latest close/reopen event can establish the current round.
+	// Missing or equal timestamps leave the candidate for normal verification.
+	if len(issue.Events.Nodes) == 1 && !issue.Events.Nodes[0].ReopenedAt.IsZero() {
+		reopenedAt := issue.Events.Nodes[0].ReopenedAt
+		candidates = slices.DeleteFunc(candidates, func(pr issueLoopPR) bool {
+			return pr.State == "MERGED" && !pr.MergedAt.IsZero() && pr.MergedAt.Before(reopenedAt)
+		})
 	}
 	if issue.SubIssues.TotalCount > 0 {
 		// A parent tracks its children; a PR closed without merging is not
