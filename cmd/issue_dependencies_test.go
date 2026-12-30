@@ -205,12 +205,90 @@ func TestIssueDependenciesSharedAndTransitive(t *testing.T) {
 	}
 }
 
+const directLine = "**直接相依**　#319（B2）、#320（B3）"
+
+func directDependencies() *trackingTestForge {
+	f := newTrackingTestForge("kjelly/hufu")
+	f.issues[319] = &trackingTestIssue{state: "CLOSED"}
+	f.issues[320] = &trackingTestIssue{state: "OPEN"}
+	f.issues[321] = &trackingTestIssue{state: "OPEN", body: directLine}
+	f.issues[322] = &trackingTestIssue{state: "OPEN"}
+	return f
+}
+
+func TestIssueDependenciesDirectReport(t *testing.T) {
+	f := directDependencies()
+	ctx := context.WithValue(t.Context(), forgeContextKey{}, f)
+	var out bytes.Buffer
+	l, _ := newTestIssueLoop(f, &out, "codex")
+	file := filepath.Join(t.TempDir(), "blocked.txt")
+	data := `{"status":"blocked","reason":"dependency","blocked_by":[320],"evidence":"` + directLine + `"}`
+	if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := l.waitForDraftPR(ctx, 321, &managedPRAgents{}, "pane", file)
+	var d deferredTrackingIssue
+	if !errors.As(err, &d) || !slices.Equal(d.deps, []int{320}) {
+		t.Fatalf("expected #321 to wait for #320: %v", err)
+	}
+	f.issues[320].state = "CLOSED"
+	_, err = l.waitForDraftPR(ctx, 321, &managedPRAgents{}, "pane", file)
+	if err == nil || !strings.Contains(err.Error(), "no reported prerequisite is open") {
+		t.Fatalf("stale report: %v", err)
+	}
+}
+
+func TestIssueDependenciesDirectPreview(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		state320 string
+		deferred bool
+		want     []int
+	}{
+		{"expand", []string{"321", "--include-dependencies"}, "OPEN", false, []int{320, 321}},
+		{"independent", []string{"321", "322"}, "OPEN", true, []int{322}},
+		{"same batch", []string{"321", "322", "320"}, "OPEN", false, []int{322, 320, 321}},
+		{"closed", []string{"321", "--include-dependencies"}, "CLOSED", false, []int{321}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := directDependencies()
+			f.issues[320].state = tc.state320
+			out, err := previewDependencies(t, f, tc.args...)
+			if tc.deferred {
+				var deferred deferredIssueBatch
+				if !errors.As(err, &deferred) || !slices.Equal(deferred, []int{321}) || !strings.Contains(out, "/issues/320") {
+					t.Fatalf("expected #321 deferred on #320: %v\n%s", err, out)
+				}
+			} else if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if len(f.closeCalls) != 0 || strings.Count(out, "Would implement issue") != len(tc.want) {
+				t.Fatalf("unexpected actions: close=%v\n%s", f.closeCalls, out)
+			}
+			last := -1
+			for _, n := range tc.want {
+				i := strings.Index(out, fmt.Sprintf("Would implement issue #%d ", n))
+				if i <= last {
+					t.Fatalf("want order %v\n%s", tc.want, out)
+				}
+				last = i
+			}
+		})
+	}
+}
+
 func TestIssueDependenciesText(t *testing.T) {
 	body := "拆自 #207。前置 PR 須先合併（#248、#205）。\n## Dependencies\r\n- Blocked by #246\r\n" +
 		"Related to #22\n> Blocked by #23\n<!--\nBlocked by #24\n-->\n~~~txt\nBlocked by #25\n~~~\n" +
 		"Blocked by owner/other#26\nBlocked by #27 or #28\n    Blocked by #29\n" + "```\nBlocked by #30\n```"
 	if got := declaredDependencies(issueProse(body)); !slices.Equal(got, []int{248, 205, 246}) {
 		t.Fatalf("declarations: %v", got)
+	}
+	body = "例如 " + directLine + "\n> " + directLine + "\n```\n" + directLine + "\n```\n" +
+		"**直接相依** org/repo#318（B1）\n**直接相依** #319（B2）、#320（B3）"
+	if got := declaredDependencies(issueProse(body)); !slices.Equal(got, []int{319, 320}) {
+		t.Fatalf("direct declarations: %v", got)
 	}
 }
 
@@ -350,6 +428,9 @@ func TestDependencyEvidence(t *testing.T) {
 		valid             bool
 	}{
 		{"single", "Requires #11, #12.", "Requires #11, #12.", []int{12, 11}, true},
+		{"direct extra", directLine, directLine, []int{320, 3}, false},
+		{"direct missing", "Related #320", directLine, []int{320}, false},
+		{"direct example", "例如 " + directLine, directLine, []int{320}, false},
 		{"list", "- Requires #11\r\n- Related #99\r\n- Depends on #12", "- Requires #11\n- Depends on #12", []int{11, 12}, true},
 		{"table", table, row, []int{11, 12}, true},
 		{"other column", table, row, []int{11, 99}, false},

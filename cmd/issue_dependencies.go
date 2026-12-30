@@ -13,11 +13,17 @@ import (
 
 // Only complete declarations can add work. In particular a parent reference,
 // an example, or a qualified owner/repo#123 must not start a local issue.
-const reportedRefs = `#[1-9][0-9]*(?:\s*(?:,|、| and )\s*#[1-9][0-9]*)*`
+const (
+	reportedRefs = `#[1-9][0-9]*(?:\s*(?:,|、| and )\s*#[1-9][0-9]*)*`
+	directRef    = `#[1-9][0-9]*(?:（[A-Za-z][A-Za-z0-9]*）)?`
+)
 
 var (
-	blockedByLine      = regexp.MustCompile(`(?i)^(?:[-*+]\s+)?blocked by:?\s+(#[1-9][0-9]*(?:\s*,\s*#[1-9][0-9]*)*)\.?$`)
-	prerequisiteLine   = regexp.MustCompile(`^(?:拆自 #[1-9][0-9]*。\s*)?前置 PR 須先合併（(#[1-9][0-9]*(?:、#[1-9][0-9]*)*)）。?$`)
+	dependencyDeclarations = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)^(?:[-*+]\s+)?blocked by:?\s+(#[1-9][0-9]*(?:\s*,\s*#[1-9][0-9]*)*)\.?$`),
+		regexp.MustCompile(`^(?:拆自 #[1-9][0-9]*。\s*)?前置 PR 須先合併（(#[1-9][0-9]*(?:、#[1-9][0-9]*)*)）。?$`),
+		regexp.MustCompile(`^\*\*直接相依\*\*[ \x{3000}]+(` + directRef + `(?:、` + directRef + `)*)$`),
+	}
 	dependencyLanguage = regexp.MustCompile(`(?i)\b(?:blocked by|depends on|requires?|prerequisites?|must (?:be )?merge[d]?|wait for)\b|前置|須先合併|必須先|依賴|合併後`)
 	parenthetical      = regexp.MustCompile(`[(（]([^()（）]*)[)）]`)
 	sentenceEnd        = regexp.MustCompile(`[;；。]|\.\s`)
@@ -66,16 +72,19 @@ func issueRefs(line string) []int {
 	return ids
 }
 
+func declaredPrerequisites(line string) []int {
+	for _, declaration := range dependencyDeclarations {
+		if m := declaration.FindStringSubmatch(line); m != nil {
+			return issueRefs(m[1])
+		}
+	}
+	return nil
+}
+
 func declaredDependencies(lines []string) []int {
 	var ids []int
 	for _, line := range lines {
-		m := blockedByLine.FindStringSubmatch(line)
-		if m == nil {
-			m = prerequisiteLine.FindStringSubmatch(line)
-		}
-		if m != nil {
-			ids = append(ids, issueRefs(m[1])...)
-		}
+		ids = append(ids, declaredPrerequisites(line)...)
 	}
 	return ids
 }
@@ -168,6 +177,11 @@ func quotedPrerequisites(number int, lines []string, quote string) ([]int, error
 			continue
 		}
 		found = true
+		if line == quote {
+			if ids := declaredPrerequisites(line); len(ids) > 0 {
+				return ids, nil
+			}
+		}
 		var ids []int
 		if !strings.Contains(line, "|") {
 			ids = prosePrerequisites(quote)
