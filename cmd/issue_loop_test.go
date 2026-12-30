@@ -21,6 +21,13 @@ import (
 func TestIssueLoopSelectPR(t *testing.T) {
 	const linked = `{"number":40,"url":"https://github.com/owner/repo/pull/40","state":"OPEN","baseRepository":{"id":"repo"},"closingIssuesReferences":{"totalCount":1,"nodes":[{"number":12,"repository":{"id":"repo"}}]}}`
 	const merged = `{"number":40,"state":"MERGED","baseRepository":{"id":"repo"}}`
+	const old = `{"number":39,"url":"https://github.com/owner/repo/pull/39","state":"MERGED","mergedAt":"2026-12-28T07:18:00Z","baseRepository":{"id":"repo"},"headRepository":{"id":"repo"}}`
+	const reopened = `{"reopenedAt":"2026-12-28T13:51:00Z"}`
+	openIssue := func(event, links, branch string) string {
+		return `{"issue":{"number":12,"state":"OPEN","timelineItems":{"nodes":[` + event + `]},
+			"closedByPullRequestsReferences":{"nodes":[` + links + `]}},
+			"pullRequests":{"nodes":[` + branch + `]}}`
+	}
 	mergedWithLink := strings.Replace(linked, `"state":"OPEN"`, `"state":"MERGED"`, 1)
 	closedByCommit := func(total int, prs string) string {
 		return `{"issue":{"number":12,"state":"CLOSED","timelineItems":{"nodes":[{"closer":{"__typename":"Commit",
@@ -32,6 +39,16 @@ func TestIssueLoopSelectPR(t *testing.T) {
 		number                int
 	}{
 		{"new", `{"issue":{"number":12,"state":"OPEN"}}`, "", 0},
+		{"reopened both sources", openIssue(reopened, old, old), "", 0},
+		{"reopened link only", openIssue(reopened, old, ""), "", 0},
+		{"reopened branch only", openIssue(reopened, "", old), "", 0},
+		{"reopened reuse", openIssue(reopened, linked, old), "", 40},
+		{"reopened ambiguous", openIssue(reopened, linked+","+strings.ReplaceAll(linked, "40", "41"), old),
+			"multiple candidate PRs for issue #12: https://github.com/owner/repo/pull/40, https://github.com/owner/repo/pull/41", 0},
+		{"no reopen event", openIssue("", old, ""), "is MERGED while issue #12 is open", 0},
+		{"no merge time", openIssue(reopened, mergedWithLink, ""), "is MERGED while issue #12 is open", 0},
+		{"same instant", openIssue(strings.Replace(reopened, "13:51", "07:18", 1), old, ""), "is MERGED while issue #12 is open", 0},
+		{"merged after reopen", openIssue(strings.Replace(reopened, "13:51", "06:00", 1), old, ""), "is MERGED while issue #12 is open", 0},
 		{"reuse", `{"issue":{"number":12,"state":"OPEN","closedByPullRequestsReferences":{"totalCount":1,"nodes":[` + linked + `]}}}`, "", 40},
 		{"deduplicate branch result", `{"issue":{"number":12,"state":"OPEN","closedByPullRequestsReferences":{"totalCount":1,"nodes":[` + linked + `]}},
 			"pullRequests":{"totalCount":1,"nodes":[` + strings.Replace(linked, `"baseRepository"`, `"headRepository":{"id":"repo"},"baseRepository"`, 1) + `]}}`, "", 40},
@@ -570,7 +587,7 @@ func TestLiveIssueLoop(t *testing.T) {
 	if os.Getenv("TMUXAI_LIVE_TMUX") != "1" {
 		t.Skip("set TMUXAI_LIVE_TMUX=1 to run live issue loop tests")
 	}
-	for _, mode := range []string{"success", "stop-handoff", "stop-merged", "success-plan", "success-invalid-plan", "linked-during-plan", "agent-blocker", "success-existing-session", "success-current", "success-deferred", "unlink-during-draft", "merged-without-closing"} {
+	for _, mode := range []string{"success", "success-reopened", "stop-handoff", "stop-merged", "success-plan", "success-invalid-plan", "linked-during-plan", "agent-blocker", "success-existing-session", "success-current", "success-deferred", "unlink-during-draft", "merged-without-closing"} {
 		t.Run(mode, func(t *testing.T) { testLiveIssueLoop(t, mode) })
 	}
 }
@@ -710,7 +727,18 @@ elif action == ["api", "graphql"]:
         if read_state() != "ready" or mode != "unlink-during-draft":
             issue["closedByPullRequestsReferences"] = dict(totalCount=1, nodes=[pr(40, 12)])
         (root / "draft-observed").touch()
-    print(json.dumps(dict(data=dict(node=dict(issue=issue)))))
+    node = dict(issue=issue)
+    if mode == "success-reopened":
+        query = next(arg for arg in args if arg.startswith("query="))
+        assert "REOPENED_EVENT" in query and "reopenedAt: createdAt" in query and "mergedAt" in query
+        if issue["state"] == "OPEN":
+            issue["timelineItems"] = dict(nodes=[dict(reopenedAt="2026-12-28T13:51:00Z")])
+        old = dict(pr(38 if n == 12 else 39, n, "MERGED"), mergedAt="2026-12-28T07:18:00Z")
+        links = issue.setdefault("closedByPullRequestsReferences", dict(totalCount=0, nodes=[]))
+        links["nodes"].append(old)
+        links["totalCount"] += 1
+        node["pullRequests"] = links
+    print(json.dumps(dict(data=dict(node=node))))
 elif action == ["api", "--hostname"]:
     if args[3] == "--paginate" and args[4] in [f"repos/owner/repo/issues/{n}/dependencies/blocked_by?per_page=100" for n in (12, 15)]:
         print("[]")
@@ -819,6 +847,9 @@ if role == "sa":
         invariants="once", plan="record before sending", validation="simulate crash", non_goals="new UI")))
     tmp.replace(report)
 elif role == "issue":
+    if mode == "success-reopened":
+        with (root / "issue-dispatches").open("a") as log:
+            print(branch, file=log)
     record_session("issue-before")
     task = pathlib.Path(json.loads(prompt.split("task at ", 1)[1].split(" and follow", 1)[0])).read_text()
     assert "https://github.com/owner/repo/issues/12" in task and "Closes #12" in task
@@ -897,7 +928,7 @@ elif role == "ready":
     assert prompt == "/ready 40", prompt
     record_session(role)
     (root / "ready-prompt-received").touch()
-    set_state("merged" if mode.startswith("stop-") else "queued")
+    set_state("merged" if mode.startswith("stop-") or mode == "success-reopened" else "queued")
 else:
     raise AssertionError(role)
 input("> ")
@@ -1042,9 +1073,16 @@ input("> ")
 	if mode == "merged-without-closing" && !strings.Contains(out.String(), "Warning: PR #40 merged but issue #12 is OPEN") {
 		t.Fatalf("an issue left open after its merge was not reported:\n%s", &out)
 	}
-	if !strings.Contains(out.String(), "PR #40 is in the merge train") ||
-		!strings.Contains(out.String(), "Issue #15 -> existing PR https://github.com/owner/repo/pull/41") {
-		t.Fatalf("missing PR phase or next issue:\n%s", &out)
+	if mode == "success-reopened" {
+		if !strings.Contains(out.String(), "Verified Draft PR https://github.com/owner/repo/pull/40 for issue #12") ||
+			strings.Contains(out.String(), "Warning: issue #12") || strings.Contains(out.String(), "Warning: PR #40") {
+			t.Fatalf("expected verified handoff and closure by PR #40:\n%s", &out)
+		}
+	} else if !strings.Contains(out.String(), "PR #40 is in the merge train") {
+		t.Fatalf("missing merge train phase:\n%s", &out)
+	}
+	if !strings.Contains(out.String(), "Issue #15 -> existing PR https://github.com/owner/repo/pull/41") {
+		t.Fatalf("missing next issue:\n%s", &out)
 	}
 	if head := checkoutGit(t, source, "log", "-1", "--format=%s", "tmux-ai/issue-12"); head != "fix issue 12" {
 		t.Fatalf("issue branch commit = %q", head)
@@ -1069,6 +1107,12 @@ input("> ")
 	command.SetOut(&out)
 	if err := command.Execute(); err != nil || !strings.Contains(out.String(), "Issue #12 was resolved by merged PR #40; skipping") {
 		t.Fatalf("issue loop restart: %v\n%s", err, &out)
+	}
+	if mode == "success-reopened" {
+		dispatches, err := os.ReadFile(filepath.Join(dir, "issue-dispatches"))
+		if err != nil || string(dispatches) != "tmux-ai/issue-12\n" || !strings.Contains(out.String(), "Issue #15 was resolved by merged PR #41; skipping") {
+			t.Fatalf("issue dispatches = %q, err = %v, restart:\n%s", dispatches, err, &out)
+		}
 	}
 }
 

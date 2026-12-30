@@ -1937,6 +1937,10 @@ runner 將原本的 session 改為 PR 的共用名稱。若該 PR 已有 session
 
 派送各階段指令前會重新核對關聯。候選 PR 來自 Issue 的關閉連結，或同一 repository 中
 `tmux-ai/issue-N` 分支的 PR；不要求 PR 寫 `Closes #N`，一支 PR 也可以同時關閉清單中的多個 Issue。
+若 Issue 目前開啟，且最近一次關閉或重開事件是重開，runner 會排除在該次重開前已合併的 PR。
+缺少時間、合併與重開時間相同或合併較晚時，該 PR 仍列入候選，runner 會停止派工。
+排除舊 PR 後，沒有候選就依一般流程開始實作，只有一支開啟中的 PR 就接續它，多支候選則列出並停止。
+
 PR 合併或收到已核實的關閉建議後，runner 會處理下一個 Issue。關閉建議保留 Issue
 與 PR 的狀態。PR 合併後最多等 10 秒，讓 GitHub 更新 Issue 和關閉事件；Issue 仍未關閉、
 由其他 PR 關閉或無法核實時，runner 只印出警告並繼續下一個 Issue，請事後手動確認。若關閉事件
