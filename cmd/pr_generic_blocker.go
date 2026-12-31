@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/url"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -38,8 +37,6 @@ const genericPRRevisionQuery = `query($url: URI!, $queueBefore: String) {
   }
 }`
 
-var genericPRSHA = regexp.MustCompile(`^[a-f0-9]{40}$`)
-
 type genericPRBlocker struct {
 	PR     int    `json:"pr"`
 	Head   string `json:"head_sha"`
@@ -58,7 +55,7 @@ func (t *genericPRTask) blockerInstructions() string {
 	}
 	return "\n\nIf a blocker prevents further work, verify the current GitHub PR head and atomically write " +
 		strconv.Quote(filepath.Join(t.dir, "blocker.json")) + " as " +
-		`{"pr":` + strconv.Itoa(t.number) + `,"head_sha":"<40-character current PR head SHA>","reason":"<concise single-line blocker>"}. ` +
+		`{"pr":` + strconv.Itoa(t.number) + `,"head_sha":"<full current PR head SHA>","reason":"<concise single-line blocker>"}. ` +
 		condition + " Report the blocker and return to your input prompt.\n"
 }
 
@@ -69,7 +66,7 @@ func readGenericPRBlocker(path string, number int) (*genericPRBlocker, error) {
 	}
 	var result genericPRBlocker
 	if json.Unmarshal(data, &result) != nil || result.PR != number ||
-		!genericPRSHA.MatchString(result.Head) || strings.TrimSpace(result.Reason) == "" ||
+		!gitObjectID.MatchString(result.Head) || strings.TrimSpace(result.Reason) == "" ||
 		strings.IndexFunc(result.Reason, unicode.IsControl) >= 0 {
 		return nil, fmt.Errorf("invalid or mismatched generic PR blocker")
 	}
@@ -372,7 +369,7 @@ func parseGenericPRRevision(data []byte, number int) (genericPRRevision, error) 
 		if pr.IsDraft == nil || pr.IsInMergeQueue == nil {
 			return revision, &prQueryError{fmt.Errorf("PR #%d state response is missing Draft or merge queue information", number)}
 		}
-		if !genericPRSHA.MatchString(pr.HeadRefOid) {
+		if !gitObjectID.MatchString(pr.HeadRefOid) {
 			return revision, &prQueryError{fmt.Errorf("PR #%d state response is missing a valid HEAD SHA", number)}
 		}
 		revision.phase = prReady

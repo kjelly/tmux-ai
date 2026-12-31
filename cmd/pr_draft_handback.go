@@ -223,7 +223,7 @@ func (h *prDraftHandBack) beforeDraft(ctx context.Context) (bool, error) {
 	if event != h.lastEvent {
 		h.clearCIAdvice()
 		h.lastEvent = event
-		if h.advisor != nil && len(cause.FailingChecks) > 0 && prHeadSHA.MatchString(cause.Head) {
+		if h.advisor != nil && len(cause.FailingChecks) > 0 && gitObjectID.MatchString(cause.Head) {
 			h.ciAdvice = h.advisor.startCI(ctx, cause, h.ciHistory)
 			h.ciHistory = recordLoopCIFailure(h.ciHistory, cause)
 		}

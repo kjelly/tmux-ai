@@ -1914,7 +1914,8 @@ type prWorkflowView struct {
 	phase prPhase
 }
 
-var prHeadSHA = regexp.MustCompile("^[a-f0-9]{40}$")
+// GitHub reports full lowercase Git object IDs in SHA-1 or SHA-256 format.
+var gitObjectID = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
 
 func readPRWorkflowView(ctx context.Context, repo string, number int) (prWorkflowView, error) {
 	return forgeFor(ctx).workflow(ctx, repo, number)
@@ -1939,7 +1940,7 @@ func (githubForge) workflow(ctx context.Context, repo string, number int) (prWor
 	if err := json.Unmarshal(data, &view); err != nil {
 		return view, fmt.Errorf("invalid GitHub PR #%d response: %w", number, err)
 	}
-	if view.phase != prMerged && !prHeadSHA.MatchString(view.Head) {
+	if view.phase != prMerged && !gitObjectID.MatchString(view.Head) {
 		return view, fmt.Errorf("GitHub PR #%d did not supply a valid HEAD SHA", number)
 	}
 	return view, nil

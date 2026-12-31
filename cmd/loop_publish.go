@@ -26,14 +26,14 @@ func readPublishRequest(dir string) (*publishRequest, error) {
 	if err := json.Unmarshal(data, &req); err != nil {
 		return nil, fmt.Errorf("read publish.json: %w", err)
 	}
-	if !genericPRSHA.MatchString(req.SHA) {
+	if !gitObjectID.MatchString(req.SHA) {
 		return nil, fmt.Errorf("publish.json requires a full commit SHA")
 	}
 	return &req, nil
 }
 
 func (a *managedPRAgents) publishCommit(ctx context.Context, repo issueLoopRepository, branch, sha string, repair bool) error {
-	if !a.options.RunnerPush || a.checkout == "" || branch == "" || !genericPRSHA.MatchString(sha) {
+	if !a.options.RunnerPush || a.checkout == "" || branch == "" || !gitObjectID.MatchString(sha) {
 		return fmt.Errorf("missing runner push authorization, checkout, branch or commit")
 	}
 	remote, local := "origin", branch
@@ -76,7 +76,7 @@ func (a *managedPRAgents) publishCommit(ctx context.Context, repo issueLoopRepos
 			return "", err
 		}
 		oid, name, _ := strings.Cut(line, "\t")
-		if !genericPRSHA.MatchString(oid) || name != ref {
+		if !gitObjectID.MatchString(oid) || name != ref {
 			return "", fmt.Errorf("unexpected remote ref for %s", ref)
 		}
 		return oid, nil

@@ -10,7 +10,7 @@ func validationNotice(deadline string) string {
 	return `
 
 Optional agent-reported validation. ` + deadline + ` After each actual local check, atomically replace validation.json beside this prompt.txt (JSON array, up to 6 runs, 4096 bytes max). Preserve earlier run_id values. Use a fresh random 32-digit lowercase hex ID per execution. Omit reused evidence. Skip on failure or missing data. Never include credentials, raw commands or output. Do not run or skip checks for this report.
-Python 3 example, call once per new execution with this prompt path, 40-digit lowercase hex HEAD and live base SHAs at execution, clean working tree boolean, exact command, target scope, toolchain/platform configuration (three strings hashed locally with SHA-256), elapsed nonnegative seconds and integer exit code.
+Python 3 example, call once per new execution with this prompt path, full HEAD and live base SHAs (40 or 64 lowercase hex digits) at execution, clean working tree boolean, exact command, target scope, toolchain/platform configuration (three strings hashed locally with SHA-256), elapsed nonnegative seconds and integer exit code.
 ` + validationExample
 }
 
@@ -47,7 +47,6 @@ type validationRun struct {
 
 type validationReport []validationRun
 
-var validationSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
 var validationDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // Apply the same allowlist to task files and saved history. Optional telemetry
@@ -60,7 +59,7 @@ func (v *validationReport) UnmarshalJSON(data []byte) error {
 	}
 	for _, run := range runs {
 		if !dispatchIDPattern.MatchString(run.ID) || run.Seconds == nil || *run.Seconds < 0 || run.Exit == nil || run.Clean == nil ||
-			!validationSHA.MatchString(run.Head) || !validationSHA.MatchString(run.Base) ||
+			!gitObjectID.MatchString(run.Head) || !gitObjectID.MatchString(run.Base) ||
 			!validationDigest.MatchString(run.Check) || !validationDigest.MatchString(run.Scope) || !validationDigest.MatchString(run.Environment) {
 			continue
 		}

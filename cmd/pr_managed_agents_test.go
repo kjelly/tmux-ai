@@ -755,7 +755,7 @@ while True:
             assert "Do not modify files in the checkout or change GitHub state" in prompt
             assert "Do not query branch protection settings" in prompt and "repository rules" not in prompt
             assert "do not reject only because your environment cannot run" in prompt and '"checks"' not in prompt
-            head, base = re.findall(r"[a-f0-9]{40}", prompt)[:2]
+            head, base = re.search(r"at HEAD ([a-f0-9]+) against live base ([a-f0-9]+)", prompt).groups()
             verdict = pathlib.Path(json.loads(prompt.split("Atomically write ", 1)[1].split(" as ", 1)[0]))
             temp = verdict.with_suffix(".tmp")
             approved, reason = True, "verified by fake reviewer"

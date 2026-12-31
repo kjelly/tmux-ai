@@ -32,7 +32,7 @@ func (t *genericPRTask) repairInstructions() string {
 	}
 	return "\n\nIf the PR needs changes that the Draft phase can make, hand it back for repair instead of reporting a blocker: first atomically write " +
 		strconv.Quote(filepath.Join(t.dir, "repair.json")) + " as " +
-		`{"pr":` + strconv.Itoa(t.number) + `,"head_sha":"<40-character reviewed PR head SHA>","reason":"<concise single-line finding for the Draft agent>"}, ` +
+		`{"pr":` + strconv.Itoa(t.number) + `,"head_sha":"<full reviewed PR head SHA>","reason":"<concise single-line finding for the Draft agent>"}, ` +
 		"then return the PR to Draft with gh pr ready --undo and the PR URL, and verify that GitHub reports it open and Draft at the reviewed HEAD. " +
 		"If the sole reason is revalidation after a live base change, start the reason with \"base_changed:\". " +
 		"Do not write blocker.json for this outcome. Report the handoff and return to your input prompt.\n"

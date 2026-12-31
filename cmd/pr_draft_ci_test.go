@@ -15,7 +15,11 @@ import (
 )
 
 func TestDraftCIFollowup(t *testing.T) {
-	head, base, changed := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	t.Run("SHA1", func(t *testing.T) { testDraftCIFollowup(t, pushedHead, liveTip, cachedTip) })
+	t.Run("SHA256", func(t *testing.T) { testDraftCIFollowup(t, sha256Head, sha256Base, sha256Head[:63]+"0") })
+}
+
+func testDraftCIFollowup(t *testing.T, head, base, changed string) {
 	handoff := &prDraftCIHandoff{Head: head, Base: base, Checks: []string{"CI / build", "external"}}
 	const build = `{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"workflowRun":{"workflow":{"name":"CI"}}}}`
 	const external = `{"__typename":"StatusContext","context":"external","state":"SUCCESS"}`
@@ -250,12 +254,16 @@ func TestReadPRDraftCIHandoff(t *testing.T) {
 }
 
 func TestPollDraftCIResultUsesCurrentTaskFile(t *testing.T) {
+	t.Run("SHA1", func(t *testing.T) { testPollDraftCIResult(t, pushedHead, liveTip) })
+	t.Run("SHA256", func(t *testing.T) { testPollDraftCIResult(t, sha256Head, sha256Base) })
+}
+
+func testPollDraftCIResult(t *testing.T, head, base string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	dir := t.TempDir()
 	bin := t.TempDir()
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	head, base := strings.Repeat("a", 40), strings.Repeat("b", 40)
 	page := fmt.Sprintf(`{"data":{"repository":{"pullRequest":{"number":333,"state":"OPEN","isDraft":true,"headRefOid":%q,"baseRef":{"target":{"oid":%q}},"commits":{"nodes":[{"commit":{"oid":%q,"statusCheckRollup":{"contexts":{"nodes":[{"__typename":"StatusContext","context":"build","state":"SUCCESS"}]}}}}]}}}}}`, head, base, head)
 	setCI := func(response string) {
 		t.Helper()
@@ -293,7 +301,7 @@ func TestPollDraftCIResultUsesCurrentTaskFile(t *testing.T) {
 			t.Fatalf("pending CI: waiting=%v err=%v", waiting, err)
 		}
 	}
-	if strings.Count(notices.String(), "waiting for CI (Draft handoff, HEAD aaaaaaaaaaaa, checks=1)") != 1 {
+	if strings.Count(notices.String(), "waiting for CI (Draft handoff, HEAD "+head[:12]+", checks=1)") != 1 {
 		t.Fatal(notices.String())
 	}
 	setCI(page)

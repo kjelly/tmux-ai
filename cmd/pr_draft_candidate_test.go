@@ -23,7 +23,7 @@ const (
 	cachedTip    = "cccccccccccccccccccccccccccccccccccccccc"
 )
 
-func candidateFixture(t *testing.T) (*draftReadyGate, *genericPRTask, *tmux.FakeExecutor) {
+func candidateGitHub(t *testing.T) *draftReadyGate {
 	t.Helper()
 	root := t.TempDir()
 	t.Setenv("TMPDIR", root)
@@ -49,6 +49,12 @@ printf '{"data":{"resource":{"number":%s,"state":"OPEN","isDraft":%s,"isInMergeQ
 	if err != nil {
 		t.Fatal(err)
 	}
+	return gate
+}
+
+func candidateFixture(t *testing.T) (*draftReadyGate, *genericPRTask, *tmux.FakeExecutor) {
+	t.Helper()
+	gate := candidateGitHub(t)
 	if err := gate.beginDraft(); err != nil {
 		t.Fatal(err)
 	}
@@ -216,9 +222,14 @@ func TestDraftCandidateGuards(t *testing.T) {
 }
 
 func TestDraftCandidateReviewChanges(t *testing.T) {
-	for _, when := range []string{"before", "during", "replacement", "replaced during review", "reassigned during review", "ready during review"} {
+	for _, when := range []string{"before", "during", "HEAD suffix during review", "base suffix during review", "replacement", "replaced during review", "reassigned during review", "ready during review"} {
 		t.Run(when, func(t *testing.T) {
 			gate, task, _ := candidateFixture(t)
+			suffixChange := strings.Contains(when, "suffix")
+			if suffixChange {
+				t.Setenv("TEST_HEAD", sha256Head)
+				t.Setenv("TEST_BASE", sha256Base)
+			}
 			for _, action := range []string{"begin", "submit"} {
 				if err := gate.draftCandidate(t.Context(), task.dir, action, "passed", "", io.Discard); err != nil {
 					t.Fatal(err)
@@ -226,6 +237,12 @@ func TestDraftCandidateReviewChanges(t *testing.T) {
 			}
 			change := func() {
 				switch when {
+				case "HEAD suffix during review":
+					t.Setenv("TEST_HEAD", sha256Head[:63]+"0")
+					return
+				case "base suffix during review":
+					t.Setenv("TEST_BASE", sha256Base[:63]+"0")
+					return
 				case "reassigned during review":
 					t.Setenv("TEST_EVENT", "second")
 				case "ready during review":
@@ -261,7 +278,7 @@ func TestDraftCandidateReviewChanges(t *testing.T) {
 			if ok || err == nil || called != during {
 				t.Fatalf("accepted=%v reviewed=%v err=%v", ok, called, err)
 			}
-			wantRetry := when == "before" || when == "during"
+			wantRetry := when == "before" || when == "during" || suffixChange
 			if retry, checkErr := gate.canRevalidateDraft(task, err); checkErr != nil || retry != wantRetry {
 				t.Fatalf("retry=%v, check error=%v, review error=%v", retry, checkErr, err)
 			}
@@ -565,7 +582,14 @@ func TestDraftCandidateCIPrompt(t *testing.T) {
 }
 
 func TestDraftCandidateCIBinding(t *testing.T) {
+	t.Run("SHA1", func(t *testing.T) { testDraftCandidateCIBinding(t, pushedHead, liveTip, cachedTip) })
+	t.Run("SHA256", func(t *testing.T) { testDraftCandidateCIBinding(t, sha256Head, sha256Base, sha256Base[:63]+"0") })
+}
+
+func testDraftCandidateCIBinding(t *testing.T, head, base, movedBase string) {
 	g, task, ex := candidateFixture(t)
+	t.Setenv("TEST_HEAD", head)
+	t.Setenv("TEST_BASE", base)
 	ci := &prDraftCI{dir: t.TempDir(), task: task}
 	receipt, _, err := g.activeDraft(task.dir)
 	if err != nil {
@@ -604,10 +628,10 @@ func TestDraftCandidateCIBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := ci.readHandoff(path)
-	if err != nil || got.Head != pushedHead || got.Base != liveTip || ci.prURL != candidateURL {
+	if err != nil || got.Head != head || got.Base != base || ci.prURL != candidateURL {
 		t.Fatalf("bound CI: %+v, %v", got, err)
 	}
-	request.Head, request.Base = pushedHead, cachedTip
+	request.Head, request.Base = head, movedBase
 	write()
 	if _, err := ci.readHandoff(path); err == nil {
 		t.Fatal("accepted agent-selected CI version")
@@ -616,7 +640,7 @@ func TestDraftCandidateCIBinding(t *testing.T) {
 	if _, err := ci.readHandoff(path); !errors.Is(err, errDraftAssignmentChanged) {
 		t.Fatalf("old receipt: %v", err)
 	}
-	page := bytes.ReplaceAll(draftCIPageJSON(pushedHead, cachedTip, "", true, false), []byte(`"number":333`), []byte(`"number":17,"draftTransitions":{"nodes":[{"id":"first"}]}`))
+	page := bytes.ReplaceAll(draftCIPageJSON(head, movedBase, "", true, false), []byte(`"number":333`), []byte(`"number":17,"draftTransitions":{"nodes":[{"id":"first"}]}`))
 	if response, err := draftCIFollowup(page, 17, got, &task.resumeDraftEvent); err != nil || !strings.Contains(response.prompt, "CI handoff expired") || response.result != nil {
 		t.Fatalf("CI kept checks for an invalidated pin: %+v, %v", response, err)
 	}
