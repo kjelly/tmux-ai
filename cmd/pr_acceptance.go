@@ -113,6 +113,10 @@ func (g *draftReadyGate) checkAcceptance(ctx context.Context, o prLoopOptions, r
 func (g *draftReadyGate) runAcceptance(ctx context.Context, o prLoopOptions, task *genericPRTask) (result acceptanceResult, runErr error) {
 	defer func() {
 		if runErr != nil {
+			// A graceful stop cancels only this command, not the runner.
+			if cause := context.Cause(ctx); errors.Is(cause, errLoopStopped) {
+				runErr = errors.Join(cause, runErr)
+			}
 			runErr = fmt.Errorf("%w: %w", errAcceptance, runErr)
 		}
 	}()
@@ -132,12 +136,12 @@ func (g *draftReadyGate) runAcceptance(ctx context.Context, o prLoopOptions, tas
 		defer cancel()
 	}
 	if stopSignal(ctx) != nil {
-		child, cancel := context.WithCancel(ctx)
-		defer cancel()
+		child, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
 		go func() {
 			select {
 			case <-stopSignal(child):
-				cancel()
+				cancel(errLoopStopped)
 			case <-child.Done():
 			}
 		}()

@@ -340,6 +340,7 @@ func TestAcceptanceInterruptions(t *testing.T) {
 		{"checkout", `git checkout --detach "$TMUX_AI_PR_BASE"`, "version_changed", 0},
 		{"timeout", "sleep 20", "timed_out", -1},
 		{"cancel", `(touch "$TMPDIR/started"; sleep 0.5; touch "$TMPDIR/continued") & wait`, "canceled", -1},
+		{"stop", `(touch "$TMPDIR/started"; sleep 0.5; touch "$TMPDIR/continued") & wait`, "canceled", -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := acceptanceRepo(t)
@@ -351,14 +352,22 @@ func TestAcceptanceInterruptions(t *testing.T) {
 			if tc.name == "timeout" {
 				o.PhaseTimeout = time.Second
 			}
-			if tc.name == "cancel" {
+			interrupted := tc.name == "cancel" || tc.name == "stop"
+			if interrupted {
+				interrupt := cancel
+				if tc.name == "stop" {
+					// The first Ctrl+C leaves the runner's own context alive.
+					stop := &loopStop{requested: make(chan struct{}), started: make(map[int]bool)}
+					ctx = context.WithValue(ctx, loopStopKey{}, stop)
+					interrupt = func() { close(stop.requested) }
+				}
 				started := filepath.Join(os.TempDir(), "started")
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
 					for ctx.Err() == nil {
 						if _, err := os.Stat(started); err == nil {
-							cancel()
+							interrupt()
 							return
 						}
 						time.Sleep(time.Millisecond)
@@ -370,11 +379,14 @@ func TestAcceptanceInterruptions(t *testing.T) {
 			if !errors.Is(err, errAcceptance) || r.Result != tc.result || r.ExitCode != tc.code {
 				t.Fatalf("result=%+v err=%v", r, err)
 			}
+			if errors.Is(err, errLoopStopped) != (tc.name == "stop") {
+				t.Fatalf("stop classification: %v", err)
+			}
 			saved, err := g.readAcceptance(r.draftReadyCandidate, g.acceptanceKey)
 			if err != nil || saved != r {
 				t.Fatalf("saved=%+v err=%v", saved, err)
 			}
-			if tc.name == "cancel" {
+			if interrupted {
 				time.Sleep(550 * time.Millisecond)
 				if _, err := os.Stat(filepath.Join(os.TempDir(), "continued")); !os.IsNotExist(err) {
 					t.Fatal("canceled command left child running")
