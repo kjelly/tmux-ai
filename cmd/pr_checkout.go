@@ -177,11 +177,14 @@ var checkoutGitEnvironment = []string{
 }
 
 func runOwnedCheckoutCommand(ctx context.Context, dir, name string, args ...string) ([]byte, error) {
-	env := slices.DeleteFunc(os.Environ(), func(entry string) bool {
+	return runPRCheckoutCommandWithEnv(ctx, dir, ownedCheckoutEnv(), name, args...)
+}
+
+func ownedCheckoutEnv() []string {
+	return slices.DeleteFunc(os.Environ(), func(entry string) bool {
 		key, _, _ := strings.Cut(entry, "=")
 		return slices.Contains(checkoutGitEnvironment, key)
 	})
-	return runPRCheckoutCommandWithEnv(ctx, dir, env, name, args...)
 }
 
 func runPRCheckoutCommand(ctx context.Context, dir, name string, args ...string) ([]byte, error) {

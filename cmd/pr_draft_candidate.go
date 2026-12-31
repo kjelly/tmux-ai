@@ -181,7 +181,20 @@ func (g *draftReadyGate) checkPin(v draftVersion, rev genericPRRevision, queryEr
 	}
 	err = fmt.Errorf("%w If still Draft, stop the old task and revalidate with %s", err, g.recoveryCommand(false))
 	// Never revive a pin after an observed change, even after a force-push back.
-	return errors.Join(err, publishTaskResult(g.recordPath(v.Receipt, draftExpiredFile), err.Error(), nil))
+	expiryErr := publishTaskResult(g.recordPath(v.Receipt, draftExpiredFile), err.Error(), nil)
+	// An observed change also retires the cached pass, even if the branch is
+	// subsequently pushed back to the old commit.
+	if g.acceptanceKey != "" {
+		r, readErr := g.readAcceptance(v.draftReadyCandidate, g.acceptanceKey)
+		if readErr != nil {
+			return errors.Join(err, expiryErr, readErr)
+		}
+		if r.passed() {
+			r.Result = "version_changed"
+			return errors.Join(err, expiryErr, g.saveAcceptance(r, nil))
+		}
+	}
+	return errors.Join(err, expiryErr)
 }
 
 // A poll or the reviewer's final recheck can be the first to see a new
@@ -223,6 +236,7 @@ func (g *draftReadyGate) draftCandidate(ctx context.Context, dir, action, verifi
 	if err != nil {
 		return err
 	}
+	g.acceptanceKey = receipt.AcceptanceKey
 	if !receipt.BoundCandidate {
 		expired, err := readGenericPRReport(filepath.Join(dir, draftExpiredFile))
 		if err != nil {
@@ -259,6 +273,13 @@ func (g *draftReadyGate) draftCandidate(ctx context.Context, dir, action, verifi
 	}
 	name, record := draftVersionFile, any(version)
 	if action == "submit" {
+		if receipt.AcceptanceKey != "" {
+			result, err := g.requireAcceptance(version.draftReadyCandidate, receipt.AcceptanceKey)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(out, result.summary())
+		}
 		report := draftVerification{candidateSubmission(dir, saved), verified, disputed}
 		if !report.valid() {
 			return errors.New("supply --verified with a single-line verification summary and keep --disputed on one line")

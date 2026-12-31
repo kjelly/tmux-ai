@@ -1381,6 +1381,53 @@ runner 會把完整提示詞放在本機的私有暫存檔，送給 agent 一段
 會合併的 Ready 任務（沒有 `--ready-to-merge-label`）在短指令裡另外寫明授權 agent 以 `--match-head-commit` 合併或加入佇列：
 Codex 的 auto review 這類核准機制只依使用者訊息判斷需要網路的指令，授權只寫在暫存檔裡時，會把 `gh pr merge` 當成未授權而拒絕。
 
+#### 外部驗收候選版本
+
+GitHub 的 `issue-loop` 和 `pr-loop` 使用內建提示詞時，可選擇在本機驗收 PR。預設關閉。
+先在可信的 repo 預覽，確認後移除 `--dry-run`。預覽只顯示驗收計畫，不執行或印出驗收命令。
+
+```bash
+tmux-ai pr-loop 17 -R example/project -A codex --acceptance-command 'go test ./...' --dry-run
+```
+
+也可在使用者的 `~/.config/tmux-ai/config.yaml` 依 GitHub 回傳的 repo 名稱設定。
+GitHub Enterprise 的鍵要包含主機名稱。CLI 優先，`--acceptance-command ''` 可單次停用。
+
+```yaml
+loop:
+  acceptance_commands:
+    example/project: 'go test ./...'
+    kjelly/hufu: >-
+      "$HOME/bin/verify-team" --team web-research --offline
+      --checkout "$TMUX_AI_PR_WORKDIR" --base "$TMUX_AI_PR_BASE"
+```
+
+例如執行 `tmux-ai issue-loop 42 -R kjelly/hufu -A codex` 時，第二項委派給使用者自行安裝的
+`verify-team` 包裝程式。由它選擇另一個 agent team、載入離線案例、等待完成並按實際結果退出。
+成功送出工作或發表報告不足以判定通過。tmux-ai 不從 PR 讀取驗收命令或授權，也不自行啟用模型、SSH 或 VM。
+
+- Draft agent 執行 `draft-candidate begin` 後，runner 依該次固定的 HEAD 和 live base 驗收。
+  agent 在任務目錄讀取 `acceptance.json`。只有 runner 保存的相同版本與設定已通過，才接受 `submit --verified`。
+  直接從 Ready 開始也會在補充審查和派工前驗收。獨立 reviewer 和 Ready agent 會收到結果摘要，無須發 PR 留言。
+- Runner 用獨立臨時 Git 目錄取回 PR ref 和 live base，在 detached HEAD 執行 `sh -c`。
+  提供 `TMUX_AI_PR_REPO`、`TMUX_AI_PR_NUMBER`、`TMUX_AI_PR_URL`、`TMUX_AI_PR_HEAD`、
+  `TMUX_AI_PR_BASE` 和 `TMUX_AI_PR_WORKDIR`（目前工作目錄）。測的是 PR HEAD，沒有自動合併 base。
+  執行前後核對本機 HEAD，並在執行後及交接前重查 GitHub。命令結束後移除目錄。
+- 退出碼 0 才通過，126／127 表示無法啟動，其他非零表示失敗。沒有一般退出碼時記為 -1。
+  準備失敗、逾時（沿用 `--phase-timeout`）、取消、版本變更和無法確認版本都會暫停交接。
+  取消會停止命令的程序群組。runner 不會因此要求修碼、改變 GitHub checks 或阻擋手動合併。
+- Runner 印出本機證據路徑，按 PR 保存最近一次的 URL、版本、命令指紋、耗時、結果與退出碼。
+  摘要不含命令或原始輸出。重啟或由 Draft 轉 Ready 時，僅沿用同一 PR、HEAD、live base、命令文字的成功結果。
+  若外部腳本或測試資料換版，請更新命令文字（例如加入版本參數）。
+- 修復環境後，用原設定重跑。沿用現有 Draft 任務時加 `--observe`，通過後再完成該任務的 `submit`。
+  版本或設定已改變時，確認舊 agent 已停止，再不加 `--observe` 啟動新任務。直接 Ready 尚未派工時也不加 `--observe`。
+  重跑提示會遮住 CLI 驗收命令，請填回原值。
+
+工作目錄隔離只保護原 checkout。命令以使用者權限執行並繼承環境，測試也可能執行 PR 內的程式碼。
+請只對可信變更啟用，或由包裝程式提供沙箱和受限憑證。不要將密鑰寫入命令列或背景工作的設定。
+
+#### Ready 前的補充審查
+
 可重複指定 `--review-command` 和 `--extra-review`，讓多個 reviewer 在 Ready agent 接手前
 把結果發佈到同一支 PR。Runner 先依指定順序執行外部命令，再依指定順序啟動互動 coding agent。
 兩種 reviewer 可各自使用或混用，也可搭配已啟動的 Draft／Ready panes。Ready agent 仍負責
@@ -1682,6 +1729,7 @@ PR 仍是 Draft 才送出 draft 指令。由人或 agent 使用的帳號轉回 D
 | `-d`, `--draft` / `-r`, `--ready` | 設定檔 | 草稿修正／Ready 審查的啟動指令或 preset，與 pane 參數擇一組 |
 | `--reviewer` | Ready | 內建 Draft 候選版本的獨立審查指令或 preset |
 | `--scope` | Ready | 連續阻擋時負責根因與範圍審查的 SA 指令或 preset |
+| `--acceptance-command` | 關閉 | [外部驗收候選版本](#外部驗收候選版本)，可用 `loop.acceptance_commands` 依 repo 設定 |
 | `--review-command` | 空 | 在 runner 的目錄執行並將審查結果發佈到 PR 的 shell 命令，可重複指定 |
 | `--extra-review` | 空 | 將審查結果發佈到 PR 的 coding agent 啟動指令，可重複指定 |
 | `--runner-push` | `false` | 授權 runner 推送本次交接的提交，必要時以 agent 原稿建立 Draft PR |

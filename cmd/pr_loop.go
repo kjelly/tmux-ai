@@ -63,6 +63,7 @@ type prLoopOptions struct {
 	DraftAgentMode, ReadyAgentMode   string
 	IssueAgentMode, ReviewAgentMode  string
 	ReviewAgents, ReviewCommands     []string
+	AcceptanceCommand                string   `json:",omitempty"`
 	ReviewAgentModes                 []string `json:",omitempty"`
 	DraftCommand, ReadyCommand       string
 	CloseRecommendationLabel         string
@@ -213,6 +214,9 @@ Bare window numbers select windows in the session containing $TMUX_PANE.`,
 				return fmt.Errorf("--runner-push requires GitHub")
 			}
 			if backend == "local" {
+				if options.AcceptanceCommand != "" {
+					return errors.New("--acceptance-command requires GitHub")
+				}
 				return localLoopCommand(cmd, options, kind, numbers, background, sharedAgent, configuredIssueAgent)
 			}
 			runOptions := options
@@ -257,6 +261,25 @@ Bare window numbers select windows in the session containing $TMUX_PANE.`,
 				return fmt.Errorf("--draft-command and --ready-command must be specified together")
 			}
 			runOptions.GenericPrompts = !customDraft
+			if !cmd.Flags().Changed("acceptance-command") && len(cfg.Loop.AcceptanceCommands) > 0 && runOptions.Forge == "github" {
+				repo, err := queryIssueLoopRepository(cmd.Context(), runOptions.Repo)
+				if err != nil {
+					return err
+				}
+				key := strings.TrimPrefix(repo.selector(), "github.com/")
+				runOptions.AcceptanceCommand = cfg.Loop.AcceptanceCommands[key]
+				if runOptions.AcceptanceCommand != "" {
+					runOptions.Repo, runOptions.ForgeRepoID = repo.selector(), repo.ID
+				}
+			}
+			if runOptions.AcceptanceCommand != "" {
+				if runOptions.Forge != "github" || customDraft {
+					return errors.New("external acceptance requires GitHub and built-in Draft/Ready prompts")
+				}
+				if strings.TrimSpace(runOptions.AcceptanceCommand) == "" || strings.ContainsRune(runOptions.AcceptanceCommand, 0) {
+					return errors.New("invalid external acceptance command")
+				}
+			}
 			if runOptions.GenericPrompts {
 				runOptions.DraftCommand, runOptions.ReadyCommand = forgeFor(cmd.Context()).prompts(runOptions.ReadyToMergeLabel != "")
 			}
@@ -355,6 +378,7 @@ edit ready.json. A changed version requires fresh verification and independent r
 		flags.BoolVarP(&options.Observe, "observe", "o", false, "Skip the first listed PR's initial command and wait for a state change; resume its saved Draft task, even before receipt")
 		flags.StringVar(&options.ReadyToMergeLabel, "ready-to-merge-label", "", "Use built-in prompts and apply this existing GitHub label after review for manual merge")
 	}
+	flags.StringVar(&options.AcceptanceCommand, "acceptance-command", "", "Run a trusted shell command on the isolated GitHub candidate before Draft verification or Ready delivery (exit 0 passes)")
 	flags.StringArrayVar(&options.ReviewCommands, "review-command", nil, "Run a shell command that posts its review to the PR before the Ready prompt (repeatable)")
 	flags.StringArrayVar(&options.ReviewAgents, "extra-review", nil, "Supplemental reviewer command or preset before the Ready prompt (repeatable)")
 	flags.StringVarP(&options.Repo, "repo", "R", "", "GitHub repository: [HOST/]OWNER/REPO (default: gh's current repository)")
@@ -489,6 +513,9 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 	}
 	if runOptions.DryRun && runOptions.GenericPrompts {
 		showDraftReviewPlan(runOptions, out)
+		if runOptions.AcceptanceCommand != "" {
+			fmt.Fprintln(out, "Would run external acceptance in an isolated checkout for the pinned HEAD and live base before Draft submit or Ready dispatch, reusing a matching pass.")
+		}
 	}
 	ex := loopExecutor(options)
 	var diagnose func(context.Context, string) (prPaneDiagnosis, error)
@@ -693,6 +720,26 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 		var promptURL string
 		var lastDispatch prPhase
 		var draftGate *draftReadyGate
+		var accepted acceptanceResult
+		if runOptions.AcceptanceCommand != "" {
+			supplemental := reviewReady
+			reviewReady = func(ctx context.Context) error {
+				if issues != nil {
+					if err := issues.verifyHandoff(ctx, item, number); err != nil {
+						return fmt.Errorf("%w: %w", errIssuePRHandoff, err)
+					}
+				}
+				var err error
+				accepted, err = draftGate.runAcceptance(ctx, runOptions, nil)
+				if err != nil {
+					return err
+				}
+				if supplemental != nil {
+					return supplemental(ctx)
+				}
+				return nil
+			}
+		}
 		var draftReviewFollowup *draftReadyRejection
 		retriedReviews := make(map[draftReadyRejection]bool)
 		// Reuse a prestarted Ready pane only when no separate agent was requested.
@@ -938,7 +985,18 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 						}
 						prompt = next.baseRefreshPrompt(changed)
 					}
+					if phase == prReady && runOptions.AcceptanceCommand != "" {
+						prompt += " " + accepted.summary() + " Verify these revisions again before acting and immediately before merge. Stop if either changed. No acceptance comment is required."
+					}
 					if err := next.send(ctx, ex, pane, prompt, runOptions, out, func() error {
+						if phase == prReady && runOptions.AcceptanceCommand != "" {
+							if err := draftGate.verifyReadyAcceptance(ctx, runOptions, accepted); err != nil {
+								return err
+							}
+							if err := checkPersonPause(ctx, runOptions, number, out); err != nil {
+								return err
+							}
+						}
 						if rejection != nil {
 							if err := rejection.verifyDraft(ctx, draftGate, runOptions, out); err != nil {
 								return fmt.Errorf("verify rejected Draft assignment before retry: %w", err)
@@ -1126,6 +1184,13 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 			}
 			if draftGate != nil && phase == prDraft && genericTask != nil && genericTask.phase == prDraft {
 				if !genericTask.readyAccepted {
+					if runOptions.AcceptanceCommand != "" && !genericTask.acceptancePassed {
+						result, err := draftGate.runAcceptance(ctx, runOptions, genericTask)
+						if err != nil {
+							return "", fmt.Errorf("%w: %w", errDraftHandoff, err)
+						}
+						genericTask.acceptancePassed = result.passed()
+					}
 					accepted, err := draftGate.accept(ctx, genericTask, reviewDraft, out)
 					if err != nil {
 						if retry, checkErr := draftGate.canRevalidateDraft(genericTask, err); checkErr != nil {
@@ -1184,6 +1249,7 @@ func runPRBatch(ctx context.Context, options prLoopOptions, numbers []int, issue
 					return "", err
 				}
 				draftGate.out = out
+				draftGate.acceptanceKey = runOptions.acceptanceKey()
 				draftGate.reviewerModel = agentsession.ConfiguredModel(runOptions.Reviewer.Program)
 				draftGate.maxReviewRounds = runOptions.MaxReviewRounds
 				if advisor != nil {
@@ -2075,6 +2141,9 @@ func runPRLoop(ctx context.Context, o prLoopOptions, query prPhaseQuery, send pr
 								showPRReviewPlan(o, out)
 							} else if reviewReady != nil {
 								if err := reviewReady(ctx); err != nil {
+									if errors.Is(err, errAcceptance) {
+										return err
+									}
 									return fmt.Errorf("%w: %w", errPRReadyReviews, err)
 								}
 							}

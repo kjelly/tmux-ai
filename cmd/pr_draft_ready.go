@@ -88,6 +88,7 @@ type draftReadyApproval struct {
 }
 
 type draftReadyGate struct {
+	acceptanceKey      string
 	dir, url           string
 	reviewerModel      string
 	number             int
@@ -829,6 +830,13 @@ func (g *draftReadyGate) accept(ctx context.Context, task *genericPRTask, review
 	findings, digest, err := g.findings()
 	if err != nil {
 		return false, err
+	}
+	if g.acceptanceKey != "" {
+		r, err := g.requireAcceptance(candidate, g.acceptanceKey)
+		if err != nil {
+			return false, fmt.Errorf("%w: %w", errDraftHandoff, err)
+		}
+		findings += "\n" + r.summary()
 	}
 	submission := candidateSubmission(task.dir, data)
 	prior, err := g.reviewedSubmission(candidate, draftEvent, submission, digest)

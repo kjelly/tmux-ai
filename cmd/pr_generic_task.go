@@ -41,6 +41,7 @@ type genericPRTask struct {
 	resumeReceipt    string
 	receiptDigest    string
 	boundCandidate   bool
+	acceptancePassed bool
 	resumeDraftEvent string
 	// Repair handoff state; see pr_generic_repair.go.
 	repair, pendingRepair, staleRepair *genericPRBlocker
@@ -171,6 +172,9 @@ func (t *genericPRTask) send(ctx context.Context, ex tmux.Executor, pane, prompt
 			prompt += fmt.Sprintf(` No agent push or PR edit. For each local repair (including retained commits), atomically write {"sha":"<full git rev-parse HEAD>"} to %q. Wait for the runner to remove that request and verify GitHub shows that SHA before CI or candidate verification. Keep the checkout unchanged while waiting.`, filepath.Join(t.dir, "publish.json"))
 		}
 		prompt += skillReportNotice + validationNotice("Finish reporting before draft-candidate submit.") + t.readyCandidateInstructions()
+		if options.AcceptanceCommand != "" {
+			prompt += fmt.Sprintf("After begin the runner performs external acceptance. Before submit, wait for %q and confirm result passed for the pinned HEAD and live base. Never write this file or run the command yourself. On a non-pass, stop and report the result to the operator without attempting repair or submitting verified. No PR comment is needed.\n", filepath.Join(t.dir, acceptanceFile))
+		}
 		note = " Use draft-candidate begin and submit for this prompt.txt only."
 	}
 	if t.phase == prReady && !t.baseRefreshOnly && options.ReadyToMergeLabel != "" {
