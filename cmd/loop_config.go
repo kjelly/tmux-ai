@@ -13,17 +13,18 @@ type agentPreset struct {
 }
 
 type loopDefaults struct {
-	SystemOneModel    string         `yaml:"system_one_model"`
-	DiagnoseIdleAfter *time.Duration `yaml:"diagnose_idle_after"`
-	Agent             string         `yaml:"agent"`
-	Draft             string         `yaml:"draft_agent"`
-	Ready             string         `yaml:"ready_agent"`
-	Issue             string         `yaml:"issue_agent"`
-	Reviewer          string         `yaml:"reviewer_agent"`
-	Scope             string         `yaml:"scope_agent"`
-	SA                string         `yaml:"sa_agent"`
-	SAPlan            string         `yaml:"sa_plan"`
-	MaxParallel       *int           `yaml:"max_parallel"`
+	AcceptanceCommands map[string]string `yaml:"acceptance_commands"`
+	SystemOneModel     string            `yaml:"system_one_model"`
+	DiagnoseIdleAfter  *time.Duration    `yaml:"diagnose_idle_after"`
+	Agent              string            `yaml:"agent"`
+	Draft              string            `yaml:"draft_agent"`
+	Ready              string            `yaml:"ready_agent"`
+	Issue              string            `yaml:"issue_agent"`
+	Reviewer           string            `yaml:"reviewer_agent"`
+	Scope              string            `yaml:"scope_agent"`
+	SA                 string            `yaml:"sa_agent"`
+	SAPlan             string            `yaml:"sa_plan"`
+	MaxParallel        *int              `yaml:"max_parallel"`
 }
 
 type userConfigKey struct{}

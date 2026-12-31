@@ -20,6 +20,7 @@ import (
 )
 
 type draftTaskReceipt struct {
+	AcceptanceKey                                 string         `json:"acceptance_key,omitempty"`
 	BoundCandidate                                bool           `json:"bound_candidate,omitempty"`
 	Dispatch                                      *draftDispatch `json:"dispatch,omitempty"`
 	Dir, Pane, Identity, Session, Checkout, CIDir string
@@ -334,7 +335,7 @@ func (g *draftReadyGate) prepareDraftTaskReceipt(ctx context.Context, ex tmux.Ex
 		dispatch.Model, dispatch.Issue = managed.draftModel, managed.issueDispatch
 	}
 	task.boundCandidate = task.boundCandidate && forgeFor(ctx).name() == "github"
-	receipt := draftTaskReceipt{BoundCandidate: task.boundCandidate, Dispatch: dispatch, Dir: task.dir, Pane: task.pane, Identity: identity, DraftEvent: revision.draftEvent}
+	receipt := draftTaskReceipt{AcceptanceKey: g.acceptanceKey, BoundCandidate: task.boundCandidate, Dispatch: dispatch, Dir: task.dir, Pane: task.pane, Identity: identity, DraftEvent: revision.draftEvent}
 	// Only automatic CI delivery relies on the agent's process identity, which
 	// needs Linux procfs. A Draft task without a CI handoff must keep working on
 	// platforms that lack it.
@@ -447,6 +448,9 @@ func (g *draftReadyGate) resumeDraftTask(ctx context.Context, ex tmux.Executor, 
 	if data == nil || json.Unmarshal(data, &receipt) != nil || (pane != "" && receipt.Pane != pane) ||
 		!validDraftTempDir(receipt.Dir, "tmux-ai-pr-task-") {
 		return nil, fmt.Errorf("PR #%d has no resumable Draft task; omit --observe to send a new task", g.number)
+	}
+	if receipt.AcceptanceKey != g.acceptanceKey {
+		return nil, errors.New("saved Draft acceptance settings changed. Resume with the original settings or start a fresh Draft task without --observe")
 	}
 	// The runner saves the task before Enter, so a runner that stopped while
 	// waiting leaves no receipt yet. Resume that wait on the same pane below.

@@ -48,6 +48,11 @@ func loopRerunCommand(cmd *cobra.Command, numbers []int, observe bool) string {
 		if f.Name == "observe" || f.Name == "select-agents" || f.Name == "file" {
 			return
 		}
+		if f.Name == "acceptance-command" && f.Value.String() != "" {
+			// Never echo command text, including during interactive previews.
+			args = append(args, "--acceptance-command", "<restore original acceptance command>")
+			return
+		}
 		flag := "--" + f.Name
 		if values, ok := f.Value.(pflag.SliceValue); ok {
 			for _, value := range values.GetSlice() {
