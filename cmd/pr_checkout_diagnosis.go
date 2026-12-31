@@ -30,7 +30,7 @@ func (a *managedPRAgents) prCheckoutDiagnosis(ctx context.Context, target prChec
 	var patches prPatchComparison
 	var err error
 	switch {
-	case !prHeadSHA.MatchString(local) || !prHeadSHA.MatchString(head):
+	case !gitObjectID.MatchString(local) || !gitObjectID.MatchString(head):
 		err = errors.New("missing revision")
 	case cause == errDirtyPRCheckout || cause == errNotPRAncestor:
 		patches, err = a.comparePRPatches(ctx, target, local, head)

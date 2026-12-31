@@ -52,7 +52,7 @@ func (t *genericPRTask) closeRecommendationInstructions() string {
 		"Use this option after reviewing the current PR head and live base branch tip. " +
 		"Keep the PR open in its current phase. Do not close it, mark it Ready, merge it, or apply labels yourself for this outcome. " +
 		"Atomically write " + strconv.Quote(filepath.Join(t.dir, "recommend-close.json")) + " as " +
-		`{"pr":` + strconv.Itoa(t.number) + `,"head_sha":"<reviewed 40-character PR head SHA>","base_sha":"<reviewed 40-character live base tip SHA>","reason":"<concise single-line reason>","replacement_pr_url":"<optional replacement PR URL; omit if none>"}.` +
+		`{"pr":` + strconv.Itoa(t.number) + `,"head_sha":"<full reviewed PR head SHA>","base_sha":"<full reviewed live base tip SHA>","reason":"<concise single-line reason>","replacement_pr_url":"<optional replacement PR URL; omit if none>"}.` +
 		" Report the recommendation and return to your input prompt. Use this report by itself for this outcome, without a blocker or CI handoff report.\n"
 }
 
@@ -63,7 +63,7 @@ func readGenericCloseRecommendation(path string, number int) (*genericCloseRecom
 	}
 	var result genericCloseRecommendation
 	if json.Unmarshal(data, &result) != nil || result.PR != number ||
-		!genericPRSHA.MatchString(result.Head) || !genericPRSHA.MatchString(result.Base) ||
+		!gitObjectID.MatchString(result.Head) || !gitObjectID.MatchString(result.Base) ||
 		strings.TrimSpace(result.Reason) == "" || strings.IndexFunc(result.Reason, unicode.IsControl) >= 0 {
 		return nil, fmt.Errorf("invalid or mismatched close recommendation")
 	}
@@ -141,7 +141,7 @@ func (t *genericPRTask) checkCloseRecommendation(ctx context.Context, number int
 			return nil, nil
 		}
 		if pr.IsDraft == nil || pr.IsInMergeQueue == nil ||
-			!genericPRSHA.MatchString(pr.HeadRefOid) || !genericPRSHA.MatchString(pr.BaseRef.Target.Oid) {
+			!gitObjectID.MatchString(pr.HeadRefOid) || !gitObjectID.MatchString(pr.BaseRef.Target.Oid) {
 			t.warnCloseRecommendation(out, "could not verify open PR revision or phase for close recommendation")
 			return nil, nil
 		}

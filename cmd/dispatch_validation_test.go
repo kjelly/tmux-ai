@@ -152,7 +152,7 @@ func checkValidationHandoff(t *testing.T, marker, pr, stage string, seconds, exi
 			continue
 		}
 		run := e.Validation[0]
-		if e.HandoffStatus != "completed" || e.ValidationStatus != "reported" || run.Source != "agent_reported" || !validationSHA.MatchString(run.Head) || run.Base != strings.Repeat("b", 40) || *run.Seconds != float64(seconds) || *run.Exit != exit {
+		if e.HandoffStatus != "completed" || e.ValidationStatus != "reported" || run.Source != "agent_reported" || !gitObjectID.MatchString(run.Head) || run.Base != strings.Repeat("b", 40) || *run.Seconds != float64(seconds) || *run.Exit != exit {
 			t.Fatal(raw)
 		}
 		out, err := timelineQuery(t, args...)

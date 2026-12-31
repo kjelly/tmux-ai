@@ -214,7 +214,7 @@ func (t *genericPRTask) readyCandidateInstructions() string {
 }
 
 func (c draftReadyCandidate) valid(number int) bool {
-	return c.PR == number && genericPRSHA.MatchString(c.Head) && genericPRSHA.MatchString(c.Base)
+	return c.PR == number && gitObjectID.MatchString(c.Head) && gitObjectID.MatchString(c.Base)
 }
 
 func (g *draftReadyGate) readRevision(ctx context.Context) (genericPRRevision, error) {
@@ -259,14 +259,14 @@ func (g *draftReadyGate) validateRevision(revision genericPRRevision) error {
 	}
 	switch revision.phase {
 	case prDraft, prReady, prQueued:
-		if !genericPRSHA.MatchString(revision.head) {
+		if !gitObjectID.MatchString(revision.head) {
 			return &prQueryError{fmt.Errorf("PR #%d state response is missing a valid HEAD SHA", g.number)}
 		}
-		if !genericPRSHA.MatchString(revision.base) {
+		if !gitObjectID.MatchString(revision.base) {
 			return &prQueryError{fmt.Errorf("PR #%d state response is missing a valid live base SHA", g.number)}
 		}
 	case prMerged:
-		if !genericPRSHA.MatchString(revision.head) {
+		if !gitObjectID.MatchString(revision.head) {
 			return &prQueryError{fmt.Errorf("PR #%d state response is missing a valid merged HEAD SHA", g.number)}
 		}
 	}

@@ -241,7 +241,7 @@ func rejectionComparison(rounds []reviewRound) string {
 	var id, priorBase string
 	for _, r := range pair {
 		if r.Outcome != reviewNeedsFix || !r.ReviewerRejected || r.PR != pair[0].PR ||
-			!genericPRSHA.MatchString(r.Head) || !genericPRSHA.MatchString(r.Base) {
+			!gitObjectID.MatchString(r.Head) || !gitObjectID.MatchString(r.Base) {
 			return ""
 		}
 		m := acceptanceReport.FindStringSubmatch(r.Reason)

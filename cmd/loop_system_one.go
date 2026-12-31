@@ -117,7 +117,7 @@ type loopCheckSummary struct {
 }
 
 func readLoopCheckSummaries(ctx context.Context, cause prDraftCause) []loopCheckSummary {
-	if cause.apiRepo == "" || !prHeadSHA.MatchString(cause.Head) {
+	if cause.apiRepo == "" || !gitObjectID.MatchString(cause.Head) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -215,7 +215,7 @@ func loopLivePRRevision(ctx context.Context, prURL string, number int) (loopPRRe
 	}
 	pr := response.Data.Resource
 	if len(response.Errors) != 0 || pr == nil || pr.IsDraft == nil || pr.Number != number || pr.BaseRef == nil || pr.BaseRef.Target == nil ||
-		!prHeadSHA.MatchString(pr.HeadRefOid) || !prHeadSHA.MatchString(pr.BaseRef.Target.OID) {
+		!gitObjectID.MatchString(pr.HeadRefOid) || !gitObjectID.MatchString(pr.BaseRef.Target.OID) {
 		return loopPRRevision{}, false
 	}
 	return loopPRRevision{pr.HeadRefOid, pr.BaseRef.Target.OID, pr.State, *pr.IsDraft}, true
@@ -274,7 +274,7 @@ func (a *loopSystemOne) review(ctx context.Context, o prLoopOptions, saved strin
 		}
 	}
 	if loopGitHubView(ctx, "pr", o.Repo, o.Number, "url,headRefOid,reviews,statusCheckRollup", &view) != nil ||
-		!prHeadSHA.MatchString(view.Head) {
+		!gitObjectID.MatchString(view.Head) {
 		return loopReviewSnapshot{}, ""
 	}
 	live, ok := loopLivePRRevision(ctx, view.URL, o.Number)

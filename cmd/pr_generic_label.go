@@ -25,7 +25,7 @@ const removeGenericPRLabel = `mutation($pr: ID!, $label: ID!) {
 func (t *genericPRTask) readyToMergeInstructions() string {
 	return "\n\nOnce the current PR meets the repository's merge requirements, atomically write " +
 		strconv.Quote(filepath.Join(t.dir, readyToMergeReportFile)) + " as " +
-		`{"pr":` + strconv.Itoa(t.number) + `,"head_sha":"<reviewed 40-character PR head SHA>","base_sha":"<reviewed 40-character live base tip SHA>"}.` +
+		`{"pr":` + strconv.Itoa(t.number) + `,"head_sha":"<full reviewed PR head SHA>","base_sha":"<full reviewed live base tip SHA>"}.` +
 		" Use this report only when review and required checks pass. Report the outcome and return to your input prompt.\n"
 }
 
@@ -46,7 +46,7 @@ func (t *genericPRTask) checkReadyToMerge(ctx context.Context, phase prPhase, la
 		Base string `json:"base_sha"`
 	}
 	if json.Unmarshal(data, &report) != nil || report.PR != t.number ||
-		!genericPRSHA.MatchString(report.Head) || !genericPRSHA.MatchString(report.Base) {
+		!gitObjectID.MatchString(report.Head) || !gitObjectID.MatchString(report.Base) {
 		return fmt.Errorf("PR #%d: invalid or mismatched manual merge report", t.number)
 	}
 	if waitForPrompt != nil {

@@ -58,7 +58,6 @@ type prDraftCIHandoff struct {
 	Checks   []string `json:"checks"`
 }
 
-var prCISHA = regexp.MustCompile(`^[a-f0-9]{40}$`)
 var prCIRequest = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 func (c *prDraftCI) prompt() string {
@@ -144,7 +143,7 @@ func (ci *prDraftCI) readHandoff(path string) (*prDraftCIHandoff, error) {
 		handoff.checkPin = func(rev genericPRRevision) error { return g.checkPin(v, rev, nil) }
 		ci.prURL = v.URL
 	}
-	if !prCISHA.MatchString(handoff.Head) || !prCISHA.MatchString(handoff.Base) {
+	if !gitObjectID.MatchString(handoff.Head) || !gitObjectID.MatchString(handoff.Base) {
 		return nil, errors.New("invalid CI handoff revision")
 	}
 	seen := make(map[string]bool, len(handoff.Checks))
@@ -403,7 +402,7 @@ func draftCIFollowup(data []byte, number int, handoff *prDraftCIHandoff, draftEv
 				rev.phase = prMerged
 			case pr.State == "CLOSED":
 				rev.phase = ""
-			case pr.State != "OPEN" || !known || !prCISHA.MatchString(rev.head) || !prCISHA.MatchString(rev.base):
+			case pr.State != "OPEN" || !known || !gitObjectID.MatchString(rev.head) || !gitObjectID.MatchString(rev.base):
 				return prDraftCIFollowup{}, fmt.Errorf("PR #%d CI response is missing a valid Draft revision", number)
 			case !*pr.IsDraft:
 				rev.phase = prReady
@@ -429,7 +428,7 @@ func draftCIFollowup(data []byte, number int, handoff *prDraftCIHandoff, draftEv
 			}
 		}
 		liveBase := pr.BaseRef.Target.OID
-		if !prCISHA.MatchString(pr.HeadRefOid) || !prCISHA.MatchString(liveBase) || len(pr.Commits.Nodes) != 1 {
+		if !gitObjectID.MatchString(pr.HeadRefOid) || !gitObjectID.MatchString(liveBase) || len(pr.Commits.Nodes) != 1 {
 			return prDraftCIFollowup{}, fmt.Errorf("PR #%d CI response is missing valid head or base revisions", number)
 		}
 		commit := pr.Commits.Nodes[0].Commit
